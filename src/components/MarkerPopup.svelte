@@ -41,6 +41,7 @@
 
     let header = $state('');
     let subHeader = $state('');
+    let inlineNote = $state('');
 
     let showSubHeader: boolean = $state(false);
     let showPreview: boolean = $state(false);
@@ -76,6 +77,7 @@
             layer.extraName &&
             layer.extraName.length > 0;
         if (showSubHeader) subHeader = layer.extraName;
+        inlineNote = layer.inlineNote ?? '';
         if (layer instanceof FileMarker) {
             const fileName = layer.file.name;
             header = fileName.endsWith('.md')
@@ -309,6 +311,11 @@
             {#if showSubHeader}
                 <p class="map-view-marker-sub-name">
                     {subHeader}
+                </p>
+            {/if}
+            {#if inlineNote}
+                <p class="map-view-marker-inline-note">
+                    {inlineNote}
                 </p>
             {/if}
         </div>

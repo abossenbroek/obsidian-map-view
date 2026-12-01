@@ -29,20 +29,38 @@ export class Query {
     }
 
     private preprocessQueryString(queryString: string) {
-        // 1. Replace tag:#abc by "tag:#abc" because this parser doesn't like the '#' symbol
-        // 2. Replace path:"abc def/ghi" by "path:abc def/dhi" because the parser doesn't like quotes as part of the words
-        // 3. Same goes for linkedto:"", linkedfrom:"" and name:""
-        // 4. Replace ["property":"value"] with single quotes to avoid parser complaints.
-        const newString = queryString
+        // Protect quoted query clauses first so e.g. `heading:"Stops tag:#foo"` is not
+        // rewritten by the bare `tag:` replacement into nested quotes.
+        const placeholders: string[] = [];
+        const stash = (replacement: string) => {
+            const idx = placeholders.length;
+            placeholders.push(replacement);
+            return `@@MVQ_CLAUSE_${idx}@@`;
+        };
+        const protectedString = queryString
+            .replace(regex.HEADING_QUERY_WITH_HEADER, (_m, val: string) =>
+                stash(`"heading:${val}"`),
+            )
+            .replace(regex.PATH_QUERY_WITH_HEADER, (_m, val: string) =>
+                stash(`"path:${val}"`),
+            )
+            .replace(regex.LINKEDTO_QUERY_WITH_HEADER, (_m, val: string) =>
+                stash(`"linkedto:${val}"`),
+            )
+            .replace(regex.LINKEDFROM_QUERY_WITH_HEADER, (_m, val: string) =>
+                stash(`"linkedfrom:${val}"`),
+            )
+            .replace(regex.NAME_QUERY_WITH_HEADER, (_m, val: string) =>
+                stash(`"name:${val}"`),
+            )
             .replace(regex.TAG_NAME_WITH_HEADER_AND_WILDCARD, '"tag:$1"')
-            .replace(regex.PATH_QUERY_WITH_HEADER, '"path:$1"')
-            .replace(regex.LINKEDTO_QUERY_WITH_HEADER, '"linkedto:$1"')
-            .replace(regex.LINKEDFROM_QUERY_WITH_HEADER, '"linkedfrom:$1"')
-            .replace(regex.NAME_QUERY_WITH_HEADER, '"name:$1"')
             .replace(regex.DISTANCEFROM_QUERY_WITH_HEADER, '"distancefrom:$1"')
             .replace(/^\[(")(.+?)\1:/, "['$2':")
             .replace(/:(")(.+)?\1\]/, ":'$2']");
-        return newString;
+        return protectedString.replace(
+            /@@MVQ_CLAUSE_(\d+)@@/g,
+            (_m, idxStr: string) => placeholders[Number.parseInt(idxStr, 10)],
+        );
     }
 
     testLayer(layer: BaseGeoLayer): boolean {
@@ -101,6 +119,17 @@ export class Query {
             const queryPath = value.replace('path:', '').toLowerCase();
             if (queryPath.length === 0) return false;
             return layer.file.path.toLowerCase().includes(queryPath);
+        } else if (value.startsWith('heading:')) {
+            const queryHeading = value
+                .replace('heading:', '')
+                .replace(/\\([\\"])/g, '$1')
+                .toLowerCase()
+                .trim();
+            if (queryHeading.length === 0) return false;
+            const layerHeading = layer.fileHeading?.heading
+                ?.toLowerCase()
+                .trim();
+            return Boolean(layerHeading && layerHeading === queryHeading);
         } else if (value.startsWith('linkedto:')) {
             const query = value.replace('linkedto:', '').toLowerCase();
             const linkedToDest = this.app.metadataCache.getFirstLinkpathDest(

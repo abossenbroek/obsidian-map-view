@@ -58,8 +58,10 @@ import { getIconFromOptions, type IconOptions } from 'src/markerIcons';
 import { getMarkerFromUser } from 'src/markerSelectDialog';
 import * as menus from 'src/menus';
 import * as offlineTiles from 'src/offlineTiles.svelte';
+import { PinDropController } from 'src/pinDropController';
 import { Query } from 'src/query';
 import {
+    getAccuracyVisualStyle,
     isSame,
     type RealTimeLocation,
     registerToLocationUpdates,
@@ -77,10 +79,12 @@ import * as utils from 'src/utils';
 import {
     AddFileControl,
     EditControl,
+    GpsPinDropControl,
     LockControl,
     RealTimeControl,
     RoutingControl,
     SearchControl,
+    ThumbPinDropControl,
     ViewControls,
 } from 'src/viewControls';
 import { mount, unmount } from 'svelte';
@@ -108,6 +112,7 @@ export type ViewSettings = {
     showRouting: boolean;
     showOpenButton: boolean;
     showRealTimeButton: boolean;
+    showPinDropControls?: boolean;
     showLockButton: boolean;
 
     // Override the global settings auto zoom.
@@ -151,6 +156,8 @@ export class MapContainer {
         layers: LayerCache = new LayerCache();
         /** The polylines currently on the map */
         polylines: leaflet.Polyline[] = [];
+        /** Ordered list route polylines (when state.connectOrder is enabled) */
+        orderPolylines: leaflet.Polyline[] = [];
         /** The view controls */
         controls: ViewControls;
         /** The zoom controls */
@@ -161,6 +168,10 @@ export class MapContainer {
         routingControls: RoutingControl = null;
         /** The real-time geolocation controls */
         realTimeControls: RealTimeControl = null;
+        /** One-tap GPS pin-drop control */
+        gpsPinControl: GpsPinDropControl = null;
+        /** Thumb / crosshair pan-and-drop pin control */
+        thumbPinControl: ThumbPinDropControl = null;
         /** The pencil button for showing edit controls */
         editControl: EditControl = null;
         /** The "add file" button that appears in Edit Mode below the edit tools */
@@ -208,6 +219,12 @@ export class MapContainer {
     // maps
     private mapContainerId: number;
     private static staticMaxMapContainerId: number = 0;
+    /** On an embedded map view, the note file containing this embed (used by listMode pin-drop). */
+    public sourceFile: TFile | null = null;
+    /** Optional heading scoping an embedded listMode map. */
+    public sourceHeading: string | null = null;
+    /** Controller for Google-Maps-style GPS & thumb pin dropping with zoom-scale accuracy rings */
+    public pinDropController: PinDropController | null = null;
     /** On an embedded map view, this is set by the parent view object so the relevant button can call it. */
     public updateCodeBlockCallback: () => Promise<void>;
     /** On an embedded map view, this is set by the parent view object so the relevant button can call it. */
@@ -382,6 +399,9 @@ export class MapContainer {
         if (this.display.popupDiv) {
             this.closeMarkerPopup(true);
         }
+        this.clearOrderPolylines();
+        this.pinDropController?.destroy();
+        this.pinDropController = null;
         unregisterLocationUpdates(this);
     }
 
@@ -810,6 +830,32 @@ export class MapContainer {
             this.display.map.addControl(this.display.realTimeControls);
         }
 
+        if (this.viewSettings.showPinDropControls) {
+            if (this.settings.supportRealTimeGeolocation) {
+                this.display.gpsPinControl = new GpsPinDropControl(
+                    { position: 'topright' },
+                    this,
+                );
+                this.display.map.addControl(this.display.gpsPinControl);
+            }
+            this.display.thumbPinControl = new ThumbPinDropControl(
+                { position: 'topright' },
+                this,
+            );
+            this.display.map.addControl(this.display.thumbPinControl);
+        }
+
+        if (this.pinDropController) {
+            this.pinDropController.destroy();
+        }
+        this.pinDropController = new PinDropController(
+            this.app,
+            this.plugin,
+            this.settings,
+            this,
+        );
+        this.pinDropController.attachToMap();
+
         if (this.viewSettings.showEdit && !this.state.editMode) {
             this.display.editControl = new EditControl(
                 { position: 'topright' },
@@ -856,6 +902,9 @@ export class MapContainer {
         this.display.map.on(
             'contextmenu',
             (event: leaflet.LeafletMouseEvent) => {
+                if (this.pinDropController?.shouldSuppressContextMenu()) {
+                    return;
+                }
                 const mapPopup = new Menu();
                 menus.addMapContextMenuItems(
                     mapPopup,
@@ -1071,6 +1120,13 @@ export class MapContainer {
             );
     }
 
+    private clearOrderPolylines() {
+        for (const poly of this.display.orderPolylines) {
+            poly.remove();
+        }
+        this.display.orderPolylines.length = 0;
+    }
+
     /**
      * Builds all the non-existing polylines according to the edges stored in the layers, and adds them to the map.
      */
@@ -1099,6 +1155,40 @@ export class MapContainer {
                 }
             }
         }
+        this.clearOrderPolylines();
+        if (this.state.connectOrder) {
+            const byFile = new Map<string, FileMarker[]>();
+            for (const layer of this.display.layers.layers) {
+                if (
+                    layer instanceof FileMarker &&
+                    layer.file &&
+                    layer.fileLine !== undefined
+                ) {
+                    const list = byFile.get(layer.file.path) ?? [];
+                    list.push(layer);
+                    byFile.set(layer.file.path, list);
+                }
+            }
+            for (const markers of byFile.values()) {
+                if (markers.length < 2) continue;
+                markers.sort(
+                    (a, b) =>
+                        (a.fileLine ?? 0) - (b.fileLine ?? 0) ||
+                        (a.fileLocation ?? 0) - (b.fileLocation ?? 0),
+                );
+                const points = markers.map((m) => m.location);
+                const poly = leaflet
+                    .polyline(points, {
+                        color: this.state.linkColor || '#2563eb',
+                        weight: 3,
+                        opacity: 0.72,
+                        dashArray: '6 6',
+                        interactive: false,
+                    })
+                    .addTo(this.display.map);
+                this.display.orderPolylines.push(poly);
+            }
+        }
     }
 
     private addPopupHandlingEvents(
@@ -1122,6 +1212,14 @@ export class MapContainer {
         });
         if (utils.isMobile(this.app)) {
             leafletLayer.on('click', (event: leaflet.LeafletMouseEvent) => {
+                if (
+                    this.state.listMode &&
+                    !this.state.lock &&
+                    layer instanceof FileMarker &&
+                    layer.fileLine !== undefined
+                ) {
+                    return;
+                }
                 if (
                     layer.layerType === 'fileMarker' ||
                     layer.layerType === 'floatingMarker'
@@ -1166,6 +1264,17 @@ export class MapContainer {
         }
 
         newMarker.on('click', (event: leaflet.LeafletMouseEvent) => {
+            if (
+                this.state.listMode &&
+                !this.state.lock &&
+                marker.fileLine !== undefined &&
+                this.pinDropController
+            ) {
+                event.originalEvent.stopPropagation();
+                this.closeMarkerPopup(true);
+                this.pinDropController.openExistingMarker(marker);
+                return;
+            }
             if (!utils.isMobile(this.app)) {
                 void this.goToMarker(
                     marker,
@@ -1792,9 +1901,39 @@ export class MapContainer {
                 mapPopup.showAtPosition(event.originalEvent);
             },
         );
-        this.display.realTimeLocationRadius = leaflet
-            .circle(center, { radius: accuracy })
-            .addTo(this.display.map);
+        if (
+            this.settings.showGpsAccuracyCircle !== false &&
+            Number.isFinite(accuracy) &&
+            accuracy > 0
+        ) {
+            const accStyle = getAccuracyVisualStyle(accuracy);
+            this.display.realTimeLocationRadius = leaflet
+                .circle(center, {
+                    radius: accuracy,
+                    color: accStyle.color,
+                    fillColor: accStyle.fillColor,
+                    fillOpacity: accStyle.fillOpacity,
+                    dashArray: accStyle.dashArray ?? undefined,
+                    weight: 1.5,
+                    interactive: false,
+                })
+                .addTo(this.display.map);
+        }
+    }
+
+    public async dropPinAtGps() {
+        await this.pinDropController?.dropPinAtGps();
+    }
+
+    public toggleCrosshairPinDrop() {
+        this.pinDropController?.toggleCrosshairMode();
+    }
+
+    public async dropPinAtLatLng(
+        latlng: leaflet.LatLng,
+        source: 'thumb' | 'crosshair' = 'thumb',
+    ) {
+        await this.pinDropController?.dropPinAtLatLng(latlng, source);
     }
 
     setRealTimeLocation(
@@ -1946,6 +2085,7 @@ export class MapContainer {
             return;
         }
         if (this.state.lock) {
+            this.pinDropController?.closeAll();
             this.display.map.dragging.disable();
             this.display.map.touchZoom.disable();
             this.display.map.doubleClickZoom.disable();
