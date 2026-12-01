@@ -66,16 +66,17 @@ function parseIpv6Groups(address: string): number[] | null {
 
 /**
  * Best-effort client-side guard for user-configured `fetch` URL parsing rules.
- * Enforces HTTPS and rejects localhost/internal hostnames as well as private,
- * loopback, link-local, NAT64, 6to4, Teredo, documentation, discard, multicast,
- * and IPv4-embedded reserved IP literals.
+ * Enforces HTTPS without embedded credentials and rejects localhost/internal
+ * hostnames as well as private, loopback, link-local, site-local, NAT64, 6to4,
+ * Teredo, documentation, discard, multicast, and IPv4-embedded reserved IP
+ * literals.
  *
  * Security note: Obsidian's `requestUrl` does not expose DNS resolution hooks
  * or a redirect-disable option, so DNS rebinding and server-side HTTP redirects
  * cannot be intercepted here. Users should only configure trusted HTTPS hosts
  * in custom `fetch` rules.
  */
-function parseAndValidateFetchUrl(url: string): URL | null {
+export function parseAndValidateFetchUrl(url: string): URL | null {
     let parsed: URL;
     try {
         parsed = new URL(url);
@@ -83,6 +84,7 @@ function parseAndValidateFetchUrl(url: string): URL | null {
         return null;
     }
     if (parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
 
     const rawHost = parsed.hostname.toLowerCase().replace(/\.+$/, '');
     const host =
@@ -99,7 +101,14 @@ function parseAndValidateFetchUrl(url: string): URL | null {
         host.endsWith('.lan') ||
         host.endsWith('.home.arpa') ||
         host.endsWith('.corp') ||
-        host.endsWith('.intranet')
+        host.endsWith('.intranet') ||
+        host.endsWith('.svc') ||
+        host.endsWith('.home') ||
+        host.endsWith('.localdomain') ||
+        host.endsWith('.private') ||
+        host.endsWith('.test') ||
+        host.endsWith('.invalid') ||
+        host.endsWith('.example')
     ) {
         return null;
     }
@@ -118,6 +127,7 @@ function parseAndValidateFetchUrl(url: string): URL | null {
             groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1; // ::1/128
         const isUniqueLocal = (groups[0] & 0xfe00) === 0xfc00; // fc00::/7
         const isLinkLocal = (groups[0] & 0xffc0) === 0xfe80; // fe80::/10
+        const isSiteLocal = (groups[0] & 0xffc0) === 0xfec0; // fec0::/10 (deprecated site-local)
         const isMulticast = (groups[0] & 0xff00) === 0xff00; // ff00::/8
         const isNat64WellKnown =
             groups[0] === 0x0064 &&
@@ -143,6 +153,7 @@ function parseAndValidateFetchUrl(url: string): URL | null {
             isLoopback ||
             isUniqueLocal ||
             isLinkLocal ||
+            isSiteLocal ||
             isMulticast ||
             isNat64WellKnown ||
             isNat64Local ||
@@ -153,10 +164,13 @@ function parseAndValidateFetchUrl(url: string): URL | null {
         ) {
             return null;
         }
-        // IPv4-mapped (::ffff:0:0/96) or IPv4-compatible (::/96)
+        // IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96), or IPv4-translated (::ffff:0:0:0/96, RFC 2765)
         const isIpv4Embedded =
-            groups.slice(0, 5).every((g) => g === 0) &&
-            (groups[5] === 0xffff || groups[5] === 0);
+            (groups.slice(0, 5).every((g) => g === 0) &&
+                (groups[5] === 0xffff || groups[5] === 0)) ||
+            (groups.slice(0, 4).every((g) => g === 0) &&
+                groups[4] === 0xffff &&
+                groups[5] === 0);
         if (isIpv4Embedded) {
             const a = groups[6] >> 8;
             const b = groups[6] & 0xff;
