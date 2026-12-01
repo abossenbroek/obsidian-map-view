@@ -108,7 +108,10 @@ export function parseAndValidateFetchUrl(url: string): URL | null {
         host.endsWith('.private') ||
         host.endsWith('.test') ||
         host.endsWith('.invalid') ||
-        host.endsWith('.example')
+        host.endsWith('.example') ||
+        host.endsWith('.consul') ||
+        host.endsWith('.cluster') ||
+        host.endsWith('.onion')
     ) {
         return null;
     }

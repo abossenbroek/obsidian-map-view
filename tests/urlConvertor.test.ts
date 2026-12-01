@@ -73,6 +73,9 @@ describe('parseAndValidateFetchUrl', () => {
         ['.invalid suffix', 'https://x.invalid/'],
         ['.example suffix', 'https://x.example/'],
         ['.example suffix with trailing dot', 'https://x.example./'],
+        ['.consul suffix', 'https://service.consul/'],
+        ['.cluster suffix', 'https://node.cluster/'],
+        ['.onion suffix', 'https://hidden.onion/'],
     ];
 
     it.each(blockedCases)('blocks %s (%s)', (_label, url) => {
