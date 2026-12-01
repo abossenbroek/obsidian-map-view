@@ -2,6 +2,7 @@ import * as leaflet from 'leaflet';
 import { App, TFile } from 'obsidian';
 import { FileMarker } from 'src/fileMarker';
 import { normalizeLatLng } from 'src/pinListUtils';
+import type { RealTimeLocation } from 'src/realTimeLocation';
 import { DEFAULT_SETTINGS, type PluginSettings } from 'src/settings';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -292,7 +293,7 @@ describe('PinDropController', () => {
     });
 
     it('dropPinAtGps succeeds on synchronous warm-cache onProgress without TDZ ReferenceError', async () => {
-        const cachedLoc = {
+        const cachedLoc: RealTimeLocation = {
             center: new leaflet.LatLng(-26.5123, 29.1876),
             accuracy: 6,
             direction: null,

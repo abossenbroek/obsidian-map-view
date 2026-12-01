@@ -409,7 +409,7 @@ export function updatePinCoordsInContent(
     const line = lines[resolved.lineIndex];
     const matchIndex = resolved.match.index ?? 0;
     const linkText = resolved.match.groups?.link ?? resolved.match[0];
-    const geoStart = linkText.indexOf('(geo:');
+    const geoStart = linkText.lastIndexOf('(geo:');
     if (geoStart < 0) return null;
     const newCoords = formatCoordinatePair(newLatLng.lat, newLatLng.lng);
     const updatedLink = `${linkText.slice(0, geoStart)}(geo:${newCoords})`;
@@ -597,12 +597,12 @@ export function detectGeoListRange(
     }
     if (pinCount === 0) return null;
 
-    // Look upward for the nearest non-fenced heading (stopping at YAML frontmatter end)
+    // Look upward for the nearest non-fenced heading above the list, stopping at YAML frontmatter end
+    const bodyStartLine = findYamlFrontmatterEndLine(lines);
     let heading: string | null = null;
-    for (let i = startLine - 1; i >= 0; i--) {
+    for (let i = startLine - 1; i >= bodyStartLine; i--) {
         if (fenced[i]) continue;
         const trimmed = lines[i].trim();
-        if (trimmed === '---' && i > 0) break;
         const hm = trimmed.match(HEADING_LINE_REGEX);
         if (hm) {
             heading = hm[1].trim();
@@ -711,6 +711,17 @@ export function computeQuickDropInsertion(
                 insertText,
                 cursorLine: lineIdx,
                 cursorCh: insertText.length,
+                trackedLine: lineIdx,
+            };
+        }
+        if (rawCursor.ch === 0 && HEADING_LINE_REGEX.test(currentLine)) {
+            const lineText = `- ${pendingLink} `;
+            return {
+                insertLine: lineIdx,
+                insertCh: 0,
+                insertText: `${lineText}\n`,
+                cursorLine: lineIdx,
+                cursorCh: lineText.length,
                 trackedLine: lineIdx,
             };
         }

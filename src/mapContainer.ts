@@ -1214,6 +1214,7 @@ export class MapContainer {
             leafletLayer.on('click', (event: leaflet.LeafletMouseEvent) => {
                 if (
                     this.state.listMode &&
+                    !this.state.lock &&
                     layer instanceof FileMarker &&
                     layer.fileLine !== undefined
                 ) {
@@ -2084,6 +2085,7 @@ export class MapContainer {
             return;
         }
         if (this.state.lock) {
+            this.pinDropController?.closeAll();
             this.display.map.dragging.disable();
             this.display.map.touchZoom.disable();
             this.display.map.doubleClickZoom.disable();
