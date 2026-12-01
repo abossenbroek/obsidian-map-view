@@ -208,4 +208,129 @@ describe('pinListUtils — Markdown pin-list formatting & parsing', () => {
         expect(q.testLayer(m1)).toBe(true);
         expect(q.testLayer(m2)).toBe(false);
     });
+
+    it('preserves second pin on multi-pin lines and strips trailing backslashes from labels', () => {
+        const line =
+            '- [A](geo:-26.5,29.1) first stop [B](geo:-26.6,29.2) second stop';
+        const res = replacePinInContent(
+            line,
+            0,
+            new leaflet.LatLng(-26.5, 29.1),
+            {
+                lat: -26.5001,
+                lng: 29.1001,
+                label: 'Alpha\\',
+                note: 'updated first',
+            },
+            'A',
+        );
+        expect(res?.updatedContent).toBe(
+            '- [Alpha](geo:-26.5001,29.1001) updated first [B](geo:-26.6,29.2) second stop',
+        );
+    });
+
+    it('disambiguates nearby pins using expectedLabel when hintLine shifted', () => {
+        const content = [
+            'Inserted line above',
+            '- [Pin A](geo:-26.5123,29.1876) first',
+            '- [Pin B](geo:-26.51234,29.18764) second',
+        ].join('\n');
+
+        // Stale hintLine=1 points at Pin A (within ~6m of Pin B), but expectedLabel is 'Pin B'
+        const res = replacePinInContent(
+            content,
+            1,
+            new leaflet.LatLng(-26.51234, 29.18764),
+            {
+                lat: -26.51235,
+                lng: 29.18765,
+                label: 'Pin B edited',
+                note: 'updated second',
+            },
+            'Pin B',
+        );
+        expect(res?.lineIndex).toBe(2);
+        expect(res?.updatedContent.split('\n')[1]).toBe(
+            '- [Pin A](geo:-26.5123,29.1876) first',
+        );
+        expect(res?.updatedContent.split('\n')[2]).toBe(
+            '- [Pin B edited](geo:-26.51235,29.18765) updated second',
+        );
+    });
+
+    it('ignores # comments inside fenced code blocks when detecting headings or appending pins', () => {
+        const lines = [
+            '## Real Stops',
+            '```bash',
+            '# Not a heading',
+            'echo hi',
+            '```',
+            '- [17:14](geo:-26.51,29.18) Stop 1',
+        ];
+        const detected = detectGeoListRange(lines, 5);
+        expect(detected?.heading).toBe('Real Stops');
+
+        const appended = appendPinToContent(
+            lines.join('\n'),
+            '- [17:20](geo:-26.52,29.19) Stop 2',
+            'Real Stops',
+        );
+        expect(appended.insertedLine).toBe(6);
+        expect(appended.updatedContent.split('\n')[6]).toBe(
+            '- [17:20](geo:-26.52,29.19) Stop 2',
+        );
+    });
+
+    it('supports escaped double quotes inside heading:"..." queries', () => {
+        const app = new App();
+        const file = new TFile();
+        file.path = 'Recon/Day1.md';
+        file.name = 'Day1.md';
+        file.basename = 'Day1';
+
+        const m = new FileMarker(file, new leaflet.LatLng(-26.51, 29.18));
+        m.fileHeading = {
+            heading: 'Day "One" Stops',
+            level: 2,
+            position: {
+                start: { line: 1, col: 0, offset: 0 },
+                end: { line: 1, col: 20, offset: 20 },
+            },
+        };
+
+        const block = buildEmbeddedListMapCodeBlock({
+            heading: 'Day "One" Stops',
+        });
+        const match = block.match(/```mapview\n([\s\S]*?)\n```/);
+        expect(match).toBeTruthy();
+        const parsed = JSON.parse(match![1]) as {
+            query: string;
+            lock: boolean;
+        };
+        expect(parsed.lock).toBe(false);
+        const query = new Query(
+            app,
+            parsed.query.replace('$filename$', file.path),
+        );
+        expect(query.testLayer(m)).toBe(true);
+    });
+
+    it('detects tag changes in FileMarker.isSame()', () => {
+        const file = new TFile();
+        file.path = 'Recon/Drive.md';
+        file.name = 'Drive.md';
+        file.basename = 'Drive';
+
+        const a = new FileMarker(file, new leaflet.LatLng(-26.51, 29.18));
+        a.fileLine = 2;
+        a.inlineTags = ['#vantage'];
+        a.tags = ['#vantage', '#fieldwork'];
+
+        const b = new FileMarker(file, new leaflet.LatLng(-26.51, 29.18));
+        b.fileLine = 2;
+        b.inlineTags = ['#vantage', '#plume'];
+        b.tags = ['#vantage', '#plume', '#fieldwork'];
+
+        expect(a.isSame(b)).toBe(false);
+    });
 });

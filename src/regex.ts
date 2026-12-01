@@ -27,7 +27,7 @@ export const PATH_QUERY_WITH_HEADER = /path:"((?:[^"]|\\")+?)"/gu;
 export const LINKEDTO_QUERY_WITH_HEADER = /linkedto:"((?:[^"]|\\")+?)"/gu;
 export const LINKEDFROM_QUERY_WITH_HEADER = /linkedfrom:"((?:[^"]|\\")+?)"/gu;
 export const NAME_QUERY_WITH_HEADER = /name:"((?:[^"]|\\")+?)"/gu;
-export const HEADING_QUERY_WITH_HEADER = /heading:"((?:[^"]|\\")+?)"/gu;
+export const HEADING_QUERY_WITH_HEADER = /heading:"((?:\\.|[^"\\])+?)"/gu;
 // path:"path with spaces" OR path:path_without_spaces
 export const QUOTED_OR_NOT_QUOTED_PATH =
     /path:(("((?:[^"]|\\")*)")|((?:[^"\s]|\\")*))/gu;

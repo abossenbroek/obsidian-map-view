@@ -53,6 +53,13 @@ const HASHTAG_TOKEN_REGEX =
 
 const LIST_ITEM_PREFIX_REGEX = /^(\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?)/;
 const HEADING_LINE_REGEX = /^#{1,6}\s+(.+?)\s*#*\s*$/;
+const FENCE_LINE_REGEX = /^\s*(`{3,}|~{3,})/;
+
+export function normalizeLatLng(latlng: leaflet.LatLng): leaflet.LatLng {
+    const wrapped = latlng.wrap();
+    const clampedLat = Math.max(-90, Math.min(90, wrapped.lat));
+    return new leaflet.LatLng(clampedLat, wrapped.lng, wrapped.alt);
+}
 
 export function formatCoordinatePair(lat: number, lng: number): string {
     const roundedLat = Number(lat.toFixed(6));
@@ -64,6 +71,8 @@ export function sanitizePinLabel(label: string): string {
     return label
         .replace(/[\r\n]+/g, ' ')
         .replace(/[[\]]/g, '')
+        .trim()
+        .replace(/\\+$/, '')
         .trim();
 }
 
@@ -185,32 +194,34 @@ function findMatchingGeoLinkInLine(
     line: string,
     expectedLat: number,
     expectedLng: number,
+    toleranceDeg: number,
+    expectedLabel?: string,
 ): RegExpMatchArray | null {
     const matches = Array.from(line.matchAll(regex.INLINE_LOCATION_WITH_TAGS));
     if (matches.length === 0) return null;
-    if (matches.length === 1) {
-        const only = matches[0];
-        const lat = Number.parseFloat(only.groups?.lat ?? '');
-        const lng = Number.parseFloat(only.groups?.lng ?? '');
-        if (
-            Math.abs(lat - expectedLat) < 1e-4 &&
-            Math.abs(lng - expectedLng) < 1e-4
-        ) {
-            return only;
-        }
-        return null;
-    }
-    for (const m of matches) {
+
+    const candidates = matches.filter((m) => {
         const lat = Number.parseFloat(m.groups?.lat ?? '');
         const lng = Number.parseFloat(m.groups?.lng ?? '');
-        if (
-            Math.abs(lat - expectedLat) < 1e-4 &&
-            Math.abs(lng - expectedLng) < 1e-4
-        ) {
-            return m;
-        }
+        return (
+            Math.abs(lat - expectedLat) <= toleranceDeg &&
+            Math.abs(lng - expectedLng) <= toleranceDeg
+        );
+    });
+    if (candidates.length === 0) return null;
+
+    if (expectedLabel !== undefined) {
+        const normalizedExpected = sanitizePinLabel(expectedLabel);
+        const exactLabelMatch = candidates.find(
+            (m) =>
+                sanitizePinLabel(m.groups?.name ?? '') === normalizedExpected,
+        );
+        if (exactLabelMatch) return exactLabelMatch;
+        // When checking loosely (e.g. shifted hintLine), require label match if one was supplied
+        if (toleranceDeg > 2e-5) return null;
     }
-    return null;
+
+    return candidates[0];
 }
 
 function resolvePinLineIndex(
@@ -218,30 +229,46 @@ function resolvePinLineIndex(
     hintLine: number | undefined,
     expectedLat: number,
     expectedLng: number,
+    expectedLabel?: string,
 ): { lineIndex: number; match: RegExpMatchArray } | null {
-    if (hintLine !== undefined && hintLine >= 0 && hintLine < lines.length) {
-        const direct = findMatchingGeoLinkInLine(
-            lines[hintLine],
-            expectedLat,
-            expectedLng,
-        );
-        if (direct) return { lineIndex: hintLine, match: direct };
-    }
-
-    // Search outward from hintLine if concurrent edits shifted line numbers
-    const start =
-        hintLine !== undefined
-            ? Math.max(0, Math.min(lines.length - 1, hintLine))
-            : 0;
-    for (let offset = 1; offset < lines.length; offset++) {
-        for (const idx of [start - offset, start + offset]) {
-            if (idx < 0 || idx >= lines.length) continue;
-            const found = findMatchingGeoLinkInLine(
-                lines[idx],
+    // Pass 1: tight tolerance (~1.1 m) with label preference; Pass 2: wider (~11 m) with label guard
+    const passes: Array<{ tol: number; label?: string }> = [
+        { tol: 1e-5, label: expectedLabel },
+        { tol: 1e-4, label: expectedLabel },
+    ];
+    for (const pass of passes) {
+        if (
+            hintLine !== undefined &&
+            hintLine >= 0 &&
+            hintLine < lines.length
+        ) {
+            const direct = findMatchingGeoLinkInLine(
+                lines[hintLine],
                 expectedLat,
                 expectedLng,
+                pass.tol,
+                pass.label,
             );
-            if (found) return { lineIndex: idx, match: found };
+            if (direct) return { lineIndex: hintLine, match: direct };
+        }
+
+        // Search outward from hintLine if concurrent edits shifted line numbers
+        const start =
+            hintLine !== undefined
+                ? Math.max(0, Math.min(lines.length - 1, hintLine))
+                : 0;
+        for (let offset = 1; offset < lines.length; offset++) {
+            for (const idx of [start - offset, start + offset]) {
+                if (idx < 0 || idx >= lines.length) continue;
+                const found = findMatchingGeoLinkInLine(
+                    lines[idx],
+                    expectedLat,
+                    expectedLng,
+                    pass.tol,
+                    pass.label,
+                );
+                if (found) return { lineIndex: idx, match: found };
+            }
         }
     }
     return null;
@@ -252,6 +279,7 @@ export function replacePinInContent(
     hintLine: number | undefined,
     oldLatLng: leaflet.LatLng,
     updatedPin: PinLineData,
+    expectedLabel?: string,
 ): { updatedContent: string; lineIndex: number } | null {
     const lines = content.split('\n');
     const resolved = resolvePinLineIndex(
@@ -259,15 +287,20 @@ export function replacePinInContent(
         hintLine,
         oldLatLng.lat,
         oldLatLng.lng,
+        expectedLabel,
     );
     if (!resolved) return null;
 
     const line = lines[resolved.lineIndex];
     const prefixMatch = line.match(LIST_ITEM_PREFIX_REGEX);
     const matchIndex = resolved.match.index ?? 0;
+    const allGeoMatches = Array.from(
+        line.matchAll(regex.INLINE_LOCATION_WITH_TAGS),
+    );
     const isSoleListPin =
-        (prefixMatch && matchIndex === prefixMatch[1].length) ||
-        line.slice(0, matchIndex).trim().length === 0;
+        allGeoMatches.length === 1 &&
+        ((prefixMatch && matchIndex === prefixMatch[1].length) ||
+            line.slice(0, matchIndex).trim().length === 0);
 
     if (isSoleListPin) {
         const preservedPrefix = prefixMatch
@@ -277,7 +310,7 @@ export function replacePinInContent(
             prefix: preservedPrefix,
         });
     } else {
-        // Inline inside a larger sentence: replace just the link + trailing tag/note slice
+        // Inline or multi-pin line: replace only this link + its tail up to the next geo link
         const before = line.slice(0, matchIndex);
         const linkEnd = matchIndex + resolved.match[0].length;
         const after = line.slice(linkEnd);
@@ -298,6 +331,7 @@ export function deletePinInContent(
     content: string,
     hintLine: number | undefined,
     oldLatLng: leaflet.LatLng,
+    expectedLabel?: string,
 ): { updatedContent: string; removedLineIndex: number } | null {
     const lines = content.split('\n');
     const resolved = resolvePinLineIndex(
@@ -305,6 +339,7 @@ export function deletePinInContent(
         hintLine,
         oldLatLng.lat,
         oldLatLng.lng,
+        expectedLabel,
     );
     if (!resolved) return null;
 
@@ -335,18 +370,55 @@ export function deletePinInContent(
     };
 }
 
+/**
+ * Computes a boolean mask marking every line inside a fenced code block (``` or ~~~)
+ * so `# comments` in code blocks are never misparsed as Markdown headings.
+ */
+function computeFencedLineMask(lines: string[]): boolean[] {
+    const insideFence: boolean[] = new Array<boolean>(lines.length).fill(false);
+    let activeFenceChar: string | null = null;
+    let activeFenceLen = 0;
+
+    for (let i = 0; i < lines.length; i++) {
+        const match = lines[i].match(FENCE_LINE_REGEX);
+        if (match) {
+            const fence = match[1];
+            const char = fence[0];
+            if (activeFenceChar === null) {
+                activeFenceChar = char;
+                activeFenceLen = fence.length;
+                insideFence[i] = true;
+            } else if (
+                char === activeFenceChar &&
+                fence.length >= activeFenceLen
+            ) {
+                insideFence[i] = true;
+                activeFenceChar = null;
+                activeFenceLen = 0;
+            } else {
+                insideFence[i] = true;
+            }
+        } else {
+            insideFence[i] = activeFenceChar !== null;
+        }
+    }
+    return insideFence;
+}
+
 export function appendPinToContent(
     content: string,
     pinLine: string,
     heading?: string | null,
 ): { updatedContent: string; insertedLine: number } {
     const lines = content.length > 0 ? content.split('\n') : [];
+    const fenced = computeFencedLineMask(lines);
 
     if (heading && heading.trim().length > 0) {
         const normalizedTarget = heading.trim().toLowerCase();
         let headingIdx = -1;
         let headingLevel = 0;
         for (let i = 0; i < lines.length; i++) {
+            if (fenced[i]) continue;
             const hm = lines[i].match(/^(#{1,6})\s+(.+?)\s*#*\s*$/);
             if (hm && hm[2].trim().toLowerCase() === normalizedTarget) {
                 headingIdx = i;
@@ -357,6 +429,7 @@ export function appendPinToContent(
         if (headingIdx >= 0) {
             let sectionEnd = lines.length;
             for (let i = headingIdx + 1; i < lines.length; i++) {
+                if (fenced[i]) continue;
                 const hm = lines[i].match(/^(#{1,6})\s+/);
                 if (hm && hm[1].length <= headingLevel) {
                     sectionEnd = i;
@@ -401,7 +474,7 @@ function countGeoLinksInLine(line: string): number {
 
 /**
  * Detects a contiguous list (or explicit selection) containing inline geolocations
- * around the cursor, along with the nearest preceding heading if any.
+ * around the cursor, along with the nearest preceding non-fenced heading if any.
  */
 export function detectGeoListRange(
     lines: string[],
@@ -409,6 +482,7 @@ export function detectGeoListRange(
     selection?: { fromLine: number; toLine: number },
 ): DetectedGeoList | null {
     if (lines.length === 0) return null;
+    const fenced = computeFencedLineMask(lines);
 
     let startLine: number;
     let endLine: number;
@@ -419,8 +493,9 @@ export function detectGeoListRange(
     } else {
         const clamped = Math.max(0, Math.min(lines.length - 1, cursorLine));
         if (
-            !isListLine(lines[clamped]) &&
-            countGeoLinksInLine(lines[clamped]) === 0
+            fenced[clamped] ||
+            (!isListLine(lines[clamped]) &&
+                countGeoLinksInLine(lines[clamped]) === 0)
         ) {
             return null;
         }
@@ -428,6 +503,7 @@ export function detectGeoListRange(
         endLine = clamped;
         while (
             startLine > 0 &&
+            !fenced[startLine - 1] &&
             (isListLine(lines[startLine - 1]) ||
                 countGeoLinksInLine(lines[startLine - 1]) > 0)
         ) {
@@ -435,6 +511,7 @@ export function detectGeoListRange(
         }
         while (
             endLine < lines.length - 1 &&
+            !fenced[endLine + 1] &&
             (isListLine(lines[endLine + 1]) ||
                 countGeoLinksInLine(lines[endLine + 1]) > 0)
         ) {
@@ -444,13 +521,16 @@ export function detectGeoListRange(
 
     let pinCount = 0;
     for (let i = startLine; i <= endLine; i++) {
-        pinCount += countGeoLinksInLine(lines[i]);
+        if (!fenced[i]) {
+            pinCount += countGeoLinksInLine(lines[i]);
+        }
     }
     if (pinCount === 0) return null;
 
-    // Look upward for the nearest heading (stopping if we hit another mapview codeblock or frontmatter)
+    // Look upward for the nearest non-fenced heading (stopping at YAML frontmatter end)
     let heading: string | null = null;
     for (let i = startLine - 1; i >= 0; i--) {
+        if (fenced[i]) continue;
         const trimmed = lines[i].trim();
         if (trimmed === '---' && i > 0) break;
         const hm = trimmed.match(HEADING_LINE_REGEX);
@@ -481,6 +561,7 @@ export function buildEmbeddedListMapCodeBlock(
     const payload = {
         query,
         autoFit: true,
+        lock: false,
         listMode: true,
         connectOrder: options.connectOrder ?? true,
         embeddedHeight: options.embeddedHeight ?? 320,
@@ -495,6 +576,8 @@ export async function appendPinToNote(
     pin: PinLineData,
     options: { heading?: string | null; asBullet?: boolean } = {},
 ): Promise<{ lineIndex: number; lineText: string }> {
+    // Ensure frontmatter BEFORE computing/returning insertedLine so line numbers stay accurate
+    await verifyOrAddFrontMatterForInline(app, null, file, settings);
     const pinLine = formatPinLine(pin, {
         asBullet: options.asBullet ?? true,
     });
@@ -504,7 +587,6 @@ export async function appendPinToNote(
         insertedLine = result.insertedLine;
         return result.updatedContent;
     });
-    await verifyOrAddFrontMatterForInline(app, null, file, settings);
     return { lineIndex: insertedLine, lineText: pinLine };
 }
 
@@ -514,6 +596,7 @@ export async function updatePinInNote(
     hintLine: number | undefined,
     oldLatLng: leaflet.LatLng,
     updatedPin: PinLineData,
+    expectedLabel?: string,
 ): Promise<{ lineIndex: number } | null> {
     let resultLine: number | null = null;
     await app.vault.process(file, (content) => {
@@ -522,6 +605,7 @@ export async function updatePinInNote(
             hintLine,
             oldLatLng,
             updatedPin,
+            expectedLabel,
         );
         if (!result) return content;
         resultLine = result.lineIndex;
@@ -535,10 +619,16 @@ export async function deletePinFromNote(
     file: TFile,
     hintLine: number | undefined,
     oldLatLng: leaflet.LatLng,
+    expectedLabel?: string,
 ): Promise<boolean> {
     let removed = false;
     await app.vault.process(file, (content) => {
-        const result = deletePinInContent(content, hintLine, oldLatLng);
+        const result = deletePinInContent(
+            content,
+            hintLine,
+            oldLatLng,
+            expectedLabel,
+        );
         if (!result) return content;
         removed = true;
         return result.updatedContent;

@@ -108,6 +108,8 @@ export class FileMarker extends BaseGeoLayer {
             this.fileLine === other.fileLine &&
             this.extraName === other.extraName &&
             this.inlineNote === other.inlineNote &&
+            this.inlineTags.join('\0') === other.inlineTags.join('\0') &&
+            this.tags.join('\0') === other.tags.join('\0') &&
             // TODO: need to compare the edges themselves
             this.edges.length == other.edges.length &&
             thisIconOptions?.iconUrl === otherIconOptions?.iconUrl &&
@@ -242,6 +244,8 @@ export async function getMarkersFromFileContent(
                     marker.tags.push(lineTag);
                 }
             }
+            // Snapshot strictly inline tags (tag:foo + same-line #tags) before appending file-level tags
+            marker.inlineTags = [...marker.tags];
             marker.tags = marker.tags.concat(fileTags);
             const [heading, block] = getHeadingAndBlockForFilePosition(
                 metadata,

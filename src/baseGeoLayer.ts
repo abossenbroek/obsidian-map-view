@@ -38,8 +38,10 @@ export abstract class BaseGeoLayer {
     public extraName?: string;
     /** Optional plain-text note written adjacent to an inline geolocation on the same line */
     public inlineNote?: string;
-    /** Tags that this marker includes */
+    /** Tags that this marker includes (inline + file-level tags) */
     public tags: string[] = [];
+    /** Tags attached strictly to this inline marker line (excluding frontmatter/other-line file tags) */
+    public inlineTags: string[] = [];
     /** A custom field used for optimizations */
     public touched: boolean;
 
