@@ -3,6 +3,7 @@ import { type PluginSettings } from 'src/settings';
 import * as leaflet from 'leaflet';
 import { request, Notice } from 'obsidian';
 import { type GeoJSON } from 'geojson';
+import { scrubApiKeys } from 'src/utils';
 
 type RoutingProvider = 'graphhopper';
 
@@ -16,6 +17,7 @@ interface GraphHopperPath {
 
 interface GraphHopperResponse {
     paths?: GraphHopperPath[];
+    message?: unknown;
 }
 
 export type RoutingParams = {
@@ -123,7 +125,15 @@ export async function calcRoute(
         result.paths.length === 0 ||
         !result.paths[0]?.points
     ) {
-        console.error('Routing result:', result);
+        console.error(
+            'Routing error:',
+            scrubApiKeys(
+                typeof result?.message === 'string'
+                    ? result.message
+                    : 'Unknown routing provider error',
+                [settings.routingGraphHopperApiKey],
+            ),
+        );
         throw new Error('Empty or invalid routing result from provider.');
     }
     const path = result.paths[0];
