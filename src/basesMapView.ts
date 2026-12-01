@@ -168,9 +168,14 @@ export class BasesMapView extends BasesView {
         if (typeof rawConfig.embeddedHeight === 'number') {
             mapState.embeddedHeight = rawConfig.embeddedHeight;
         }
-        if (typeof rawConfig.followMyLocation === 'boolean') {
-            mapState.followMyLocation = rawConfig.followMyLocation;
-        }
+        // Security: never enable real-time GPS tracking (`followMyLocation`) from
+        // `.base` file config. Opening a shared or synced `.base` file with
+        // `followMyLocation: true` could silently pan the map to the user's live
+        // coordinates and trigger tile requests revealing their location to the
+        // configured tile provider. Always force it to `false` on load so tracking
+        // requires an explicit click on the map's locate button (matching
+        // `stateFromParsedUrl` and `obsidian://mapview?mvaction=track`).
+        mapState.followMyLocation = false;
         if (
             rawConfig.markerLabels === 'off' ||
             rawConfig.markerLabels === 'left' ||
@@ -249,12 +254,8 @@ export class BasesMapView extends BasesView {
                         step: 25,
                         default: settings.defaultState.embeddedHeight,
                     },
-                    {
-                        displayName: 'Follow My Location',
-                        key: 'followMyLocation',
-                        type: 'toggle',
-                        default: settings.defaultState.followMyLocation,
-                    },
+                    // Intentionally omit `followMyLocation` from `.base` view options so
+                    // shared/synced `.base` files cannot auto-enable live GPS tracking on load.
                     {
                         displayName: 'Labels',
                         key: 'markerLabels',
