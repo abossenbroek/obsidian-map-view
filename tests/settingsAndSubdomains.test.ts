@@ -1,86 +1,215 @@
-import { describe, it, expect } from 'vitest';
+import { describe, expect, it } from 'vitest';
+import { stateFromParsedUrl } from '../src/mapState';
+import { sanitizeCssColor } from '../src/markerIcons';
 import {
     DEFAULT_SETTINGS,
     getTileSubdomains,
-    removeLegacyPresets1,
+    isCartoTileUrl,
+    migrateLegacyCartoSources,
     type PluginSettings,
+    removeLegacyPresets1,
 } from '../src/settings';
-import { sanitizeCssColor } from '../src/markerIcons';
-import { resolveJsonPath, joinVaultPath, scrubApiKeys } from '../src/utils';
-import { stateFromParsedUrl } from '../src/mapState';
+import { joinVaultPath, resolveJsonPath, scrubApiKeys } from '../src/utils';
 
-describe('CartoDB removal & legacy preset migration', () => {
+describe('CartoDB removal & index-preserving legacy migration', () => {
     it('contains zero CartoDB / cartocdn sources in DEFAULT_SETTINGS', () => {
         expect(DEFAULT_SETTINGS.mapSources.length).toBeGreaterThanOrEqual(4);
         for (const source of DEFAULT_SETTINGS.mapSources) {
             expect(source.name.toLowerCase()).not.toContain('carto');
-            expect(source.urlLight.toLowerCase()).not.toContain('carto');
-            expect((source.urlDark ?? '').toLowerCase()).not.toContain('carto');
+            expect(isCartoTileUrl(source.urlLight)).toBe(false);
+            expect(isCartoTileUrl(source.urlDark)).toBe(false);
         }
         expect(DEFAULT_SETTINGS.mapSources[0].name).toBe('OpenStreetMap');
         expect(DEFAULT_SETTINGS.mapSources[0].urlLight).toBe(
             'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
         );
         expect(DEFAULT_SETTINGS.mapSources[0].preset).toBe(true);
+        expect(DEFAULT_SETTINGS.migratedFromCarto).toBe(false);
     });
 
-    it('migrates legacy CartoDB map sources to OpenStreetMap and remaps defaultState & savedStates', () => {
+    it('matches only true Carto hostnames via strict parsed URL matching', () => {
+        expect(
+            isCartoTileUrl(
+                'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
+            ),
+        ).toBe(true);
+        expect(
+            isCartoTileUrl(
+                'https://cartodb-basemaps-{s}.global.ssl.fastly.net/{z}/{x}/{y}.png',
+            ),
+        ).toBe(false);
+        expect(
+            isCartoTileUrl('https://a.cartodb.com/light_all/{z}/{x}/{y}.png'),
+        ).toBe(true);
+        expect(isCartoTileUrl('https://carto.com/tiles/{z}/{x}/{y}.png')).toBe(
+            true,
+        );
+        expect(
+            isCartoTileUrl(
+                '//a.basemaps.cartocdn.com./dark_all/{z}/{x}/{y}.png',
+            ),
+        ).toBe(true);
+
+        // Non-Carto URLs containing "carto" in path or unrelated hostnames must NOT match
+        expect(
+            isCartoTileUrl(
+                'https://tiles.example.com/carto.png/{z}/{x}/{y}.png',
+            ),
+        ).toBe(false);
+        expect(
+            isCartoTileUrl('https://my.carto.example.org/{z}/{x}/{y}.png'),
+        ).toBe(false);
+        expect(
+            isCartoTileUrl('https://notcarto.com/tiles/{z}/{x}/{y}.png'),
+        ).toBe(false);
+        expect(
+            isCartoTileUrl('https://cartocdn.example.com/{z}/{x}/{y}.png'),
+        ).toBe(false);
+        expect(isCartoTileUrl('')).toBe(false);
+        expect(isCartoTileUrl(undefined)).toBe(false);
+        expect(isCartoTileUrl('not a valid url')).toBe(false);
+    });
+
+    it('upgrades a realistic upstream esm7 6.1.4 data.json in-place without shifting indices', () => {
         const legacy: PluginSettings = structuredClone(DEFAULT_SETTINGS);
+        delete legacy.migratedFromCarto;
         legacy.mapSources = [
             {
                 name: 'CartoDB',
                 urlLight:
                     'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
                 preset: true,
+                currentMode: 'auto',
             },
             {
-                name: 'Custom Topo',
+                name: 'OpenTopoMap',
                 urlLight: 'https://a.tile.opentopomap.org/{z}/{x}/{y}.png',
                 maxZoom: 17,
+                currentMode: 'auto',
             },
             {
-                name: 'OpenStreetMap',
-                urlLight: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-                maxZoom: 19,
+                name: 'Custom',
+                urlLight: 'https://tiles.studio.example/aerial/{z}/{x}/{y}.png',
+                maxZoom: 18,
+                currentMode: 'auto',
             },
         ];
-        legacy.defaultState.chosenMapSource = 1;
+        legacy.defaultState.chosenMapSource = 0;
         legacy.savedStates = [
             {
                 ...structuredClone(legacy.defaultState),
-                name: 'Carto Preset',
+                name: 'Default Base Preset',
                 chosenMapSource: 0,
             },
             {
                 ...structuredClone(legacy.defaultState),
-                name: 'Custom Preset',
+                name: 'Topo Fieldwork Preset',
                 chosenMapSource: 1,
+            },
+            {
+                ...structuredClone(legacy.defaultState),
+                name: 'Custom Aerial Preset',
+                chosenMapSource: 2,
             },
         ];
 
-        const changed = removeLegacyPresets1(legacy);
-        expect(changed).toBe(true);
-        expect(legacy.mapSources.some((s) => /carto/i.test(s.name))).toBe(
-            false,
+        // Simulated inline note codeblock references (`chosenMapSource: 1` and `2`)
+        const noteCodeblockTopoIdx = 1;
+        const noteCodeblockCustomIdx = 2;
+
+        const report = migrateLegacyCartoSources(legacy);
+        expect(report).toEqual({
+            changed: true,
+            replacedSources: 1,
+            clearedDarkUrls: 0,
+            populatedEmpty: false,
+        });
+        expect(legacy.migratedFromCarto).toBe(true);
+        expect(legacy.mapSources).toHaveLength(3);
+
+        // Index 0 replaced in-place with OpenStreetMap preserving preset: true
+        expect(legacy.mapSources[0].name).toBe('OpenStreetMap');
+        expect(legacy.mapSources[0].urlLight).toBe(
+            'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
         );
-        expect(legacy.mapSources.some((s) => /carto/i.test(s.urlLight))).toBe(
-            false,
+        expect(legacy.mapSources[0].preset).toBe(true);
+
+        // Indices 1 and 2 untouched — saved states & note codeblocks stay valid
+        expect(legacy.mapSources[noteCodeblockTopoIdx].name).toBe(
+            'OpenTopoMap',
         );
-        const osmIdx = legacy.mapSources.findIndex(
-            (s) => s.name === 'OpenStreetMap',
-        );
-        const customIdx = legacy.mapSources.findIndex(
-            (s) => s.name === 'Custom Topo',
-        );
-        expect(osmIdx).toBeGreaterThanOrEqual(0);
-        expect(customIdx).toBeGreaterThanOrEqual(0);
-        expect(legacy.defaultState.chosenMapSource).toBe(customIdx);
-        expect(legacy.savedStates[0].chosenMapSource).toBe(osmIdx);
-        expect(legacy.savedStates[1].chosenMapSource).toBe(customIdx);
+        expect(legacy.mapSources[noteCodeblockCustomIdx].name).toBe('Custom');
+        expect(legacy.defaultState.chosenMapSource).toBe(0);
+        expect(legacy.savedStates[0].chosenMapSource).toBe(0);
+        expect(legacy.savedStates[1].chosenMapSource).toBe(1);
+        expect(legacy.savedStates[2].chosenMapSource).toBe(2);
     });
 
-    it('preserves custom light source when only urlDark points to CartoDB', () => {
+    it('never injects OpenStreetMap into a non-empty self-hosted custom tile list', () => {
         const legacy: PluginSettings = structuredClone(DEFAULT_SETTINGS);
+        delete legacy.migratedFromCarto;
+        legacy.mapSources = [
+            {
+                name: 'MyPrivateTileServer',
+                urlLight: 'https://tiles.internal.lan/osm/{z}/{x}/{y}.png',
+                maxZoom: 18,
+            },
+        ];
+        legacy.defaultState.chosenMapSource = 0;
+
+        const report = migrateLegacyCartoSources(legacy);
+        expect(report).toEqual({
+            changed: false,
+            replacedSources: 0,
+            clearedDarkUrls: 0,
+            populatedEmpty: false,
+        });
+        expect(legacy.migratedFromCarto).toBe(true);
+        expect(legacy.mapSources).toHaveLength(1);
+        expect(legacy.mapSources[0].name).toBe('MyPrivateTileServer');
+        expect(legacy.defaultState.chosenMapSource).toBe(0);
+    });
+
+    it('leaves non-Carto URLs containing carto in path or non-Carto hostnames untouched', () => {
+        const legacy: PluginSettings = structuredClone(DEFAULT_SETTINGS);
+        delete legacy.migratedFromCarto;
+        legacy.mapSources = [
+            {
+                name: 'Path Carto Tiles',
+                urlLight: 'https://tiles.example.com/carto.png/{z}/{x}/{y}.png',
+            },
+            {
+                name: 'Subdomain Example Tiles',
+                urlLight: 'https://my.carto.example.org/{z}/{x}/{y}.png',
+                urlDark:
+                    'https://my.carto.example.org/dark/carto.png/{z}/{x}/{y}.png',
+            },
+        ];
+        legacy.defaultState.chosenMapSource = 1;
+
+        const report = migrateLegacyCartoSources(legacy);
+        expect(report).toEqual({
+            changed: false,
+            replacedSources: 0,
+            clearedDarkUrls: 0,
+            populatedEmpty: false,
+        });
+        expect(legacy.mapSources).toHaveLength(2);
+        expect(legacy.mapSources[0].urlLight).toBe(
+            'https://tiles.example.com/carto.png/{z}/{x}/{y}.png',
+        );
+        expect(legacy.mapSources[1].urlLight).toBe(
+            'https://my.carto.example.org/{z}/{x}/{y}.png',
+        );
+        expect(legacy.mapSources[1].urlDark).toBe(
+            'https://my.carto.example.org/dark/carto.png/{z}/{x}/{y}.png',
+        );
+        expect(legacy.defaultState.chosenMapSource).toBe(1);
+    });
+
+    it('clears urlDark in-place when only urlDark points to CartoDB without shifting index', () => {
+        const legacy: PluginSettings = structuredClone(DEFAULT_SETTINGS);
+        delete legacy.migratedFromCarto;
         legacy.mapSources = [
             {
                 name: 'My Topo',
@@ -91,17 +220,136 @@ describe('CartoDB removal & legacy preset migration', () => {
         ];
         legacy.defaultState.chosenMapSource = 0;
 
-        const changed = removeLegacyPresets1(legacy);
-        expect(changed).toBe(true);
-        const myTopoIdx = legacy.mapSources.findIndex(
-            (s) => s.name === 'My Topo',
-        );
-        expect(myTopoIdx).toBe(1); // OpenStreetMap inserted at 0
-        expect(legacy.mapSources[myTopoIdx].urlLight).toBe(
+        const report = migrateLegacyCartoSources(legacy);
+        expect(report).toEqual({
+            changed: true,
+            replacedSources: 0,
+            clearedDarkUrls: 1,
+            populatedEmpty: false,
+        });
+        expect(legacy.mapSources).toHaveLength(1);
+        expect(legacy.mapSources[0].name).toBe('My Topo');
+        expect(legacy.mapSources[0].urlLight).toBe(
             'https://a.tile.opentopomap.org/{z}/{x}/{y}.png',
         );
-        expect(legacy.mapSources[myTopoIdx].urlDark).toBeUndefined();
+        expect(legacy.mapSources[0].urlDark).toBeUndefined();
+        expect(legacy.defaultState.chosenMapSource).toBe(0);
+    });
+
+    it('replaces non-zero CartoDB entries in-place while preserving surrounding indices and non-Carto dark URLs', () => {
+        const legacy: PluginSettings = structuredClone(DEFAULT_SETTINGS);
+        delete legacy.migratedFromCarto;
+        legacy.mapSources = [
+            {
+                name: 'MyCustom',
+                urlLight: 'https://tiles.custom.example/{z}/{x}/{y}.png',
+            },
+            {
+                name: 'CartoDB',
+                urlLight:
+                    'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
+                urlDark: 'https://tiles.custom.example/dark/{z}/{x}/{y}.png',
+            },
+            {
+                name: 'Esri',
+                urlLight:
+                    'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+            },
+        ];
+        legacy.defaultState.chosenMapSource = 2;
+
+        const report = migrateLegacyCartoSources(legacy);
+        expect(report).toEqual({
+            changed: true,
+            replacedSources: 1,
+            clearedDarkUrls: 0,
+            populatedEmpty: false,
+        });
+        expect(legacy.mapSources).toHaveLength(3);
+        expect(legacy.mapSources[0].name).toBe('MyCustom');
+        expect(legacy.mapSources[1].name).toBe('OpenStreetMap');
+        expect(legacy.mapSources[1].urlLight).toBe(
+            'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+        );
+        expect(legacy.mapSources[1].urlDark).toBe(
+            'https://tiles.custom.example/dark/{z}/{x}/{y}.png',
+        );
+        expect(legacy.mapSources[1].preset).toBeUndefined();
+        expect(legacy.mapSources[2].name).toBe('Esri');
+        expect(legacy.defaultState.chosenMapSource).toBe(2);
+    });
+
+    it('populates OpenStreetMap at index 0 when mapSources is empty and clamps invalid indices', () => {
+        const legacy: PluginSettings = structuredClone(DEFAULT_SETTINGS);
+        delete legacy.migratedFromCarto;
+        legacy.mapSources = [];
+        legacy.defaultState.chosenMapSource = 4;
+        legacy.savedStates = [
+            {
+                ...structuredClone(legacy.defaultState),
+                name: 'Out of bounds',
+                chosenMapSource: -2,
+            },
+        ];
+
+        const report = migrateLegacyCartoSources(legacy);
+        expect(report).toEqual({
+            changed: true,
+            replacedSources: 0,
+            clearedDarkUrls: 0,
+            populatedEmpty: true,
+        });
+        expect(legacy.mapSources).toHaveLength(1);
+        expect(legacy.mapSources[0].name).toBe('OpenStreetMap');
+        expect(legacy.defaultState.chosenMapSource).toBe(0);
+        expect(legacy.savedStates[0].chosenMapSource).toBe(0);
+    });
+
+    it('is idempotent once migratedFromCarto is true', () => {
+        const settings: PluginSettings = structuredClone(DEFAULT_SETTINGS);
+        settings.migratedFromCarto = true;
+        settings.mapSources = [
+            {
+                name: 'Intentional User Override',
+                urlLight:
+                    'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
+            },
+        ];
+
+        const report = migrateLegacyCartoSources(settings);
+        expect(report).toEqual({
+            changed: false,
+            replacedSources: 0,
+            clearedDarkUrls: 0,
+            populatedEmpty: false,
+        });
+        expect(settings.mapSources[0].name).toBe('Intentional User Override');
+    });
+
+    it('runs index-preserving Carto migration via removeLegacyPresets1', () => {
+        const legacy: PluginSettings = structuredClone(DEFAULT_SETTINGS);
+        delete legacy.migratedFromCarto;
+        legacy.mapSources = [
+            {
+                name: 'CartoDB',
+                urlLight:
+                    'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
+                preset: true,
+            },
+            {
+                name: 'OpenTopoMap',
+                urlLight: 'https://a.tile.opentopomap.org/{z}/{x}/{y}.png',
+                maxZoom: 17,
+            },
+        ];
+        legacy.defaultState.chosenMapSource = 1;
+
+        expect(removeLegacyPresets1(legacy)).toBe(true);
+        expect(legacy.mapSources[0].name).toBe('OpenStreetMap');
+        expect(legacy.mapSources[1].name).toBe('OpenTopoMap');
         expect(legacy.defaultState.chosenMapSource).toBe(1);
+        // Second invocation is a no-op
+        expect(removeLegacyPresets1(legacy)).toBe(false);
     });
 });
 

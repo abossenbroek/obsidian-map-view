@@ -1,8 +1,8 @@
 import { LatLng, type PathOptions } from 'leaflet';
-import { type SplitDirection, Notice } from 'obsidian';
-import { type MapState, type LegacyMapState, mergeStates } from 'src/mapState';
-import type MapViewPlugin from 'src/main';
+import { Notice, type SplitDirection } from 'obsidian';
 import * as consts from 'src/consts';
+import type MapViewPlugin from 'src/main';
+import { type LegacyMapState, type MapState, mergeStates } from 'src/mapState';
 
 export type LegacyOpenBehavior = 'samePane' | 'secondPane' | 'alwaysNew';
 export type OpenBehavior =
@@ -75,6 +75,7 @@ export type PluginSettings = {
     offlineMaxStorageGb: number;
     loadLayersAhead: boolean;
     handleGeoJsonCodeBlocks: boolean;
+    migratedFromCarto?: boolean;
 };
 
 export type IconDetails = {
@@ -352,6 +353,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
     offlineMaxStorageGb: 2,
     loadLayersAhead: true,
     handleGeoJsonCodeBlocks: true,
+    migratedFromCarto: false,
 };
 
 export function convertLegacyMarkerIcons(
@@ -359,7 +361,7 @@ export function convertLegacyMarkerIcons(
 ): boolean {
     if (settings.markerIcons) {
         settings.markerIconRules = [];
-        for (let key in settings.markerIcons) {
+        for (const key in settings.markerIcons) {
             const newRule: MarkerIconRule = {
                 ruleName: key,
                 preset: key === 'default',
@@ -423,15 +425,41 @@ export function convertLegacyDefaultState(
     return false;
 }
 
-function isCartoUrl(url?: string): boolean {
-    return /\bcarto(?:cdn|db)?\./i.test(url ?? '');
+export interface CartoMigrationReport {
+    changed: boolean;
+    replacedSources: number;
+    clearedDarkUrls: number;
+    populatedEmpty: boolean;
 }
 
-function isCartoSource(item: TileSource): boolean {
-    return (
-        (item.name ?? '').trim().toLowerCase() === 'cartodb' ||
-        isCartoUrl(item.urlLight)
-    );
+export function isCartoTileUrl(url?: string): boolean {
+    if (!url?.trim()) {
+        return false;
+    }
+    try {
+        const sanitized = url
+            .trim()
+            .replace(/\{s\}/gi, 'a')
+            .replace(/\{[^}]+\}/g, '0');
+        const normalized = sanitized.startsWith('//')
+            ? `https:${sanitized}`
+            : sanitized;
+        const hostname = new URL(normalized).hostname
+            .toLowerCase()
+            .replace(/\.+$/, '');
+        const parts = hostname.split('.');
+        if (parts.length < 2) {
+            return false;
+        }
+        const tld = parts[parts.length - 1];
+        const sld = parts[parts.length - 2];
+        return (
+            tld === 'com' &&
+            (sld === 'carto' || sld === 'cartocdn' || sld === 'cartodb')
+        );
+    } catch {
+        return false;
+    }
 }
 
 export function getTileSubdomains(mapSourceUrl: string): string[] {
@@ -457,6 +485,107 @@ export function getTileSubdomains(mapSourceUrl: string): string[] {
     return ['a', 'b', 'c'];
 }
 
+export function migrateLegacyCartoSources(
+    settings: PluginSettings,
+): CartoMigrationReport {
+    settings.mapSources ??= [];
+    if (settings.migratedFromCarto === true && settings.mapSources.length > 0) {
+        return {
+            changed: false,
+            replacedSources: 0,
+            clearedDarkUrls: 0,
+            populatedEmpty: false,
+        };
+    }
+
+    const defaultSource = DEFAULT_SETTINGS.mapSources[0];
+    let replacedSources = 0;
+    let clearedDarkUrls = 0;
+    let populatedEmpty = false;
+    let clampedIndices = false;
+
+    for (let i = 0; i < settings.mapSources.length; i++) {
+        const item = settings.mapSources[i];
+        if (!item) {
+            settings.mapSources[i] = { ...defaultSource };
+            replacedSources++;
+            continue;
+        }
+        const lightIsCarto = isCartoTileUrl(item.urlLight);
+        const darkIsCarto = isCartoTileUrl(item.urlDark);
+        const nameIsLegacyCarto =
+            item.name?.trim().toLowerCase() === 'cartodb' &&
+            (!item.urlLight || lightIsCarto);
+
+        if (lightIsCarto || nameIsLegacyCarto) {
+            const replacement: TileSource = {
+                ...defaultSource,
+            };
+            if (item.urlDark && !darkIsCarto) {
+                replacement.urlDark = item.urlDark;
+            }
+            if (item.preset) {
+                replacement.preset = true;
+            } else {
+                delete replacement.preset;
+            }
+            settings.mapSources[i] = replacement;
+            replacedSources++;
+        } else if (darkIsCarto) {
+            delete item.urlDark;
+            clearedDarkUrls++;
+        }
+    }
+
+    if (settings.mapSources.length === 0) {
+        settings.mapSources.push({ ...defaultSource });
+        populatedEmpty = true;
+    }
+
+    const clampSourceIndex = (idx: unknown): number => {
+        if (
+            typeof idx === 'number' &&
+            Number.isInteger(idx) &&
+            idx >= 0 &&
+            idx < settings.mapSources.length
+        ) {
+            return idx;
+        }
+        return 0;
+    };
+
+    if (settings.defaultState) {
+        const clamped = clampSourceIndex(settings.defaultState.chosenMapSource);
+        if (clamped !== settings.defaultState.chosenMapSource) {
+            settings.defaultState.chosenMapSource = clamped;
+            clampedIndices = true;
+        }
+    }
+
+    for (const preset of settings.savedStates ?? []) {
+        if (preset && preset.chosenMapSource !== undefined) {
+            const clamped = clampSourceIndex(preset.chosenMapSource);
+            if (clamped !== preset.chosenMapSource) {
+                preset.chosenMapSource = clamped;
+                clampedIndices = true;
+            }
+        }
+    }
+
+    settings.migratedFromCarto = true;
+
+    return {
+        changed:
+            replacedSources > 0 ||
+            clearedDarkUrls > 0 ||
+            populatedEmpty ||
+            clampedIndices,
+        replacedSources,
+        clearedDarkUrls,
+        populatedEmpty,
+    };
+}
+
 export function removeLegacyPresets1(
     settings: PluginSettings & DepracatedFields,
 ): boolean {
@@ -470,78 +599,9 @@ export function removeLegacyPresets1(
         changed = true;
     }
 
-    settings.mapSources ??= [];
-    const defaultSource = DEFAULT_SETTINGS.mapSources[0];
-    const migratedSources: TileSource[] = [];
-    const indexMap = new Map<number, number>();
-    const removedIndices: number[] = [];
-
-    for (let oldIndex = 0; oldIndex < settings.mapSources.length; oldIndex++) {
-        const item = settings.mapSources[oldIndex];
-        if (!item || isCartoSource(item)) {
-            removedIndices.push(oldIndex);
-            changed = true;
-            continue;
-        }
-        if (isCartoUrl(item.urlDark)) {
-            delete item.urlDark;
-            changed = true;
-        }
-        indexMap.set(oldIndex, migratedSources.length);
-        migratedSources.push(item);
-    }
-
-    let osmIndex = migratedSources.findIndex(
-        (item) => item.name === defaultSource.name,
-    );
-    if (osmIndex === -1) {
-        migratedSources.unshift({ ...defaultSource });
-        for (const [oldIndex, newIndex] of indexMap.entries()) {
-            indexMap.set(oldIndex, newIndex + 1);
-        }
-        osmIndex = 0;
+    const cartoReport = migrateLegacyCartoSources(settings);
+    if (cartoReport.changed) {
         changed = true;
-    }
-
-    for (const oldIndex of removedIndices) {
-        indexMap.set(oldIndex, osmIndex);
-    }
-
-    settings.mapSources = migratedSources;
-
-    const remapSourceIndex = (idx: unknown): number => {
-        if (typeof idx !== 'number' || !Number.isInteger(idx)) {
-            return 0;
-        }
-        const mapped = indexMap.get(idx);
-        if (
-            mapped !== undefined &&
-            mapped >= 0 &&
-            mapped < settings.mapSources.length
-        ) {
-            return mapped;
-        }
-        return 0;
-    };
-
-    if (settings.defaultState) {
-        const remapped = remapSourceIndex(
-            settings.defaultState.chosenMapSource,
-        );
-        if (remapped !== settings.defaultState.chosenMapSource) {
-            settings.defaultState.chosenMapSource = remapped;
-            changed = true;
-        }
-    }
-
-    for (const preset of settings.savedStates ?? []) {
-        if (preset && preset.chosenMapSource !== undefined) {
-            const remapped = remapSourceIndex(preset.chosenMapSource);
-            if (remapped !== preset.chosenMapSource) {
-                preset.chosenMapSource = remapped;
-                changed = true;
-            }
-        }
     }
 
     return changed;
@@ -549,14 +609,14 @@ export function removeLegacyPresets1(
 
 export function convertTagsToQueries(settings: PluginSettings): boolean {
     let changed = false;
-    let defaultState = settings.defaultState as LegacyMapState;
+    const defaultState = settings.defaultState as LegacyMapState;
     if (defaultState.tags && defaultState.tags.length > 0) {
         defaultState.query = defaultState.tags.join(' OR ');
         delete defaultState.tags;
         changed = true;
     }
-    for (let preset of settings.savedStates) {
-        let legacyPreset = preset as LegacyMapState;
+    for (const preset of settings.savedStates) {
+        const legacyPreset = preset as LegacyMapState;
         if (legacyPreset.tags && legacyPreset.tags.length > 0) {
             legacyPreset.query = legacyPreset.tags.join(' OR ');
             delete legacyPreset.tags;
@@ -568,7 +628,7 @@ export function convertTagsToQueries(settings: PluginSettings): boolean {
 
 export function convertUrlParsingRules1(settings: PluginSettings): boolean {
     let changed = false;
-    for (let rule of settings.urlParsingRules) {
+    for (const rule of settings.urlParsingRules) {
         const legacyRule = rule as LegacyUrlParsingRule;
         if (legacyRule.order) {
             rule.ruleType =
@@ -704,6 +764,29 @@ export async function convertLegacySettings(
         new Notice(
             'Map View: legacy default state was converted to the new format',
         );
+    }
+    const hadMigratedFromCarto = settings.migratedFromCarto === true;
+    const cartoReport = migrateLegacyCartoSources(settings);
+    if (cartoReport.changed || !hadMigratedFromCarto) {
+        changed = true;
+    }
+    if (cartoReport.replacedSources > 0 || cartoReport.clearedDarkUrls > 0) {
+        if (
+            cartoReport.replacedSources > 0 &&
+            cartoReport.clearedDarkUrls > 0
+        ) {
+            new Notice(
+                `Map View: migrated ${cartoReport.replacedSources} legacy CartoDB tile ${cartoReport.replacedSources === 1 ? 'source' : 'sources'} in-place to OpenStreetMap and cleared ${cartoReport.clearedDarkUrls} legacy dark tile ${cartoReport.clearedDarkUrls === 1 ? 'URL' : 'URLs'} without shifting saved map indices.`,
+            );
+        } else if (cartoReport.replacedSources > 0) {
+            new Notice(
+                `Map View: migrated ${cartoReport.replacedSources} legacy CartoDB tile ${cartoReport.replacedSources === 1 ? 'source' : 'sources'} in-place to OpenStreetMap without shifting saved map indices.`,
+            );
+        } else {
+            new Notice(
+                `Map View: cleared ${cartoReport.clearedDarkUrls} legacy CartoDB dark tile ${cartoReport.clearedDarkUrls === 1 ? 'URL' : 'URLs'} in-place without shifting saved map indices.`,
+            );
+        }
     }
     if (removeLegacyPresets1(settings)) {
         changed = true;
