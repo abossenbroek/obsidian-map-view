@@ -156,13 +156,11 @@ export default class MapViewPlugin extends Plugin {
                             false,
                         );
                     } else if (params.mvaction === 'track') {
-                        let newState: Partial<MapState> = {
-                            followMyLocation: true,
-                        };
-                        await this.openMapWithState(
-                            newState as MapState,
-                            'replaceCurrent',
-                            false,
+                        // Never silently start real-time GPS tracking from an external URI,
+                        // as map tile fetches at the tracked coordinates could disclose user location.
+                        await this.openMap('replaceCurrent');
+                        new Notice(
+                            'External link requested real-time location tracking. Click the locate button on the map to start tracking manually.',
                         );
                     } else {
                         const state = stateFromParsedUrl(params);
