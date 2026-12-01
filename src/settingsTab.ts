@@ -1024,6 +1024,7 @@ export class SettingsTab extends PluginSettingTab {
                     .onChange(async (value) => {
                         this.plugin.settings.supportRealTimeGeolocation = value;
                         await this.plugin.saveSettings();
+                        this.plugin.syncNoteHeaderPinButtons();
                     });
             });
         new Setting(containerEl)

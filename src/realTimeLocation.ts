@@ -44,6 +44,8 @@ export type AcquireLocationOptions = {
         quality: AccuracyQuality,
         isRefining: boolean,
     ) => void;
+    /** Optional callback invoked when geolocation reports an error with no usable fix. */
+    onError?: (error: GeolocationPositionError) => void;
 };
 
 export type AcquireLocationHandle = {
@@ -419,6 +421,7 @@ export function startLocationAcquisition(
                     finish(candidate);
                     return;
                 }
+                options.onError?.(error);
                 if (showNotices) {
                     new Notice(
                         'Map View failed to get location: ' + error.message,

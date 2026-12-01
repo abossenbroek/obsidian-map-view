@@ -3,6 +3,7 @@ import * as leaflet from 'leaflet';
 import {
     Editor,
     FileView,
+    getFrontMatterInfo,
     type MarkdownFileInfo,
     type MarkdownPostProcessorContext,
     MarkdownView,
@@ -1311,26 +1312,29 @@ export default class MapViewPlugin extends Plugin {
     }
 
     public syncNoteHeaderPinButtons() {
-        if (this.settings.showNotePinDropButton === false) {
+        if (
+            !this.settings.supportRealTimeGeolocation ||
+            this.settings.showNotePinDropButton === false
+        ) {
             this.removeAllNoteHeaderPinButtons();
             return;
         }
         const activeViews = new Set<MarkdownView>();
         for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
             if (leaf.view instanceof MarkdownView) {
-                activeViews.add(leaf.view);
-                const existing = this.noteHeaderPinButtons.get(leaf.view);
+                const mdView = leaf.view;
+                activeViews.add(mdView);
+                const existing = this.noteHeaderPinButtons.get(mdView);
                 if (!existing?.isConnected) {
-                    const btn = leaf.view.addAction(
+                    existing?.remove();
+                    const btn = mdView.addAction(
                         'map-pin-plus',
                         'Drop GPS pin in note',
                         () => {
-                            void this.quickDropGpsPinInView(
-                                leaf.view as MarkdownView,
-                            );
+                            void this.quickDropGpsPinInView(mdView);
                         },
                     );
-                    this.noteHeaderPinButtons.set(leaf.view, btn);
+                    this.noteHeaderPinButtons.set(mdView, btn);
                 }
             }
         }
@@ -1349,7 +1353,13 @@ export default class MapViewPlugin extends Plugin {
         this.noteHeaderPinButtons.clear();
     }
 
-    public insertInteractiveListMap(editor: Editor, _file: TFile | null) {
+    private getFirstBodyLine(editor: Editor): number {
+        const fm = getFrontMatterInfo(editor.getValue());
+        if (!fm.exists) return 0;
+        return editor.offsetToPos(fm.contentStart).line;
+    }
+
+    public insertInteractiveListMap(editor: Editor, file: TFile | null) {
         const lines = editor.getValue().split('\n');
         const selectionRange = editor.somethingSelected()
             ? {
@@ -1368,9 +1378,10 @@ export default class MapViewPlugin extends Plugin {
             embeddedHeight: this.settings.defaultState.embeddedHeight || 320,
         });
 
+        const minBodyLine = this.getFirstBodyLine(editor);
         if (detected) {
             // Insert right above the detected list while keeping the Markdown list intact
-            const insertLine = detected.startLine;
+            const insertLine = Math.max(minBodyLine, detected.startLine);
             const prefix =
                 insertLine > 0 && lines[insertLine - 1].trim().length > 0
                     ? '\n'
@@ -1381,16 +1392,35 @@ export default class MapViewPlugin extends Plugin {
                 `Inserted interactive map above ${detected.pinCount} ${detected.pinCount === 1 ? 'pin' : 'pins'}.`,
             );
         } else {
-            const cursor = editor.getCursor();
-            const currentLine = editor.getLine(cursor.line);
-            const prefix = currentLine.trim().length > 0 ? '\n\n' : '';
-            const textToInsert = `${prefix}${codeBlock}\n`;
-            editor.replaceRange(textToInsert, cursor);
+            const rawCursor = editor.getCursor();
+            const safeLine = Math.max(minBodyLine, rawCursor.line);
+            const insertPos =
+                safeLine > rawCursor.line
+                    ? { line: safeLine, ch: 0 }
+                    : rawCursor;
+            const currentLine = editor.getLine(insertPos.line) ?? '';
+            const prefix =
+                insertPos.ch > 0 && currentLine.trim().length > 0 ? '\n\n' : '';
+            const suffix =
+                insertPos.ch === 0 && currentLine.trim().length > 0
+                    ? '\n\n'
+                    : '\n';
+            const textToInsert = `${prefix}${codeBlock}${suffix}`;
+            editor.replaceRange(textToInsert, insertPos);
             editor.setCursor({
-                line: cursor.line + textToInsert.split('\n').length - 1,
+                line: insertPos.line + textToInsert.split('\n').length - 1,
                 ch: 0,
             });
             new Notice('Inserted interactive list map for this note.');
+        }
+
+        if (file) {
+            void utils.verifyOrAddFrontMatterForInline(
+                this.app,
+                editor,
+                file,
+                this.settings,
+            );
         }
     }
 
@@ -1438,6 +1468,64 @@ export default class MapViewPlugin extends Plugin {
         return count;
     }
 
+    private findOpenEditorForFile(
+        file: TFile,
+        preferredEditor?: Editor,
+    ): Editor | null {
+        const leaves = this.app.workspace.getLeavesOfType('markdown');
+        if (preferredEditor) {
+            for (const leaf of leaves) {
+                if (
+                    leaf.view instanceof MarkdownView &&
+                    leaf.view.file?.path === file.path &&
+                    leaf.view.editor === preferredEditor
+                ) {
+                    return preferredEditor;
+                }
+            }
+        }
+        for (const leaf of leaves) {
+            if (
+                leaf.view instanceof MarkdownView &&
+                leaf.view.file?.path === file.path &&
+                leaf.view.editor
+            ) {
+                return leaf.view.editor;
+            }
+        }
+        return null;
+    }
+
+    private findSubstringNearLine(
+        lines: string[],
+        hintLine: number,
+        needle: string,
+    ): { lineIndex: number; chStart: number; chEnd: number } | null {
+        const clamped = Math.max(0, Math.min(lines.length - 1, hintLine));
+        const directIdx = lines[clamped]?.indexOf(needle) ?? -1;
+        if (directIdx >= 0) {
+            return {
+                lineIndex: clamped,
+                chStart: directIdx,
+                chEnd: directIdx + needle.length,
+            };
+        }
+        for (let offset = 1; offset < lines.length; offset++) {
+            for (const idx of [clamped - offset, clamped + offset]) {
+                if (idx < 0 || idx >= lines.length) continue;
+                const found = lines[idx].indexOf(needle);
+                if (found >= 0) {
+                    return {
+                        lineIndex: idx,
+                        chStart: found,
+                        chEnd: found + needle.length,
+                    };
+                }
+            }
+        }
+        return null;
+    }
+
     /**
      * Zero-modal, non-blocking GPS pin drop for mobile driving / fieldwork:
      * immediately inserts a placeholder link and puts the cursor right after it so
@@ -1451,22 +1539,48 @@ export default class MapViewPlugin extends Plugin {
             );
             return;
         }
+        if (
+            typeof navigator === 'undefined' ||
+            !navigator.geolocation ||
+            typeof navigator.geolocation.watchPosition !== 'function'
+        ) {
+            new Notice('Map View: this device does not support geolocation.');
+            return;
+        }
+
+        // Ensure frontmatter BEFORE inserting so processFrontMatter never interrupts mobile dictation mid-sentence
+        await utils.verifyOrAddFrontMatterForInline(
+            this.app,
+            editor,
+            file,
+            this.settings,
+        );
 
         const label = formatDefaultPinLabel(
             this.settings.quickPinLabelFormat ?? 'time',
             this.countInlinePinsInFile(file),
         );
-        const token = `pending-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
-        const pendingLink = `[${label ? `${label} ` : ''}⏳](geo:${token})`;
+        const pendingToken = `pending-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+        const pendingLink = `[${label ? `${label} ` : ''}⏳](geo:${pendingToken})`;
 
-        const cursor = editor.getCursor();
-        const currentLine = editor.getLine(cursor.line);
+        const minBodyLine = this.getFirstBodyLine(editor);
+        const rawCursor = editor.getCursor();
+        const cursor =
+            rawCursor.line < minBodyLine
+                ? { line: minBodyLine, ch: 0 }
+                : rawCursor;
+        const currentLine = editor.getLine(cursor.line) ?? '';
         const asBullet = this.settings.quickPinAsBullet ?? true;
+        const isEmptyBulletLine =
+            /^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?$/.test(currentLine);
 
         let insertText: string;
         let insertPos = cursor;
         if (asBullet) {
-            if (currentLine.trim().length === 0) {
+            if (isEmptyBulletLine) {
+                insertPos = { line: cursor.line, ch: currentLine.length };
+                insertText = `${pendingLink} `;
+            } else if (currentLine.trim().length === 0) {
                 insertPos = { line: cursor.line, ch: 0 };
                 insertText = `- ${pendingLink} `;
             } else if (cursor.ch >= currentLine.length) {
@@ -1480,49 +1594,95 @@ export default class MapViewPlugin extends Plugin {
 
         editor.replaceRange(insertText, insertPos, insertPos);
         const insertLines = insertText.split('\n');
-        const targetLine = insertPos.line + insertLines.length - 1;
+        let trackedLine = insertPos.line + insertLines.length - 1;
         const targetCh =
             insertLines.length === 1
                 ? insertPos.ch + insertLines[0].length
                 : insertLines[insertLines.length - 1].length;
-        editor.setCursor({ line: targetLine, ch: targetCh });
+        editor.setCursor({ line: trackedLine, ch: targetCh });
+        editor.focus();
 
-        let currentTokenText = pendingLink;
+        // Track only the `(geo:...)` token after the first ⏳ swap so renaming the label
+        // while GPS refines never breaks in-place coordinate updates or touches an unrelated pin.
+        let replacedPendingEmoji = false;
+        let currentNeedle = pendingLink;
         let lastAccuracy: number | null = null;
+        let lastErrorMessage: string | null = null;
         let persistChain: Promise<void> = Promise.resolve();
 
-        const replaceTokenInFile = (nextTokenText: string) => {
-            const searchStr = currentTokenText;
-            currentTokenText = nextTokenText;
+        const queueTargetReplacement = (
+            buildReplacement: (isFirstSwap: boolean) => {
+                nextText: string;
+                nextNeedle: string;
+            },
+        ) => {
             persistChain = persistChain
                 .then(async () => {
-                    // Prefer updating the open editor if it still belongs to this file so cursor & undo stay intact
-                    const activeMd =
-                        this.app.workspace.getActiveViewOfType(MarkdownView);
-                    if (activeMd?.file?.path === file.path && activeMd.editor) {
-                        const ed = activeMd.editor;
-                        const content = ed.getValue();
-                        const idx = content.indexOf(searchStr);
-                        if (idx >= 0) {
-                            const from = ed.offsetToPos(idx);
-                            const to = ed.offsetToPos(idx + searchStr.length);
-                            ed.replaceRange(nextTokenText, from, to);
+                    const isFirstSwap = !replacedPendingEmoji;
+                    const needle = currentNeedle;
+                    if (!needle) return;
+                    const { nextText, nextNeedle } =
+                        buildReplacement(isFirstSwap);
+
+                    const liveEditor = this.findOpenEditorForFile(file, editor);
+                    if (liveEditor) {
+                        const edLines = liveEditor.getValue().split('\n');
+                        const match = this.findSubstringNearLine(
+                            edLines,
+                            trackedLine,
+                            needle,
+                        );
+                        if (match) {
+                            liveEditor.replaceRange(
+                                nextText,
+                                { line: match.lineIndex, ch: match.chStart },
+                                { line: match.lineIndex, ch: match.chEnd },
+                            );
+                            trackedLine = match.lineIndex;
+                            replacedPendingEmoji = true;
+                            currentNeedle = nextNeedle;
                             return;
                         }
                     }
+
                     await this.app.vault.process(file, (content) => {
-                        const idx = content.indexOf(searchStr);
-                        if (idx < 0) return content;
-                        return (
-                            content.slice(0, idx) +
-                            nextTokenText +
-                            content.slice(idx + searchStr.length)
+                        const diskLines = content.split('\n');
+                        const match = this.findSubstringNearLine(
+                            diskLines,
+                            trackedLine,
+                            needle,
                         );
+                        if (!match) return content;
+                        const target = diskLines[match.lineIndex];
+                        diskLines[match.lineIndex] =
+                            target.slice(0, match.chStart) +
+                            nextText +
+                            target.slice(match.chEnd);
+                        trackedLine = match.lineIndex;
+                        replacedPendingEmoji = true;
+                        currentNeedle = nextNeedle;
+                        return diskLines.join('\n');
                     });
                 })
                 .catch((err: unknown) => {
                     console.error('Map View quick GPS pin update failed:', err);
                 });
+        };
+
+        const applyCoordinates = (lat: number, lng: number) => {
+            const coords = formatCoordinatePair(lat, lng);
+            queueTargetReplacement((isFirstSwap) => {
+                if (isFirstSwap) {
+                    return {
+                        nextText: `[${label}](geo:${coords})`,
+                        nextNeedle: `(geo:${coords})`,
+                    };
+                }
+                return {
+                    nextText: `(geo:${coords})`,
+                    nextNeedle: `(geo:${coords})`,
+                };
+            });
         };
 
         const handle = startLocationAcquisition(this.app, this.settings, {
@@ -1531,11 +1691,10 @@ export default class MapViewPlugin extends Plugin {
             showNotices: false,
             onProgress: (loc) => {
                 lastAccuracy = loc.accuracy;
-                const coords = formatCoordinatePair(
-                    loc.center.lat,
-                    loc.center.lng,
-                );
-                replaceTokenInFile(`[${label}](geo:${coords})`);
+                applyCoordinates(loc.center.lat, loc.center.lng);
+            },
+            onError: (err) => {
+                lastErrorMessage = err.message;
             },
         });
 
@@ -1543,28 +1702,29 @@ export default class MapViewPlugin extends Plugin {
         await persistChain;
 
         if (!finalLoc) {
-            replaceTokenInFile(`[${label}](geo:)`);
+            // Remove only the placeholder link cleanly so dictated prose next to it is preserved
+            queueTargetReplacement(() => ({
+                nextText: '',
+                nextNeedle: '',
+            }));
             await persistChain;
-            new Notice('Map View could not acquire a GPS fix.');
+            new Notice(
+                lastErrorMessage
+                    ? `Map View failed to get GPS location: ${lastErrorMessage}`
+                    : 'Map View could not acquire a GPS fix.',
+                5000,
+            );
             return;
         }
 
-        const coords = formatCoordinatePair(
+        const finalCoords = formatCoordinatePair(
             finalLoc.center.lat,
             finalLoc.center.lng,
         );
-        const finalLink = `[${label}](geo:${coords})`;
-        if (currentTokenText !== finalLink) {
-            replaceTokenInFile(finalLink);
+        if (currentNeedle !== `(geo:${finalCoords})`) {
+            applyCoordinates(finalLoc.center.lat, finalLoc.center.lng);
             await persistChain;
         }
-
-        await utils.verifyOrAddFrontMatterForInline(
-            this.app,
-            null,
-            file,
-            this.settings,
-        );
 
         const acc = lastAccuracy ?? finalLoc.accuracy;
         const quality = classifyAccuracy(acc);
