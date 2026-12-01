@@ -1,3 +1,16 @@
+/**
+ * @module markerIcons
+ * Marker icon construction, Font Awesome SVG factory, corner badge decoration, wildcard tag
+ * matching, and XSS defense-in-depth sanitization for user-supplied icon specs and HTML payloads.
+ *
+ * Security invariants:
+ * - Untrusted `innerHTML` is stripped from `IconOptions` before passing specs to Leaflet ExtraMarkers.
+ * - All CSS colors, inline styles, borders, and CSS filters are validated against strict allowlists.
+ * - Rendering `DivIcon` HTML into UI previews (`createIconElement`) parses strings via `DOMParser`
+ *   and clones DOM elements into an inert `createHTMLDocument` before running {@link sanitizeImportedNode}
+ *   and importing into the live document.
+ */
+
 import {
     config as faConfig,
     icon as faIcon,
@@ -24,19 +37,32 @@ import { type IconBadgeOptions } from 'src/settings';
 import wildcard from 'wildcard';
 import type { DisplayRulesCache } from './displayRulesCache';
 
-// An extended Map View icon options, adding 'simple-circle' to the options of the 'shape' field.
+/**
+ * Extended Map View marker icon specification built on Leaflet ExtraMarkers options.
+ * Adds the `'simple-circle'` div-icon shape, arbitrary CSS color strings for `markerColor`,
+ * and marker `opacity`.
+ */
 export interface IconOptions extends Omit<
     leaflet.ExtraMarkers.IconOptions,
     'shape' | 'markerColor'
 > {
+    /** ExtraMarkers pin shape (`'circle'`, `'square'`, `'star'`, `'penta'`) or Map View's `'simple-circle'` div icon. */
     shape?: leaflet.ExtraMarkers.IconOptions['shape'] | 'simple-circle';
+    /** ExtraMarkers named color or any CSS color accepted by {@link sanitizeCssColor}. */
     markerColor?:
         | leaflet.ExtraMarkers.IconOptions['markerColor']
         | (string & {});
+    /** Marker opacity (`0`–`1`) forwarded separately to Leaflet marker options. */
     opacity?: number;
 }
 
-// Returns the icon element and an opacity number which is not part of the Icon itself but a marker property in Leaflet.js
+/**
+ * Evaluate display rules for a `FileMarker` and construct its Leaflet icon plus marker opacity.
+ * @param marker The marker to style.
+ * @param displayRulesCache Pre-compiled display rules cache evaluated in rule order.
+ * @param iconFactory Lazy Font Awesome SVG factory.
+ * @returns Tuple `[icon, opacity]` where `opacity` is applied as a Leaflet `Marker` option rather than on the `Icon`.
+ */
 export function getIconFromRules(
     marker: FileMarker,
     displayRulesCache: DisplayRulesCache,
@@ -121,6 +147,11 @@ const SAFE_CSS_LENGTH_RE =
 const SAFE_CSS_TRANSFORM_RE =
     /^(?:none|(?:(?:translate[XY]?|scale[XY]?|rotate|matrix)\(\s*[-+\d.,\s%a-zA-Z]+\s*\)\s*)+)$/i;
 
+/**
+ * Check whether a string contains ASCII control characters (`0x00`–`0x1F` or `0x7F`).
+ * @param value Candidate string to inspect.
+ * @returns `true` if any control character is present; otherwise `false`.
+ */
 function hasControlChars(value: string): boolean {
     for (let i = 0; i < value.length; i++) {
         const code = value.charCodeAt(i);
@@ -129,6 +160,13 @@ function hasControlChars(value: string): boolean {
     return false;
 }
 
+/**
+ * Validate and trim a user-supplied CSS color value against an XSS-safe color allowlist
+ * (hex, named/hyphenated colors, `rgb()`/`rgba()`, `hsl()`/`hsla()`).
+ * Rejects control characters, rule-breaking punctuation (`;`, `{`, `}`, `\`), and dangerous CSS functions.
+ * @param value Candidate CSS color string, or `undefined`.
+ * @returns The trimmed safe CSS color string, or `''` if invalid or unsafe.
+ */
 export function sanitizeCssColor(value: string | undefined): string {
     if (typeof value !== 'string') return '';
     const trimmed = value.trim();
@@ -143,6 +181,12 @@ export function sanitizeCssColor(value: string | undefined): string {
     return SAFE_CSS_COLOR_RE.test(trimmed) ? trimmed : '';
 }
 
+/**
+ * Sanitize an inline `style` attribute by keeping only allowlisted CSS properties whose values
+ * match strict color, opacity, transform, or length validators.
+ * @param styleValue Raw CSS declaration list from an element's `style` attribute.
+ * @returns Reconstructed safe declaration list joined by `'; '`, or `''` if rejected/empty.
+ */
 function sanitizeInlineStyle(styleValue: string): string {
     if (
         !styleValue ||
@@ -186,6 +230,11 @@ function sanitizeInlineStyle(styleValue: string): string {
     return safeDeclarations.join('; ');
 }
 
+/**
+ * Remove an attribute from a DOM element, handling both namespaced (e.g. `xlink:href`) and regular attributes.
+ * @param el Element whose attribute is being removed.
+ * @param attr The `Attr` node to detach.
+ */
 function removeAttr(el: Element, attr: Attr) {
     if (attr.namespaceURI) {
         el.removeAttributeNS(attr.namespaceURI, attr.localName);
@@ -194,6 +243,15 @@ function removeAttr(el: Element, attr: Attr) {
     }
 }
 
+/**
+ * Recursively sanitize a DOM node inside an inert document before importing it into the live DOM.
+ *
+ * Keeps only text nodes and elements in `ALLOWED_ICON_TAGS`, strips attributes outside
+ * `ALLOWED_ICON_ATTRS`, validates `style`, `fill`, `stroke`, and SVG `xmlns`, and removes any
+ * remaining attribute containing control characters or dangerous CSS/script expressions.
+ * @param node Detached or inert-document DOM node to sanitize in place.
+ * @returns The sanitized `node`, or `null` if the node itself must be dropped.
+ */
 function sanitizeImportedNode(node: Node): Node | null {
     if (node.nodeType === Node.TEXT_NODE) {
         return node;
@@ -256,6 +314,18 @@ function sanitizeImportedNode(node: Node): Node | null {
     return el;
 }
 
+/**
+ * Construct a Leaflet `Icon` or `DivIcon` from sanitized display-rule icon and badge options.
+ *
+ * Strips any untrusted `innerHTML` property, validates `iconColor`/`markerColor` via
+ * {@link sanitizeCssColor}, temporarily restores `window.L` for `obsidian-leaflet` compatibility
+ * in a `try`/`finally` guard, builds either a simple-circle or ExtraMarkers icon, and wraps
+ * `createIcon` to render corner badges.
+ * @param iconSpec Raw icon specification (typically merged from display rules).
+ * @param badgeOptions Ordered list of corner badge definitions to render onto the icon.
+ * @param iconFactory Lazy Font Awesome SVG factory.
+ * @returns Configured Leaflet `Icon` or `DivIcon` ready to attach to a `leaflet.Marker`.
+ */
 export function getIconFromOptions(
     iconSpec: IconOptions,
     badgeOptions: IconBadgeOptions[],
@@ -334,6 +404,13 @@ export function getIconFromOptions(
     return addBadges(icon, badgeOptions);
 }
 
+/**
+ * Monkey-patch `leafletIcon.createIcon` so up to four corner badges (`tl`, `tr`, `bl`, `br`)
+ * are appended to the generated marker element. Badges beyond four wrap around modulo 4.
+ * @param leafletIcon Icon instance to decorate in place.
+ * @param badgeOptions Corner badge configurations; no-op when empty.
+ * @returns The same `leafletIcon` instance with wrapped `createIcon`.
+ */
 function addBadges(
     leafletIcon: leaflet.Icon | leaflet.DivIcon,
     badgeOptions: IconBadgeOptions[],
@@ -372,6 +449,12 @@ function addBadges(
     return leafletIcon;
 }
 
+/**
+ * Create and append a single sanitized corner badge element inside a marker's icon container.
+ * @param iconDiv Root marker DOM element returned by Leaflet's `createIcon`.
+ * @param badgeOptions Badge label, colors, border, and optional CSS filter settings.
+ * @param badgePositionClass Corner positioning CSS class (`mv-badge-tl`, `tr`, `bl`, or `br`).
+ */
 function createBadge(
     iconDiv: HTMLElement,
     badgeOptions: IconBadgeOptions,
@@ -403,6 +486,18 @@ function createBadge(
     }
 }
 
+/**
+ * Render a Leaflet `Icon` or `DivIcon` into a standalone DOM element (for example in display-rule
+ * previews or settings UI) with XSS-safe inert-DOM sanitization.
+ *
+ * When `icon.options` carries an `html` payload, HTML strings are parsed via `DOMParser` and
+ * `Element` payloads are cloned into an inert `document.implementation.createHTMLDocument('')`
+ * so event handlers and scripts never execute before {@link sanitizeImportedNode} strips unsafe
+ * tags/attributes and `doc.importNode` inserts the sanitized tree into `containerEl`.
+ * @param containerEl Host container element used to create the wrapper `div` for `DivIcon`s.
+ * @param icon Leaflet `Icon` or `DivIcon` to render.
+ * @returns The rendered `HTMLElement` (appended into `containerEl` for `DivIcon`s, or returned from `icon.createIcon()` for standard icons).
+ */
 export function createIconElement(
     containerEl: HTMLElement,
     icon: leaflet.Icon | leaflet.DivIcon,
@@ -436,6 +531,11 @@ export function createIconElement(
     } else return icon.createIcon();
 }
 
+/**
+ * Escape HTML special characters (`&`, `<`, `>`, `"`, `'`) in text before embedding into markup.
+ * @param value Raw text string.
+ * @returns HTML-entity-escaped string.
+ */
 function escapeHtml(value: string): string {
     return value
         .replace(/&/g, '&amp;')
@@ -445,6 +545,13 @@ function escapeHtml(value: string): string {
         .replace(/'/g, '&#39;');
 }
 
+/**
+ * Build the inner HTML markup for a marker icon—either a serialized Font Awesome SVG symbol,
+ * an HTML-escaped short text/emoji `<p>` tag, or a fallback `'❓'` error icon.
+ * @param iconSpec Sanitized icon specification.
+ * @param iconFactory Lazy Font Awesome SVG factory.
+ * @returns Markup string inserted inside the marker body.
+ */
 function getInternalIconFromOptions(
     iconSpec: IconOptions,
     iconFactory: IconFactory,
@@ -467,10 +574,21 @@ function getInternalIconFromOptions(
     } else return errorIcon;
 }
 
+/**
+ * Check whether an icon identifier uses the Font Awesome `fa-` prefix.
+ * @param iconName Icon name string from `IconOptions.icon`.
+ * @returns `true` if `iconName` starts with `'fa-'`; otherwise `undefined`.
+ */
 function isFontAwesome(iconName: string) {
     if (iconName.startsWith('fa-')) return true;
 }
 
+/**
+ * Check whether an icon string should be rendered as a textual glyph or emoji
+ * (up to 2 UTF-16 code units, or containing Unicode pictographic / regional indicator characters).
+ * @param iconName Candidate icon string.
+ * @returns `true` if `iconName` is a short text or emoji glyph; otherwise `false`.
+ */
 function isText(iconName: string) {
     // Some emojis have a longer length so just checking for the string length isn't enough
     return (
@@ -480,17 +598,30 @@ function isText(iconName: string) {
     );
 }
 
-// Utilizes the SVG capabilities of Font Awesome to generate icons, instead of using Web Fonts.
-// Since we create the SVGs directly where they are needed, we can afford to turn off the slow
-// Font Awesome MutationObserver, see the issue here: https://github.com/esm7/obsidian-map-view/issues/216
+/**
+ * Lazy Font Awesome SVG icon generator.
+ *
+ * Uses `@fortawesome/fontawesome-svg-core` to build SVG elements directly rather than Font Awesome
+ * Web Fonts, and disables Font Awesome's global `MutationObserver` and `autoReplaceSvg` so
+ * displaying hundreds of map markers does not stall Obsidian's DOM.
+ */
 export class IconFactory {
+    /** Whether the solid, regular, and brand Font Awesome packs have been registered in `library`. */
     initialized: boolean = false;
 
+    /**
+     * Configure Font Awesome SVG core for manual, mutation-observer-free rendering.
+     * @param _containerEl Reserved host container element (unused by the constructor).
+     */
     constructor(_containerEl: HTMLElement) {
         faConfig.observeMutations = false;
         faConfig.autoReplaceSvg = false;
     }
 
+    /**
+     * Lazily register the `fas`, `far`, and `fab` Font Awesome icon packs on first icon request
+     * so plugin startup time is unaffected when no map is open.
+     */
     init() {
         // Lazy initialization to not hurt Obsidian's startup time
         if (!this.initialized) {
@@ -499,6 +630,11 @@ export class IconFactory {
         }
     }
 
+    /**
+     * Look up a Font Awesome icon definition and render it as a styled `<svg>` element.
+     * @param iconSpec Icon specification providing `prefix` (`'fas'`/`'far'`/`'fab'`), `icon` (`fa-...`), and optional `iconColor`.
+     * @returns Rendered `SVGElement` colored with a sanitized CSS color (defaulting to `'white'`), or `null` if the icon is not found.
+     */
     getIcon(iconSpec: IconOptions): SVGElement {
         if (!this.initialized) this.init();
         const iconName = iconSpec.icon.replace('fa-', '') as IconName;
@@ -520,6 +656,12 @@ const wildcardMatch = wildcard as (
     input: string[],
 ) => string[];
 
+/**
+ * Test whether any tag in `tags` matches a wildcard pattern (e.g. `#trip/*`).
+ * @param tagPattern Wildcard tag pattern supported by the `wildcard` package.
+ * @param tags List of normalized `#tag` strings attached to a layer.
+ * @returns `true` if at least one tag matches `tagPattern`; otherwise `false`.
+ */
 export function checkTagPatternMatch(
     tagPattern: string,
     tags: string[],
@@ -528,9 +670,12 @@ export function checkTagPatternMatch(
     return Array.isArray(match) && match.length > 0;
 }
 
-/*
- * Creates a marker icon of a simple circle instead of the Leaflet special marker.
- * The image in the middle of the circle is rendered with the same logic of regular markers.
+/**
+ * Create a 30×30 centered circular `DivIcon` marker as a lightweight alternative to Leaflet ExtraMarkers.
+ * The inner glyph/SVG is rendered with the same {@link getInternalIconFromOptions} pipeline.
+ * @param iconSpec Sanitized icon specification (`markerColor`, `icon`, `iconColor`, `prefix`).
+ * @param iconFactory Lazy Font Awesome SVG factory.
+ * @returns Centered Leaflet `DivIcon` for the simple-circle marker.
  */
 function createSimpleCircleMarker(
     iconSpec: IconOptions,

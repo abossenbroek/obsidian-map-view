@@ -1,3 +1,10 @@
+/**
+ * @module baseGeoLayer
+ * Abstract base model for all geographic layers managed by Map View (file markers,
+ * GeoJSON tracks, floating markers, and floating paths) along with coordinate
+ * validation and shared inline-tag utilities.
+ */
+
 import * as leaflet from 'leaflet';
 import { type BlockCache, type HeadingCache, TFile } from 'obsidian';
 import 'leaflet-extra-markers';
@@ -8,7 +15,14 @@ import type MapViewPlugin from './main';
 
 type MarkerId = string;
 
+/**
+ * Plugin-global logical representation of a geographic feature linked to an Obsidian vault file.
+ *
+ * A single `BaseGeoLayer` instance may be rendered simultaneously across multiple open
+ * `MapContainer` instances, each holding its own Leaflet layer keyed by container ID in {@link geoLayers}.
+ */
 export abstract class BaseGeoLayer {
+    /** Discriminant identifying the concrete geographic layer subclass. */
     public layerType:
         | 'fileMarker'
         | 'geojson'
@@ -46,8 +60,8 @@ export abstract class BaseGeoLayer {
     public touched: boolean;
 
     /**
-     * Construct a new BaseGeoLayer object
-     * @param file The file the geo data comes from
+     * Construct a new BaseGeoLayer object.
+     * @param file The vault file the geographic data comes from.
      */
     protected constructor(file: TFile) {
         this.file = file;
@@ -59,39 +73,57 @@ export abstract class BaseGeoLayer {
     //  */
     // abstract initGeoLayer(map: MapView): void;
 
-    /** Generate a unique identifier for this layer */
+    /**
+     * Generate and assign a deterministic identifier for this layer on {@link id}.
+     */
     abstract generateId(): void;
 
+    /**
+     * Display name for this layer, preferring the inline link label over the note basename.
+     * @returns `extraName` when defined, otherwise the containing file's basename.
+     */
     get name() {
         return this.extraName ?? this.file.basename;
     }
 
-    /*
-     * This is to be called when Obsidian signals us that a file has been renamed.
+    /**
+     * Update the reference to the containing vault file after Obsidian emits a rename event.
+     * @param file The updated `TFile` handle at its new vault path.
      */
     public renameContainingFile(file: TFile) {
         this.file = file;
     }
 
     /**
-     * Is this geographic layer identical to the other object.
-     * Used to compare to existing data to minimise creation.
-     * @param other The other object to compare to
+     * Determine whether this geographic layer is semantically equivalent to another layer.
+     * Used during cache diffing to avoid unnecessary Leaflet layer recreation.
+     * @param other The other layer to compare against.
+     * @returns `true` if both layers represent the same feature and visual styling; otherwise `false`.
      */
     abstract isSame(other: BaseGeoLayer): boolean;
 
-    /** Get the bounds of the data */
+    /**
+     * Compute representative coordinate points bounding this layer for map auto-fitting.
+     * @returns An array of WGS84 `LatLng` coordinates defining the layer's extent (may be empty).
+     */
     abstract getBounds(): leaflet.LatLng[];
 
+    /**
+     * Evaluate plugin display rules against this layer to populate visual styling properties.
+     * Subclasses override this hook when rule-based styling applies.
+     * @param _plugin The Map View plugin instance supplying cached display rules and icon factories.
+     */
     public runDisplayRules(_plugin: MapViewPlugin) {}
 }
 
+/** Lookup map from deterministic {@link BaseGeoLayer.id} to its layer instance. */
 export type LayersMap = Map<MarkerId, BaseGeoLayer>;
 
 /**
- * Make sure that the coordinates are valid world coordinates
- * -90 <= latitude <= 90 and -180 <= longitude <= 180
- * @param location
+ * Validate that a coordinate lies within allowed WGS84 bounds
+ * (`-90 <= lat <= 90` and `-180 <= lng <= 180`).
+ * @param location The Leaflet latitude/longitude coordinate to validate.
+ * @throws When latitude or longitude falls outside `consts.LAT_LIMITS` or `consts.LNG_LIMITS`.
  */
 export function verifyLocation(location: leaflet.LatLng) {
     if (
@@ -107,10 +139,11 @@ export function verifyLocation(location: leaflet.LatLng) {
 }
 
 /**
- * Maintains a global set of tags.
- * This is needed on top of Obsidian's own tag system because Map View also has inline tags.
- * These can be identical to Obsidian tags, but there may be inline tags that are not Obsidian tags, and
- * we want them to show on suggestions.
+ * Populate a global set of tags from a collection of geographic layers.
+ * Needed on top of Obsidian's metadata tag index because Map View also supports inline `tag:`
+ * syntax that may not exist as native Obsidian `#tags`, yet should appear in query suggestions.
+ * @param layers Geographic layers whose `tags` arrays should be indexed.
+ * @param tagsSet Mutable set updated in place with every tag found across `layers`.
  */
 export function cacheTagsFromLayers(
     layers: BaseGeoLayer[],
@@ -124,7 +157,10 @@ export function cacheTagsFromLayers(
 }
 
 /**
- * Parse a list of inline tags (`tag:abc tag:bcd`) and add it to layer.tags in the form of ['#abc', '#bcd'].
+ * Parse inline `tag:name` tokens from a string and append them to `layer.tags` normalized
+ * with a leading `#` prefix (e.g., `tag:abc tag:bcd` -> `['#abc', '#bcd']`).
+ * @param layer Target geographic layer whose `tags` array is appended in place.
+ * @param tagsString Raw inline tag substring captured next to a geolocation or GeoJSON block.
  */
 export function addTagsToLayer(layer: BaseGeoLayer, tagsString: string) {
     const tagRegex = regex.INLINE_TAG_IN_NOTE;

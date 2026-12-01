@@ -1,3 +1,22 @@
+/**
+ * @module pinDropController
+ * Interactive controller orchestrating GPS pin drops, crosshair aiming, touch long-press placement,
+ * draggable Leaflet pin and accuracy-circle overlays, Svelte `PinDropSheet` lifecycle, and
+ * serialized vault-note persistence for a single `MapContainer`.
+ *
+ * Concurrency & persistence invariants:
+ * - **Monotonic `acquisitionSeq` & warm-cache safety**: GPS requests increment `acquisitionSeq`
+ *   and compare `this.acquisitionSeq === reqSeq` inside `onProgress` / completion handlers without
+ *   closing over `const handle`, preventing TDZ `ReferenceError` when `startLocationAcquisition`
+ *   invokes `onProgress` synchronously from a warm cache and discarding stale callbacks on cancel.
+ * - **Serialized `persistQueue`**: all note writes (`appendPinToNote`, `updatePinCoordsInNote`,
+ *   `updatePinInNote`, `deletePinFromNote`) chain onto a single promise queue so overlapping GPS
+ *   refinements, drags, and metadata edits execute strictly in order.
+ * - **Deferred coarse-GPS writes & pure-drag preservation**: coarse `'approximate'` ticks while
+ *   still refining defer note creation until a sharper fix or session close; dragging a pin whose
+ *   metadata was not edited updates only `(geo:lat,lng)` so legacy `tag:foo` syntax stays intact.
+ */
+
 import * as leaflet from 'leaflet';
 import { App, MarkdownView, Notice, TFile } from 'obsidian';
 import { FileMarker } from 'src/fileMarker';
@@ -64,6 +83,10 @@ const LONG_PRESS_MOVE_TOLERANCE_PX = 12;
 const LONG_PRESS_CONTEXTMENU_SUPPRESS_MS = 450;
 const PIN_DROP_MIN_ZOOM = 15;
 
+/**
+ * Per-`MapContainer` controller managing interactive pin placement, GPS refinement, crosshair
+ * aiming, long-press touch dropping, and bottom-sheet editing of inline Markdown pins.
+ */
 export class PinDropController {
     private app: App;
     private plugin: MapViewPlugin;
@@ -94,6 +117,14 @@ export class PinDropController {
     private boundMapMove: (() => void) | null = null;
     private boundMapZoomEnd: (() => void) | null = null;
 
+    /**
+     * Create a `PinDropController` bound to a specific `MapContainer`.
+     * Call {@link attachToMap} once the Leaflet map and DOM container are initialized.
+     * @param app Obsidian `App` instance.
+     * @param plugin Active `MapViewPlugin` providing `iconFactory`, `layerCache`, and `allTags`.
+     * @param settings Current plugin settings controlling label format, bullet style, and accuracy circle visibility.
+     * @param mapContainer Owning `MapContainer` instance.
+     */
     constructor(
         app: App,
         plugin: MapViewPlugin,
@@ -106,10 +137,19 @@ export class PinDropController {
         this.mapContainer = mapContainer;
     }
 
+    /**
+     * Check whether either an active pin editing session or crosshair aiming mode is currently open.
+     * @returns `true` if a pin session or crosshair overlay is active; otherwise `false`.
+     */
     public hasActiveSession(): boolean {
         return this.session !== null || this.isCrosshairActive;
     }
 
+    /**
+     * Check whether a native/Leaflet context menu event should be suppressed because a direct
+     * long-press pin drop just occurred within `LONG_PRESS_CONTEXTMENU_SUPPRESS_MS`.
+     * @returns `true` when within the post-long-press suppression window; otherwise `false`.
+     */
     public shouldSuppressContextMenu(): boolean {
         return (
             Date.now() - this.lastLongPressDropAt <
@@ -117,10 +157,22 @@ export class PinDropController {
         );
     }
 
+    /**
+     * Check whether the owning map view is currently locked against interactive mutations.
+     * @returns `true` if `mapContainer.state?.lock` is truthy; otherwise `false`.
+     */
     private isLocked(): boolean {
         return Boolean(this.mapContainer.state?.lock);
     }
 
+    /**
+     * Register Leaflet `move`/`zoomend` listeners and passive touch long-press handlers on the
+     * owning `MapContainer`'s map and DOM root.
+     *
+     * Direct touch long-press pin dropping is enabled only when unlocked, pin-drop controls are
+     * visible, and either `listMode` or crosshair mode is active—preserving the normal touch
+     * context menu in full Map View.
+     */
     public attachToMap() {
         const map = this.mapContainer.display.map;
         const mapDiv = this.mapContainer.display.mapDiv;
@@ -223,6 +275,11 @@ export class PinDropController {
         });
     }
 
+    /**
+     * Permanently tear down this controller when its `MapContainer` unloads.
+     * Flushes any pending sheet draft, persists an unpersisted pin session if present, cancels
+     * in-flight GPS acquisition, removes overlays/Svelte sheet, and detaches all map/DOM listeners.
+     */
     public destroy() {
         this.destroyed = true;
         this.cancelLongPress();
@@ -260,10 +317,18 @@ export class PinDropController {
         this.boundTouchEnd = null;
     }
 
+    /**
+     * Check whether crosshair aiming mode is currently active.
+     * @returns `true` while the center crosshair overlay is displayed; otherwise `false`.
+     */
     public isCrosshairMode(): boolean {
         return this.isCrosshairActive;
     }
 
+    /**
+     * Toggle crosshair pin-aiming mode on or off.
+     * Closing crosshair mode calls {@link closeAll}; enabling resolves the target note asynchronously.
+     */
     public toggleCrosshairMode() {
         if (this.isCrosshairActive) {
             this.closeAll();
@@ -272,6 +337,12 @@ export class PinDropController {
         void this.startCrosshairMode();
     }
 
+    /**
+     * Resolve a target note and activate the center crosshair overlay plus crosshair bottom sheet.
+     * Exits without side effects if the map is locked, target selection is cancelled, or the
+     * controller is destroyed while awaiting note selection.
+     * @returns Promise resolving once crosshair mode is initialized or aborted.
+     */
     private async startCrosshairMode() {
         if (this.isLocked()) {
             new Notice('Unlock the map to drop pins.');
@@ -293,6 +364,10 @@ export class PinDropController {
         this.refreshCrosshairOverlay();
     }
 
+    /**
+     * Sync the crosshair accuracy circle and bottom-sheet coordinates with the current map center
+     * and zoom level during pan/zoom events.
+     */
     private refreshCrosshairOverlay() {
         const map = this.mapContainer.display.map;
         if (!map || !this.isCrosshairActive) return;
@@ -320,6 +395,16 @@ export class PinDropController {
         });
     }
 
+    /**
+     * Acquire the user's current GPS position and start a live-refining pin session.
+     *
+     * Warm-cache & concurrency invariant: increments monotonic `this.acquisitionSeq` and captures
+     * `reqSeq` before calling `startLocationAcquisition`, never referencing `const handle` inside
+     * `onProgress`. This prevents a temporal dead zone `ReferenceError` when a warm GPS cache
+     * delivers a fix synchronously, and ignores stale callbacks if another acquisition or `closeAll`
+     * intervenes.
+     * @returns Promise resolving once GPS acquisition finishes, times out, or is superseded.
+     */
     public async dropPinAtGps() {
         if (this.isLocked()) {
             new Notice('Unlock the map to drop pins.');
@@ -399,6 +484,16 @@ export class PinDropController {
         }
     }
 
+    /**
+     * Initialize a new GPS-backed `ActivePinSession`, pan/zoom the map to at least `PIN_DROP_MIN_ZOOM`,
+     * draw the draggable pin and accuracy circle, and immediately persist unless the initial fix
+     * is `'approximate'` and still refining.
+     * @param file Target vault note for the pin.
+     * @param heading Optional heading section inside `file`, or `null`.
+     * @param loc Initial GPS fix.
+     * @param label Default generated pin label.
+     * @param isRefining Whether further GPS fixes are expected.
+     */
     private startGpsPinSession(
         file: TFile,
         heading: string | null,
@@ -444,6 +539,11 @@ export class PinDropController {
         }
     }
 
+    /**
+     * Enqueue initial note insertion for an unpersisted session, flipping `persisted = true`
+     * synchronously to prevent duplicate appends (rolling back to `false` if the write throws).
+     * @param targetSession The session to append to its target note.
+     */
     private persistNewSession(targetSession: ActivePinSession) {
         if (targetSession.persisted) return;
         targetSession.persisted = true;
@@ -469,6 +569,13 @@ export class PinDropController {
         });
     }
 
+    /**
+     * Apply a refined GPS fix to the active session unless the user has manually dragged the pin.
+     * Updates marker/circle overlays and either performs the deferred initial write or enqueues
+     * a coordinate-only update (`updatePinCoordsInNote`).
+     * @param loc Newer GPS measurement.
+     * @param isRefining Whether GPS acquisition continues after this update.
+     */
     private applyGpsRefinement(loc: RealTimeLocation, isRefining: boolean) {
         if (!this.session || this.session.userMovedPin) return;
         const activeSession = this.session;
@@ -509,6 +616,14 @@ export class PinDropController {
         });
     }
 
+    /**
+     * Drop and immediately persist a new pin at an explicit map coordinate from either a thumb
+     * long-press or crosshair confirmation, then open the bottom sheet for optional metadata edits.
+     * @param latlng Target coordinate (normalized via `normalizeLatLng`).
+     * @param source Placement gesture origin (`'thumb'` or `'crosshair'`).
+     * @param explicitTarget Optional pre-resolved `{ file, heading }` overriding `crosshairTarget` / note picker.
+     * @returns Promise resolving once the session is opened and its note append is enqueued (or aborted if locked/cancelled).
+     */
     public async dropPinAtLatLng(
         latlng: leaflet.LatLng,
         source: 'thumb' | 'crosshair',
@@ -563,6 +678,15 @@ export class PinDropController {
         this.persistNewSession(this.session);
     }
 
+    /**
+     * Open an existing inline `FileMarker` in the interactive pin-drop sheet for dragging,
+     * editing label/note/tags, GPS re-locking, or deletion.
+     *
+     * Uses strictly `marker.inlineTags` (never inherited frontmatter or other-line file tags)
+     * so saving edits does not duplicate note-level tags onto the inline pin line.
+     * No-op when the map is locked or the marker is not an inline marker (`fileLine === undefined`).
+     * @param marker Inline `FileMarker` selected by the user.
+     */
     public openExistingMarker(marker: FileMarker) {
         if (this.isLocked()) return;
         if (!marker.file || marker.fileLine === undefined) return;
@@ -602,6 +726,14 @@ export class PinDropController {
         this.renderActivePinSheet(true);
     }
 
+    /**
+     * Create and mount the draggable red edit marker on the Leaflet map.
+     *
+     * Dragging cancels any active GPS refinement; on `dragend`, flushes pending sheet edits and
+     * persists either coordinates-only (`updatePinCoordsInNote` when `!metadataEdited`, preserving
+     * legacy `tag:foo` syntax) or the full pin line (`updatePinInNote`).
+     * @param latlng Initial marker coordinate.
+     */
     private drawDraggablePin(latlng: leaflet.LatLng) {
         const map = this.mapContainer.display.map;
         if (!map) return;
@@ -698,6 +830,13 @@ export class PinDropController {
         this.activeMarker = marker;
     }
 
+    /**
+     * Render or update the non-interactive accuracy/precision circle around `latlng`.
+     * Removes any existing circle when `settings.showGpsAccuracyCircle === false`.
+     * @param latlng Circle center coordinate.
+     * @param radiusMeters Radius in meters (clamped to at least 1 m; non-finite values default to 10 m).
+     * @param isGps `true` to style by GPS accuracy quality tier; `false` for dashed blue touch/crosshair precision ring.
+     */
     private drawAccuracyCircle(
         latlng: leaflet.LatLng,
         radiusMeters: number,
@@ -752,6 +891,9 @@ export class PinDropController {
             .addTo(map);
     }
 
+    /**
+     * Recompute zoom-derived touch precision radius for non-GPS active sessions after map zoom changes.
+     */
     private updateThumbPrecisionAtZoom() {
         const map = this.mapContainer.display.map;
         if (!map || !this.session) return;
@@ -765,6 +907,10 @@ export class PinDropController {
         this.renderActivePinSheet();
     }
 
+    /**
+     * Push the current `ActivePinSession` state into the `PinDropSheet` Svelte component.
+     * @param resetDraft When `true`, resets the sheet's local form inputs to match the session values.
+     */
     private renderActivePinSheet(resetDraft = false) {
         if (!this.session) return;
         const map = this.mapContainer.display.map;
@@ -790,6 +936,13 @@ export class PinDropController {
         );
     }
 
+    /**
+     * Mount `PinDropSheet` into the map container if not yet connected, or update its state in place,
+     * wiring all user callbacks (`onDropCrosshair`, `onUpdatePin`, `onLockGps`, `onRetryGps`,
+     * `onOpenInNote`, `onDeletePin`, `onClose`).
+     * @param sheetState Discriminated crosshair or pin state payload.
+     * @param resetDraft Forwarded to `sheetInstance.updateState` to reset controlled inputs when switching sessions.
+     */
     private renderSheet(sheetState: PinDropSheetState, resetDraft = false) {
         const mapDiv = this.mapContainer.display.mapDiv;
         if (!mapDiv) return;
@@ -914,6 +1067,10 @@ export class PinDropController {
         }) as unknown as PinDropSheetInstance;
     }
 
+    /**
+     * Re-acquire a fresh (non-cached, `warmCacheMaxAgeMs: 0`) GPS fix for the currently open pin
+     * session, guarded by the monotonic `acquisitionSeq` counter.
+     */
     private retryGpsForCurrentPin() {
         if (!this.session || this.isLocked()) return;
         this.stopAcquisition();
@@ -960,6 +1117,12 @@ export class PinDropController {
         });
     }
 
+    /**
+     * Open the backing note in a workspace leaf and scroll/cursor to `line` when known.
+     * @param file Vault file containing the pin.
+     * @param line Optional 0-based line index of the pin inside `file`.
+     * @returns Promise resolving once Obsidian finishes opening the file.
+     */
     private async jumpToNoteLine(file: TFile, line: number | undefined) {
         const leaf = this.app.workspace.getLeaf(false);
         await leaf.openFile(file, {
@@ -967,12 +1130,20 @@ export class PinDropController {
         });
     }
 
+    /**
+     * Synchronously flush any debounced label/note/tag edits held inside the mounted `PinDropSheet`.
+     */
     private flushPendingDraft() {
         if (this.session && this.sheetInstance) {
             this.sheetInstance.flushDraft();
         }
     }
 
+    /**
+     * Close any active pin session and crosshair overlay, stop GPS acquisition, clear map overlays,
+     * and unmount the bottom sheet.
+     * @param flushDraft When `true` (default), flushes pending sheet edits and persists any unpersisted pin before closing; pass `false` when deleting a pin.
+     */
     public closeAll(flushDraft = true) {
         if (flushDraft) {
             this.flushPendingDraft();
@@ -989,6 +1160,10 @@ export class PinDropController {
         this.unmountSheet();
     }
 
+    /**
+     * Invalidate all in-flight GPS callbacks by advancing `acquisitionSeq`, cancel the active
+     * `AcquireLocationHandle`, and clear the GPS control busy indicator.
+     */
     private stopAcquisition() {
         this.acquisitionSeq++;
         if (this.acquisitionHandle) {
@@ -998,6 +1173,9 @@ export class PinDropController {
         this.mapContainer.display?.gpsPinControl?.setBusy(false);
     }
 
+    /**
+     * Remove the draggable pin marker, accuracy circle, and DOM crosshair overlay from the map.
+     */
     private clearOverlays() {
         const map = this.mapContainer.display?.map;
         if (this.activeMarker && map) {
@@ -1014,6 +1192,9 @@ export class PinDropController {
         }
     }
 
+    /**
+     * Unmount the mounted Svelte `PinDropSheet` component while leaving `sheetHostEl` intact.
+     */
     private unmountSheetOnly() {
         if (this.sheetInstance) {
             void unmount(this.sheetInstance);
@@ -1021,6 +1202,9 @@ export class PinDropController {
         }
     }
 
+    /**
+     * Unmount `PinDropSheet` and remove its host DOM container from the map element.
+     */
     private unmountSheet() {
         this.unmountSheetOnly();
         if (this.sheetHostEl) {
@@ -1029,6 +1213,9 @@ export class PinDropController {
         }
     }
 
+    /**
+     * Clear any pending long-press timeout handle without resetting `longPressOrigin`.
+     */
     private clearLongPressTimer() {
         if (this.longPressTimer !== null) {
             window.clearTimeout(this.longPressTimer);
@@ -1036,11 +1223,19 @@ export class PinDropController {
         }
     }
 
+    /**
+     * Cancel an in-progress touch long-press gesture by clearing both its timer and touch origin.
+     */
     private cancelLongPress() {
         this.clearLongPressTimer();
         this.longPressOrigin = null;
     }
 
+    /**
+     * Append an asynchronous vault-write task onto the serialized `persistQueue`, logging errors
+     * and displaying a user `Notice` so a failed write never breaks subsequent queued writes.
+     * @param task Async persistence callback to run after prior writes settle.
+     */
     private enqueuePersist(task: () => Promise<void>) {
         this.persistQueue = this.persistQueue
             .then(task)
@@ -1050,6 +1245,11 @@ export class PinDropController {
             });
     }
 
+    /**
+     * Project an `ActivePinSession` into a serializable {@link PinLineData} payload.
+     * @param s Session snapshot to convert.
+     * @returns Plain `PinLineData` record.
+     */
     private sessionToPinData(s: ActivePinSession): PinLineData {
         return {
             lat: s.latlng.lat,
@@ -1060,6 +1260,12 @@ export class PinDropController {
         };
     }
 
+    /**
+     * Synchronously pick the highest-priority default Markdown note for pin saving:
+     * 1) embedded map's `sourceFile`, 2) edit-mode toolbar's `noteToEdit`, 3) active `MarkdownView` file,
+     * or 4) workspace active `.md` file.
+     * @returns Preferred Markdown `TFile`, or `null` when no note context is available.
+     */
     private getPreferredTargetFile(): TFile | null {
         if (this.mapContainer.sourceFile) {
             return this.mapContainer.sourceFile;
@@ -1074,6 +1280,14 @@ export class PinDropController {
         return activeFile?.extension === 'md' ? activeFile : null;
     }
 
+    /**
+     * Resolve the target `{ file, heading }` for a new pin, falling back to Obsidian's
+     * `NoteSelectDialog` when no note context is active.
+     *
+     * Modal dismissal invariant: defers the `onClose()` null resolution by a 0 ms timer because
+     * Obsidian's `SuggestModal` invokes `onClose()` synchronously *before* `onChooseSuggestion()`.
+     * @returns Promise resolving to the chosen `TargetNoteRef`, or `null` if the user cancels selection.
+     */
     private async resolveTargetNote(): Promise<TargetNoteRef | null> {
         if (this.mapContainer.sourceFile) {
             return {
@@ -1129,6 +1343,11 @@ export class PinDropController {
         });
     }
 
+    /**
+     * Count how many cached `FileMarker` layers currently belong to `file` (used for sequential pin numbering).
+     * @param file Target vault file.
+     * @returns Count of `FileMarker` instances in `plugin.layerCache` matching `file.path`.
+     */
     private countPinsInFile(file: TFile): number {
         if (!this.plugin.layerCache) return 0;
         let count = 0;
@@ -1140,6 +1359,11 @@ export class PinDropController {
         return count;
     }
 
+    /**
+     * Assemble up to 6 case-insensitively deduplicated quick-tag suggestions prioritized by:
+     * current session tags, short vault tags (`2`–`24` chars) from `plugin.allTags`, and `DEFAULT_QUICK_TAGS`.
+     * @returns Array of at most 6 `#tag` suggestion strings.
+     */
     private getSuggestedTags(): string[] {
         const result: string[] = [];
         const seen = new Set<string>();

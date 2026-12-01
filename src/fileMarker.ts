@@ -1,3 +1,11 @@
+/**
+ * @module fileMarker
+ * Core point-marker layer model (`FileMarker`) and inter-note link graph (`Edge`) for Map View.
+ * Handles parsing frontmatter and inline geolocations from vault Markdown notes, distinguishing
+ * strictly inline tags (`inlineTags`) from inherited file-level tags (`tags`), resolving note-to-note
+ * link edges, and writing moved marker coordinates back to disk.
+ */
+
 import * as leaflet from 'leaflet';
 import 'leaflet-extra-markers';
 import 'leaflet-extra-markers/dist/css/leaflet.extra-markers.min.css';
@@ -23,18 +31,26 @@ import { djb2Hash, getHeadingAndBlockForFilePosition } from 'src/utils';
 import { GeoJsonLayer } from './geojsonLayer';
 import type MapViewPlugin from './main';
 
-/** An object that represents a single marker in a file, which is either a complete note with a geolocation, or an inline geolocation inside a note */
+/**
+ * Geographic point marker backed by an Obsidian Markdown note—either a note-level
+ * frontmatter geolocation (`isFrontmatterMarker === true`) or an inline geolocation link
+ * at a specific character offset and line within the note body.
+ */
 export class FileMarker extends BaseGeoLayer {
+    /** Per-`MapContainer` Leaflet markers keyed by container numeric ID. */
     public geoLayers: Map<number, leaflet.Marker> = new Map();
+    /** WGS84 coordinate of this marker. */
     public location: leaflet.LatLng;
+    /** Computed Leaflet icon produced by {@link runDisplayRules}, if evaluated. */
     public icon?: leaflet.Icon<IconOptions>;
+    /** Marker opacity (`0`–`1`) produced by display rules; applied on Leaflet marker creation. */
     public opacity: number = 1.0;
     private _edges: Edge[] = [];
 
     /**
-     * Construct a new FileMarker object
-     * @param file The file the pin comes from
-     * @param location The geolocation
+     * Construct a new `FileMarker` at the given coordinate and compute its initial deterministic ID.
+     * @param file The vault file containing this marker.
+     * @param location WGS84 geographic coordinate of the marker.
      */
     constructor(file: TFile, location: leaflet.LatLng) {
         super(file);
@@ -43,21 +59,36 @@ export class FileMarker extends BaseGeoLayer {
         this.generateId();
     }
 
+    /**
+     * Whether this marker comes from YAML frontmatter rather than an inline body link.
+     * @returns `true` when `fileLine` is unset/falsy (frontmatter geolocation); `false` for inline pins.
+     */
     get isFrontmatterMarker(): boolean {
         return !this.fileLine;
     }
 
-    // Important note: an Edge(u, v) object exists both in the list of u and in the list of v
+    /**
+     * Logical link edges incident to this marker.
+     * Invariant: every `Edge(u, v)` object is stored simultaneously in both `u.edges` and `v.edges`.
+     * @returns Array of incident {@link Edge} instances.
+     */
     get edges(): Edge[] {
         return this._edges;
     }
 
+    /**
+     * Attach a logical link edge to this marker's adjacency list.
+     * Callers creating an edge between two markers must register it on both endpoints.
+     * @param edge The {@link Edge} connecting this marker to another marker.
+     */
     addEdge(edge: Edge) {
         this._edges.push(edge);
     }
 
-    // Remove the polylines, which are the physical representation of the edges on the map, without removing
-    // the logical edges
+    /**
+     * Detach and clear the rendered Leaflet polylines for all incident edges while keeping
+     * the logical {@link Edge} graph intact.
+     */
     removePolylines() {
         for (const edge of this._edges) {
             edge.polyline?.remove();
@@ -65,9 +96,14 @@ export class FileMarker extends BaseGeoLayer {
         }
     }
 
-    // Removes the edges that belong to this marker. This requires removing both sides of the edge.
-    // Note that since markers are plugin-global, in different open map views with different filters,
-    // a marker may have different polylines, with different markers it connects to!
+    /**
+     * Remove all logical edges incident to this marker symmetrically from both endpoints,
+     * detach their Leaflet polylines from the map, and remove them from `listToRemoveFrom`.
+     *
+     * Because `FileMarker` instances are plugin-global while open map views may apply different
+     * filters, edges and polylines are rebuilt per filtered view.
+     * @param listToRemoveFrom Container polyline tracking array from which detached polylines are removed in place.
+     */
     removeEdges(listToRemoveFrom: leaflet.Polyline[]) {
         for (const edge of this._edges) {
             // Make sure the 2nd marker of the edge doesn't keep holding the edge
@@ -82,7 +118,11 @@ export class FileMarker extends BaseGeoLayer {
         this._edges.length = 0;
     }
 
-    // Returns true if the two markers are linked by an existing edge
+    /**
+     * Check whether an existing logical edge directly connects this marker to `marker`.
+     * @param marker The candidate neighbor `FileMarker`.
+     * @returns `true` if any incident edge has `marker` as either endpoint; otherwise `false`.
+     */
     isLinkedTo(marker: FileMarker) {
         return (
             this.edges.find((edge) => {
@@ -91,6 +131,12 @@ export class FileMarker extends BaseGeoLayer {
         );
     }
 
+    /**
+     * Compare this marker against another layer across identity, inline metadata (`extraName`,
+     * `inlineNote`, `inlineTags`, `tags`), edge count, and resolved icon/opacity styling.
+     * @param other Candidate geographic layer to compare against.
+     * @returns `true` if both represent the same marker with identical metadata and visual options; otherwise `false`.
+     */
     isSame(other: BaseGeoLayer): boolean {
         if (!(other instanceof FileMarker)) return false;
         const thisIconOptions = this.icon?.options as
@@ -120,6 +166,10 @@ export class FileMarker extends BaseGeoLayer {
         );
     }
 
+    /**
+     * Recompute and assign this marker's deterministic {@link id} from its filename,
+     * coordinates, character offset, and line number.
+     */
     generateId() {
         this.id = generateMarkerId(
             this.file.name,
@@ -130,10 +180,18 @@ export class FileMarker extends BaseGeoLayer {
         );
     }
 
+    /**
+     * Return this marker's position as a single-point bounds array.
+     * @returns A one-element array containing {@link location}.
+     */
     getBounds(): leaflet.LatLng[] {
         return [this.location];
     }
 
+    /**
+     * Evaluate plugin display rules to compute and store this marker's {@link icon} and {@link opacity}.
+     * @param plugin Active `MapViewPlugin` providing `displayRulesCache` and `iconFactory`.
+     */
     runDisplayRules(plugin: MapViewPlugin) {
         [this.icon, this.opacity] = getIconFromRules(
             this,
@@ -143,11 +201,17 @@ export class FileMarker extends BaseGeoLayer {
     }
 }
 
+/** Grouping of a vault file with the filtered `FileMarker` instances originating from it. */
 export type FileWithMarkers = {
+    /** Source vault file. */
     file: TFile;
+    /** Markers belonging to `file` within the current working set. */
     markers: FileMarker[];
 };
 
+/**
+ * Undirected link edge connecting two {@link FileMarker} instances whose source notes link to each other.
+ */
 export class Edge {
     /** The first location of the edge */
     public marker1: FileMarker;
@@ -157,6 +221,12 @@ export class Edge {
      * from the map markers) */
     public polyline?: leaflet.Polyline;
 
+    /**
+     * Create a logical edge between two markers with an optional rendered polyline.
+     * @param marker1 First endpoint marker.
+     * @param marker2 Second endpoint marker.
+     * @param polyline Optional Leaflet polyline currently representing this edge on a map.
+     */
     constructor(
         marker1: FileMarker,
         marker2: FileMarker,
@@ -168,6 +238,16 @@ export class Edge {
     }
 }
 
+/**
+ * Compute a deterministic string identifier for a `FileMarker` from its file name,
+ * coordinates, and optional inline source position.
+ * @param fileName File name (`TFile.name`) hashed via `djb2Hash`.
+ * @param lat Stringified latitude coordinate.
+ * @param lng Stringified longitude coordinate.
+ * @param fileLocation Optional 0-based character offset of an inline geolocation in the file.
+ * @param fileLine Optional 0-based line index used as fallback disambiguator when `fileLocation` is absent.
+ * @returns A deterministic marker ID string suitable as a `LayerCache` key.
+ */
 export function generateMarkerId(
     fileName: string,
     lat: string,
@@ -189,11 +269,19 @@ export function generateMarkerId(
 }
 
 /**
- * Build markers from inline locations in the file body.
- * Properties non-essential for filtering, e.g. the marker icon, are not built here yet.
- * @param file The file object to load
- * @param settings The plugin settings
- * @param app The Obsidian App instance
+ * Parse all inline geolocations in a Markdown file body into `FileMarker` objects.
+ *
+ * Tag separation invariant: each marker's `inlineTags` is snapshotted from strictly inline tags
+ * (`tag:...` tokens plus same-line `#tags` extracted by `parseInlinePinTail`) *before* file-level
+ * tags (`getAllTags(metadata)`) are concatenated onto `marker.tags`. This allows pin editors to
+ * edit inline tags without duplicating or overwriting note-level frontmatter tags.
+ *
+ * Properties non-essential for filtering (such as resolved icons) are not built here yet; invalid
+ * individual coordinate matches are logged and skipped without aborting the file.
+ * @param file The Markdown vault file to read and scan for inline geolocations.
+ * @param _settings Plugin settings (reserved parameter, unused by inline parsing).
+ * @param app Obsidian `App` instance used to read file contents and metadata cache.
+ * @returns Promise resolving to all valid inline `FileMarker` instances extracted from `file`.
  */
 export async function getMarkersFromFileContent(
     file: TFile,
@@ -267,8 +355,10 @@ export async function getMarkersFromFileContent(
 }
 
 /**
- * Find all inline geolocations in a string
- * @param content The file contents to find the coordinates in
+ * Find all inline geolocations in Markdown content across both legacy backtick syntax
+ * (`` `location: [lat, lng]` ``) and modern Markdown link syntax (`[name](geo:lat,lng)` with optional `tag:` tokens).
+ * @param content Full text content of a Markdown note.
+ * @returns Combined array of regex match objects (legacy matches followed by modern `geo:` matches).
  */
 export function matchInlineLocation(content: string): RegExpMatchArray[] {
     // Old syntax of ` `location: ... ` `. This syntax doesn't support a name so we leave an empty capture group
@@ -281,9 +371,15 @@ export function matchInlineLocation(content: string): RegExpMatchArray[] {
 }
 
 /**
- * Get the geolocation stored in the front matter of a file
- * @param file The file to load the front matter from
- * @param app The Obsidian App instance
+ * Parse and validate the geolocation stored in a file's YAML frontmatter under `settings.frontMatterKey`.
+ *
+ * Supports both V1 array syntax (`location: [lat, lng]` with numeric or string elements) and
+ * V2 string syntax (`location: "lat,lng"` or single-element `location: ["lat,lng"]`).
+ * Logs a warning/error and returns `null` when the property is absent, malformed, or out of WGS84 bounds.
+ * @param file The vault file whose cached frontmatter is inspected.
+ * @param app Obsidian `App` instance providing `metadataCache`.
+ * @param settings Plugin settings specifying `frontMatterKey`.
+ * @returns Validated `leaflet.LatLng`, or `null` if no valid frontmatter location exists.
  */
 export function getFrontMatterLocation(
     file: TFile,
@@ -369,6 +465,17 @@ export function getFrontMatterLocation(
     return null;
 }
 
+/**
+ * Rebuild logical inter-marker {@link Edge} connections across a (possibly filtered) set of layers
+ * based on Obsidian wikilinks and frontmatter links between their source notes.
+ *
+ * Clears any pre-existing edges and polylines on each `FileMarker` before reconstructing edges
+ * restricted strictly to files represented in `markers`.
+ * @param markers Layers currently active in a map view (non-`FileMarker` layers are ignored).
+ * @param app Obsidian `App` instance used to inspect cached links.
+ * @param showLinks If `false`, exits immediately without modifying edges or polylines.
+ * @param allPolylines Active polyline array for the map view, updated in place when old edges are cleared.
+ */
 export function addEdgesToMarkers(
     markers: BaseGeoLayer[],
     app: App,
@@ -411,7 +518,13 @@ export function addEdgesToMarkers(
 }
 
 /**
- * Add all the edges for a given file, i.e. the edges for all the markers that link out from this file.
+ * Add outgoing logical {@link Edge} connections from every marker in `source` to every targeted
+ * marker in linked destination files present in `filesWithMarkersMap`, avoiding revisiting files in `nodesSeen`.
+ * @param _markers Full layer list passed through from the caller (unused directly; lookup uses `filesWithMarkersMap`).
+ * @param source Source file and its markers whose outgoing links are scanned.
+ * @param filesWithMarkersMap Map of vault file paths to their active markers in the current view.
+ * @param app Obsidian `App` instance used for link resolution.
+ * @param nodesSeen Set of already-processed file paths to prevent duplicate traversal/cycles.
  */
 function addEdgesFromFile(
     _markers: BaseGeoLayer[],
@@ -470,9 +583,16 @@ function addEdgesFromFile(
 }
 
 /**
- * Returns true if the marker is linked from the given link reference.
- * If the link includes a header or a block reference and the marker is an inline marker, 'true' is returned
- * only if the marker is in that header/block. A front-matter marker is considered link regardless of the block/header.
+ * Determine whether a geographic layer is targeted by a given Obsidian link reference.
+ *
+ * Frontmatter markers, `GeoJsonLayer` instances, and links without a subpath match as soon as
+ * the link resolves to `marker.file`. When a link includes a `#heading` or `#^block` subpath and
+ * `marker` is an inline marker, returns `true` only if the resolved subpath matches `marker.fileHeading`
+ * or `marker.fileBlock`.
+ * @param marker Candidate target layer.
+ * @param linkCache Obsidian link, frontmatter link, or embed reference cache entry.
+ * @param app Obsidian `App` instance used to resolve heading/block subpaths in `marker.file`.
+ * @returns `true` if `linkCache` points to `marker`; otherwise `false`.
  */
 export function isLayerLinkedFrom(
     marker: BaseGeoLayer,
@@ -523,13 +643,14 @@ export function isLayerLinkedFrom(
 }
 
 /**
- * Create a FileMarker for every front matter and inline geolocation in the given file.
- * Properties that are not essential for filtering, e.g. marker icons, are not created here yet.
- * @param mapToAppendTo The list of markers to append to
- * @param file The file object to parse
- * @param settings The plugin settings
- * @param app The Obsidian App instance
- * @param skipMetadata If true will not find markers in the front matter
+ * Build `FileMarker` instances for every frontmatter and inline geolocation across the given
+ * vault files, then evaluate display rules on each resulting marker.
+ * @param files Vault Markdown files to scan.
+ * @param settings Plugin settings controlling frontmatter keys and inline-location opt-in tags.
+ * @param app Obsidian `App` instance for metadata cache and vault reads.
+ * @param plugin Active `MapViewPlugin` used to run display rules on all created markers.
+ * @param skipMetadata When `true`, skips extracting frontmatter markers and only parses inline locations.
+ * @returns Promise resolving to all constructed and styled `FileMarker` instances.
  */
 export async function buildAndAppendFileMarkers(
     files: TFile[],
@@ -573,6 +694,18 @@ export async function buildAndAppendFileMarkers(
     return layers;
 }
 
+/**
+ * Persist a dragged/repositioned `FileMarker`'s new coordinates back to its backing note.
+ *
+ * Clamps longitude to `consts.LNG_LIMITS` for frontmatter writes so dragging across the
+ * antimeridian does not write out-of-bounds coordinates that would fail `verifyLocation` on reload.
+ * Modifying the note triggers Obsidian's metadata/vault listeners to rebuild the marker instance.
+ * @param marker The marker being relocated (`marker.location` is updated in place).
+ * @param newLocation Target WGS84 coordinate from the drag or move operation.
+ * @param settings Plugin settings providing `frontMatterKey`.
+ * @param app Obsidian `App` instance used to update frontmatter or inline link text.
+ * @returns Promise resolving once the note edit completes.
+ */
 export async function moveFileMarker(
     marker: FileMarker,
     newLocation: leaflet.LatLng,
