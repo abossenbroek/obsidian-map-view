@@ -31,7 +31,7 @@ export class MapPreviewPopup {
         this.plugin = plugin;
         this.app = app;
 
-        this.popupDiv = document.body.createDiv('map-preview-popup');
+        this.popupDiv = activeDocument.body.createDiv('map-preview-popup');
         this.mapDiv = this.popupDiv.createDiv('map-preview-popup-map');
         this.popupDiv.addClasses(['popover', 'hover-popup']);
         this.map = new EmbeddedMap(
@@ -59,8 +59,9 @@ export class MapPreviewPopup {
         lng: string,
     ) {
         // We don't know how to place the element
-        if (!(event.target instanceof HTMLElement)) return;
-        this.targetElement = event.target;
+        const target = event.targetNode;
+        if (!target || !target.instanceOf(HTMLElement)) return;
+        this.targetElement = target;
 
         // This causes some recalculation of the DOM which for some reason is required to make the animations
         // work as expected
@@ -68,21 +69,22 @@ export class MapPreviewPopup {
         // This makes sure that we know to close the popup not only when the mouse leaves it, but also when
         // the target element (i.e. the link that caused the popup) is removed from the document, e.g. when
         // the user opens another file or something else happens to the view
-        this.popupObserver = new MutationObserver((mutations) => {
+        const targetDoc = this.targetElement.doc;
+        this.popupObserver = new MutationObserver((_mutations) => {
             if (
                 !this.targetElement ||
-                !document.body.contains(this.targetElement) ||
+                !targetDoc.body.contains(this.targetElement) ||
                 this.isElementHidden(this.targetElement)
             ) {
                 this.close(null);
             }
         });
-        this.popupObserver.observe(document.body, {
+        this.popupObserver.observe(targetDoc.body, {
             childList: true,
             subtree: true,
         });
 
-        this.popperInstance = createPopper(event.target, this.popupDiv, {
+        this.popperInstance = createPopper(target, this.popupDiv, {
             placement: 'bottom-start',
         });
         await this.popperInstance.update();
@@ -108,7 +110,7 @@ export class MapPreviewPopup {
         this.popperInstance?.destroy();
         // The animation makes it difficult to find the right time to clean up the popup div, so
         // we're just doing it a second after the popup closes
-        setTimeout(() => {
+        window.setTimeout(() => {
             if (this.popupDiv)
                 this.popupDiv.parentNode?.removeChild(this.popupDiv);
         }, 1000);

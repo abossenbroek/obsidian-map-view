@@ -13,7 +13,6 @@ import * as leaflet from 'leaflet';
 
 import * as settings from 'src/settings';
 import * as utils from 'src/utils';
-import * as consts from 'src/consts';
 import { LocationSearchDialog } from 'src/locationSearchDialog';
 import { UrlConvertor } from 'src/urlConvertor';
 import { LocationSuggest } from 'src/locationSuggest';
@@ -185,12 +184,15 @@ export function addUrlConversionItems(
 
     if (urlConvertor.hasMatchInLine(editor))
         // If the line contains a recognized geolocation that can be converted from a URL parsing rule
-        menu.addItem(async (item: MenuItem) => {
+        menu.addItem((item: MenuItem) => {
             item.setTitle('Convert to geolocation');
             item.setIcon('search');
             item.setSection('mapview');
             item.onClick(async () => {
-                urlConvertor.convertUrlAtCursorToGeolocation(editor, file);
+                await urlConvertor.convertUrlAtCursorToGeolocation(
+                    editor,
+                    file,
+                );
             });
         });
 
@@ -205,7 +207,7 @@ export function addUrlConversionItems(
             if (clipboardLocation instanceof Promise)
                 clipboardLocation = await clipboardLocation;
             if (clipboardLocation)
-                utils.insertLocationToEditor(
+                await utils.insertLocationToEditor(
                     app,
                     clipboardLocation.location,
                     editor,
@@ -252,7 +254,7 @@ export function addNewNoteItems(
                 settings.frontMatterKey,
                 settings.newNoteTemplate,
             );
-            mapContainer.goToFile(
+            await mapContainer.goToFile(
                 file,
                 utils.mouseEventToOpenMode(settings, ev, 'openNote'),
                 async (editor) =>
@@ -279,7 +281,7 @@ export function addNewNoteItems(
                 settings.frontMatterKey,
                 settings.newNoteTemplate,
             );
-            mapContainer.goToFile(
+            await mapContainer.goToFile(
                 file,
                 utils.mouseEventToOpenMode(settings, ev, 'openNote'),
                 async (editor) =>
@@ -313,7 +315,7 @@ export function addCopyGeolocationItems(
                     label: 'Select a name for the new marker:',
                     existingText: '',
                     onOk: (text: string) => {
-                        navigator.clipboard.writeText(
+                        void navigator.clipboard.writeText(
                             `[${text}](geo:${locationString})`,
                         );
                     },
@@ -327,7 +329,7 @@ export function addCopyGeolocationItems(
         item.setIcon('copy');
         item.setSection('copy');
         item.onClick((_ev) => {
-            navigator.clipboard.writeText(
+            void navigator.clipboard.writeText(
                 `---\nlocation: "${locationString}"\n---\n\n`,
             );
         });
@@ -400,14 +402,14 @@ export function populateOpenNote(
         item.setIcon('file');
         item.setSection('open-note');
         item.onClick(async (evt: MouseEvent) => {
-            mapContainer.goToMarker(
+            await mapContainer.goToMarker(
                 fileMarker,
                 utils.mouseEventToOpenMode(settings, evt, 'openNote'),
                 true,
             );
         });
         addPatchyMiddleClickHandler(item, menu, async (evt: MouseEvent) => {
-            mapContainer.goToMarker(
+            await mapContainer.goToMarker(
                 fileMarker,
                 utils.mouseEventToOpenMode(settings, evt, 'openNote'),
                 true,
@@ -429,7 +431,7 @@ export function populateRename(
         item.setIcon('folder-pen');
         item.setSection('open-note');
         item.onClick(async (_evt: MouseEvent) => {
-            renameMarker(fileMarker, settings, app, plugin);
+            await renameMarker(fileMarker, settings, app, plugin);
         });
     });
 }
@@ -459,14 +461,14 @@ export function addStartEditMode(
 function addPatchyMiddleClickHandler(
     item: MenuItem,
     menu: Menu,
-    handler: (ev: MouseEvent) => void,
+    handler: (ev: MouseEvent) => void | Promise<void>,
 ) {
-    const itemDom = (item as any).dom as HTMLDivElement;
+    const itemDom = item.dom;
     if (itemDom) {
         itemDom.addEventListener('mousedown', (ev: MouseEvent) => {
             if (ev.button === 1) {
                 menu.close();
-                handler(ev);
+                void handler(ev);
             }
         });
     }
@@ -501,7 +503,7 @@ export function populateRouting(
                 item.setTitle('Route to point');
                 item.setSection('mapview');
                 item.setIcon('milestone');
-                const submenu = (item as any).setSubmenu();
+                const submenu = item.setSubmenu();
                 populateRouteToPoint(
                     mapContainer,
                     geolocation,
@@ -579,7 +581,7 @@ export function populateRouteToPoint(
         menu.addItem((item: MenuItem) => {
             item.setTitle(`GraphHopper: ${cleanedProfile}`);
             item.onClick(() => {
-                doRouting(
+                void doRouting(
                     routingSource,
                     geolocation,
                     'graphhopper',
@@ -616,7 +618,7 @@ export function addMarkerAddToNote(
             const heading =
                 mapContainer.display.controls.editModeTools.noteHeading;
             const tags = mapContainer.display.controls.editModeTools.tags;
-            createMarkerInFile(
+            void createMarkerInFile(
                 geolocation,
                 file,
                 heading,
@@ -650,7 +652,14 @@ export function addPathAddToNote(
             const heading =
                 mapContainer.display.controls.editModeTools.noteHeading;
             const tags = mapContainer.display.controls.editModeTools.tags;
-            createGeoJsonInFile(geojson, file, heading, tags, app, settings);
+            void createGeoJsonInFile(
+                geojson,
+                file,
+                heading,
+                tags,
+                app,
+                settings,
+            );
             if (doAfterAdd) doAfterAdd();
         });
     });
@@ -706,7 +715,7 @@ export function addPathContextMenuItems(
         menu.addItem((item: MenuItem) => {
             item.setTitle('Go to path definition');
             item.onClick(() => {
-                mapContainer.goToMarker(
+                void mapContainer.goToMarker(
                     layer,
                     utils.mouseEventToOpenMode(
                         settings,
@@ -764,7 +773,7 @@ export function addPathContextMenuItems(
                             evt as MouseEvent,
                             'openNote',
                         );
-                        mapContainer.goToFile(
+                        void mapContainer.goToFile(
                             reference.file,
                             openMode,
                             async (editor) => {
@@ -787,7 +796,7 @@ export function addPathContextMenuItems(
             } else {
                 menu.addItem((item: MenuItem) => {
                     item.setTitle('Go to reference...');
-                    const submenu = (item as any).setSubmenu();
+                    const submenu = item.setSubmenu();
                     for (const reference of results)
                         addRefernece(submenu, reference, false);
                 });
@@ -800,14 +809,13 @@ export function addPathContextMenuItems(
         menu.addItem((item: MenuItem) => {
             item.setTitle('Reveal in file explorer');
             item.onClick(() => {
-                if (!(app.vault as any)?.config?.showUnsupportedFiles)
+                if (!app.vault.config?.showUnsupportedFiles)
                     new Notice(
                         'Some file types can only be displayed if you turn on "detect all file extensions" in the Obsidian "Files and links" settings.',
                         60 * 1000,
                     );
-                const fileExplorer = (
-                    app as any
-                )?.internalPlugins?.getEnabledPluginById('file-explorer');
+                const fileExplorer =
+                    app.internalPlugins?.getEnabledPluginById('file-explorer');
                 fileExplorer?.revealInFolder(layer.file);
             });
         });

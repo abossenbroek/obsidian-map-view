@@ -1,13 +1,16 @@
 import { request, App, Notice } from 'obsidian';
 import * as geosearch from 'leaflet-geosearch';
 import * as leaflet from 'leaflet';
-import queryString from 'query-string';
 
 import { type PluginSettings } from 'src/settings';
 import { UrlConvertor } from 'src/urlConvertor';
 import { FileMarker } from 'src/fileMarker';
 import * as consts from 'src/consts';
 import * as utils from 'src/utils';
+
+interface GooglePlacesApiResponse {
+    places?: utils.GooglePlacesApiPlace[];
+}
 
 /**
  * A generic result of a geosearch
@@ -93,15 +96,12 @@ export class GeoSearcher {
                     });
                 }
             } catch (e) {
-                console.log(
+                console.error(
                     'Map View: Google Places search failed: ',
-                    e.message,
+                    e instanceof Error ? e.message : e,
                 );
-                console.log(e);
             }
         } else {
-            const areaSW = searchArea?.getSouthWest() || null;
-            const areaNE = searchArea?.getNorthEast() || null;
             let searchResults = await this.searchProvider.search({
                 query: query,
             });
@@ -110,14 +110,11 @@ export class GeoSearcher {
                 consts.MAX_EXTERNAL_SEARCH_SUGGESTIONS,
             );
             results = results.concat(
-                searchResults.map(
-                    (result) =>
-                        ({
-                            name: result.label,
-                            location: new leaflet.LatLng(result.y, result.x),
-                            resultType: 'searchResult',
-                        }) as GeoSearchResult,
-                ),
+                searchResults.map((result) => ({
+                    name: result.label,
+                    location: new leaflet.LatLng(result.y, result.x),
+                    resultType: 'searchResult',
+                })),
             );
         }
 
@@ -176,12 +173,15 @@ export async function googlePlacesSearch(
             },
         });
 
-        const jsonContent = JSON.parse(googleContent);
+        const jsonContent = JSON.parse(
+            googleContent,
+        ) as GooglePlacesApiResponse;
 
         let results: GeoSearchResult[] = [];
         if (
             jsonContent &&
             'places' in jsonContent &&
+            jsonContent.places &&
             jsonContent.places.length > 0
         ) {
             for (const place of jsonContent.places) {
@@ -204,13 +204,13 @@ export async function googlePlacesSearch(
                         location: geolocation,
                         resultType: 'searchResult',
                         extraLocationData: { googleMapsPlaceData: place },
-                    } as GeoSearchResult);
+                    });
                 }
             }
         }
         return results;
     } catch (e) {
-        console.log('Map View: Google Places API error:', e);
+        console.error('Map View: Google Places API error:', e);
         return [];
     }
 }

@@ -61,7 +61,7 @@ export class EmbeddedMap {
         );
 
         this.mapContainer.updateCodeBlockCallback = async () => {
-            this.updateCodeBlockWithState(this.mapContainer.state);
+            await this.updateCodeBlockWithState(this.mapContainer.state);
         };
 
         this.mapContainer.updateCodeBlockFromMapViewCallback = async () => {
@@ -73,7 +73,7 @@ export class EmbeddedMap {
                 return;
             }
             const state = view.mapContainer.state;
-            const success = this.updateCodeBlockWithState(state);
+            const success = await this.updateCodeBlockWithState(state);
             if (success)
                 new Notice('Successfully copied another open Map View');
         };
@@ -134,7 +134,7 @@ export class EmbeddedMap {
             if (mapSize.x > 0 && mapSize.y > 0) {
                 // On a size invalidation, if the state requires us to auto-fit, we must run it again
                 if (this.mapContainer.getState().autoFit)
-                    this.mapContainer.autoFitMapToMarkers();
+                    void this.mapContainer.autoFitMapToMarkers();
             }
         }
     }

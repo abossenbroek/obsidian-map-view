@@ -1,7 +1,7 @@
 <script lang="ts">
     import { onMount } from 'svelte';
     import MapViewPlugin from '../main';
-    import { App, getIcon, Component, MarkdownRenderer } from 'obsidian';
+    import { App, setIcon, Component, MarkdownRenderer } from 'obsidian';
     import { type PluginSettings } from '../settings';
     import { MapContainer } from '../mapContainer';
     import { BaseGeoLayer } from '../baseGeoLayer';
@@ -39,8 +39,6 @@
         doClose: () => void;
     }>();
 
-    const mapHeight = view.display.mapDiv.clientHeight;
-
     let header = $state('');
     let subHeader = $state('');
 
@@ -48,12 +46,23 @@
     let showPreview: boolean = $state(false);
     let showElevation: boolean = $state(false);
 
+    function lucideIcon(node: HTMLElement, name: string) {
+        setIcon(node, name);
+        return {
+            update(next: string) {
+                node.empty();
+                setIcon(node, next);
+            },
+        };
+    }
+
     init();
 
     let previewDiv: HTMLDivElement = $state();
     let elevationCanvas: HTMLCanvasElement = $state();
 
     function init() {
+        const mapHeight = view.display.mapDiv.clientHeight;
         const showLinkSetting = settings.showLinkNameInPopup;
         showPreview =
             settings.showNotePreview &&
@@ -232,7 +241,7 @@
                 new MouseEvent('contextmenu', {
                     bubbles: true,
                     cancelable: true,
-                    view: window,
+                    view: ev.view ?? activeWindow,
                     button: 2,
                     buttons: 2,
                     clientX: ev.clientX,
@@ -271,17 +280,23 @@
         </div>
         <div class="top-right-controls">
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-            <div class="button clickable" onclick={openNote}>
-                {@html getIcon('external-link').outerHTML}
-            </div>
+            <div
+                class="button clickable"
+                onclick={openNote}
+                use:lucideIcon={'external-link'}
+            ></div>
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-            <div class="button clickable" onclick={openMenu}>
-                {@html getIcon('ellipsis-vertical').outerHTML}
-            </div>
+            <div
+                class="button clickable"
+                onclick={openMenu}
+                use:lucideIcon={'ellipsis-vertical'}
+            ></div>
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-            <div class="button clickable" onclick={doClose()}>
-                {@html getIcon('x').outerHTML}
-            </div>
+            <div
+                class="button clickable"
+                onclick={doClose}
+                use:lucideIcon={'x'}
+            ></div>
         </div>
     </div>
     {#if showPreview}

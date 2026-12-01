@@ -32,7 +32,7 @@ import TextBoxDialog from './components/TextBoxDialog.svelte';
 import { MainMapView } from 'src/mainMapView';
 // import { MiniMapView } from 'src/miniMapView';
 import { EmbeddedMap } from 'src/embeddedMap';
-import { MapContainer } from 'src/mapContainer';
+import { MapContainer, type ViewSettings } from 'src/mapContainer';
 import { IconFactory } from 'src/markerIcons';
 import { DisplayRulesCache } from 'src/displayRulesCache';
 import {
@@ -63,7 +63,6 @@ import {
     GEOJSON_EVERYTHING,
 } from 'src/geojsonLayer';
 import { verifyLocation } from 'src/baseGeoLayer';
-import { FileMarker } from 'src/fileMarker';
 import { SettingsTab } from 'src/settingsTab';
 import { LocationSearchDialog } from 'src/locationSearchDialog';
 import { TagSuggest } from 'src/tagSuggest';
@@ -74,6 +73,53 @@ import { MapPreviewPopup } from 'src/mapPreviewPopup';
 import { LayerCache } from 'src/layerCache';
 import { BaseGeoLayer, cacheTagsFromLayers } from 'src/baseGeoLayer';
 import { makeSettingsReactive } from 'src/settingsReactive.svelte';
+
+interface MapViewWindow extends Window {
+    handleMapViewGeoLink?: (
+        event: PointerEvent,
+        documentLocation: number,
+        markerId: string,
+        lat: string,
+        lng: string,
+    ) => void;
+    handleMapViewContextMenu?: (
+        event: PointerEvent,
+        documentLocation: number,
+        markerId: string,
+        lat: string,
+        lng: string,
+        name: string,
+    ) => void;
+    handlePointerUp?: (
+        event: PointerEvent,
+        documentLocation: number,
+        markerId: string,
+        lat: string,
+        lng: string,
+    ) => void;
+    handlePointerDown?: (
+        event: PointerEvent,
+        documentLocation: number,
+        markerId: string,
+        lat: string,
+        lng: string,
+    ) => void;
+    handleTouchStart?: (
+        event: PointerEvent,
+        documentLocation: number,
+        markerId: string,
+        lat: string,
+        lng: string,
+    ) => void;
+    createMapPopup?: (
+        event: PointerEvent,
+        documentLocation: number,
+        markerId: string,
+        lat: string,
+        lng: string,
+    ) => void;
+    closeMapPopup?: (event: PointerEvent) => void;
+}
 
 export default class MapViewPlugin extends Plugin {
     settings: PluginSettings;
@@ -103,7 +149,7 @@ export default class MapViewPlugin extends Plugin {
 
         // Add a new ribbon entry to the left bar
         this.addRibbonIcon('map-pin', 'Open map view', (ev: MouseEvent) => {
-            this.openMap(
+            void this.openMap(
                 utils.mouseEventToOpenMode(this.settings, ev, 'openMap'),
             );
         });
@@ -171,7 +217,11 @@ export default class MapViewPlugin extends Plugin {
                         )
                             state.chosenMapSource =
                                 DEFAULT_SETTINGS.defaultState.chosenMapSource;
-                        this.openMapWithState(state, 'replaceCurrent', false);
+                        await this.openMapWithState(
+                            state,
+                            'replaceCurrent',
+                            false,
+                        );
                     }
                 }
             },
@@ -184,17 +234,29 @@ export default class MapViewPlugin extends Plugin {
                 el: HTMLElement,
                 ctx: MarkdownPostProcessorContext,
             ) => {
-                let state = null;
-                let customViewSettings = null;
+                let state: MapState | null = null;
+                let customViewSettings: Partial<ViewSettings> | null = null;
                 try {
-                    let rawStateObj = null;
-                    ({ customViewSettings, ...rawStateObj } =
-                        JSON.parse(source));
+                    const parsed = JSON.parse(source) as {
+                        customViewSettings?: Partial<ViewSettings>;
+                        [key: string]: unknown;
+                    };
+                    const {
+                        customViewSettings: parsedViewSettings,
+                        ...rawStateObj
+                    } = parsed;
+                    customViewSettings = parsedViewSettings ?? null;
                     state = stateFromParsedUrl(rawStateObj);
-                } catch (e) {
+                } catch (e: unknown) {
+                    const message =
+                        e instanceof Error
+                            ? e.message
+                            : typeof e === 'string'
+                              ? e
+                              : JSON.stringify(e);
                     el.setText(
                         'Map View is unable to parse this saved state: ' +
-                            e.toString(),
+                            message,
                     );
                 }
                 if (state) {
@@ -288,7 +350,7 @@ export default class MapViewPlugin extends Plugin {
         this.registerEditorSuggest(this.suggestor);
         this.registerEditorSuggest(this.tagSuggestor);
 
-        this.iconFactory = new IconFactory(document.body);
+        this.iconFactory = new IconFactory(activeDocument.body);
 
         this.mapPreviewPopup = null;
 
@@ -298,10 +360,10 @@ export default class MapViewPlugin extends Plugin {
         // Command that opens the map view (same as clicking the map icon)
         this.addCommand({
             id: 'open-map-view',
-            name: 'Open Map View',
+            name: 'Open map',
             icon: 'map-pin',
             callback: () => {
-                this.app.workspace
+                void this.app.workspace
                     .getLeaf()
                     .setViewState({ type: consts.MAP_VIEW_NAME });
             },
@@ -319,7 +381,7 @@ export default class MapViewPlugin extends Plugin {
             ) => {
                 if (checking) return editor.getSelection().length > 0;
                 const file = view.file;
-                if (file) this.suggestor.selectionToLink(editor, file);
+                if (file) void this.suggestor.selectionToLink(editor, file);
             },
         });
 
@@ -376,18 +438,17 @@ export default class MapViewPlugin extends Plugin {
 
         this.addCommand({
             id: 'open-map-search',
-            name: 'Search active Map View or open a new one',
+            name: 'Search active map or open a new one',
             icon: 'map-pin',
             callback: async () => {
                 let view = findOpenMapView(this.app);
                 if (!view)
                     view = await this.openMap(this.settings.openMapBehavior);
                 if (view) {
-                    const mapView = view as MainMapView;
-                    this.app.workspace.setActiveLeaf(mapView.leaf, {
+                    this.app.workspace.setActiveLeaf(view.leaf, {
                         focus: true,
                     });
-                    mapView.mapContainer.openSearch();
+                    view.mapContainer.openSearch();
                 }
             },
         });
@@ -403,7 +464,7 @@ export default class MapViewPlugin extends Plugin {
 
         this.addCommand({
             id: 'focus-note-in-map-view',
-            name: 'Focus current note in Map View',
+            name: 'Focus current note in map',
             icon: 'map-pinned',
             editorCallback: (
                 editor: Editor,
@@ -473,7 +534,7 @@ export default class MapViewPlugin extends Plugin {
                                 label: 'Select a name for the new marker:',
                                 existingText: '',
                                 onOk: (text: string) => {
-                                    navigator.clipboard.writeText(
+                                    void navigator.clipboard.writeText(
                                         `[${text}](geo:${location.center.lat},${location.center.lng})`,
                                     );
                                 },
@@ -494,7 +555,12 @@ export default class MapViewPlugin extends Plugin {
                         this.settings,
                     );
                     if (location) {
-                        this.newFrontMatterNote(location.center, null, '', {});
+                        await this.newFrontMatterNote(
+                            location.center,
+                            null,
+                            '',
+                            {},
+                        );
                     }
                 },
             });
@@ -511,7 +577,7 @@ export default class MapViewPlugin extends Plugin {
 
                     if (location) {
                         const locationString = `"${location.center.lat},${location.center.lng}"`;
-                        utils.verifyOrAddFrontMatter(
+                        await utils.verifyOrAddFrontMatter(
                             this.app,
                             ctx.file,
                             this.settings.frontMatterKey,
@@ -541,7 +607,7 @@ export default class MapViewPlugin extends Plugin {
                                 label: 'Select a name for the new marker:',
                                 existingText: '',
                                 onOk: (text: string) => {
-                                    utils.insertLocationToEditor(
+                                    void utils.insertLocationToEditor(
                                         this.app,
                                         location.center,
                                         editor,
@@ -570,8 +636,9 @@ export default class MapViewPlugin extends Plugin {
         // override the default Obsidian behavior.
         // We can only add these as strings, so to make this work, the functions that handle these mouse
         // events need to be global.
+        const mapViewWindow = window as MapViewWindow;
         // This one handles a geolink in a note.
-        (window as any).handleMapViewGeoLink = (
+        mapViewWindow.handleMapViewGeoLink = (
             event: PointerEvent,
             documentLocation: number,
             markerId: string,
@@ -585,7 +652,7 @@ export default class MapViewPlugin extends Plugin {
                 parseFloat(lat),
                 parseFloat(lng),
             );
-            this.openMapWithLocation(
+            void this.openMapWithLocation(
                 location,
                 utils.mouseEventToOpenMode(this.settings, event, 'openMap'),
                 null,
@@ -596,7 +663,7 @@ export default class MapViewPlugin extends Plugin {
             this.mapPreviewPopup?.close(event);
         };
 
-        (window as any).handleMapViewContextMenu = (
+        mapViewWindow.handleMapViewContextMenu = (
             event: PointerEvent,
             documentLocation: number,
             markerId: string,
@@ -628,7 +695,7 @@ export default class MapViewPlugin extends Plugin {
             menu.showAtPosition(event);
         };
 
-        (window as any).handlePointerUp = (
+        mapViewWindow.handlePointerUp = (
             event: PointerEvent,
             documentLocation: number,
             markerId: string,
@@ -642,7 +709,7 @@ export default class MapViewPlugin extends Plugin {
             }
         };
 
-        (window as any).handlePointerDown = (
+        mapViewWindow.handlePointerDown = (
             event: PointerEvent,
             documentLocation: number,
             markerId: string,
@@ -657,7 +724,7 @@ export default class MapViewPlugin extends Plugin {
             this.mapPreviewPopup?.close(event);
         };
 
-        (window as any).handleTouchStart = (
+        mapViewWindow.handleTouchStart = (
             event: PointerEvent,
             documentLocation: number,
             markerId: string,
@@ -667,7 +734,7 @@ export default class MapViewPlugin extends Plugin {
             // Special iOS behavior (https://github.com/esm7/obsidian-map-view/issues/301)
             // Unfortunately this means that a single tap launches the link in iOS, even if the user intended to drag.
             if (Platform.isIosApp) {
-                (window as any).handleMapViewGeoLink(
+                mapViewWindow.handleMapViewGeoLink?.(
                     event,
                     documentLocation,
                     markerId,
@@ -682,7 +749,7 @@ export default class MapViewPlugin extends Plugin {
         // We can only add these as strings, so to make this work, the functions that handle these mouse
         // events need to be global.
         // This one opens a map preview popup on mouse enter.
-        (window as any).createMapPopup = (
+        mapViewWindow.createMapPopup = (
             event: PointerEvent,
             documentLocation: number,
             markerId: string,
@@ -702,7 +769,7 @@ export default class MapViewPlugin extends Plugin {
                 this,
                 this.app,
             );
-            this.mapPreviewPopup.open(
+            void this.mapPreviewPopup.open(
                 event,
                 documentLocation,
                 markerId,
@@ -716,7 +783,7 @@ export default class MapViewPlugin extends Plugin {
         // We can only add these as strings, so to make this work, the functions that handle these mouse
         // events need to be global.
         // This one closes the map preview popup on mouse leave.
-        (window as any).closeMapPopup = (event: PointerEvent) => {
+        mapViewWindow.closeMapPopup = (event: PointerEvent) => {
             this.mapPreviewPopup?.close(event);
         };
 
@@ -731,7 +798,7 @@ export default class MapViewPlugin extends Plugin {
         this.registerEvent(
             this.app.workspace.on('file-open', (file: TFile) => {
                 if (this.settings.autoAddLocationIfEmptyProperty)
-                    this.addFrontMatterLocationIfEmpty(file);
+                    void this.addFrontMatterLocationIfEmpty(file);
             }),
         );
 
@@ -763,25 +830,32 @@ export default class MapViewPlugin extends Plugin {
             this.app.workspace.on(
                 'editor-paste',
                 (evt: ClipboardEvent, editor: Editor) => {
+                    if (evt.defaultPrevented) return;
                     if (this.settings.fixFrontMatterOnPaste) {
-                        const text = evt.clipboardData.getData('text');
+                        const text = evt.clipboardData?.getData('text');
                         if (text) {
                             const inlineMatch = matchInlineLocation(text);
                             if (inlineMatch && inlineMatch.length > 0) {
                                 const file = utils.getFile(this.app);
-                                // The pasted text contains an inline location, so try to help the user by verifying
-                                // a frontmatter exists
-                                if (
-                                    utils.verifyOrAddFrontMatterForInline(
-                                        this.app,
-                                        editor,
-                                        file,
-                                        this.settings,
-                                    )
-                                ) {
-                                    new Notice(
-                                        "The note's front matter was updated to denote locations are present",
-                                    );
+                                if (file) {
+                                    editor.replaceSelection(text);
+                                    evt.preventDefault();
+                                    // The pasted text contains an inline location, so try to help the user by verifying
+                                    // a frontmatter exists
+                                    void utils
+                                        .verifyOrAddFrontMatterForInline(
+                                            this.app,
+                                            editor,
+                                            file,
+                                            this.settings,
+                                        )
+                                        .then((updated) => {
+                                            if (updated) {
+                                                new Notice(
+                                                    "The note's front matter was updated to denote locations are present",
+                                                );
+                                            }
+                                        });
                                 }
                             }
                         }
@@ -792,34 +866,48 @@ export default class MapViewPlugin extends Plugin {
 
         if (this.settings.loadLayersAhead)
             this.app.workspace.onLayoutReady(() => {
-                this.buildInitialLayersCache();
+                void this.buildInitialLayersCache();
                 // Register the 'create' event only on layout ready, since we don't want it fired on the initial vault scan
-                this.app.vault.on('create', (file) => {
-                    this.updateMarkersWithRelationToFile(null, file, false);
-                });
+                this.registerEvent(
+                    this.app.vault.on('create', (file) => {
+                        void this.updateMarkersWithRelationToFile(
+                            null,
+                            file,
+                            false,
+                        );
+                    }),
+                );
             });
         this.registerEvent(
             this.app.vault.on('delete', (file) => {
-                this.updateMarkersWithRelationToFile(file.path, null, true);
+                void this.updateMarkersWithRelationToFile(
+                    file.path,
+                    null,
+                    true,
+                );
             }),
         );
         this.registerEvent(
             this.app.metadataCache.on('changed', (file) => {
-                this.updateMarkersWithRelationToFile(file.path, file, false);
+                void this.updateMarkersWithRelationToFile(
+                    file.path,
+                    file,
+                    false,
+                );
                 if (this.settings.autoAddLocationIfEmptyProperty) {
                     // Monitor changes to the active file from the metadata perspective. If a location property was added to it,
                     // we may want to add a geolocation there
                     const activeView =
                         this.app.workspace.getActiveViewOfType(MarkdownView);
                     if (activeView && activeView.file === file) {
-                        this.addFrontMatterLocationIfEmpty(file);
+                        void this.addFrontMatterLocationIfEmpty(file);
                     }
                 }
             }),
         );
         this.registerEvent(
             this.app.vault.on('rename', (file, oldPath) => {
-                this.renameFile(oldPath, file);
+                void this.renameFile(oldPath, file);
             }),
         );
         this.registerEvent(
@@ -830,7 +918,7 @@ export default class MapViewPlugin extends Plugin {
                 if (file instanceof TFile) {
                     if (file.extension === 'md') return;
                     if (GEOJSON_FILE_FILTER.includes(file.extension))
-                        this.updateMarkersWithRelationToFile(
+                        void this.updateMarkersWithRelationToFile(
                             file.path,
                             file,
                             false,
@@ -839,7 +927,7 @@ export default class MapViewPlugin extends Plugin {
             }),
         );
 
-        purgeTilesBySettings(this.settings);
+        void purgeTilesBySettings(this.settings);
     }
 
     public findOpenMainView(): WorkspaceLeaf {
@@ -916,7 +1004,7 @@ export default class MapViewPlugin extends Plugin {
     }
 
     public focusNoteInMap(file: TFile) {
-        this.openMapWithState(
+        void this.openMapWithState(
             {
                 query: utils.replaceFollowActiveNoteQuery(file, this.settings),
             } as MapState,
@@ -936,7 +1024,7 @@ export default class MapViewPlugin extends Plugin {
         const mapView = await this.openMap(openBehavior, state);
         if (mapView && mapView.mapContainer) {
             const map = mapView.mapContainer;
-            if (forceAutoFit || state.autoFit) map.autoFitMapToMarkers();
+            if (forceAutoFit || state.autoFit) await map.autoFitMapToMarkers();
             if (highlightFile) {
                 const markerToHighlight = map.findMarkerByFileLine(
                     highlightFile,
@@ -1026,6 +1114,14 @@ export default class MapViewPlugin extends Plugin {
     }
 
     onunload() {
+        const mapViewWindow = window as MapViewWindow;
+        delete mapViewWindow.handleMapViewGeoLink;
+        delete mapViewWindow.handleMapViewContextMenu;
+        delete mapViewWindow.handlePointerUp;
+        delete mapViewWindow.handlePointerDown;
+        delete mapViewWindow.handleTouchStart;
+        delete mapViewWindow.createMapPopup;
+        delete mapViewWindow.closeMapPopup;
         if (this.settings.handlePathEmbeds) {
             const embedRegistry: EmbedRegistry = this.app.embedRegistry;
             if (embedRegistry) {
@@ -1051,7 +1147,7 @@ export default class MapViewPlugin extends Plugin {
             this.app.workspace.getLeavesOfType(consts.MINI_MAP_VIEW_NAME).length
         )
             return;
-        this.app.workspace
+        void this.app.workspace
             .getRightLeaf(false)
             .setViewState({ type: consts.MINI_MAP_VIEW_NAME });
     }
@@ -1162,7 +1258,6 @@ export default class MapViewPlugin extends Plugin {
         editor: Editor,
         view: MarkdownView,
     ): [number, number, leaflet.LatLng[]] {
-        let geolocations: leaflet.LatLng[] = [];
         const editorSelections = editor.listSelections();
         if (editorSelections && editorSelections.length > 0) {
             const anchorLine = editorSelections[0].anchor.line;
@@ -1196,10 +1291,10 @@ export default class MapViewPlugin extends Plugin {
             'Quick Map Embed',
             editor,
         );
-        searchDialog.customOnSelect = (selection, evt) => {
+        searchDialog.customOnSelect = (selection, _evt) => {
             const state = mergeStates(this.settings.defaultState, {
                 mapCenter: selection.location,
-            } as MapState);
+            });
             if (state.mapZoom < consts.MIN_QUICK_EMBED_ZOOM)
                 state.mapZoom = consts.MIN_QUICK_EMBED_ZOOM;
             const codeBlock = getCodeBlock(state);
@@ -1243,7 +1338,7 @@ export default class MapViewPlugin extends Plugin {
         // Otherwise, open the file from the active leaf
         const mapView = findOpenMapView(this.app);
         if (mapView) {
-            mapView.mapContainer.goToFile(
+            await mapView.mapContainer.goToFile(
                 file,
                 ev?.ctrlKey ? 'dedicatedPane' : 'replaceCurrent',
                 async (editor) =>
@@ -1264,7 +1359,7 @@ export default class MapViewPlugin extends Plugin {
         // 2. From a mapContainer, if it needs to open Map View before the layout-ready event (this happens if Obsidian opens with a
         //    Map View already).
         if (this.layerCacheInitStarted) return;
-        if (this.settings.debug) console.time('buildInitialLayersCache');
+        const startTime = this.settings.debug ? performance.now() : 0;
         this.layerCacheInitStarted = true;
         let files = this.app.vault.getMarkdownFiles();
         let geoJsonFiles = this.app.vault
@@ -1289,12 +1384,17 @@ export default class MapViewPlugin extends Plugin {
         // was done
         for (const layer of allLayers) layerCache.add(layer);
         this.layerCache = layerCache;
-        if (this.settings.debug) console.timeEnd('buildInitialLayersCache');
-        console.log(
-            'Map View initialized with',
-            this.layerCache.size,
-            'markers & paths.',
-        );
+        if (this.settings.debug) {
+            console.debug(
+                'buildInitialLayersCache:',
+                `${(performance.now() - startTime).toFixed(1)}ms`,
+            );
+            console.debug(
+                'Map View initialized with',
+                this.layerCache.size,
+                'markers & paths.',
+            );
+        }
     }
 
     /**
@@ -1368,11 +1468,11 @@ export default class MapViewPlugin extends Plugin {
                 mapContainer.updateMapLayers(combinedLayersIterator);
             } catch (e) {
                 console.error('Error updating layers on file modification:', e);
-                console.log(
+                console.error(
                     'This happened on container:',
                     mapContainer,
                     'which:',
-                    document.contains(mapContainer.display.mapDiv),
+                    activeDocument.contains(mapContainer.display.mapDiv),
                 );
             }
         }
@@ -1405,7 +1505,7 @@ export default class MapViewPlugin extends Plugin {
         if (!this.layerCacheInitStarted) await this.buildInitialLayersCache();
         while (true) {
             if (this.layerCache) break;
-            await new Promise((resolve) => setTimeout(resolve, 100));
+            await new Promise((resolve) => window.setTimeout(resolve, 100));
         }
     }
 
@@ -1418,7 +1518,7 @@ export default class MapViewPlugin extends Plugin {
 
     public refreshAllMapViews() {
         for (const mapContainer of this.allMapContainers) {
-            mapContainer.refreshMap();
+            void mapContainer.refreshMap();
         }
     }
 
@@ -1432,7 +1532,7 @@ export default class MapViewPlugin extends Plugin {
     private maintainMapContainersList() {
         const cleanedContainers = this.allMapContainers.filter(
             (mapContainer) => {
-                return document.contains(mapContainer.display.mapDiv);
+                return activeDocument.contains(mapContainer.display.mapDiv);
             },
         );
 
@@ -1477,9 +1577,9 @@ export default class MapViewPlugin extends Plugin {
             const location = await askForLocation(this.app, this.settings);
             if (location) {
                 const locationString = `${location.center.lat},${location.center.lng}`;
-                this.app.fileManager.processFrontMatter(
+                await this.app.fileManager.processFrontMatter(
                     file,
-                    (frontmatter: any) => {
+                    (frontmatter: Record<string, unknown>) => {
                         frontmatter[keyName] = locationString;
                     },
                 );

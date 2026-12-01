@@ -2,21 +2,25 @@ import { Modal, App } from 'obsidian';
 
 import { type PluginSettings } from 'src/settings';
 import MapViewPlugin from 'src/main';
-import { mount, unmount, type SvelteComponent } from 'svelte';
+import { mount, unmount, type Component, type SvelteComponent } from 'svelte';
+
+type ModalComponent =
+    | typeof SvelteComponent<Record<string, unknown>>
+    | Component<Record<string, unknown>>;
 
 export class SvelteModal extends Modal {
     private plugin: MapViewPlugin;
     private settings: PluginSettings;
     private unmountComponent: () => void;
-    private component: typeof SvelteComponent<any>;
-    private extraProps: Record<string, any>;
+    private component: ModalComponent;
+    private extraProps: Record<string, unknown>;
 
     constructor(
-        component: typeof SvelteComponent<any>,
+        component: ModalComponent,
         app: App,
         plugin: MapViewPlugin,
         settings: PluginSettings,
-        extraProps: Record<string, any> = {},
+        extraProps: Record<string, unknown> = {},
         extraModalClasses: string[] = [],
         extraContentClasses: string[] = [],
     ) {
@@ -41,7 +45,7 @@ export class SvelteModal extends Modal {
             },
         });
         this.unmountComponent = () => {
-            unmount(component);
+            void unmount(component);
         };
     }
 

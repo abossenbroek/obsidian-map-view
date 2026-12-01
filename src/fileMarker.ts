@@ -5,23 +5,16 @@ import {
     App,
     TFile,
     getAllTags,
-    type HeadingCache,
-    type BlockCache,
     type LinkCache,
     parseLinktext,
     resolveSubpath,
     type FrontmatterLinkCache,
     type ReferenceCache,
 } from 'obsidian';
-import * as path from 'path';
 
 import { BaseGeoLayer, verifyLocation, addTagsToLayer } from 'src/baseGeoLayer';
 import { type IconOptions } from 'src/markerIcons';
-import {
-    djb2Hash,
-    getHeadingAndBlockForFilePosition,
-    appendGeolocationToNote,
-} from 'src/utils';
+import { djb2Hash, getHeadingAndBlockForFilePosition } from 'src/utils';
 import { type PluginSettings } from 'src/settings';
 import * as regex from 'src/regex';
 import * as consts from 'src/consts';
@@ -233,7 +226,7 @@ export async function getMarkersFromFileContent(
             marker.generateId();
             markers.push(marker);
         } catch (e) {
-            console.log(
+            console.error(
                 `Error converting location in file ${file.name}: could not parse ${match[0]}`,
                 e,
             );
@@ -267,61 +260,84 @@ export function getFrontMatterLocation(
     settings: PluginSettings,
 ): leaflet.LatLng {
     const fileCache = app.metadataCache.getFileCache(file);
-    const frontMatter = fileCache?.frontmatter;
+    const frontMatter = fileCache?.frontmatter as
+        | Record<string, unknown>
+        | undefined;
     if (frontMatter && settings.frontMatterKey in frontMatter) {
         try {
             const frontMatterLocation = frontMatter[settings.frontMatterKey];
             // V1 format: an array in the format of `location: [lat,lng]`
-            if (frontMatterLocation?.length == 2) {
+            if (
+                Array.isArray(frontMatterLocation) &&
+                frontMatterLocation.length === 2
+            ) {
                 // Allow arrays of either strings or numbers
-                const lat = parseFloat(frontMatterLocation[0]);
-                const lng = parseFloat(frontMatterLocation[1]);
+                const rawLat: unknown = frontMatterLocation[0];
+                const rawLng: unknown = frontMatterLocation[1];
+                const lat =
+                    typeof rawLat === 'number'
+                        ? rawLat
+                        : typeof rawLat === 'string'
+                          ? parseFloat(rawLat)
+                          : NaN;
+                const lng =
+                    typeof rawLng === 'number'
+                        ? rawLng
+                        : typeof rawLng === 'string'
+                          ? parseFloat(rawLng)
+                          : NaN;
                 if (Number.isNaN(lat) || Number.isNaN(lng)) {
-                    console.log(
+                    console.warn(
                         'Unknown location format:',
                         frontMatterLocation,
                     );
                     return null;
                 }
-                const location = new leaflet.LatLng(
-                    frontMatterLocation[0],
-                    frontMatterLocation[1],
-                );
+                const location = new leaflet.LatLng(lat, lng);
                 verifyLocation(location);
                 return location;
-            } else if (frontMatterLocation && frontMatterLocation?.length > 0) {
+            } else {
                 // V2 format: a string in the format of `location: "lat,lng"` or `location: ["lat,lng"]`
                 // (which is more compatible with Obsidian's property editor)
-                let locationToUse = frontMatterLocation;
+                let locationToUse: string | null = null;
                 if (
-                    locationToUse.length === 1 &&
-                    typeof locationToUse === 'object' &&
-                    locationToUse[0].length > 0
+                    Array.isArray(frontMatterLocation) &&
+                    frontMatterLocation.length === 1 &&
+                    typeof frontMatterLocation[0] === 'string' &&
+                    frontMatterLocation[0].length > 0
                 ) {
                     // What we have seems like the case of `location: ["lat,lng"]`
                     locationToUse = frontMatterLocation[0];
-                }
-                const locationV2 = locationToUse.match(regex.COORDINATES);
-                if (
-                    locationV2 &&
-                    locationV2.groups &&
-                    locationV2.groups.lat &&
-                    locationV2.groups.lng
+                } else if (
+                    typeof frontMatterLocation === 'string' &&
+                    frontMatterLocation.length > 0
                 ) {
-                    const location = new leaflet.LatLng(
-                        locationV2.groups.lat,
-                        locationV2.groups.lng,
-                    );
-                    verifyLocation(location);
-                    return location;
-                } else
-                    console.log(
-                        `Unknown front matter location format: `,
-                        frontMatterLocation,
-                    );
+                    locationToUse = frontMatterLocation;
+                }
+                if (locationToUse) {
+                    const locationV2 = locationToUse.match(regex.COORDINATES);
+                    if (
+                        locationV2 &&
+                        locationV2.groups &&
+                        locationV2.groups.lat &&
+                        locationV2.groups.lng
+                    ) {
+                        const location = new leaflet.LatLng(
+                            parseFloat(locationV2.groups.lat),
+                            parseFloat(locationV2.groups.lng),
+                        );
+                        verifyLocation(location);
+                        return location;
+                    } else {
+                        console.warn(
+                            `Unknown front matter location format: `,
+                            frontMatterLocation,
+                        );
+                    }
+                }
             }
         } catch (e) {
-            console.log(`Error converting location in file ${file.name}:`, e);
+            console.error(`Error converting location in file ${file.name}:`, e);
         }
     }
     return null;

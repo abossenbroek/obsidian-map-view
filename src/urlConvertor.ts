@@ -5,6 +5,15 @@ import * as leaflet from 'leaflet';
 import { type PluginSettings, type UrlParsingRule } from 'src/settings';
 import * as utils from 'src/utils';
 
+interface GooglePlaceTextSearchResponse {
+    results?: Array<{
+        location?: {
+            lat?: number;
+            lng?: number;
+        };
+    }>;
+}
+
 export type ParsedLocation = {
     location: leaflet.LatLng;
     index: number;
@@ -77,7 +86,9 @@ export class UrlConvertor {
                             ruleName: rule.name,
                         };
                     }
-                } catch (e) {}
+                } catch {
+                    // Ignore invalid match and continue checking remaining matches/rules
+                }
             }
         }
         return null;
@@ -91,7 +102,7 @@ export class UrlConvertor {
     ): Promise<ParsedLocation> {
         const urlContent = await request({ url: url });
         if (this.settings.debug)
-            console.log('Fetch result for URL', url, ':', urlContent);
+            console.debug('Fetch result for URL', url, ':', urlContent);
         const contentMatch = urlContent.match(rule.contentParsingRegExp);
         if (!contentMatch) return null;
         let geolocation: leaflet.LatLng = null;
@@ -109,7 +120,7 @@ export class UrlConvertor {
         else if (rule.contentType === 'googlePlace') {
             const placeName = contentMatch[1];
             if (this.settings.debug)
-                console.log('Google Place search:', placeName);
+                console.debug('Google Place search:', placeName);
             // TODO work in progress
             // const places = await googlePlacesSearch(placeName, this.settings);
             // if (places && places.length > 0) geolocation = places[0].location;
@@ -128,14 +139,15 @@ export class UrlConvertor {
         settings: PluginSettings,
     ): Promise<leaflet.LatLng> {
         const content = await request({ url: url });
-        if (this.settings.debug) console.log('Google link: searching url', url);
+        if (this.settings.debug)
+            console.debug('Google link: searching url', url);
         const placeNameMatch = content.match(
-            /<meta content="([^\"]*)" itemprop="name">/,
+            /<meta content="([^"]*)" itemprop="name">/,
         );
         if (placeNameMatch) {
             const placeName = placeNameMatch[1];
             if (this.settings.debug)
-                console.log('Google link: found place name = ', placeName);
+                console.debug('Google link: found place name = ', placeName);
             const googleApiKey = settings.geocodingApiKey;
             const params = {
                 query: placeName,
@@ -145,11 +157,14 @@ export class UrlConvertor {
                 'https://maps.googleapis.com/maps/api/place/textsearch/json?' +
                 queryString.stringify(params);
             const googleContent = await request({ url: googleUrl });
-            const jsonContent = JSON.parse(googleContent) as any;
+            const jsonContent = JSON.parse(
+                googleContent,
+            ) as GooglePlaceTextSearchResponse;
             if (
                 jsonContent &&
                 'results' in jsonContent &&
-                jsonContent?.results.length > 0
+                jsonContent.results &&
+                jsonContent.results.length > 0
             ) {
                 const location = jsonContent.results[0].location;
                 if (location && location.lat && location.lng)
@@ -170,7 +185,7 @@ export class UrlConvertor {
         if (result instanceof Promise) geolocation = await result;
         else geolocation = result;
         if (geolocation)
-            utils.insertLocationToEditor(
+            await utils.insertLocationToEditor(
                 this.app,
                 geolocation.location,
                 editor,

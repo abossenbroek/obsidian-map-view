@@ -27,9 +27,13 @@ import type { DisplayRulesCache } from './displayRulesCache';
 // An extended Map View icon options, adding 'simple-circle' to the options of the 'shape' field.
 export interface IconOptions extends Omit<
     leaflet.ExtraMarkers.IconOptions,
-    'shape'
+    'shape' | 'markerColor'
 > {
     shape?: leaflet.ExtraMarkers.IconOptions['shape'] | 'simple-circle';
+    markerColor?:
+        | leaflet.ExtraMarkers.IconOptions['markerColor']
+        | (string & {});
+    opacity?: number;
 }
 
 // Returns the icon element and an opacity number which is not part of the Icon itself but a marker property in Leaflet.js
@@ -63,17 +67,17 @@ export function getIconFromOptions(
         } else {
             // We check for iconSpec.icon to allow a custom innerHTML specification for some rules,
             // and in such a case, do not wish to override the innerHTML by the icon rendition. See getIconFromRules above
-            if (iconSpec.icon) {
-                // If we got here, the icon is a leaflet.ExtraMarkers icon
-                const internalIcon = getInternalIconFromOptions(
-                    iconSpec,
-                    iconFactory,
-                );
-                iconSpec.innerHTML = internalIcon;
-            }
-            icon = leaflet.ExtraMarkers.icon(
-                iconSpec as leaflet.ExtraMarkers.IconOptions,
-            );
+            const extraMarkerOptions: leaflet.ExtraMarkers.IconOptions =
+                iconSpec.icon
+                    ? {
+                          ...(iconSpec as leaflet.ExtraMarkers.IconOptions),
+                          innerHTML: getInternalIconFromOptions(
+                              iconSpec,
+                              iconFactory,
+                          ),
+                      }
+                    : (iconSpec as leaflet.ExtraMarkers.IconOptions);
+            icon = leaflet.ExtraMarkers.icon(extraMarkerOptions);
         }
     } finally {
         // @ts-ignore
@@ -87,10 +91,12 @@ function addBadges(
     badgeOptions: IconBadgeOptions[],
 ) {
     if (!badgeOptions || badgeOptions.length === 0) return leafletIcon;
-    const oldCreator = leafletIcon.createIcon;
+    const oldCreator = leafletIcon.createIcon.bind(leafletIcon) as (
+        oldIcon?: HTMLElement,
+    ) => HTMLElement;
     // The following wraps the createIcon function with one that adds a badge div if such exists.
-    leafletIcon.createIcon = function (oldIcon: HTMLElement) {
-        const iconDiv = oldCreator.call(this, oldIcon);
+    leafletIcon.createIcon = function (oldIcon?: HTMLElement): HTMLElement {
+        const iconDiv = oldCreator(oldIcon);
         if (iconDiv) {
             // We support up to 4 badges, at the 4 corners of the icon, starting from the top left.
             // So we iterate over the badges required for this marker and cycle between the badge locations.
@@ -119,7 +125,7 @@ function addBadges(
 }
 
 function createBadge(
-    iconDiv: HTMLDivElement,
+    iconDiv: HTMLElement,
     badgeOptions: IconBadgeOptions,
     badgePositionClass: string,
 ) {
@@ -128,11 +134,10 @@ function createBadge(
     badgeDiv.style.backgroundColor = badgeOptions.backColor;
     badgeDiv.style.color = badgeOptions.textColor;
     if (badgeOptions.border) badgeDiv.style.border = badgeOptions.border;
-    const textSpan = createEl('span', 'mv-badge-text');
-    textSpan.innerHTML = badgeOptions.badge;
+    const textSpan = badgeDiv.createSpan('mv-badge-text');
+    textSpan.setText(badgeOptions.badge);
     if (badgeOptions.cssFilters)
         textSpan.style.filter = badgeOptions.cssFilters;
-    badgeDiv.appendChild(textSpan);
 }
 
 export function createIconElement(
@@ -141,9 +146,45 @@ export function createIconElement(
 ): HTMLElement {
     if ('html' in icon.options) {
         const element = containerEl.createDiv();
-        element.innerHTML = (icon as leaflet.DivIcon).options.html as string;
+        const html = icon.options.html;
+        if (typeof html === 'string') {
+            const parsed = new DOMParser().parseFromString(html, 'text/html');
+            for (const dangerous of Array.from(
+                parsed.body.querySelectorAll('script, iframe, object, embed'),
+            )) {
+                dangerous.remove();
+            }
+            for (const el of Array.from(parsed.body.querySelectorAll('*'))) {
+                for (const attr of Array.from(el.attributes)) {
+                    if (
+                        attr.name.toLowerCase().startsWith('on') ||
+                        attr.value
+                            .trim()
+                            .toLowerCase()
+                            .startsWith('javascript:')
+                    ) {
+                        el.removeAttribute(attr.name);
+                    }
+                }
+            }
+            const doc = containerEl.ownerDocument;
+            for (const child of Array.from(parsed.body.childNodes)) {
+                element.appendChild(doc.importNode(child, true));
+            }
+        } else if (html instanceof HTMLElement) {
+            element.appendChild(html.cloneNode(true));
+        }
         return element;
     } else return icon.createIcon();
+}
+
+function escapeHtml(value: string): string {
+    return value
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
 }
 
 function getInternalIconFromOptions(
@@ -158,11 +199,12 @@ function getInternalIconFromOptions(
         // seems much faster.
         // See here for more details: https://fontawesome.com/v5/docs/web/advanced/svg-symbols
         const icon = iconFactory.getIcon(iconSpec);
-        return icon?.outerHTML || errorIcon;
+        return icon ? new XMLSerializer().serializeToString(icon) : errorIcon;
     } else if (isText(iconSpec.icon)) {
         // Emoji or other short textual icon
-        const color = iconSpec.iconColor ?? 'white';
-        return `<p class="mv-emoji-icon" style="color:${color}">${iconSpec.icon}</p>`;
+        const color = escapeHtml(iconSpec.iconColor ?? 'white');
+        const safeIcon = escapeHtml(iconSpec.icon);
+        return `<p class="mv-emoji-icon" style="color:${color}">${safeIcon}</p>`;
     } else return errorIcon;
 }
 
@@ -214,9 +256,17 @@ export class IconFactory {
     }
 }
 
-export function checkTagPatternMatch(tagPattern: string, tags: string[]) {
-    let match = wildcard(tagPattern, tags);
-    return match && match.length > 0;
+const wildcardMatch = wildcard as (
+    pattern: string,
+    input: string[],
+) => string[];
+
+export function checkTagPatternMatch(
+    tagPattern: string,
+    tags: string[],
+): boolean {
+    const match = wildcardMatch(tagPattern, tags);
+    return Array.isArray(match) && match.length > 0;
 }
 
 /*
@@ -228,9 +278,10 @@ function createSimpleCircleMarker(
     iconFactory: IconFactory,
 ): leaflet.DivIcon {
     const internalIcon = getInternalIconFromOptions(iconSpec, iconFactory);
+    const markerColor = escapeHtml(iconSpec.markerColor ?? '');
     const circleIcon = leaflet.divIcon({
         className: '',
-        html: `<div class="mv-simple-circle-marker" style="background-color: ${iconSpec.markerColor}">
+        html: `<div class="mv-simple-circle-marker" style="background-color: ${markerColor}">
 		           ${internalIcon}
 		       </div>`,
         iconSize: [30, 30],

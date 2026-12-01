@@ -4,18 +4,18 @@ import {
     Editor,
     Menu,
     TFile,
+    Vault,
     WorkspaceLeaf,
     Notice,
     MenuItem,
     BasesQueryResult,
-    type Loc,
 } from 'obsidian';
 import * as leaflet from 'leaflet';
 // Ugly hack for obsidian-leaflet compatability, see https://github.com/esm7/obsidian-map-view/issues/6
-// @ts-ignore
-import * as leafletFullscreen from 'leaflet-fullscreen';
+import 'leaflet-fullscreen';
 import '@geoman-io/leaflet-geoman-free';
 import '@geoman-io/leaflet-geoman-free/dist/leaflet-geoman.css';
+import type { Feature, Geometry, Point } from 'geojson';
 
 import 'leaflet/dist/leaflet.css';
 import 'leaflet-geosearch/dist/geosearch.css';
@@ -41,6 +41,7 @@ import {
     type PluginSettings,
     type TileSource,
     DEFAULT_SETTINGS,
+    getTileSubdomains,
 } from 'src/settings';
 import { FileMarker, addEdgesToMarkers, moveFileMarker } from 'src/fileMarker';
 import { createMarkerInFile } from 'src/markerActions';
@@ -74,11 +75,22 @@ import {
     isSame,
 } from 'src/realTimeLocation';
 import * as menus from 'src/menus';
-import { createPopper, type Instance as PopperInstance } from '@popperjs/core';
+import {
+    createPopper,
+    type Instance as PopperInstance,
+    type VirtualElement,
+} from '@popperjs/core';
 import * as offlineTiles from 'src/offlineTiles.svelte';
 import MarkerPopup from './components/MarkerPopup.svelte';
 import { type RoutingResult } from 'src/routing';
 import { getMarkerFromUser } from 'src/markerSelectDialog';
+
+interface MarkerClusterEvent extends leaflet.LeafletEvent {
+    propagatedFrom: leaflet.MarkerCluster & { activePopup?: HTMLDivElement };
+}
+
+type VaultWithConfig = Vault & { getConfig?: (key: string) => unknown };
+type WorkspaceLeafWithParent = WorkspaceLeaf & { parent?: unknown };
 
 export type ViewSettings = {
     showMinimizeButton: boolean;
@@ -204,6 +216,8 @@ export class MapContainer {
     /** Internal URL for a pre-generated "error" tile */
     private errorTileUrl = '';
     private inDragMode = false;
+    private touchMoveListener: ((ev: TouchEvent) => void) | null = null;
+    private popupCheckInterval: number | null = null;
 
     /**
      * Construct a new map instance
@@ -234,8 +248,7 @@ export class MapContainer {
         this.parentEl = parentEl;
 
         this.app.workspace.on('css-change', () => {
-            console.log('Map view: map refresh due to CSS change');
-            this.refreshMap();
+            void this.refreshMap();
         });
     }
 
@@ -246,13 +259,13 @@ export class MapContainer {
     copyStateUrl() {
         const params = stateToUrl(this.state);
         const url = `obsidian://mapview?do=open&${params}`;
-        navigator.clipboard.writeText(url);
+        void navigator.clipboard.writeText(url);
         new Notice('Copied state URL to clipboard');
     }
 
     copyCodeBlock() {
         const block = getCodeBlock(this.state);
-        navigator.clipboard.writeText(block);
+        void navigator.clipboard.writeText(block);
         new Notice(
             'Copied state as code block which you can embed in any note',
         );
@@ -267,11 +280,11 @@ export class MapContainer {
         if (settings.chosenMapMode === 'light') return false;
 
         // Auto mode - check if the theme is dark
-        const theme = (this.app.vault as any).getConfig('theme');
+        const theme = (this.app.vault as VaultWithConfig).getConfig?.('theme');
         if (theme === 'obsidian') return true;
         else if (theme === 'moonstone') return false;
         else if (theme === 'system')
-            return !document.body.classList.contains('theme-light');
+            return !this.parentEl.doc.body.classList.contains('theme-light');
 
         return false;
     }
@@ -291,29 +304,23 @@ export class MapContainer {
             );
             this.display.controls.createControls();
         }
-        this.parentEl.style.padding = '0px 0px';
-        this.display.mapDiv = this.display.viewDiv.createDiv(
-            { cls: 'map' },
-            (el: HTMLDivElement) => {
-                el.style.zIndex = '1';
-                el.style.width = '100%';
-                el.style.height = '100%';
-            },
-        );
+        this.parentEl.addClass('mv-map-parent');
+        this.display.mapDiv = this.display.viewDiv.createDiv({ cls: 'map' });
         // Make touch move nicer on mobile.
         // See here a discussion of why this was done the way it was:
         // https://github.com/Leaflet/Leaflet/discussions/8972
-        document.addEventListener('touchmove', (ev: TouchEvent) => {
+        this.touchMoveListener = (ev: TouchEvent) => {
             const mapDiv = this.display.mapDiv;
             const targetNode = ev.target as Node;
             const isEventOnMap =
                 ev.target === mapDiv || mapDiv.contains(targetNode);
             if (isEventOnMap) ev.stopPropagation();
-        });
+        };
+        this.parentEl.doc.addEventListener('touchmove', this.touchMoveListener);
 
         this.display.offlineHelperCanvas =
             this.display.mapDiv.createEl('canvas');
-        this.display.offlineHelperCanvas.style.display = 'none';
+        this.display.offlineHelperCanvas.addClass('mv-hidden');
 
         await this.createMap();
 
@@ -357,6 +364,17 @@ export class MapContainer {
 
     onClose() {
         this.isOpen = false;
+        if (this.touchMoveListener) {
+            this.parentEl.doc.removeEventListener(
+                'touchmove',
+                this.touchMoveListener,
+            );
+            this.touchMoveListener = null;
+        }
+        if (this.popupCheckInterval !== null) {
+            window.clearInterval(this.popupCheckInterval);
+            this.popupCheckInterval = null;
+        }
         unregisterLocationUpdates(this);
     }
 
@@ -440,7 +458,7 @@ export class MapContainer {
         const state = this.getState();
         if (state) {
             const newState = mergeStates(state, partialState);
-            this.internalSetViewState(newState);
+            void this.internalSetViewState(newState);
             return newState;
         }
         return null;
@@ -488,7 +506,32 @@ export class MapContainer {
     }
 
     public getMapSource(): TileSource {
-        return this.settings.mapSources[this.state.chosenMapSource];
+        return (
+            this.settings.mapSources[this.state.chosenMapSource] ??
+            this.settings.mapSources[0] ??
+            DEFAULT_SETTINGS.mapSources[0]
+        );
+    }
+
+    private getTileSubdomains(mapSourceUrl: string): string[] {
+        return getTileSubdomains(mapSourceUrl);
+    }
+
+    private getTileAttribution(
+        mapSourceUrl: string,
+        chosenMapSource: TileSource,
+    ): string {
+        const lowerUrl = mapSourceUrl.toLowerCase();
+        if (lowerUrl.includes('opentopomap.org')) {
+            return 'Map data: &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors | Map style: &copy; <a href="https://opentopomap.org">OpenTopoMap</a> (<a href="https://creativecommons.org/licenses/by-sa/3.0/">CC-BY-SA</a>)';
+        }
+        if (
+            lowerUrl.includes('openstreetmap.org') ||
+            chosenMapSource.urlLight === DEFAULT_SETTINGS.mapSources[0].urlLight
+        ) {
+            return '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
+        }
+        return '';
     }
 
     updateTileLayerByState(newState: MapState) {
@@ -503,11 +546,6 @@ export class MapContainer {
         if (!this.display.tileLayer) {
             const isDark = this.isDarkMode(this.settings);
             const chosenMapSource = this.getMapSource();
-            const attribution =
-                chosenMapSource.urlLight ===
-                DEFAULT_SETTINGS.mapSources[0].urlLight
-                    ? '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-                    : '';
             let revertMap = false;
             let mapSourceUrl = chosenMapSource.urlLight;
             if (isDark) {
@@ -515,6 +553,11 @@ export class MapContainer {
                     mapSourceUrl = chosenMapSource.urlDark;
                 else revertMap = true;
             }
+            const attribution = this.getTileAttribution(
+                mapSourceUrl,
+                chosenMapSource,
+            );
+            const subdomains = this.getTileSubdomains(mapSourceUrl);
             const neededClassName = revertMap ? 'dark-mode' : '';
             const maxNativeZoom =
                 chosenMapSource.maxZoom ?? consts.DEFAULT_MAX_TILE_ZOOM;
@@ -523,7 +566,7 @@ export class MapContainer {
                     ? consts.MAX_ZOOM
                     : maxNativeZoom,
                 maxNativeZoom: maxNativeZoom,
-                subdomains: ['mt0', 'mt1', 'mt2', 'mt3'],
+                subdomains: subdomains,
                 attribution: attribution,
                 className: neededClassName,
                 errorTileUrl: this.createErrorTile(),
@@ -536,7 +579,7 @@ export class MapContainer {
         const dpr = window.devicePixelRatio || 1;
         const tileSize = 256;
         const canvas = this.display.viewDiv.createEl('canvas');
-        canvas.style.display = 'none';
+        canvas.addClass('mv-hidden');
 
         // Set actual size in memory (scaled for retina)
         canvas.width = tileSize * dpr;
@@ -572,7 +615,7 @@ export class MapContainer {
         this.display?.layers?.clear();
         this.display?.controls?.reload();
         await this.createMap();
-        this.updateMarkersToState(this.state, true);
+        await this.updateMarkersToState(this.state, true);
         this.display?.controls?.updateControlsToState();
     }
 
@@ -612,7 +655,7 @@ export class MapContainer {
         });
         this.display.map.addLayer(this.display.clusterGroup);
 
-        this.display.map.on('zoomend', async (_event: leaflet.LeafletEvent) => {
+        this.display.map.on('zoomend', (_event: leaflet.LeafletEvent) => {
             this.ongoingChanges -= 1;
             this.updateStateAfterMapChange({
                 mapZoom: this.display.map.getZoom(),
@@ -622,7 +665,7 @@ export class MapContainer {
             this.updateRealTimeLocationMarkers();
             this.doPostUpdateActions();
         });
-        this.display.map.on('moveend', async (_event: leaflet.LeafletEvent) => {
+        this.display.map.on('moveend', (_event: leaflet.LeafletEvent) => {
             this.ongoingChanges -= 1;
             this.updateStateAfterMapChange({
                 mapZoom: this.display.map.getZoom(),
@@ -645,7 +688,7 @@ export class MapContainer {
             },
         );
 
-        const [defaultIcon, defaultPathOptions, _] =
+        const [defaultIcon, defaultPathOptions] =
             this.plugin.displayRulesCache.getDefaults();
         this.display.map.pm.setGlobalOptions({
             snapDistance: 10,
@@ -660,17 +703,17 @@ export class MapContainer {
             limitMarkersToCount: 20,
             continueDrawing: false,
         });
-        this.display.map.on('pm:drawstart', (e) => {
+        this.display.map.on('pm:drawstart', () => {
             if (!this.display.controls.editModeTools.noteToEdit) {
                 new Notice('You must first select a note.');
                 this.display.map.pm.disableDraw();
                 this.display.controls.openEditSection();
             }
         });
-        this.display.map.on('pm:dragenable', (e) => {
+        this.display.map.on('pm:dragenable', () => {
             this.inDragMode = true;
         });
-        this.display.map.on('pm:dragdisable', (e) => {
+        this.display.map.on('pm:dragdisable', () => {
             this.inDragMode = false;
         });
         this.display.map.on(
@@ -687,7 +730,7 @@ export class MapContainer {
                     e.shape === 'Rectangle' ||
                     e.shape === 'Polygon'
                 ) {
-                    createGeoJsonInFile(
+                    void createGeoJsonInFile(
                         (e.layer as leaflet.Polyline).toGeoJSON(),
                         file,
                         heading,
@@ -699,7 +742,7 @@ export class MapContainer {
                     e.shape === 'Marker' &&
                     e.layer instanceof leaflet.Marker
                 ) {
-                    createMarkerInFile(
+                    void createMarkerInFile(
                         e.layer.getLatLng(),
                         file,
                         heading,
@@ -709,7 +752,7 @@ export class MapContainer {
                         this.plugin,
                     );
                 } else {
-                    console.log('Unsupported shape:', e);
+                    console.warn('Unsupported shape:', e);
                 }
                 // This temporary layer doesn't truly represent a Map View marker -- remove it as it will soon be replaced by the
                 // newly-picked-up geolocation
@@ -769,17 +812,26 @@ export class MapContainer {
         }
 
         if (this.settings.showClusterPreview) {
-            this.display.clusterGroup.on('clustermouseover', (event) => {
-                if (!utils.isMobile(this.app))
-                    this.openClusterPreviewPopup(event);
-            });
-            this.display.clusterGroup.on('clustercontextmenu', (event) => {
-                if (utils.isMobile(this.app))
-                    this.openClusterPreviewPopup(event);
-            });
-            this.display.clusterGroup.on('clustermouseout', (event) => {
-                event.propagatedFrom.closePopup();
-            });
+            this.display.clusterGroup.on(
+                'clustermouseover',
+                (event: MarkerClusterEvent) => {
+                    if (!utils.isMobile(this.app))
+                        this.openClusterPreviewPopup(event);
+                },
+            );
+            this.display.clusterGroup.on(
+                'clustercontextmenu',
+                (event: MarkerClusterEvent) => {
+                    if (utils.isMobile(this.app))
+                        this.openClusterPreviewPopup(event);
+                },
+            );
+            this.display.clusterGroup.on(
+                'clustermouseout',
+                (event: MarkerClusterEvent) => {
+                    event.propagatedFrom.closePopup();
+                },
+            );
             this.display.clusterGroup.on('clusterclick', () => {
                 this.setHighlight(this.display.highlight);
                 this.updateRealTimeLocationMarkers();
@@ -794,7 +846,7 @@ export class MapContainer {
         // Build the map right-click context menu
         this.display.map.on(
             'contextmenu',
-            async (event: leaflet.LeafletMouseEvent) => {
+            (event: leaflet.LeafletMouseEvent) => {
                 let mapPopup = new Menu();
                 menus.addMapContextMenuItems(
                     mapPopup,
@@ -814,36 +866,43 @@ export class MapContainer {
         // rapid mouse movements.
         // I couldn't find a better solution to this edge case rather than check once in a while if a popup
         // happens to be open when it shouldn't.
-        setInterval(async () => {
-            if (
-                this.display.popupDiv &&
-                this.display.popupDiv.hasClass('visible')
-            ) {
-                if (utils.isMobile(this.app)) return;
-                // If the popup is displayed, we're not on mobile (so it should be only displayed on hover) but
-                // there's no popup element, close the popup
-                if (!this.display.popupElement) this.closeMarkerPopup(false);
-                if (this.display.popupElement instanceof leaflet.Marker) {
-                    // This is doable only for markers and not paths
-                    const mousePosition = await utils.getMousePosition();
-                    const element = this.display.popupElement?.getElement();
-                    const rect = element?.getBoundingClientRect();
-                    if (
-                        rect &&
-                        !(
-                            mousePosition.x >= rect.left &&
-                            mousePosition.x <= rect.right &&
-                            mousePosition.y >= rect.top &&
-                            mousePosition.y <= rect.bottom
-                        )
-                    ) {
-                        // The mouse position is not inside the marker the popup belongs to, seems like we missed
-                        // an event to close the popup
-                        this.closeMarkerPopup(false);
-                    }
+        if (this.popupCheckInterval !== null) {
+            window.clearInterval(this.popupCheckInterval);
+        }
+        this.popupCheckInterval = window.setInterval(() => {
+            void this.checkStaleMarkerPopup();
+        }, 500);
+    }
+
+    private async checkStaleMarkerPopup() {
+        if (
+            this.display.popupDiv &&
+            this.display.popupDiv.hasClass('visible')
+        ) {
+            if (utils.isMobile(this.app)) return;
+            // If the popup is displayed, we're not on mobile (so it should be only displayed on hover) but
+            // there's no popup element, close the popup
+            if (!this.display.popupElement) this.closeMarkerPopup(false);
+            if (this.display.popupElement instanceof leaflet.Marker) {
+                // This is doable only for markers and not paths
+                const mousePosition = await utils.getMousePosition();
+                const element = this.display.popupElement?.getElement();
+                const rect = element?.getBoundingClientRect();
+                if (
+                    rect &&
+                    !(
+                        mousePosition.x >= rect.left &&
+                        mousePosition.x <= rect.right &&
+                        mousePosition.y >= rect.top &&
+                        mousePosition.y <= rect.bottom
+                    )
+                ) {
+                    // The mouse position is not inside the marker the popup belongs to, seems like we missed
+                    // an event to close the popup
+                    this.closeMarkerPopup(false);
                 }
             }
-        }, 500);
+        }
     }
 
     /**
@@ -857,14 +916,14 @@ export class MapContainer {
         force: boolean = false,
         freezeMap: boolean = false,
     ) {
-        if (this.settings.debug) console.time('updateMarkersToState');
+        const startTime = this.settings.debug ? performance.now() : 0;
         if (!this.isOpen) {
-            console.log('Skipping closed map container:', this);
+            console.debug('Skipping closed map container:', this);
             return;
         }
         await this.plugin.waitForInitialization();
         if (this.display.loadAnimationDiv)
-            this.display.loadAnimationDiv.style.display = 'none';
+            this.display.loadAnimationDiv.addClass('mv-hidden');
         const allLayers = this.filterAndPrepareMarkers(
             this.plugin.layerCache.layers,
             state,
@@ -895,14 +954,17 @@ export class MapContainer {
                 duration: 0.1,
             });
         }
-        if (this.settings.debug) console.timeEnd('updateMarkersToState');
+        if (this.settings.debug)
+            console.debug(
+                `updateMarkersToState: ${(performance.now() - startTime).toFixed(1)}ms`,
+            );
     }
 
     filterAndPrepareMarkers(
         layers: Iterable<BaseGeoLayer>,
         state: MapState,
     ): BaseGeoLayer[] {
-        let filteredLayers: BaseGeoLayer[] = [];
+        let filteredLayers: BaseGeoLayer[];
         try {
             filteredLayers = this.filterMarkers(
                 layers,
@@ -910,7 +972,7 @@ export class MapContainer {
                 this.basesQueryResult,
             );
             state.queryError = false;
-        } catch (e) {
+        } catch {
             filteredLayers = [];
             state.queryError = true;
         }
@@ -1053,25 +1115,22 @@ export class MapContainer {
             }
         });
         if (utils.isMobile(this.app)) {
-            leafletLayer.on(
-                'click',
-                async (event: leaflet.LeafletMouseEvent) => {
-                    if (
-                        layer.layerType === 'fileMarker' ||
-                        layer.layerType === 'floatingMarker'
-                    )
-                        this.setHighlight(layer);
-                    // We need to stop the click event here so the popup won't accidentally get clicked
-                    event.originalEvent.stopPropagation();
-                    event.originalEvent.preventDefault();
-                    this.showMarkerPopups(
-                        layer,
-                        leafletLayer,
-                        event,
-                        popupPlacement,
-                    );
-                },
-            );
+            leafletLayer.on('click', (event: leaflet.LeafletMouseEvent) => {
+                if (
+                    layer.layerType === 'fileMarker' ||
+                    layer.layerType === 'floatingMarker'
+                )
+                    this.setHighlight(layer);
+                // We need to stop the click event here so the popup won't accidentally get clicked
+                event.originalEvent.stopPropagation();
+                event.originalEvent.preventDefault();
+                this.showMarkerPopups(
+                    layer,
+                    leafletLayer,
+                    event,
+                    popupPlacement,
+                );
+            });
         }
     }
 
@@ -1096,9 +1155,9 @@ export class MapContainer {
                 className: 'mv-marker-label',
             });
 
-        newMarker.on('click', async (event: leaflet.LeafletMouseEvent) => {
+        newMarker.on('click', (event: leaflet.LeafletMouseEvent) => {
             if (!utils.isMobile(this.app)) {
-                this.goToMarker(
+                void this.goToMarker(
                     marker,
                     utils.mouseEventToOpenMode(
                         this.settings,
@@ -1113,7 +1172,7 @@ export class MapContainer {
         newMarker.on('mousedown', (event: leaflet.LeafletMouseEvent) => {
             // Middle click is supported only on mousedown and not on click, so we're checking for it here
             if (event.originalEvent.button === 1)
-                this.goToMarker(
+                void this.goToMarker(
                     marker,
                     utils.mouseEventToOpenMode(
                         this.settings,
@@ -1163,7 +1222,7 @@ export class MapContainer {
                 layer: leaflet.Layer;
             }) => {
                 if (e.layer instanceof leaflet.Marker) {
-                    moveFileMarker(
+                    void moveFileMarker(
                         marker,
                         e.layer.getLatLng(),
                         this.settings,
@@ -1227,7 +1286,7 @@ export class MapContainer {
         if (ev) mapPopup.showAtPosition(ev);
     }
 
-    private async showMarkerPopups(
+    private showMarkerPopups(
         layer: BaseGeoLayer,
         leafletLayer: leaflet.Layer,
         event: leaflet.LeafletMouseEvent,
@@ -1254,36 +1313,39 @@ export class MapContainer {
                 },
             });
             this.display.popupElementUnmount = () => {
-                unmount(component);
+                void unmount(component);
             };
 
-            let refElement = null;
+            let refElement: Element | VirtualElement | null = null;
             if (placement === 'mouse') {
                 // If we wish Popper to open where the mouse is, it requires a "virtual element", as explained in the Popper
                 // documentation here: https://popper.js.org/docs/v2/virtual-elements/
-                function generateGetBoundingClientRect(x = 0, y = 0) {
-                    return () => ({
-                        width: 0,
-                        height: 0,
-                        top: event.originalEvent.y,
-                        right: event.originalEvent.x,
-                        bottom: event.originalEvent.y,
-                        left: event.originalEvent.x,
-                    });
-                }
+                const generateGetBoundingClientRect = (): (() => DOMRect) => {
+                    return () =>
+                        new DOMRect(
+                            event.originalEvent.x,
+                            event.originalEvent.y,
+                            0,
+                            0,
+                        );
+                };
                 refElement = {
                     getBoundingClientRect: generateGetBoundingClientRect(),
                 };
-            } else if (placement === 'element')
-                refElement = event.target.getElement();
+            } else if (placement === 'element') {
+                const target = event.target as leaflet.Layer & {
+                    getElement?: () => HTMLElement | undefined;
+                };
+                refElement = target.getElement?.() ?? null;
+            }
             // Make the popup visible
             this.display.popupDiv.addClass('visible');
             // If we're using Popper (non-mobile), update the Popper instance about which marker it should follow.
             // Otherwise, use a more naive placement
-            if (this.display.popperInstance) {
+            if (this.display.popperInstance && refElement) {
                 this.display.popperInstance.state.elements.reference =
                     refElement;
-                this.display.popperInstance.update();
+                void this.display.popperInstance.update();
             } else {
                 this.display.popupDiv.addClass('simple-placement');
             }
@@ -1299,12 +1361,12 @@ export class MapContainer {
                     line: layer.fileLine,
                     col: 0,
                     offset: layer.fileLocation,
-                } as Loc,
+                },
                 endLoc: {
                     line: layer.fileLine,
                     col: 0,
                     offset: layer.fileLocation,
-                } as Loc,
+                },
             };
             const fileMarker = layer as FileMarker;
             this.app.workspace.trigger(
@@ -1336,11 +1398,10 @@ export class MapContainer {
         }
     }
 
-    private openClusterPreviewPopup(event: leaflet.LeafletEvent) {
+    private openClusterPreviewPopup(event: MarkerClusterEvent) {
         let content = this.display.viewDiv.createDiv();
         content.classList.add('clusterPreviewContainer');
-        for (const m of event.propagatedFrom.getAllChildMarkers()) {
-            const marker = m as leaflet.Marker;
+        for (const marker of event.propagatedFrom.getAllChildMarkers()) {
             const iconElement = marker.options.icon.createIcon();
             iconElement.classList.add('clusterPreviewIcon');
             content.appendChild(iconElement);
@@ -1364,7 +1425,7 @@ export class MapContainer {
             // The map is not ready for an auto-fit.
             // Add a call to this method for when the map finished updating.
             this.postUpdateActions.push(() => {
-                this.autoFitMapToMarkers();
+                void this.autoFitMapToMarkers();
             });
         }
         if (this.display.layers.size > 0) {
@@ -1401,11 +1462,13 @@ export class MapContainer {
         // This is similar to MainViewPlugin.openMap and should be in sync with that code.
         let chosenLeaf: WorkspaceLeaf = null;
         const paneToReuse: WorkspaceLeaf =
-            this.lastPaneLeaf && (this.lastPaneLeaf as any).parent
+            this.lastPaneLeaf &&
+            (this.lastPaneLeaf as WorkspaceLeafWithParent).parent
                 ? this.lastPaneLeaf
                 : null;
         const tabToReuse: WorkspaceLeaf =
-            this.lastTabLeaf && (this.lastTabLeaf as any).parent
+            this.lastTabLeaf &&
+            (this.lastTabLeaf as WorkspaceLeafWithParent).parent
                 ? this.lastTabLeaf
                 : null;
         const otherExistingLeaf = this.app.workspace.getLeaf(false);
@@ -1528,24 +1591,20 @@ export class MapContainer {
                 ...consts.ROUTING_PATH_OPTIONS,
                 bubblingMouseEvents: false, // This lets stuff like the 'contextmenu' event work
             },
-            onEachFeature: (feature: any, layer: leaflet.Layer) => {
+            onEachFeature: (
+                feature: Feature<Geometry>,
+                layer: leaflet.Layer,
+            ) => {
                 if (feature?.geometry?.type !== 'Point') {
                     this.addPopupHandlingEvents(layer, floatingPath, 'mouse');
-                    layer.on(
-                        'click',
-                        async (event: leaflet.LeafletMouseEvent) => {
-                            if (utils.isMobile(this.app)) {
-                                // We need to stop the click event here so the popup won't accidentally get clicked
-                                event.originalEvent.stopPropagation();
-                                event.originalEvent.preventDefault();
-                                await this.showMarkerPopups(
-                                    floatingPath,
-                                    layer,
-                                    event,
-                                );
-                            }
-                        },
-                    );
+                    layer.on('click', (event: leaflet.LeafletMouseEvent) => {
+                        if (utils.isMobile(this.app)) {
+                            // We need to stop the click event here so the popup won't accidentally get clicked
+                            event.originalEvent.stopPropagation();
+                            event.originalEvent.preventDefault();
+                            this.showMarkerPopups(floatingPath, layer, event);
+                        }
+                    });
                 }
             },
         });
@@ -1962,28 +2021,27 @@ export class MapContainer {
         options: leaflet.TileLayerOptions,
     ): TileLayerOffline {
         const tileLayer = tileLayerOffline(url, options);
-        const originalCreateFunction = tileLayer.createTile;
+        const originalCreateFunction = tileLayer.createTile.bind(tileLayer) as (
+            coords: leaflet.Coords,
+            done: leaflet.DoneCallback,
+        ) => HTMLElement;
         // Override the tile creation function and add a class to denote for each
         // tile if it is available offline or not
         tileLayer.createTile = (
             coords: leaflet.Coords,
             done: leaflet.DoneCallback,
         ): HTMLElement => {
-            const element = originalCreateFunction.call(
-                tileLayer,
-                coords,
-                done,
-            ) as HTMLElement;
+            const element = originalCreateFunction(coords, done);
             const tileSize = tileLayer.getTileSize();
             element.style.width = tileSize.x + 1 + 'px';
             element.style.height = tileSize.y + 1 + 'px';
             const key = tileLayer._getStorageKey(coords);
-            hasTile(key).then((availableOffline) => {
+            void hasTile(key).then((availableOffline) => {
                 if (availableOffline) element.classList.add('mv-offline');
                 else {
                     element.classList.add('mv-online');
                     if (this.settings.cacheAllTiles)
-                        offlineTiles.saveDownloadedTile(
+                        void offlineTiles.saveDownloadedTile(
                             element as HTMLImageElement,
                             tileLayer,
                             coords,
@@ -2003,7 +2061,10 @@ export class MapContainer {
                 ...marker.pathOptions,
                 bubblingMouseEvents: false, // This lets stuff like the 'contextmenu' event work
             },
-            onEachFeature: (feature: any, layer: leaflet.Layer) => {
+            onEachFeature: (
+                feature: Feature<Geometry>,
+                layer: leaflet.Layer,
+            ) => {
                 // Features of type 'Point' are handled below
                 if (feature?.geometry?.type !== 'Point') {
                     this.addPopupHandlingEvents(layer, marker, 'mouse');
@@ -2026,7 +2087,10 @@ export class MapContainer {
                     );
                 }
             },
-            pointToLayer: (feature: any, latlng: leaflet.LatLng) => {
+            pointToLayer: (
+                feature: Feature<Point, { name?: unknown; desc?: unknown }>,
+                latlng: leaflet.LatLng,
+            ) => {
                 const leafletMarker = leaflet.marker(latlng, {
                     icon: getIconFromOptions(
                         consts.GEOJSON_MARKER,
@@ -2038,9 +2102,12 @@ export class MapContainer {
                     marker.file,
                     leafletMarker,
                 );
+                const propName = feature?.properties?.name;
+                const propDesc = feature?.properties?.desc;
                 floatingMarker.header =
-                    feature?.properties?.name ?? marker.file.name;
-                floatingMarker.description = feature?.properties?.desc ?? '';
+                    typeof propName === 'string' ? propName : marker.file.name;
+                floatingMarker.description =
+                    typeof propDesc === 'string' ? propDesc : '';
                 floatingMarker.extraName = `Stored in '${marker.file.name}'`;
                 this.addPopupHandlingEvents(
                     leafletMarker,
@@ -2070,12 +2137,12 @@ export class MapContainer {
 
         geoJsonLayer.on(
             'pm:edit',
-            async (e: {
+            (e: {
                 shape: leaflet.PM.SUPPORTED_SHAPES;
                 layer: leaflet.Layer;
             }) => {
                 if (e.layer instanceof leaflet.Polyline) {
-                    await editGeoJson(
+                    void editGeoJson(
                         marker,
                         (e.layer as leaflet.Polyline).toGeoJSON(),
                         this.settings,
@@ -2094,7 +2161,9 @@ export class MapContainer {
     private getGeoLayer<T extends BaseGeoLayer>(
         layer: T,
     ): T extends FileMarker ? leaflet.Marker : leaflet.Layer {
-        return layer.geoLayers.get(this.mapContainerId) as any;
+        return layer.geoLayers.get(this.mapContainerId) as T extends FileMarker
+            ? leaflet.Marker
+            : leaflet.Layer;
     }
 
     private doPostUpdateActions() {
@@ -2130,7 +2199,7 @@ export class MapContainer {
             'progress-bar-indicator',
         );
         bar.createDiv('progress-bar-line');
-        bar.createDiv('progress-bar-subline').style = 'display: none;';
+        bar.createDiv('progress-bar-subline').addClass('mv-hidden');
         bar.createDiv('progress-bar-subline').addClass('mod-increase');
         bar.createDiv('progress-bar-subline').addClass('mod-decrease');
     }

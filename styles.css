@@ -356,3 +356,43 @@ div.map-view-highlight.marker-cluster {
     margin: 0;
     width: 100%;
 }
+
+.mv-setting-input-medium {
+    width: 10em;
+}
+
+.mv-setting-input-short {
+    width: 3em;
+}
+
+.mv-setting-compact {
+    padding: 5px;
+    border-top: none;
+}
+
+.mv-setting-flush {
+    padding: 0;
+    border-top: none;
+}
+
+.mv-setting-inline-label {
+    padding-right: 10px;
+}
+
+.mv-setting-input-error {
+    border-color: var(--text-error);
+}
+
+.mv-map-parent {
+    padding: 0;
+}
+
+.map-view-main > .map {
+    z-index: 1;
+    width: 100%;
+    height: 100%;
+}
+
+.mv-new-preset-input {
+    width: 100%;
+}

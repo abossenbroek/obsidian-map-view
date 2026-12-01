@@ -16,7 +16,7 @@ import MapViewPlugin from './main';
 import { matchInlineLocation, generateMarkerId } from './fileMarker';
 import * as regex from './regex';
 
-export interface GeoLinkReplacePlugin extends PluginValue {}
+export type GeoLinkReplacePlugin = PluginValue;
 
 /*
  * This is a CodeMirror editor View plugin that modifies editor links to have custom 'onclick' and mouse enter/leave

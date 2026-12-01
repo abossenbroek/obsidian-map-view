@@ -1,9 +1,4 @@
-import {
-    BasesView,
-    QueryController,
-    type MarkdownPostProcessorContext,
-    type ViewOption,
-} from 'obsidian';
+import { BasesView, QueryController, type BasesAllOptions } from 'obsidian';
 
 import { type PluginSettings } from 'src/settings';
 import MapViewPlugin from 'src/main';
@@ -63,7 +58,7 @@ export class BasesMapView extends BasesView {
     }
 
     onload(): void {
-        this.mapContainer.onOpen();
+        void this.mapContainer.onOpen();
         this.setHeight(this.mapContainer.state.embeddedHeight);
         this.mapContainer.onStateChangedByUserCallback = (
             newState: MapState,
@@ -85,7 +80,6 @@ export class BasesMapView extends BasesView {
             const currentHeight = parseInt(
                 this.mapContainer.display.viewDiv.style.height,
             );
-            const state = this.mapContainer.state;
             if (
                 height &&
                 height > 0 &&
@@ -117,7 +111,7 @@ export class BasesMapView extends BasesView {
             if (mapSize.x > 0 && mapSize.y > 0) {
                 // On a size invalidation, if the state requires us to auto-fit, we must run it again
                 if (this.mapContainer.getState().autoFit)
-                    this.mapContainer.autoFitMapToMarkers();
+                    void this.mapContainer.autoFitMapToMarkers();
             }
         }
     }
@@ -127,7 +121,7 @@ export class BasesMapView extends BasesView {
             this.viewConfigToMapStructures();
         let fullState = mergeStates(this.settings.defaultState, partialState);
         this.mapContainer.basesQueryResult = this.data;
-        this.mapContainer.highLevelSetViewStateAsync(fullState, true);
+        void this.mapContainer.highLevelSetViewStateAsync(fullState, true);
         this.mapContainer.display.controls.setViewSettings(partialViewSettings);
         this.setHeight(fullState.embeddedHeight);
     }
@@ -140,50 +134,87 @@ export class BasesMapView extends BasesView {
         Partial<MapState>,
         Partial<ViewSettings>,
     ] {
-        let mapState: any = {};
-        let viewSettings: Partial<ViewSettings> = {};
+        const rawConfig: Record<string, unknown> = {};
+        const mapState: Partial<MapState> = {};
+        const viewSettings: Partial<ViewSettings> = {};
         const viewOptions = BasesMapView.getViewOptions(this.settings);
 
         // Helper function to process view options and extract keys
-        const processViewOptions = (options: ViewOption[]) => {
+        const processViewOptions = (options: BasesAllOptions[]) => {
             for (const option of options) {
-                if (option.type === 'group' && option.items) {
+                if (option.type === 'group') {
                     // Recursively process group items
                     processViewOptions(option.items);
-                } else if ('key' in option) {
+                } else {
                     const value = this.config.get(option.key);
-                    if (value !== undefined) mapState[option.key] = value;
+                    if (value !== undefined) rawConfig[option.key] = value;
                 }
             }
         };
 
         processViewOptions(viewOptions);
 
-        // Fix types
-        if (mapState.chosenMapSource)
-            mapState.chosenMapSource = parseInt(mapState.chosenMapSource);
-        if (mapState.mapCenter && mapState.mapCenter.length > 0) {
-            const mapCenter = (mapState.mapCenter.split(',') as string[]).map(
-                (part) => parseFloat(part.trim()),
-            );
-            if (mapCenter.length === 2)
+        // Extract and coerce known fields safely
+        if (typeof rawConfig.query === 'string') {
+            mapState.query = rawConfig.query;
+        }
+        if (typeof rawConfig.chosenMapSource === 'number') {
+            mapState.chosenMapSource = rawConfig.chosenMapSource;
+        } else if (
+            typeof rawConfig.chosenMapSource === 'string' &&
+            rawConfig.chosenMapSource.length > 0
+        ) {
+            mapState.chosenMapSource = parseInt(rawConfig.chosenMapSource, 10);
+        }
+        if (typeof rawConfig.embeddedHeight === 'number') {
+            mapState.embeddedHeight = rawConfig.embeddedHeight;
+        }
+        if (typeof rawConfig.followMyLocation === 'boolean') {
+            mapState.followMyLocation = rawConfig.followMyLocation;
+        }
+        if (
+            rawConfig.markerLabels === 'off' ||
+            rawConfig.markerLabels === 'left' ||
+            rawConfig.markerLabels === 'right'
+        ) {
+            mapState.markerLabels = rawConfig.markerLabels;
+        }
+        if (typeof rawConfig.showLinks === 'boolean') {
+            mapState.showLinks = rawConfig.showLinks;
+        }
+        if (typeof rawConfig.linkColor === 'string') {
+            mapState.linkColor = rawConfig.linkColor;
+        }
+        if (typeof rawConfig.mapZoom === 'number') {
+            mapState.mapZoom = rawConfig.mapZoom;
+        }
+        if (
+            typeof rawConfig.mapCenter === 'string' &&
+            rawConfig.mapCenter.length > 0
+        ) {
+            const mapCenter = rawConfig.mapCenter
+                .split(',')
+                .map((part) => parseFloat(part.trim()));
+            if (
+                mapCenter.length === 2 &&
+                !Number.isNaN(mapCenter[0]) &&
+                !Number.isNaN(mapCenter[1])
+            ) {
                 mapState.mapCenter = new leaflet.LatLng(
                     mapCenter[0],
                     mapCenter[1],
                 );
-            else delete mapState.mapCenter;
-        } else delete mapState.mapCenter;
-
-        if ('showEdit' in mapState) {
+            }
+        }
+        if (typeof rawConfig.showEdit === 'boolean') {
             // This belongs to the view settings, not the state
-            viewSettings.showEdit = mapState.showEdit;
-            delete mapState.showEdit;
+            viewSettings.showEdit = rawConfig.showEdit;
         }
 
         return [mapState, viewSettings];
     }
 
-    static getViewOptions(settings: PluginSettings): ViewOption[] {
+    static getViewOptions(settings: PluginSettings): BasesAllOptions[] {
         const mapCenter = settings.defaultState.mapCenter;
         return [
             {

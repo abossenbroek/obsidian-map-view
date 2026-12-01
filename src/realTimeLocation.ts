@@ -1,8 +1,6 @@
 import * as leaflet from 'leaflet';
 import { type PluginSettings } from 'src/settings';
-import { isMobile } from 'src/utils';
 import { App, Notice } from 'obsidian';
-import { exec } from 'child_process';
 import { MapContainer } from 'src/mapContainer';
 import { REAL_TIME_LOCATION_STALE_MS } from 'src/consts';
 
@@ -18,7 +16,7 @@ let stopTrying = false;
 let containers: MapContainer[] = [];
 let watchId = 0;
 let lastLocation: RealTimeLocation = null;
-let stalenessCheckInterval: number | null = null;
+let stalenessTimeout: number | null = null;
 let everReceivedLocation = false;
 
 export function isSame(loc1: RealTimeLocation, loc2: RealTimeLocation) {
@@ -86,7 +84,9 @@ export function initRealTimeLocation(
 ) {
     if (initialized || stopTrying) return;
     if (!navigator.geolocation) {
-        console.log('Map View: this device does not support live geolocation.');
+        console.debug(
+            'Map View: this device does not support live geolocation.',
+        );
         return;
     }
     watchId = navigator.geolocation.watchPosition(onUpdate, onError, {
@@ -96,7 +96,6 @@ export function initRealTimeLocation(
     });
 
     initialized = true;
-    startStalenessWatcher();
 }
 
 function onUpdate(position: GeolocationPosition) {
@@ -106,10 +105,11 @@ function onUpdate(position: GeolocationPosition) {
     for (const container of containers) {
         container.setRealTimeLocation(location);
     }
+    scheduleStalenessTimeout();
 }
 
 function onError(error: GeolocationPositionError) {
-    console.log('Map View real-time location error:', error.message);
+    console.warn('Map View real-time location error:', error.message);
     for (const container of containers) {
         container.setRealTimeLocation(null);
     }
@@ -117,7 +117,7 @@ function onError(error: GeolocationPositionError) {
     // and we should not flood it with requests.
     // If it's a sporadic failure after a location existed previously, keep trying.
     if (!everReceivedLocation) {
-        console.log(
+        console.warn(
             'Map View will stop querying the real-time location for this session.',
         );
         navigator.geolocation.clearWatch(watchId);
@@ -126,28 +126,26 @@ function onError(error: GeolocationPositionError) {
     }
 }
 
-function startStalenessWatcher() {
-    if (stalenessCheckInterval !== null) return;
-    stalenessCheckInterval = window.setInterval(() => {
+function scheduleStalenessTimeout() {
+    stopStalenessWatcher();
+    stalenessTimeout = window.setTimeout(() => {
+        stalenessTimeout = null;
         if (lastLocation !== null) {
-            const age = Date.now() - lastLocation.timestamp;
-            if (age > REAL_TIME_LOCATION_STALE_MS) {
-                console.log(
-                    'Map View: Real-time location is stale, removing from all maps',
-                );
-                lastLocation = null;
-                for (const container of containers) {
-                    container.setRealTimeLocation(null);
-                }
+            console.debug(
+                'Map View: Real-time location is stale, removing from all maps',
+            );
+            lastLocation = null;
+            for (const container of containers) {
+                container.setRealTimeLocation(null);
             }
         }
-    }, 10000); // Check every 10 seconds
+    }, REAL_TIME_LOCATION_STALE_MS);
 }
 
 function stopStalenessWatcher() {
-    if (stalenessCheckInterval !== null) {
-        clearInterval(stalenessCheckInterval);
-        stalenessCheckInterval = null;
+    if (stalenessTimeout !== null) {
+        window.clearTimeout(stalenessTimeout);
+        stalenessTimeout = null;
     }
 }
 

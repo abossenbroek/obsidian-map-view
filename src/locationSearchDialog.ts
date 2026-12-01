@@ -13,6 +13,14 @@ import * as utils from 'src/utils';
 import * as consts from 'src/consts';
 import { debounce } from 'ts-debounce';
 
+interface SuggestModalInternal<T> {
+    chooser?: {
+        selectedItem: number;
+        values: T[] | null;
+    };
+    updateSuggestions?: () => void;
+}
+
 export class SuggestInfo extends GeoSearchResult {
     icon?: IconOptions;
 }
@@ -31,7 +39,7 @@ export class LocationSearchDialog extends SuggestModal<SuggestInfo> {
     private dialogAction: DialogAction;
     private editor: Editor = null;
     private file: TFile = null;
-    private debouncedSearch: (query: string) => void;
+    private debouncedSearch: (query: string) => Promise<void>;
 
     // If dialogAction is 'custom', this will launch upon selection
     public customOnSelect: (
@@ -64,7 +72,7 @@ export class LocationSearchDialog extends SuggestModal<SuggestInfo> {
         this.includeResults = includeResults;
         this.hasIcons = hasIcons;
         this.debouncedSearch = debounce((query: string) => {
-            this.doSearch(query);
+            void this.doSearch(query);
         }, searchDelayMs(this.settings));
 
         this.setPlaceholder(
@@ -83,10 +91,17 @@ export class LocationSearchDialog extends SuggestModal<SuggestInfo> {
                 ev.shiftKey &&
                 this.customOnSelect != null
             ) {
-                const chooser = (this as any).chooser;
+                const chooser = (
+                    this as unknown as SuggestModalInternal<SuggestInfo>
+                ).chooser;
                 const selectedItem = chooser?.selectedItem;
                 const values = chooser?.values;
-                if (chooser && values) {
+                if (
+                    chooser &&
+                    values &&
+                    selectedItem !== undefined &&
+                    values[selectedItem]
+                ) {
                     this.onChooseSuggestion(values[selectedItem], ev);
                     this.close();
                 }
@@ -117,7 +132,7 @@ export class LocationSearchDialog extends SuggestModal<SuggestInfo> {
             result = result.concat(this.lastSearchResults);
         }
         if (query.length > 3 && query != this.lastSearch)
-            this.debouncedSearch(query);
+            void this.debouncedSearch(query);
         return result;
     }
 
@@ -145,14 +160,14 @@ export class LocationSearchDialog extends SuggestModal<SuggestInfo> {
 
     onChooseSuggestion(value: SuggestInfo, evt: MouseEvent | KeyboardEvent) {
         if (this.dialogAction == 'newNote')
-            this.plugin.newFrontMatterNote(
+            void this.plugin.newFrontMatterNote(
                 value.location,
                 evt,
                 utils.sanitizePlaceNameForNoteName(value.name),
                 value.extraLocationData,
             );
         else if (this.dialogAction == 'addToNote')
-            this.addToNote(value.location, evt, value.name);
+            void this.addToNote(value.location, evt, value.name);
         else if (this.dialogAction == 'custom' && this.customOnSelect != null)
             this.customOnSelect(value, evt);
     }
@@ -163,7 +178,7 @@ export class LocationSearchDialog extends SuggestModal<SuggestInfo> {
         query: string,
     ) {
         const locationString = `${location.lat},${location.lng}`;
-        utils.verifyOrAddFrontMatter(
+        await utils.verifyOrAddFrontMatter(
             this.app,
             this.file,
             this.settings.frontMatterKey,
@@ -179,6 +194,8 @@ export class LocationSearchDialog extends SuggestModal<SuggestInfo> {
             query,
             this.searchArea,
         );
-        (this as any).updateSuggestions();
+        (
+            this as unknown as SuggestModalInternal<SuggestInfo>
+        ).updateSuggestions?.();
     }
 }

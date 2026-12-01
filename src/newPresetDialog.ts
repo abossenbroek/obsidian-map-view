@@ -28,7 +28,7 @@ export class NewPresetDialog extends Modal {
         let statusLabel: HTMLDivElement = null;
         const grid = this.contentEl.createDiv({ cls: 'newPresetDialogGrid' });
         const row1 = grid.createDiv({ cls: 'newPresetDialogLine' });
-        const row2 = grid.createDiv({ cls: 'newPresetDialogLine' });
+        grid.createDiv({ cls: 'newPresetDialogLine' });
         const row3 = grid.createDiv({ cls: 'newPresetDialogLine' });
         let name = new TextComponent(row1).onChange((value) => {
             if (value == 'Default' || value.length === 0)
@@ -40,7 +40,7 @@ export class NewPresetDialog extends Modal {
                 );
             else statusLabel.setText('');
         });
-        name.inputEl.style.width = '100%';
+        name.inputEl.addClass('mv-new-preset-input');
         name.inputEl.addEventListener('keypress', (ev: KeyboardEvent) => {
             if (ev.key == 'Enter') saveButton.buttonEl.click();
         });

@@ -1,4 +1,4 @@
-import { TFile, WorkspaceLeaf } from 'obsidian';
+import { TFile, WorkspaceLeaf, type ViewStateResult } from 'obsidian';
 
 import { type PluginSettings } from 'src/settings';
 import MapViewPlugin from 'src/main';
@@ -40,7 +40,7 @@ export class MiniMapView extends BaseMapView {
         this.mapContainer.state.followActiveNote = true;
     }
 
-    async setState(state: MapState, result: any) {
+    async setState(state: MapState, result: ViewStateResult) {
         state.followActiveNote = true;
         await super.setState(state, result);
     }
@@ -59,8 +59,9 @@ export class MiniMapView extends BaseMapView {
 
     async onFileOpen(file: TFile) {
         if (!this.contentEl.isShown) return;
-        super.onFileOpen(file);
-        if (file) this.mapContainer.display.mapDiv.style.visibility = 'visible';
-        else this.mapContainer.display.mapDiv.style.visibility = 'hidden';
+        await super.onFileOpen(file);
+        this.mapContainer.display.mapDiv.setCssProps({
+            visibility: file ? 'visible' : 'hidden',
+        });
     }
 }

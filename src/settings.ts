@@ -74,7 +74,7 @@ export type PluginSettings = {
     routingUrl: string;
     routingGraphHopperApiKey: string;
     routingGraphHopperProfiles: string;
-    routingGraphHopperExtra: any;
+    routingGraphHopperExtra: Record<string, unknown>;
     cacheAllTiles: boolean;
     offlineMaxTileAgeMonths: number;
     offlineMaxStorageGb: number;
@@ -82,8 +82,22 @@ export type PluginSettings = {
     handleGeoJsonCodeBlocks: boolean;
 };
 
+export type IconDetails = {
+    prefix?: string;
+    icon?: string;
+    markerColor?: string;
+    iconColor?: string;
+    shape?: string;
+    opacity?: number;
+    extraClasses?: string;
+    iconRotate?: number;
+    number?: string;
+    svg?: boolean;
+    [key: string]: unknown;
+};
+
 export type DepracatedFields = {
-    markerIcons?: Record<string, any>;
+    markerIcons?: Record<string, IconDetails>;
     markerIconRules?: MarkerIconRule[];
     tilesUrl?: string;
     chosenMapSource?: number;
@@ -138,7 +152,7 @@ export type MapControlsSections = {
 export type MarkerIconRule = {
     ruleName: string;
     preset: boolean;
-    iconDetails: any;
+    iconDetails: IconDetails;
 };
 
 export type IconBadgeOptions = {
@@ -152,7 +166,7 @@ export type IconBadgeOptions = {
 export type DisplayRule = {
     query: string;
     preset: boolean;
-    iconDetails?: any;
+    iconDetails?: IconDetails;
     pathOptions?: PathOptions;
     badgeOptions?: IconBadgeOptions;
 };
@@ -254,20 +268,20 @@ export const DEFAULT_SETTINGS: PluginSettings = {
     urlParsingRules: [
         {
             name: 'OpenStreetMap Show Address',
-            regExp: /https:\/\/www.openstreetmap.org\S*query=([0-9\.\-]+%2C[0-9\.\-]+)\S*/
+            regExp: /https:\/\/www.openstreetmap.org\S*query=([0-9.-]+%2C[0-9.-]+)\S*/
                 .source,
             ruleType: 'latLng',
             preset: true,
         },
         {
             name: 'Generic Lat,Lng',
-            regExp: /([0-9\.\-]+),\s*([0-9\.\-]+)/.source,
+            regExp: /([0-9.-]+),\s*([0-9.-]+)/.source,
             ruleType: 'latLng',
             preset: true,
         },
         {
             name: 'Geolocation Link',
-            regExp: /\[.*\]\(geo:([0-9\.\-]+),([0-9\.\-]+)\)/.source,
+            regExp: /\[.*\]\(geo:([0-9.-]+),([0-9.-]+)\)/.source,
             ruleType: 'latLng',
             preset: true,
         },
@@ -289,10 +303,31 @@ export const DEFAULT_SETTINGS: PluginSettings = {
     googlePlacesDataFields: '',
     mapSources: [
         {
-            name: 'CartoDB',
-            urlLight:
-                'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
+            name: 'OpenStreetMap',
+            urlLight: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+            maxZoom: 19,
+            currentMode: 'auto',
             preset: true,
+        },
+        {
+            name: 'OpenTopoMap',
+            urlLight: 'https://a.tile.opentopomap.org/{z}/{x}/{y}.png',
+            maxZoom: 17,
+            currentMode: 'auto',
+        },
+        {
+            name: 'Esri World Topo',
+            urlLight:
+                'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',
+            maxZoom: 19,
+            currentMode: 'auto',
+        },
+        {
+            name: 'Esri World Imagery',
+            urlLight:
+                'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+            maxZoom: 19,
+            currentMode: 'auto',
         },
     ],
     frontMatterKey: 'location',
@@ -397,25 +432,78 @@ export function convertLegacyDefaultState(
     return false;
 }
 
+function isLegacyCartoSource(source: TileSource): boolean {
+    const legacyHostPattern = /\bcarto(?:cdn|db)?\./i;
+    return (
+        source.name?.toLowerCase() === 'cartodb' ||
+        legacyHostPattern.test(source.urlLight ?? '') ||
+        legacyHostPattern.test(source.urlDark ?? '')
+    );
+}
+
+export function getTileSubdomains(mapSourceUrl: string): string[] {
+    const lowerUrl = mapSourceUrl.toLowerCase();
+    if (lowerUrl.includes('mt{s}')) {
+        return ['0', '1', '2', '3'];
+    }
+    if (
+        lowerUrl.includes('google.com') ||
+        lowerUrl.includes('googleapis.com')
+    ) {
+        return ['mt0', 'mt1', 'mt2', 'mt3'];
+    }
+    return ['a', 'b', 'c'];
+}
+
 export function removeLegacyPresets1(
     settings: PluginSettings & DepracatedFields,
 ): boolean {
+    let changed = false;
     const googleMapsParsingRule = settings.urlParsingRules.findIndex(
         (rule) => rule.name == 'Google Maps' && rule.preset,
     );
     if (googleMapsParsingRule > -1) {
         settings.urlParsingRules.splice(googleMapsParsingRule, 1);
-        return true;
+        changed = true;
     }
+
+    const defaultSource = DEFAULT_SETTINGS.mapSources[0];
+    const hasLegacySource = settings.mapSources.some(isLegacyCartoSource);
+    if (hasLegacySource) {
+        let hasDefaultSource = settings.mapSources.some(
+            (item) =>
+                !isLegacyCartoSource(item) && item.name === defaultSource.name,
+        );
+        const migratedSources: TileSource[] = [];
+        for (const item of settings.mapSources) {
+            if (isLegacyCartoSource(item)) {
+                if (!hasDefaultSource) {
+                    migratedSources.push({ ...defaultSource });
+                    hasDefaultSource = true;
+                }
+            } else {
+                migratedSources.push(item);
+            }
+        }
+        settings.mapSources = migratedSources;
+        if (
+            settings.defaultState &&
+            settings.defaultState.chosenMapSource >= settings.mapSources.length
+        ) {
+            settings.defaultState.chosenMapSource = 0;
+        }
+        changed = true;
+    }
+
     if (
         settings.mapSources.findIndex(
-            (item) => item.name == DEFAULT_SETTINGS.mapSources[0].name,
+            (item) => item.name == defaultSource.name,
         ) === -1
     ) {
-        settings.mapSources.unshift(DEFAULT_SETTINGS.mapSources[0]);
-        return true;
+        settings.mapSources.unshift({ ...defaultSource });
+        changed = true;
     }
-    return false;
+    return changed;
 }
 
 export function convertTagsToQueries(settings: PluginSettings): boolean {
@@ -453,7 +541,9 @@ export function convertUrlParsingRules1(settings: PluginSettings): boolean {
 
 export function convertLegacyOpenBehavior(settings: PluginSettings): boolean {
     let changed = false;
-    const legacyMarkerClick = settings.markerClickBehavior as any;
+    const legacyMarkerClick = settings.markerClickBehavior as
+        | OpenBehavior
+        | LegacyOpenBehavior;
     if (legacyMarkerClick === 'samePane') {
         settings.markerClickBehavior = 'replaceCurrent';
         settings.markerCtrlClickBehavior = 'dedicatedPane';
@@ -608,5 +698,5 @@ export async function convertLegacySettings(
 
     completePartialSavedStates(settings);
 
-    if (changed) plugin.saveSettings();
+    if (changed) await plugin.saveSettings();
 }

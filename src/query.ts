@@ -57,11 +57,11 @@ export class Query {
         };
         let booleanStack: string[] = [];
         for (const token of this.queryRpn) {
-            if (token.name === 'IDENTIFIER') {
+            const tokenName: string = token.name;
+            if (tokenName === 'IDENTIFIER') {
                 const result = this.testIdentifier(layer, token.value);
                 booleanStack.push(toString(result));
-            } else if (token.name === 'OPERATOR') {
-                let result;
+            } else if (tokenName === 'OPERATOR') {
                 if (token.value === 'NOT') {
                     let arg1 = toBool(booleanStack.pop());
                     booleanStack.push(toString(!arg1));
@@ -74,10 +74,12 @@ export class Query {
                     let arg2 = toBool(booleanStack.pop());
                     booleanStack.push(toString(arg1 && arg2));
                 } else {
-                    throw Error('Unsuppoted operator' + token.value);
+                    throw new Error('Unsuppoted operator' + token.value);
                 }
             } else {
-                throw Error('Unsupported token type:' + token);
+                throw new Error(
+                    'Unsupported token type:' + JSON.stringify(token),
+                );
             }
         }
         return toBool(booleanStack[0]);
@@ -161,9 +163,11 @@ export class Query {
                       : unit === 'ft'
                         ? radius * 0.3048
                         : radius;
-            const location = (layer as any).location as
-                | leaflet.LatLngExpression
-                | undefined;
+            const location =
+                'location' in layer
+                    ? (layer as { location?: leaflet.LatLngExpression })
+                          .location
+                    : undefined;
             if (!location) return false;
             return (
                 leaflet.latLng(lat, lng).distanceTo(location) <= radiusMeters
@@ -189,15 +193,18 @@ export class Query {
             const [isExactQuery, propertyQuery] = unquote(propertyQueryRaw);
 
             const fileCache = this.app.metadataCache.getFileCache(layer.file);
-            let propertyValues: string[] = [];
+            const frontmatter = fileCache?.frontmatter as
+                | Record<string, unknown>
+                | undefined;
+            let propertyValues: unknown[] = [];
             if (isExactName) {
-                const property = fileCache.frontmatter?.[propertyName];
+                const property: unknown = frontmatter?.[propertyName];
                 if (typeof property !== 'undefined')
                     propertyValues = [property];
-            } else {
-                propertyValues = Object.keys(fileCache.frontmatter)
+            } else if (frontmatter) {
+                propertyValues = Object.keys(frontmatter)
                     .filter((k) => k.includes(propertyName))
-                    .map((k) => fileCache.frontmatter[k]);
+                    .map((k) => frontmatter[k]);
             }
 
             // Allow searching for the existence of a property via a blank value.
@@ -220,9 +227,11 @@ export function normalizePropertyValues(value: unknown): string[] {
     if (Array.isArray(value)) return value.flatMap(normalizePropertyValues);
     if (value === null) return ['null'];
     if (typeof value === 'string') return [value.toLowerCase()];
-    if (['boolean', 'number'].includes(typeof value))
-        return [value.toString().toLowerCase()];
-    throw new Error('Cannot coerce property: ' + value);
+    if (typeof value === 'boolean' || typeof value === 'number')
+        return [String(value).toLowerCase()];
+    throw new Error(
+        'Cannot coerce property: ' + (JSON.stringify(value) ?? typeof value),
+    );
 }
 
 // Return whether the given string was quoted, and the unquoted value.

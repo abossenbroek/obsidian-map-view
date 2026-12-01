@@ -1,4 +1,4 @@
-import { App, TFile, TextComponent, PopoverSuggest, Scope } from 'obsidian';
+import { App, PopoverSuggest, Scope } from 'obsidian';
 
 import * as consts from 'src/consts';
 import {
@@ -36,7 +36,7 @@ export class QuerySuggest extends PopoverSuggest<Suggestion> {
     selection: Suggestion = null;
     lastSuggestions: Suggestion[];
     // Event handers that were registered, in the format of [name, lambda]
-    eventHandlers: [string, any][] = [];
+    eventHandlers: [string, EventListener][] = [];
 
     constructor(
         app: App,
@@ -53,11 +53,11 @@ export class QuerySuggest extends PopoverSuggest<Suggestion> {
         this.suggestionsDiv = this.app.workspace.containerEl.createDiv({
             cls: 'suggestion-container mod-search-suggestion',
         });
-        this.suggestionsDiv.style.position = 'fixed';
-        this.suggestionsDiv.style.top =
-            this.sourceElement.getClientRects()[0].bottom + 'px';
-        this.suggestionsDiv.style.left =
-            this.sourceElement.getClientRects()[0].left + 'px';
+        const rect = this.sourceElement.getClientRects()[0];
+        this.suggestionsDiv.setCssProps({
+            top: `${rect.bottom}px`,
+            left: `${rect.left}px`,
+        });
         const keyUp = () => {
             // We do this in keyup because we want the selection to update first
             this.doSuggestIfNeeded();

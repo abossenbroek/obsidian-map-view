@@ -16,12 +16,29 @@ import {
 } from 'obsidian';
 
 import * as leaflet from 'leaflet';
-import * as path from 'path';
 import * as settings from './settings';
-import * as consts from './consts';
 import * as regex from './regex';
 import wildcard from 'wildcard';
 import dayjs from 'dayjs';
+
+/**
+ * Pure TypeScript vault path join/normalizer (desktop & mobile safe, no Node.js `path`).
+ */
+function joinVaultPath(...parts: string[]): string {
+    const segments: string[] = [];
+    for (const part of parts) {
+        if (!part) continue;
+        for (const segment of part.replace(/\\/g, '/').split('/')) {
+            if (!segment || segment === '.') continue;
+            if (segment === '..') {
+                if (segments.length > 0) segments.pop();
+            } else {
+                segments.push(segment);
+            }
+        }
+    }
+    return segments.join('/');
+}
 
 /**
  * An ordered stack (latest first) of the latest used leaves.
@@ -32,7 +49,7 @@ export let lastUsedLeaves: WorkspaceLeaf[] = [];
 export function getLastUsedValidMarkdownLeaf() {
     for (const leaf of lastUsedLeaves) {
         if (
-            (leaf as any).parent &&
+            leaf.parent &&
             leaf.view instanceof MarkdownView &&
             !leaf.getViewState()?.pinned
         ) {
@@ -42,16 +59,37 @@ export function getLastUsedValidMarkdownLeaf() {
     return null;
 }
 
-function resolveJsonPath(json: object, path: string): string | undefined {
+function resolveJsonPath(json: unknown, path: string): string | undefined {
     // Convert a string path like "some.path.to.data.0" to the value at that path in JSON
     // Remove leading/trailing curly braces and split the path into parts
     const pathParts = path.replace(/[{}]/g, '').split('.');
-    // Use reduce with optional chaining to traverse the path
-    return pathParts.reduce((current, part) => (current as any)?.[part], json);
+    // Use reduce with safe record lookups to traverse the path
+    const value = pathParts.reduce<unknown>((current, part) => {
+        if (current !== null && typeof current === 'object') {
+            return (current as Record<string, unknown>)[part];
+        }
+        return undefined;
+    }, json);
+    if (typeof value === 'string') return value;
+    if (typeof value === 'number' || typeof value === 'boolean')
+        return String(value);
+    return undefined;
 }
 
+export type GooglePlacesApiPlace = {
+    location?: {
+        latitude?: number;
+        longitude?: number;
+    };
+    displayName?: {
+        text?: string;
+    };
+    formattedAddress?: string;
+    [key: string]: unknown;
+};
+
 export type ExtraLocationData = {
-    googleMapsPlaceData?: google.maps.places.PlaceResult;
+    googleMapsPlaceData?: google.maps.places.PlaceResult | GooglePlacesApiPlace;
 };
 
 function replaceJsonPaths(content: string, json: ExtraLocationData) {
@@ -73,10 +111,10 @@ export function formatWithTemplates(
     query = '',
     extraLocationData: ExtraLocationData = {},
 ) {
-    const datePattern = /{{date:([a-zA-Z\-\/\.\:]*)}}/g;
+    const datePattern = /{{date:([a-zA-Z\-/.:]*)}}/g;
     const queryPattern = /{{query}}/g;
     let replaced = s
-        .replace(datePattern, (_, pattern) => {
+        .replace(datePattern, (_, pattern: string) => {
             return dayjs().format(pattern);
         })
         .replace(queryPattern, query);
@@ -105,7 +143,7 @@ const CURSOR = '$CURSOR$';
 function sanitizeFileName(s: string) {
     // Note that the slash character '/' is deliberately not here. It must be considered as a legal part of a file
     // name so users can specify directories
-    const illegalChars = /[\?<>:\*\|":]/g;
+    const illegalChars = /[?<>:*|"]/g;
     return s.replace(illegalChars, '-');
 }
 
@@ -166,13 +204,7 @@ export async function newNote(
 
     if (!directory) directory = '';
     if (!fileName) fileName = '';
-    // Apparently in Obsidian Mobile there is no path.join function, not sure why.
-    // So in case the path module doesn't contain `join`, we do it manually, assuming Unix directory structure.
-    const filePath = path?.join
-        ? path.join(directory, fileName)
-        : directory
-          ? directory + '/' + fileName
-          : fileName;
+    const filePath = joinVaultPath(directory, fileName);
     let fullName = sanitizeFileName(filePath);
     if (await app.vault.adapter.exists(fullName + '.md'))
         fullName += Math.random() * 1000;
@@ -181,9 +213,19 @@ export async function newNote(
     try {
         const file = await app.vault.create(fullName + '.md', content);
         return [file, cursorLocation];
-    } catch (e) {
-        console.log('Map View: cannot create file', fullName);
-        throw Error(`Cannot create file named ${fullName}: ${e}`);
+    } catch (e: unknown) {
+        console.error('Map View: cannot create file', fullName, e);
+        const detail =
+            e instanceof Error
+                ? e.message
+                : typeof e === 'string'
+                  ? e
+                  : 'unknown error';
+        const error: Error & { cause?: unknown } = new Error(
+            `Cannot create file named ${fullName}: ${detail}`,
+        );
+        error.cause = e;
+        throw error;
     }
 }
 
@@ -224,18 +266,21 @@ export async function verifyOrAddFrontMatter(
     skipIfExists: boolean = true,
 ): Promise<boolean> {
     let locationAdded = false;
-    await app.fileManager.processFrontMatter(file, (frontmatter: any) => {
-        if (
-            fieldName in frontmatter &&
-            frontmatter[fieldName] !== null &&
-            skipIfExists
-        ) {
-            locationAdded = false;
-            return;
-        }
-        frontmatter[fieldName] = fieldValue;
-        locationAdded = true;
-    });
+    await app.fileManager.processFrontMatter(
+        file,
+        (frontmatter: Record<string, unknown>) => {
+            if (
+                fieldName in frontmatter &&
+                frontmatter[fieldName] !== null &&
+                skipIfExists
+            ) {
+                locationAdded = false;
+                return;
+            }
+            frontmatter[fieldName] = fieldValue;
+            locationAdded = true;
+        },
+    );
     return locationAdded;
 }
 
@@ -420,8 +465,8 @@ export function mouseEventToOpenMode(
 }
 
 export function djb2Hash(s: string) {
-    var hash = 5381;
-    for (var i = 0; i < s.length; i++) {
+    let hash = 5381;
+    for (let i = 0; i < s.length; i++) {
         hash = (hash << 5) + hash + s.charCodeAt(i); /* hash * 33 + c */
     }
     return hash.toString();
@@ -463,10 +508,10 @@ export function getHeadingAndBlockForFilePosition(
  */
 export async function getMousePosition(): Promise<{ x: number; y: number }> {
     return new Promise((resolve) => {
-        document.addEventListener(
+        activeDocument.addEventListener(
             'mousemove',
             function handler(ev: MouseEvent) {
-                document.removeEventListener('mousemove', handler);
+                activeDocument.removeEventListener('mousemove', handler);
                 resolve({ x: ev.clientX, y: ev.clientY });
             },
         );
@@ -498,12 +543,16 @@ export function hasFrontMatterLocations(
     frontMatter: FrontMatterCache,
     fileCache: CachedMetadata,
     settings: settings.PluginSettings,
-) {
+): boolean {
     const tagNameToSearch = settings.tagForGeolocationNotes?.trim();
-    return (
+    const wildcardMatch = wildcard as (
+        pattern: string,
+        tags: string[] | null,
+    ) => string[] | boolean;
+    return Boolean(
         (frontMatter && 'locations' in frontMatter) ||
         (tagNameToSearch?.length > 0 &&
-            wildcard(tagNameToSearch, getAllTags(fileCache)))
+            wildcardMatch(tagNameToSearch, getAllTags(fileCache))),
     );
 }
 
@@ -532,8 +581,7 @@ export async function appendToNoteAtHeadingOrEnd(
     // If a heading is given, try to locate it.
     // If we managed to, our goal is to find the *next* heading in the file, and append right before it.
     if (heading) {
-        const fileHeadings = app.metadataCache.getFileCache(file)
-            ?.headings as HeadingCache[];
+        const fileHeadings = app.metadataCache.getFileCache(file)?.headings;
         const headingObject =
             fileHeadings?.findIndex((h) => h.heading === heading) ?? null;
         if (headingObject > -1) nextHeading = fileHeadings[headingObject + 1];

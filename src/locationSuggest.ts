@@ -22,7 +22,7 @@ class SuggestInfo extends GeoSearchResult {
 export class LocationSuggest extends EditorSuggest<SuggestInfo> {
     // Match [...](geo:), where the part inside the square brackets cannot be more square brackets (any character
     // except '[' and ']')
-    private cursorInsideGeolinkFinder = /\[([^\[\]]*?)\]\(geo:.*?\)/g;
+    private cursorInsideGeolinkFinder = /\[([^[\]]*?)\]\(geo:.*?\)/g;
     private lastSearchTime = 0;
     private settings: PluginSettings;
     private searcher: GeoSearcher;
@@ -79,10 +79,10 @@ export class LocationSuggest extends EditorSuggest<SuggestInfo> {
         el.setText(value.name);
     }
 
-    async selectSuggestion(
+    selectSuggestion(
         value: SuggestInfo,
-        evt: MouseEvent | KeyboardEvent,
-    ) {
+        _evt: MouseEvent | KeyboardEvent,
+    ): void {
         // Replace the link under the cursor with the retrieved location.
         // We call getGeolinkOfCursor again instead of using the original context because it's possible that
         // the user continued to type text after the suggestion was made
@@ -101,6 +101,10 @@ export class LocationSuggest extends EditorSuggest<SuggestInfo> {
             line: currentCursor.line,
             ch: linkOfCursor.index + finalResult.length,
         });
+        void this.verifyFrontMatterAfterSelect(value);
+    }
+
+    private async verifyFrontMatterAfterSelect(value: SuggestInfo) {
         if (
             await utils.verifyOrAddFrontMatterForInline(
                 this.app,
@@ -173,7 +177,9 @@ export class LocationSuggest extends EditorSuggest<SuggestInfo> {
                     "The note's front matter was updated to denote locations are present",
                 );
         } else {
-            new Notice(`No location found for the term '${selectionLines}'`);
+            new Notice(
+                `No location found for the term '${selectionLines.join(',')}'`,
+            );
         }
     }
 }

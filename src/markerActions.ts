@@ -1,6 +1,5 @@
 import * as leaflet from 'leaflet';
 import { App, TFile } from 'obsidian';
-import * as path from 'path';
 
 import { type FileMarker } from 'src/fileMarker';
 import { type PluginSettings } from 'src/settings';
@@ -24,13 +23,14 @@ export async function renameMarker(
         existingText: marker.name,
         onOk: (text: string) => {
             if (marker.isFrontmatterMarker) {
-                const newPath = path.join(
-                    marker.file.parent.name,
-                    text + '.' + marker.file.extension,
-                );
-                app.vault.rename(marker.file, newPath);
+                const parentName = marker.file.parent?.name ?? '';
+                const fileName = `${text}.${marker.file.extension}`;
+                const newPath = parentName
+                    ? `${parentName}/${fileName}`
+                    : fileName;
+                void app.vault.rename(marker.file, newPath);
             } else if (marker.geolocationMatch?.groups) {
-                utils.updateInlineGeolocation(
+                void utils.updateInlineGeolocation(
                     app,
                     marker.file,
                     marker.fileLocation,
@@ -57,7 +57,7 @@ export async function createMarkerInFile(
         label: 'Select a name for the new marker:',
         existingText: 'New Marker',
         onOk: (text: string) => {
-            appendGeolocationToNote(
+            void appendGeolocationToNote(
                 file,
                 heading,
                 text,

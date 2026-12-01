@@ -20,7 +20,7 @@ export async function getMarkerFromUser(
             app,
             plugin,
             settings,
-            (selection: any, evt: MouseEvent | KeyboardEvent) => {
+            (selection: SuggestInfo, evt: MouseEvent | KeyboardEvent) => {
                 if (selection && selection.layer) {
                     resolve([selection.layer, evt]);
                 } else {
@@ -33,6 +33,13 @@ export async function getMarkerFromUser(
         );
         dialog.open();
     });
+}
+
+interface SuggestModalWithChooser<T> {
+    chooser?: {
+        selectedItem: number;
+        values: T[] | null;
+    };
 }
 
 export class SuggestInfo {
@@ -82,10 +89,17 @@ export class MarkerSelectDialog extends SuggestModal<SuggestInfo> {
                 ev.shiftKey &&
                 this.customOnSelect != null
             ) {
-                const chooser = (this as any).chooser;
+                const chooser = (
+                    this as unknown as SuggestModalWithChooser<SuggestInfo>
+                ).chooser;
                 const selectedItem = chooser?.selectedItem;
                 const values = chooser?.values;
-                if (chooser && values) {
+                if (
+                    chooser &&
+                    values &&
+                    selectedItem !== undefined &&
+                    values[selectedItem]
+                ) {
                     this.onChooseSuggestion(values[selectedItem], ev);
                     this.close();
                 }

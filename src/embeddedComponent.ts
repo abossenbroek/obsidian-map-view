@@ -46,7 +46,7 @@ export class EmbeddedComponent extends Component {
             lock: true,
             autoFit: true,
         });
-        map.open(fullState);
+        void map.open(fullState);
     }
 
     onunload() {}

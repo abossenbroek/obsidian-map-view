@@ -34,10 +34,21 @@ export class FloatingPath extends BaseGeoLayer {
     }
 
     getBounds(): leaflet.LatLng[] {
-        if (this.geoLayers.size > 0) {
-            const firstLayer = this.geoLayers.values().next().value;
-            if (firstLayer) {
-                return [firstLayer.getBounds()];
+        if (this.geoLayers && this.geoLayers.size > 0) {
+            for (const firstLayer of this.geoLayers.values()) {
+                if (
+                    firstLayer &&
+                    'getBounds' in firstLayer &&
+                    typeof firstLayer.getBounds === 'function'
+                ) {
+                    const bounds = (
+                        firstLayer as leaflet.FeatureGroup
+                    ).getBounds();
+                    if (bounds?.isValid()) {
+                        return [bounds.getSouthWest(), bounds.getNorthEast()];
+                    }
+                }
+                break;
             }
         }
         return [];

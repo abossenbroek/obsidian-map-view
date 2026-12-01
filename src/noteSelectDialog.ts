@@ -1,7 +1,14 @@
-import { Editor, App, SuggestModal, TFile, type Instruction } from 'obsidian';
+import { App, SuggestModal, TFile } from 'obsidian';
 
 import MapViewPlugin from 'src/main';
 import { type PluginSettings } from 'src/settings';
+
+interface SuggestModalWithChooser<T> {
+    chooser?: {
+        selectedItem: number;
+        values: T[] | null;
+    };
+}
 
 export class SuggestInfo {
     file: TFile;
@@ -44,10 +51,17 @@ export class NoteSelectDialog extends SuggestModal<SuggestInfo> {
                 ev.shiftKey &&
                 this.customOnSelect != null
             ) {
-                const chooser = (this as any).chooser;
+                const chooser = (
+                    this as unknown as SuggestModalWithChooser<SuggestInfo>
+                ).chooser;
                 const selectedItem = chooser?.selectedItem;
                 const values = chooser?.values;
-                if (chooser && values) {
+                if (
+                    chooser &&
+                    values &&
+                    selectedItem !== undefined &&
+                    values[selectedItem]
+                ) {
                     this.onChooseSuggestion(values[selectedItem], ev);
                     this.close();
                 }

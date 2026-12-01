@@ -1,11 +1,22 @@
 import { MapContainer } from 'src/mapContainer';
-import MapViewPlugin from 'src/main';
 import { type PluginSettings } from 'src/settings';
 import * as leaflet from 'leaflet';
 import { request, Notice } from 'obsidian';
 import { type GeoJSON } from 'geojson';
 
 type RoutingProvider = 'graphhopper';
+
+interface GraphHopperPath {
+    distance: number;
+    time: number;
+    ascend: number;
+    descend: number;
+    points: GeoJSON;
+}
+
+interface GraphHopperResponse {
+    paths?: GraphHopperPath[];
+}
 
 export type RoutingParams = {
     profile: string;
@@ -41,9 +52,9 @@ export async function calcRoute(
         instructions: false,
         points_encoded: false,
         elevation: true,
-        ...settings.routingGraphHopperExtra,
+        ...(settings.routingGraphHopperExtra ?? {}),
     };
-    const resultContent: any = await request({
+    const resultContent = await request({
         url: `https://graphhopper.com/api/1/route?key=${settings.routingGraphHopperApiKey}`,
         method: 'POST',
         body: JSON.stringify(requestBody),
@@ -51,7 +62,7 @@ export async function calcRoute(
             'Content-Type': 'application/json',
         },
     });
-    const result = JSON.parse(resultContent);
+    const result = JSON.parse(resultContent) as GraphHopperResponse;
     if (
         !result?.paths ||
         result.paths.length === 0 ||
@@ -60,14 +71,14 @@ export async function calcRoute(
         console.error('Routing result:', result);
         throw new Error('Empty or invalid routing result from provider.');
     }
-    const path: any = result.paths[0];
+    const path = result.paths[0];
     return {
         profileUsed: params.profile,
-        distanceMeters: path?.distance,
-        timeMinutes: path?.time / 1000 / 60,
-        totalAscentMeters: path?.ascend,
-        totalDescentMeters: path?.descend,
-        path: path.points as GeoJSON,
+        distanceMeters: path.distance,
+        timeMinutes: path.time / 1000 / 60,
+        totalAscentMeters: path.ascend,
+        totalDescentMeters: path.descend,
+        path: path.points,
     };
 }
 

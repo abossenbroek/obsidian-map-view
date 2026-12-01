@@ -74,7 +74,6 @@ export class TagSuggest extends EditorSuggest<SuggestInfo> {
     }
 
     selectSuggestion(value: SuggestInfo, evt: MouseEvent | KeyboardEvent) {
-        const currentCursor = value.context.editor.getCursor();
         const linkResult = `tag:${value.tagName} `;
         value.context.editor.replaceRange(
             linkResult,
