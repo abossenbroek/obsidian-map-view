@@ -286,16 +286,48 @@ export function getIconFromOptions(
         if (safeSpec.shape == 'simple-circle') {
             icon = createSimpleCircleMarker(safeSpec, iconFactory);
         } else {
-            const extraMarkerOptions: leaflet.ExtraMarkers.IconOptions =
-                safeSpec.icon
+            const extraMarkerOptions: leaflet.ExtraMarkers.IconOptions & {
+                opacity?: number;
+            } = {
+                icon: '',
+                ...(safeSpec.shape ? { shape: safeSpec.shape } : {}),
+                ...(safeSpec.markerColor
                     ? {
-                          ...(safeSpec as leaflet.ExtraMarkers.IconOptions),
+                          markerColor:
+                              safeSpec.markerColor as leaflet.ExtraMarkers.IconOptions['markerColor'],
+                      }
+                    : {}),
+                ...(safeSpec.iconColor
+                    ? { iconColor: safeSpec.iconColor }
+                    : {}),
+                ...(safeSpec.className
+                    ? { className: safeSpec.className }
+                    : {}),
+                ...(safeSpec.iconSize ? { iconSize: safeSpec.iconSize } : {}),
+                ...(safeSpec.iconAnchor
+                    ? { iconAnchor: safeSpec.iconAnchor }
+                    : {}),
+                ...(safeSpec.popupAnchor
+                    ? { popupAnchor: safeSpec.popupAnchor }
+                    : {}),
+                ...(safeSpec.shadowAnchor
+                    ? { shadowAnchor: safeSpec.shadowAnchor }
+                    : {}),
+                ...(safeSpec.shadowSize
+                    ? { shadowSize: safeSpec.shadowSize }
+                    : {}),
+                ...(safeSpec.opacity !== undefined
+                    ? { opacity: safeSpec.opacity }
+                    : {}),
+                ...(safeSpec.icon
+                    ? {
                           innerHTML: getInternalIconFromOptions(
                               safeSpec,
                               iconFactory,
                           ),
                       }
-                    : (safeSpec as leaflet.ExtraMarkers.IconOptions);
+                    : {}),
+            };
             icon = leaflet.ExtraMarkers.icon(extraMarkerOptions);
         }
     } finally {
@@ -385,17 +417,22 @@ export function createIconElement(
         if (typeof html === 'string') {
             const parsed = new DOMParser().parseFromString(html, 'text/html');
             for (const child of Array.from(parsed.body.childNodes)) {
-                const sanitized = sanitizeImportedNode(
-                    doc.importNode(child, true),
-                );
+                const sanitized = sanitizeImportedNode(child);
                 if (sanitized) {
-                    element.appendChild(sanitized);
+                    element.appendChild(doc.importNode(sanitized, true));
                 }
             }
-        } else if (html instanceof HTMLElement) {
-            const sanitized = sanitizeImportedNode(doc.importNode(html, true));
+        } else if (
+            typeof html === 'object' &&
+            html !== null &&
+            'nodeType' in html &&
+            (html as Node).nodeType === Node.ELEMENT_NODE
+        ) {
+            const inertDoc = doc.implementation.createHTMLDocument('');
+            const cloned = inertDoc.importNode(html as Node, true);
+            const sanitized = sanitizeImportedNode(cloned);
             if (sanitized) {
-                element.appendChild(sanitized);
+                element.appendChild(doc.importNode(sanitized, true));
             }
         }
         return element;

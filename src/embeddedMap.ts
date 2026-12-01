@@ -1,4 +1,9 @@
-import { App, Notice, type MarkdownPostProcessorContext } from 'obsidian';
+import {
+    App,
+    MarkdownRenderChild,
+    Notice,
+    type MarkdownPostProcessorContext,
+} from 'obsidian';
 
 import { type PluginSettings } from 'src/settings';
 import MapViewPlugin from 'src/main';
@@ -59,6 +64,14 @@ export class EmbeddedMap {
             plugin,
             plugin.app,
         );
+
+        if (this.markdownContext) {
+            const renderChild = new MarkdownRenderChild(this.parentEl);
+            renderChild.onunload = () => {
+                this.close();
+            };
+            this.markdownContext.addChild(renderChild);
+        }
 
         this.mapContainer.updateCodeBlockCallback = async () => {
             await this.updateCodeBlockWithState(this.mapContainer.state);
@@ -121,6 +134,12 @@ export class EmbeddedMap {
             this.parentEl.style.height = `${state.embeddedHeight}px`;
         this.settings.mapControlsSections.viewDisplayed = false;
         this.onResize();
+    }
+
+    close() {
+        this.resizeObserver?.disconnect();
+        this.resizeObserver = null;
+        this.mapContainer?.onClose();
     }
 
     async setState(state: Partial<MapState>): Promise<MapState> {

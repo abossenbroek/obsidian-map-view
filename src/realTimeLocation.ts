@@ -185,5 +185,7 @@ export function cleanupRealTimeLocation(): void {
     stopStalenessWatcher();
     containers = [];
     initialized = false;
+    stopTrying = false;
+    everReceivedLocation = false;
     lastLocation = null;
 }

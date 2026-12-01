@@ -50,7 +50,7 @@ export class EmbeddedComponent extends Component {
     }
 
     onunload() {
-        this.map?.mapContainer?.onClose();
+        this.map?.close();
         this.map = null;
     }
 }

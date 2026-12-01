@@ -1054,6 +1054,10 @@ export default class MapViewPlugin extends Plugin {
 
     onunload() {
         this.closeGeoLinkPreview();
+        for (const container of [...this.allMapContainers]) {
+            container.onClose();
+        }
+        this.allMapContainers = [];
         cleanupRealTimeLocation();
         if (this.settings.handlePathEmbeds) {
             const embedRegistry: EmbedRegistry = this.app.embedRegistry;

@@ -5,7 +5,12 @@ import {
     removeLegacyPresets1,
     type PluginSettings,
 } from '../src/settings';
-import { sanitizeCssColor } from '../src/markerIcons';
+import {
+    sanitizeCssColor,
+    getIconFromOptions,
+    createIconElement,
+    IconFactory,
+} from '../src/markerIcons';
 import { resolveJsonPath, joinVaultPath, scrubApiKeys } from '../src/utils';
 import { stateFromParsedUrl } from '../src/mapState';
 
@@ -186,5 +191,38 @@ describe('Security & hardening invariants', () => {
         );
         expect(scrubbed).not.toContain('SUPER_SECRET_123');
         expect(scrubbed).toContain('[REDACTED]');
+    });
+
+    it('prevents leaflet-extra-markers _createInner XSS by clearing icon and stripping unsafe fields', () => {
+        const factory = new IconFactory(document.createElement('div'));
+        const hostileSpec = {
+            prefix: 'fas',
+            icon: '"><img src=x onerror=alert(1)>',
+            markerColor: 'blue',
+            name: '<img src=x onerror=alert(2)>',
+            number: '<script>alert(3)</script>',
+            extraClasses: '"><svg onload=alert(4)>',
+        } as unknown as Parameters<typeof getIconFromOptions>[0];
+        const icon = getIconFromOptions(hostileSpec, [], factory) as {
+            options: Record<string, unknown>;
+        };
+        expect(icon.options.icon).toBe('');
+        expect(icon.options.name).toBeUndefined();
+        expect(icon.options.number).toBeUndefined();
+        expect(icon.options.extraClasses).toBeUndefined();
+    });
+
+    it('sanitizes hostile HTML in inert document before importing into target document', () => {
+        const container = document.createElement('div');
+        const fakeDivIcon = {
+            options: {
+                html: '<span>ok</span><img src="x" onerror="alert(1)"><svg><script>alert(2)</script><path d="M0 0"></path></svg>',
+            },
+        } as unknown as Parameters<typeof createIconElement>[1];
+        const el = createIconElement(container, fakeDivIcon);
+        expect(el.querySelector('img')).toBeNull();
+        expect(el.querySelector('script')).toBeNull();
+        expect(el.querySelector('span')?.textContent).toBe('ok');
+        expect(el.querySelector('svg path')).not.toBeNull();
     });
 });

@@ -250,7 +250,7 @@
                     scrollPopupToHighlight(previewDiv);
                 }
             }
-            if (showElevation && elevationCanvas) {
+            if (isMounted && showElevation && elevationCanvas) {
                 await createElevationGraph(elevationCanvas);
             }
         })();

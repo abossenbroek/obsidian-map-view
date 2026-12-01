@@ -188,10 +188,10 @@ export class UrlConvertor {
         line: string,
     ): ParsedLocation | Promise<ParsedLocation> {
         for (const rule of this.settings.urlParsingRules) {
-            const regexp = RegExp(rule.regExp, 'g');
-            const results = line.matchAll(regexp);
-            for (let result of results) {
-                try {
+            try {
+                const regexp = new RegExp(rule.regExp, 'g');
+                const results = line.matchAll(regexp);
+                for (const result of results) {
                     if (rule.ruleType === 'fetch') {
                         const url = result[1];
                         if (!url || url.length <= 0) continue;
@@ -218,9 +218,9 @@ export class UrlConvertor {
                             ruleName: rule.name,
                         };
                     }
-                } catch {
-                    // Ignore invalid match and continue checking remaining matches/rules
                 }
+            } catch {
+                // Ignore invalid regex or match and continue checking remaining rules
             }
         }
         return null;

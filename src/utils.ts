@@ -65,7 +65,10 @@ const FORBIDDEN_JSON_PATH_PARTS = new Set([
     'prototype',
 ]);
 
-function resolveJsonPath(json: unknown, path: string): string | undefined {
+export function resolveJsonPath(
+    json: unknown,
+    path: string,
+): string | undefined {
     // Convert a string path like "some.path.to.data.0" to the value at that path in JSON
     // Remove leading/trailing curly braces and split the path into parts
     const pathParts = path.replace(/[{}]/g, '').split('.');
