@@ -1,4 +1,6 @@
-# Obsidian Map View
+# Obsidian Map View (Hardened Fork — `abossenbroek-map-view`)
+
+> **Fork Note**: This repository is a security-hardened, CartoDB-free fork of `esm7/obsidian-map-view` using distinct plugin ID `abossenbroek-map-view` so Obsidian Community Store updates never overwrite it. Because it registers the standard `mapview` code-block processor, `map` view type, and `obsidian://mapview` protocol handler, **disable upstream `obsidian-map-view` before enabling this plugin**. Note also that custom GraphHopper `routingGraphHopperExtra` JSON fields are applied before core routing fields (`profile`, `points`, `instructions`, `points_encoded`, `elevation`) and cannot override them.
 
 [!["Buy Me A Coffee"](https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png)](https://www.buymeacoffee.com/esm7)
 
