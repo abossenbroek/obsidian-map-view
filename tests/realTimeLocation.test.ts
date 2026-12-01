@@ -7,6 +7,7 @@ import {
     computeZoomTouchPrecisionMeters,
     formatAccuracyMeters,
     getAccuracyVisualStyle,
+    getLastRealTimeLocation,
     type RealTimeLocation,
     startLocationAcquisition,
 } from 'src/realTimeLocation';
@@ -92,7 +93,7 @@ describe('iOS high-accuracy geolocation acquisition', () => {
         expect(classifyAccuracy(40)).toBe('medium');
         expect(classifyAccuracy(250)).toBe('low');
         expect(classifyAccuracy(3200)).toBe('approximate');
-        expect(classifyAccuracy(Number.NaN)).toBe('approximate');
+        expect(classifyAccuracy(Number.NaN)).toBe('low');
 
         expect(formatAccuracyMeters(5.6)).toBe('±6 m');
         expect(formatAccuracyMeters(3200)).toBe('±3.2 km');
@@ -276,5 +277,63 @@ describe('iOS high-accuracy geolocation acquisition', () => {
         expect(rZoom12).toBeGreaterThan(rZoom18 * 20);
         expect(rZoom18).toBeGreaterThanOrEqual(5);
         expect(rZoom18).toBeLessThanOrEqual(20);
+    });
+
+    it('does not pollute global lastLocation with stale ticks or emit onProgress on worse accuracy ticks', async () => {
+        const progress: number[] = [];
+        const handle = startLocationAcquisition(app, settings, {
+            maxFixAgeMs: 5000,
+            targetAccuracyMeters: 10,
+            onProgress: (loc) => {
+                progress.push(loc.accuracy);
+            },
+        });
+
+        // Stale tick must NOT update global lastLocation
+        watchSuccess?.(
+            makeGeoPosition(-26.5, 29.1, 8, {
+                timestamp: Date.now() - 20_000,
+            }),
+        );
+        expect(getLastRealTimeLocation()).toBeNull();
+        expect(progress).toEqual([]);
+
+        // Fresh 30m tick -> emits progress & updates global lastLocation
+        watchSuccess?.(makeGeoPosition(-26.51, 29.18, 30));
+        expect(getLastRealTimeLocation()?.accuracy).toBe(30);
+        expect(progress).toEqual([30]);
+
+        // Immediate worse tick (90m) -> must NOT emit redundant onProgress
+        vi.advanceTimersByTime(300);
+        watchSuccess?.(makeGeoPosition(-26.5105, 29.1805, 90));
+        expect(progress).toEqual([30]);
+
+        handle.lockNow();
+        await handle.promise;
+    });
+
+    it('tolerates minor forward clock skew on warm cache reuse and expires old lastLocation', async () => {
+        const first = startLocationAcquisition(app, settings, {
+            targetAccuracyMeters: 12,
+        });
+        // CoreLocation timestamp 500ms ahead of Date.now()
+        watchSuccess?.(
+            makeGeoPosition(-26.51, 29.18, 7, {
+                timestamp: Date.now() + 500,
+            }),
+        );
+        await first.promise;
+
+        watchPositionMock.mockClear();
+        const second = startLocationAcquisition(app, settings, {
+            warmCacheMaxAgeMs: 3000,
+            targetAccuracyMeters: 12,
+        });
+        await expect(second.promise).resolves.toMatchObject({ accuracy: 7 });
+        expect(watchPositionMock).not.toHaveBeenCalled();
+
+        // Advance beyond REAL_TIME_LOCATION_STALE_MS (60s) -> getLastRealTimeLocation expires it
+        vi.advanceTimersByTime(65_000);
+        expect(getLastRealTimeLocation()).toBeNull();
     });
 });

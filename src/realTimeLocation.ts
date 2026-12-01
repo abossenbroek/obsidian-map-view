@@ -54,12 +54,18 @@ export type AcquireLocationHandle = {
     cancel: () => void;
 };
 
+type TimerHost = {
+    setTimeout: (handler: () => void, timeout: number) => number;
+    clearTimeout: (id: number) => void;
+};
+
 const DEFAULT_TARGET_ACCURACY_M = 12;
 const DEFAULT_MAX_WAIT_MS = 7000;
 const DEFAULT_MAX_FIX_AGE_MS = 5000;
 const DEFAULT_WARM_CACHE_MAX_AGE_MS = 3000;
 const DEFAULT_DRIVING_SPEED_MS = 3;
 const DEFAULT_DRIVING_ACCEPTABLE_ACCURACY_M = 50;
+const CLOCK_SKEW_TOLERANCE_MS = 2000;
 
 let initialized = false;
 let stopTrying = false;
@@ -71,7 +77,7 @@ let everReceivedLocation = false;
 
 export function classifyAccuracy(accuracyMeters: number): AccuracyQuality {
     if (!Number.isFinite(accuracyMeters) || accuracyMeters < 0) {
-        return 'approximate';
+        return 'low';
     }
     if (accuracyMeters <= 15) return 'high';
     if (accuracyMeters <= 60) return 'medium';
@@ -159,6 +165,12 @@ export function computeZoomTouchPrecisionMeters(
 }
 
 export function getLastRealTimeLocation(): RealTimeLocation | null {
+    if (
+        lastLocation &&
+        Date.now() - lastLocation.timestamp > REAL_TIME_LOCATION_STALE_MS
+    ) {
+        lastLocation = null;
+    }
     return lastLocation;
 }
 
@@ -202,14 +214,17 @@ export function isLocationPossiblyAvailable(settings: PluginSettings) {
     return settings.supportRealTimeGeolocation && !stopTrying;
 }
 
-function getTimerHost(): {
-    setTimeout: typeof window.setTimeout;
-    clearTimeout: typeof window.clearTimeout;
-} {
-    if (typeof activeWindow !== 'undefined' && activeWindow) {
-        return activeWindow;
-    }
-    return window;
+function getTimerHost(): TimerHost {
+    const host =
+        typeof activeWindow !== 'undefined' && activeWindow
+            ? activeWindow
+            : window;
+    return {
+        setTimeout: (fn: () => void, ms: number) => host.setTimeout(fn, ms),
+        clearTimeout: (id: number) => {
+            host.clearTimeout(id);
+        },
+    };
 }
 
 /**
@@ -266,8 +281,9 @@ export function startLocationAcquisition(
         const cacheAge = Date.now() - lastLocation.timestamp;
         const warmAccuracyLimit = Math.max(targetAccuracyMeters * 2, 25);
         if (
-            cacheAge >= 0 &&
+            cacheAge >= -CLOCK_SKEW_TOLERANCE_MS &&
             cacheAge <= warmCacheMaxAgeMs &&
+            Number.isFinite(lastLocation.accuracy) &&
             lastLocation.accuracy <= warmAccuracyLimit
         ) {
             const cached = lastLocation;
@@ -339,9 +355,9 @@ export function startLocationAcquisition(
             (position) => {
                 if (settled) return;
                 const loc = makeRealTimeLocation(position);
-                onUpdate(position);
-
                 const fixAgeMs = Date.now() - loc.timestamp;
+
+                // Reject stale cached OS fixes before polluting global lastLocation or emitting progress
                 if (fixAgeMs > maxFixAgeMs) {
                     if (
                         !fallbackStale ||
@@ -352,8 +368,24 @@ export function startLocationAcquisition(
                     return;
                 }
 
+                // Fresh valid fix: update shared real-time state and re-enable location attempts
+                stopTrying = false;
+                onUpdate(position);
+
+                const isMovingFast =
+                    loc.speed != null &&
+                    Number.isFinite(loc.speed) &&
+                    loc.speed >= drivingSpeedThresholdMs;
+
+                const isDrivingLock =
+                    isMovingFast &&
+                    Number.isFinite(loc.accuracy) &&
+                    loc.accuracy <= DEFAULT_DRIVING_ACCEPTABLE_ACCURACY_M;
+
+                // When moving fast, prefer the newest fresh reading; when stationary, keep sharpest accuracy
                 const shouldReplaceBest =
                     !bestLocation ||
+                    isMovingFast ||
                     loc.accuracy <= bestLocation.accuracy ||
                     (loc.timestamp - bestLocation.timestamp >= 1500 &&
                         loc.accuracy <= bestLocation.accuracy * 1.15);
@@ -362,18 +394,16 @@ export function startLocationAcquisition(
                     bestLocation = loc;
                 }
 
-                const isDriving =
-                    loc.speed != null &&
-                    Number.isFinite(loc.speed) &&
-                    loc.speed >= drivingSpeedThresholdMs &&
-                    loc.accuracy <= DEFAULT_DRIVING_ACCEPTABLE_ACCURACY_M;
-
-                if (loc.accuracy <= targetAccuracyMeters || isDriving) {
+                if (
+                    (Number.isFinite(loc.accuracy) &&
+                        loc.accuracy <= targetAccuracyMeters) ||
+                    isDrivingLock
+                ) {
                     finish(bestLocation);
                     return;
                 }
 
-                if (bestLocation) {
+                if (shouldReplaceBest && bestLocation) {
                     options.onProgress?.(
                         bestLocation,
                         classifyAccuracy(bestLocation.accuracy),
@@ -444,7 +474,7 @@ export function initRealTimeLocation(
     }
     watchId = navigator.geolocation.watchPosition(onUpdate, onError, {
         enableHighAccuracy: true,
-        maximumAge: 0,
+        maximumAge: 3000,
         timeout: 20000,
     });
 
@@ -455,6 +485,7 @@ function onUpdate(position: GeolocationPosition) {
     const location = makeRealTimeLocation(position);
     lastLocation = location;
     everReceivedLocation = true;
+    stopTrying = false;
     for (const container of containers) {
         container.setRealTimeLocation(location);
     }
@@ -519,7 +550,8 @@ export function registerToLocationUpdates(
         containers.push(mapContainer);
     }
     initRealTimeLocation(app, settings, mapContainer);
-    if (lastLocation) mapContainer.setRealTimeLocation(lastLocation);
+    const fresh = getLastRealTimeLocation();
+    if (fresh) mapContainer.setRealTimeLocation(fresh);
 }
 
 export function unregisterLocationUpdates(mapContainer: MapContainer) {
