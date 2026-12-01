@@ -1,10 +1,25 @@
-# Obsidian Map View
+# Obsidian Map View (Hardened Fork — `abossenbroek-map-view`)
+
+> **Fork Note**: This repository is a security-hardened, CartoDB-free fork of `esm7/obsidian-map-view` using distinct plugin ID `abossenbroek-map-view` so Obsidian Community Store updates never overwrite it. Because it registers the standard `mapview` code-block processor, `map` view type, and `obsidian://mapview` protocol handler, **disable upstream `obsidian-map-view` before enabling this plugin**. Note also that custom GraphHopper `routingGraphHopperExtra` JSON fields are applied before core routing fields (`profile`, `points`, `instructions`, `points_encoded`, `elevation`) and cannot override them.
 
 [!["Buy Me A Coffee"](https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png)](https://www.buymeacoffee.com/esm7)
 
 An **interactive map plugin** for [Obsidian.md](https://obsidian.md/) that transforms your notes into a personal geographic information system (GIS).
 
 ![](docs/img/sample.png)
+
+## Network & Privacy Disclosure
+
+All outbound network requests are limited to the services below—there is **no telemetry, analytics, or background vault exfiltration**.
+
+| Feature                      | Endpoints                                                                                                                              | Trigger                                                                                  | Data Sent & Safeguards                                                                                                                                                                                                                                               |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Map tiles**                | `tile.openstreetmap.org`, `a.tile.opentopomap.org`, `server.arcgisonline.com`, or user-configured `mapSources` (zero CartoDB defaults) | Automatic when rendering uncached map viewports or during explicit offline download jobs | Viewport tile coordinates (`z/x/y`) and IP only — zero note text, filenames, or tags                                                                                                                                                                                 |
+| **Geocoding**                | `nominatim.openstreetmap.org` (requires configured email) or `places.googleapis.com` (`X-Goog-Api-Key` header)                         | Explicit search/convert commands or typing inside an empty `[label](geo:)` link          | Search query + required email (Nominatim), or query + current map-center `locationBias` & field mask from map search (Google Places); URLs, existing geolinks with coordinates, and raw coordinates never leave the device; Google Maps `<script>` injection removed |
+| **Routing**                  | `graphhopper.com`                                                                                                                      | Explicit "Route to point" or CLI `mv-calc-route` commands                                | Origin/destination coordinates and API key (redacted from logs and errors)                                                                                                                                                                                           |
+| **Custom `fetch` URL rules** | User-configured URLs (none enabled by default)                                                                                         | Explicit convert/paste/search actions only (never on editor right-click)                 | HTTPS-only with best-effort client-side private/loopback/internal IP & hostname guard (does not intercept DNS rebinding or server-side HTTP redirects inside Obsidian's `requestUrl`)                                                                                |
+
+API keys are password-masked in settings and stored in `<configDir>/plugins/abossenbroek-map-view/data.json` (review Obsidian Sync plugin-settings sync if storing keys).
 
 ## What It Does
 

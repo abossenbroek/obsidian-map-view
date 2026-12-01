@@ -2,24 +2,22 @@ import * as leaflet from 'leaflet';
 import { type PathOptions } from 'leaflet';
 import 'leaflet-extra-markers';
 import 'leaflet-extra-markers/dist/css/leaflet.extra-markers.min.css';
-import { App, TFile, Notice } from 'obsidian';
-import { type GeoJSON } from 'geojson';
 import * as toGeoJson from '@tmcw/togeojson';
-import { DOMParser } from '@xmldom/xmldom';
+import { type GeoJSON } from 'geojson';
+import { App, Notice, TFile } from 'obsidian';
 
-import { BaseGeoLayer, addTagsToLayer } from 'src/baseGeoLayer';
-import { type IconOptions } from 'src/markerIcons';
-import {
-    djb2Hash,
-    hasFrontMatterLocations,
-    verifyOrAddFrontMatterForInline,
-    appendToNoteAtHeadingOrEnd,
-    makeInlineTagsList,
-    getHeadingAndBlockForFilePosition,
-} from 'src/utils';
-import { type PluginSettings } from 'src/settings';
-import * as regex from 'src/regex';
+import { addTagsToLayer, BaseGeoLayer } from 'src/baseGeoLayer';
 import type MapViewPlugin from 'src/main';
+import * as regex from 'src/regex';
+import { type PluginSettings } from 'src/settings';
+import {
+    appendToNoteAtHeadingOrEnd,
+    djb2Hash,
+    getHeadingAndBlockForFilePosition,
+    hasFrontMatterLocations,
+    makeInlineTagsList,
+    verifyOrAddFrontMatterForInline,
+} from 'src/utils';
 
 // File extensions supported for paths
 export const GEOJSON_FILE_FILTER = ['gpx', 'geojson', 'kml', 'tcx'];
@@ -58,10 +56,21 @@ export class GeoJsonLayer extends BaseGeoLayer {
     }
 
     getBounds(): leaflet.LatLng[] {
-        if (this.geoLayers.size > 0) {
-            const firstLayer = this.geoLayers.values().next().value;
-            if (firstLayer) {
-                return [firstLayer.getBounds()];
+        if (this.geoLayers && this.geoLayers.size > 0) {
+            for (const firstLayer of this.geoLayers.values()) {
+                if (
+                    firstLayer &&
+                    'getBounds' in firstLayer &&
+                    typeof firstLayer.getBounds === 'function'
+                ) {
+                    const bounds = (
+                        firstLayer as leaflet.FeatureGroup
+                    ).getBounds();
+                    if (bounds?.isValid()) {
+                        return [bounds.getSouthWest(), bounds.getNorthEast()];
+                    }
+                }
+                break;
             }
         }
         return [];
@@ -83,17 +92,21 @@ export class GeoJsonLayer extends BaseGeoLayer {
     }
 
     populateMetadata() {
-        let properties: any = (this.geojson as any)?.properties;
-        if (
-            !properties &&
-            (this.geojson as any)?.features &&
-            (this.geojson as any).features.length > 0
+        if (!this.geojson) return;
+        let properties: Record<string, unknown> | null | undefined;
+        if (this.geojson.type === 'Feature') {
+            properties = this.geojson.properties;
+        } else if (
+            this.geojson.type === 'FeatureCollection' &&
+            this.geojson.features.length > 0
         ) {
-            properties = (this.geojson as any).features[0]?.properties;
+            properties = this.geojson.features[0]?.properties;
         }
         if (properties) {
-            this.extraName = properties?.name ?? '';
-            this.text = properties?.desc ?? '';
+            this.extraName =
+                typeof properties.name === 'string' ? properties.name : '';
+            this.text =
+                typeof properties.desc === 'string' ? properties.desc : '';
         }
     }
 }
@@ -126,18 +139,25 @@ export function convertToGeoJson(content: string, extension: string): GeoJSON {
     let geojson: GeoJSON = null;
     try {
         if (extension === 'geojson') {
-            geojson = JSON.parse(content);
-        } else {
-            const domParser = new DOMParser();
-            const doc = domParser.parseFromString(content, 'text/xml');
+            geojson = JSON.parse(content) as GeoJSON;
+        } else if (
+            extension === 'gpx' ||
+            extension === 'kml' ||
+            extension === 'tcx'
+        ) {
+            const DomParserCtor =
+                typeof window !== 'undefined' ? window.DOMParser : DOMParser;
+            const domParser = new DomParserCtor();
+            const doc = domParser.parseFromString(content, 'application/xml');
+            if (doc.getElementsByTagName('parsererror').length > 0) {
+                return null;
+            }
             geojson =
                 extension === 'gpx'
                     ? toGeoJson.gpx(doc)
                     : extension === 'kml'
                       ? toGeoJson.kml(doc)
-                      : extension === 'tcx'
-                        ? toGeoJson.tcx(doc)
-                        : null;
+                      : toGeoJson.tcx(doc);
         }
     } catch (e) {
         console.error(`Error parsing path of type ${extension}:`, e);
@@ -151,8 +171,8 @@ export async function buildGeoJsonLayers(
     app: App,
     plugin: MapViewPlugin,
 ): Promise<BaseGeoLayer[]> {
-    let layers: BaseGeoLayer[] = [];
-    if (settings.debug) console.time('buildGeoJsonLayers');
+    const layers: BaseGeoLayer[] = [];
+    const startTime = settings.debug ? performance.now() : 0;
     for (const file of files) {
         if (file.extension === 'md') {
             const metadata = app.metadataCache.getFileCache(file);
@@ -165,8 +185,14 @@ export async function buildGeoJsonLayers(
                     try {
                         const geoJsonString = match.groups?.content;
                         if (geoJsonString) {
-                            const geoJson = JSON.parse(geoJsonString);
-                            if (Object.keys(geoJson).length > 0) {
+                            const geoJson = JSON.parse(
+                                geoJsonString,
+                            ) as GeoJSON;
+                            if (
+                                geoJson &&
+                                typeof geoJson === 'object' &&
+                                Object.keys(geoJson).length > 0
+                            ) {
                                 const layer = new GeoJsonLayer(file);
                                 layer.geojson = geoJson;
                                 layer.fileLocation = match.index;
@@ -190,7 +216,7 @@ export async function buildGeoJsonLayers(
                             }
                         }
                     } catch (e) {
-                        console.log(
+                        console.error(
                             `Error converting inline GeoJSON in file ${file.name}:`,
                             e,
                         );
@@ -206,7 +232,7 @@ export async function buildGeoJsonLayers(
                 layer.populateMetadata();
                 layers.push(layer);
             } catch (e) {
-                console.log(`Error parsing geojson in ${file.name}`, e);
+                console.error(`Error parsing geojson in ${file.name}`, e);
             }
         } else if (
             file.extension === 'gpx' ||
@@ -223,7 +249,7 @@ export async function buildGeoJsonLayers(
                 layer.sourceType = 'gpx';
                 layers.push(layer);
             } catch (e) {
-                console.log(`Error reading path from ${file.name}:`, e);
+                console.error(`Error reading path from ${file.name}:`, e);
             }
         }
     }
@@ -231,7 +257,11 @@ export async function buildGeoJsonLayers(
     for (const layer of layers) {
         layer.runDisplayRules(plugin);
     }
-    if (settings.debug) console.timeEnd('buildGeoJsonLayers');
+    if (settings.debug) {
+        console.debug(
+            `buildGeoJsonLayers: ${(performance.now() - startTime).toFixed(1)}ms`,
+        );
+    }
     return layers;
 }
 
@@ -265,7 +295,7 @@ export async function createGeoJsonInFile(
 export async function editGeoJson(
     layer: GeoJsonLayer,
     geojson: GeoJSON,
-    settings: PluginSettings,
+    _settings: PluginSettings,
     app: App,
 ) {
     if (layer.sourceType !== 'geojson') {
@@ -285,7 +315,7 @@ export async function editGeoJson(
         // Find the GeoJSON to remove
         const match = contentAfterGeoJson.match(regex.INLINE_GEOJSON);
         if (!match) {
-            console.log(
+            console.warn(
                 `No GeoJSON block found at the specified location in ${layer.file.name}`,
             );
             return;

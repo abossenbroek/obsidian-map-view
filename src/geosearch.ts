@@ -1,13 +1,15 @@
-import { request, App, Notice } from 'obsidian';
-import * as geosearch from 'leaflet-geosearch';
 import * as leaflet from 'leaflet';
-import queryString from 'query-string';
-
+import * as geosearch from 'leaflet-geosearch';
+import { App, Notice, request } from 'obsidian';
+import * as consts from 'src/consts';
+import { FileMarker } from 'src/fileMarker';
 import { type PluginSettings } from 'src/settings';
 import { UrlConvertor } from 'src/urlConvertor';
-import { FileMarker } from 'src/fileMarker';
-import * as consts from 'src/consts';
 import * as utils from 'src/utils';
+
+interface GooglePlacesApiResponse {
+    places?: utils.GooglePlacesApiPlace[];
+}
 
 /**
  * A generic result of a geosearch
@@ -21,10 +23,32 @@ export class GeoSearchResult {
     extraLocationData?: utils.ExtraLocationData;
 }
 
+const URL_OR_GEO_PREFIX_PATTERN = /^(?:https?:\/\/|geo:)/i;
+const RAW_COORDINATES_PATTERN =
+    /^[+-]?(?:\d+\.?\d*|\.\d+)\s*,\s*[+-]?(?:\d+\.?\d*|\.\d+)$/;
+
+function redactApiKey(value: unknown, apiKey?: string): string {
+    let text =
+        value instanceof Error
+            ? value.message
+            : typeof value === 'string'
+              ? value
+              : typeof value === 'number' || typeof value === 'boolean'
+                ? String(value)
+                : 'Unknown error';
+    text = text.replace(/((?:api_?)?key=)[^&\s'"]+/gi, '$1[REDACTED]');
+    if (apiKey) {
+        text = text.split(apiKey).join('[REDACTED]');
+        const encoded = encodeURIComponent(apiKey);
+        if (encoded !== apiKey) {
+            text = text.split(encoded).join('[REDACTED]');
+        }
+    }
+    return text;
+}
+
 export class GeoSearcher {
-    private searchProvider:
-        | geosearch.OpenStreetMapProvider
-        | geosearch.GoogleProvider = null;
+    private searchProvider: geosearch.OpenStreetMapProvider | null = null;
     private settings: PluginSettings;
     private urlConvertor: UrlConvertor;
 
@@ -44,10 +68,6 @@ export class GeoSearcher {
                     email: settings.osmUser,
                 },
             });
-        } else if (settings.searchProvider == 'google') {
-            this.searchProvider = new geosearch.GoogleProvider({
-                apiKey: settings.geocodingApiKey,
-            });
         }
     }
 
@@ -56,8 +76,9 @@ export class GeoSearcher {
         searchArea: leaflet.LatLngBounds | null = null,
     ): Promise<GeoSearchResult[]> {
         let results: GeoSearchResult[] = [];
+        const trimmedQuery = query.trim();
 
-        // Parsed URL result
+        // Parsed URL result — short-circuit so URLs/coordinates are never sent to external geocoders
         const parsedResultOrPromise =
             this.urlConvertor.parseLocationFromUrl(query);
         if (parsedResultOrPromise) {
@@ -65,24 +86,33 @@ export class GeoSearcher {
                 parsedResultOrPromise instanceof Promise
                     ? await parsedResultOrPromise
                     : parsedResultOrPromise;
-            results.push({
-                name: `Parsed from ${parsedResult.ruleName}: ${parsedResult.location.lat}, ${parsedResult.location.lng}`,
-                location: parsedResult.location,
-                resultType: 'url',
-            });
+            if (parsedResult) {
+                results.push({
+                    name: `Parsed from ${parsedResult.ruleName}: ${parsedResult.location.lat}, ${parsedResult.location.lng}`,
+                    location: parsedResult.location,
+                    resultType: 'url',
+                });
+            }
+            return results;
         }
 
-        // Google Place results
         if (
-            this.settings.searchProvider == 'google' &&
-            this.settings.useGooglePlacesNew2025 &&
-            this.settings.geocodingApiKey
+            URL_OR_GEO_PREFIX_PATTERN.test(trimmedQuery) ||
+            RAW_COORDINATES_PATTERN.test(trimmedQuery)
         ) {
+            return results;
+        }
+
+        // Google Places REST API (never use leaflet-geosearch GoogleProvider, which injects remote scripts)
+        if (this.settings.searchProvider === 'google') {
+            if (!this.settings.geocodingApiKey) {
+                return results;
+            }
             try {
                 const placesResults = await googlePlacesSearch(
                     query,
                     this.settings,
-                    searchArea?.getCenter(),
+                    searchArea?.getCenter() ?? null,
                 );
                 for (const result of placesResults) {
                     results.push({
@@ -93,15 +123,12 @@ export class GeoSearcher {
                     });
                 }
             } catch (e) {
-                console.log(
-                    'Map View: Google Places search failed: ',
-                    e.message,
+                console.error(
+                    'Map View: Google Places search failed:',
+                    redactApiKey(e, this.settings.geocodingApiKey),
                 );
-                console.log(e);
             }
-        } else {
-            const areaSW = searchArea?.getSouthWest() || null;
-            const areaNE = searchArea?.getNorthEast() || null;
+        } else if (this.searchProvider) {
             let searchResults = await this.searchProvider.search({
                 query: query,
             });
@@ -110,14 +137,11 @@ export class GeoSearcher {
                 consts.MAX_EXTERNAL_SEARCH_SUGGESTIONS,
             );
             results = results.concat(
-                searchResults.map(
-                    (result) =>
-                        ({
-                            name: result.label,
-                            location: new leaflet.LatLng(result.y, result.x),
-                            resultType: 'searchResult',
-                        }) as GeoSearchResult,
-                ),
+                searchResults.map((result) => ({
+                    name: result.label,
+                    location: new leaflet.LatLng(result.y, result.x),
+                    resultType: 'searchResult',
+                })),
             );
         }
 
@@ -130,7 +154,7 @@ export async function googlePlacesSearch(
     settings: PluginSettings,
     centerOfSearch: leaflet.LatLng | null,
 ): Promise<GeoSearchResult[]> {
-    if (settings.searchProvider != 'google' || !settings.useGooglePlacesNew2025)
+    if (settings.searchProvider !== 'google' || !settings.geocodingApiKey)
         return [];
     const googleApiKey = settings.geocodingApiKey;
 
@@ -162,7 +186,7 @@ export async function googlePlacesSearch(
             .split(',')
             .map((field) => field.trim())
             .filter((field) => field !== '');
-        let queryFields = ALWAYS_FIELDS.concat(userFields).map(
+        const queryFields = ALWAYS_FIELDS.concat(userFields).map(
             (fieldName) => `places.${fieldName}`,
         );
         const googleContent = await request({
@@ -176,19 +200,22 @@ export async function googlePlacesSearch(
             },
         });
 
-        const jsonContent = JSON.parse(googleContent);
+        const jsonContent = JSON.parse(
+            googleContent,
+        ) as GooglePlacesApiResponse;
 
-        let results: GeoSearchResult[] = [];
+        const results: GeoSearchResult[] = [];
         if (
             jsonContent &&
             'places' in jsonContent &&
+            jsonContent.places &&
             jsonContent.places.length > 0
         ) {
             for (const place of jsonContent.places) {
                 if (
                     place.location &&
-                    place.location.latitude &&
-                    place.location.longitude
+                    typeof place.location.latitude === 'number' &&
+                    typeof place.location.longitude === 'number'
                 ) {
                     const geolocation = new leaflet.LatLng(
                         place.location.latitude,
@@ -204,13 +231,16 @@ export async function googlePlacesSearch(
                         location: geolocation,
                         resultType: 'searchResult',
                         extraLocationData: { googleMapsPlaceData: place },
-                    } as GeoSearchResult);
+                    });
                 }
             }
         }
         return results;
     } catch (e) {
-        console.log('Map View: Google Places API error:', e);
+        console.error(
+            'Map View: Google Places API error:',
+            redactApiKey(e, googleApiKey),
+        );
         return [];
     }
 }

@@ -1,14 +1,13 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { GeoJSON } from 'geojson';
-
 import {
-    GeoJsonLayer,
-    convertToGeoJson,
     buildGeoJsonLayers,
+    convertToGeoJson,
     editGeoJson,
+    GeoJsonLayer,
 } from 'src/geojsonLayer';
 import type MapViewPlugin from 'src/main';
 import type { PluginSettings } from 'src/settings';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { makeApp, makeFile } from './testHelpers';
 
 // Mock obsidian so getAllTags (used inside hasFrontMatterLocations via utils) is controllable

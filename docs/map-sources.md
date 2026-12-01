@@ -1,8 +1,13 @@
 # Map Sources
 
-## Default Map Source
+## Default Map Sources
 
-By default, Map View uses the [CartoDB Voyager Map](https://github.com/CartoDB/basemap-styles), which is free for up to 75K requests per month.
+By default, Map View comes preconfigured with four tile sources:
+
+- **OpenStreetMap** (`https://tile.openstreetmap.org/{z}/{x}/{y}.png`, max zoom 19) — default street map
+- **OpenTopoMap** (`https://a.tile.opentopomap.org/{z}/{x}/{y}.png`, max zoom 17) — topographic map
+- **Esri World Topo** (`https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}`, max zoom 19) — detailed topographic map
+- **Esri World Imagery** (`https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}`, max zoom 19) — satellite imagery
 
 ## Adding Map Sources
 

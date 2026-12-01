@@ -1,14 +1,14 @@
-import { describe, it, expect } from 'vitest';
 import * as leaflet from 'leaflet';
 import {
-    copyState,
-    mergeStates,
     areStatesEqual,
-    stateToRawObject,
-    stateFromParsedUrl,
+    copyState,
     getCodeBlock,
     type MapState,
+    mergeStates,
+    stateFromParsedUrl,
+    stateToRawObject,
 } from 'src/mapState';
+import { describe, expect, it } from 'vitest';
 
 function baseState(): MapState {
     return {

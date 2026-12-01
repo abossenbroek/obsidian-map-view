@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('leaflet', async (importOriginal) => {
     const actual = await importOriginal<typeof import('leaflet')>();
@@ -16,9 +16,10 @@ vi.mock('leaflet', async (importOriginal) => {
 
 import {
     checkTagPatternMatch,
-    IconFactory,
+    createIconElement,
     getIconFromOptions,
     getIconFromRules,
+    IconFactory,
 } from 'src/markerIcons';
 
 describe('checkTagPatternMatch', () => {
@@ -418,5 +419,48 @@ describe('getIconFromRules', () => {
             factory,
         );
         expect(iconWithBadge.createIcon).not.toBe(iconNoBadge.createIcon);
+    });
+
+    it('prevents leaflet-extra-markers _createInner XSS by clearing icon and stripping unsafe fields', () => {
+        const hostileSpec = {
+            prefix: 'fas',
+            icon: '"><img src=x onerror=alert(1)>',
+            markerColor: 'blue',
+            name: '<img src=x onerror=alert(2)>',
+            number: '<script>alert(3)</script>',
+            extraClasses: '"><svg onload=alert(4)>',
+        } as unknown as Parameters<typeof getIconFromOptions>[0];
+        const icon = getIconFromOptions(
+            hostileSpec,
+            [],
+            factory,
+        ) as unknown as {
+            options: Record<string, unknown>;
+        };
+        expect(icon.options.icon).toBe('');
+        expect(icon.options.name).toBeUndefined();
+        expect(icon.options.number).toBeUndefined();
+        expect(icon.options.extraClasses).toBeUndefined();
+    });
+
+    it('sanitizes hostile HTML in inert document before importing into target document', () => {
+        const container = document.createElement('div') as HTMLDivElement & {
+            createDiv: () => HTMLDivElement;
+        };
+        container.createDiv = () => {
+            const d = document.createElement('div');
+            container.appendChild(d);
+            return d;
+        };
+        const fakeDivIcon = {
+            options: {
+                html: '<span>ok</span><img src="x" onerror="alert(1)"><svg><script>alert(2)</script><path d="M0 0"></path></svg>',
+            },
+        } as unknown as Parameters<typeof createIconElement>[1];
+        const el = createIconElement(container, fakeDivIcon);
+        expect(el.querySelector('img')).toBeNull();
+        expect(el.querySelector('script')).toBeNull();
+        expect(el.querySelector('span')?.textContent).toBe('ok');
+        expect(el.querySelector('svg path')).not.toBeNull();
     });
 });

@@ -1,0 +1,119 @@
+name: Release
+
+on:
+    push:
+        tags:
+            - '[0-9]+.[0-9]+.[0-9]+*'
+
+permissions:
+    contents: read
+
+jobs:
+    build:
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+        outputs:
+            version: ${{ steps.ver.outputs.version }}
+        steps:
+            - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+              with:
+                  persist-credentials: false
+                  fetch-depth: 0
+
+            - name: Verify tag commit is on master
+              run: |
+                  git fetch origin master
+                  git merge-base --is-ancestor HEAD origin/master
+
+            - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+              with:
+                  node-version: 22
+
+            - name: Verify version matches tag
+              id: ver
+              run: |
+                  MANIFEST_VERSION=$(node -p "require('./manifest.json').version")
+                  if [ "$GITHUB_REF_NAME" != "$MANIFEST_VERSION" ]; then
+                      echo "Tag ($GITHUB_REF_NAME) does not match manifest.json version ($MANIFEST_VERSION)"
+                      exit 1
+                  fi
+                  echo "version=$MANIFEST_VERSION" >> "$GITHUB_OUTPUT"
+
+            - name: Install dependencies
+              run: npm ci --ignore-scripts
+
+            - name: Stylecheck
+              run: npm run stylecheck
+
+            - name: Biome check
+              run: npm run biome
+
+            - name: Lint
+              run: npm run lint
+
+            - name: Test
+              run: npm test
+
+            - name: Build plugin
+              run: npm run build
+
+            - name: Verify build artifacts
+              run: |
+                  for file in dist/main.js dist/manifest.json dist/styles.css; do
+                      if [ ! -f "$file" ]; then
+                          echo "Missing required release artifact: $file"
+                          exit 1
+                      fi
+                  done
+
+            - name: Upload release assets
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+              with:
+                  name: release-assets
+                  path: |
+                      dist/main.js
+                      dist/manifest.json
+                      dist/styles.css
+                  if-no-files-found: error
+
+    release:
+        needs: build
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+            id-token: write
+            attestations: write
+        steps:
+            - name: Download release assets
+              uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+              with:
+                  name: release-assets
+                  path: release-assets
+
+            - name: Verify downloaded release assets
+              run: |
+                  for file in release-assets/main.js release-assets/manifest.json release-assets/styles.css; do
+                      if [ ! -f "$file" ]; then
+                          echo "Missing downloaded release artifact: $file"
+                          exit 1
+                      fi
+                  done
+
+            - name: Attest build provenance
+              uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+              with:
+                  subject-path: |
+                      release-assets/main.js
+                      release-assets/manifest.json
+                      release-assets/styles.css
+
+            - name: Create GitHub Release
+              uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+              with:
+                  name: Release ${{ needs.build.outputs.version }}
+                  generate_release_notes: true
+                  files: |
+                      release-assets/main.js
+                      release-assets/manifest.json
+                      release-assets/styles.css

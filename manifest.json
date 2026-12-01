@@ -1,8 +1,10 @@
 {
-    "id": "obsidian-map-view",
-    "name": "Map View",
-    "version": "6.1.4",
-    "minAppVersion": "1.11.4",
+    "id": "abossenbroek-map-view",
+    "name": "Map View (Hardened)",
+    "version": "6.1.5",
+    "minAppVersion": "1.12.2",
     "description": "An interactive map view.",
+    "author": "Anton Bossenbroek (fork of esm7/obsidian-map-view)",
+    "authorUrl": "https://github.com/abossenbroek/obsidian-map-view",
     "isDesktopOnly": false
 }
