@@ -1,4 +1,6 @@
 /**
+ * @module settingsReactive
+ *
  * Svelte 5 reactivity wrapper for Map View plugin settings.
  * Isolates the `$state` rune in a `.svelte.ts` module so non-Svelte TypeScript
  * files can obtain a deeply reactive proxy of `PluginSettings` for UI bindings.

@@ -1,4 +1,6 @@
 /**
+ * @module querySuggest
+ *
  * Context-aware query autocomplete popover for Map View filter inputs.
  * Inspects the caret position inside the query input to suggest vault tags,
  * note paths (`path:`, `linkedto:`, `linkedfrom:`), or top-level search and

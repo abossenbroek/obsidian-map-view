@@ -134,6 +134,9 @@ async function downloadSingleTile(tileInfo: TileInfo) {
  * The straight-forward solution is to download it again programatically with 'fetch', but that's very wasteful.
  * So instead, we take the hard path, of drawing it on a canvas then converting to a blob.
  * It seems annoying and inefficient, but it's considerably better than re-downloading.
+ * @param image Loaded tile `<img>` element to rasterize.
+ * @param helperCanvas Off-screen canvas reused for drawing and PNG encoding.
+ * @returns Promise resolving to the PNG-encoded tile `Blob`.
  */
 async function getBlobFromImageElement(
     image: HTMLImageElement,

@@ -1230,7 +1230,7 @@ export class MapContainer {
      * @param queryString Map View query string compiled via `new Query(...)`.
      * @param basesQueryResult Optional Bases query result restricting matching layers by file path.
      * @returns Array of layers passing both Bases and query filters.
-     * @throws Error If `queryString` fails to parse in `Query`.
+     * @throws If `queryString` fails to parse in `Query`.
      */
     filterMarkers(
         allMarkers: Iterable<BaseGeoLayer>,

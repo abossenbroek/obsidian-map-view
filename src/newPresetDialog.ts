@@ -1,4 +1,6 @@
 /**
+ * @module newPresetDialog
+ *
  * Modal dialog for naming and persisting the current `MapState` as a saved preset.
  * Handles overwrite warnings, reserved name validation (`"Default"`), and
  * updating the view's preset selector after saving.

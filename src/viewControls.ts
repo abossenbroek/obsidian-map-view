@@ -1,4 +1,6 @@
 /**
+ * @module viewControls
+ *
  * Map View UI control panel host and Leaflet map toolbar controls.
  * Mounts the Svelte `ViewControlsPanel` and defines custom `leaflet.Control`
  * buttons for marker search, real-time GPS centering, map locking, edit mode,

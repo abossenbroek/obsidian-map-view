@@ -1,4 +1,6 @@
 /**
+ * @module simpleInputSuggest
+ *
  * Generic text-input suggestion popover backed by a static list of string options.
  * Used by Map View UI fields that need lightweight case-insensitive substring completion.
  */

@@ -1,4 +1,6 @@
 /**
+ * @module menus
+ *
  * Context menu builders for Map View across editor notes, map canvases,
  * markers, and GeoJSON/GPX path layers.
  * Enforces an explicit external URL protocol allowlist (`https:`, `http:`,
@@ -770,7 +772,7 @@ export function populateRouting(
  * @param geolocation Destination coordinates.
  * @param menu Target menu or submenu receiving routing items.
  * @param settings Plugin settings providing `routingUrl` and `routingGraphHopperProfiles`.
- * @throws Error if neither an explicit routing source nor a real-time GPS location is available.
+ * @throws If neither an explicit routing source nor a real-time GPS location is available.
  */
 export function populateRouteToPoint(
     mapContainer: MapContainer,

@@ -1,4 +1,6 @@
 /**
+ * @module locationSearchDialog
+ *
  * Modal geocoding and marker-search dialog built on Obsidian's `SuggestModal`.
  * Combines synchronous local results (such as existing map markers) with
  * debounced asynchronous geocoding lookups, supporting note creation,

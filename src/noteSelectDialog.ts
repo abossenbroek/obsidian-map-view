@@ -1,4 +1,6 @@
 /**
+ * @module noteSelectDialog
+ *
  * Modal picker for selecting a Markdown note from the vault.
  * Used in Edit Mode and related workflows to target a note for marker or path insertion.
  */

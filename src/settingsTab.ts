@@ -1,4 +1,6 @@
 /**
+ * @module settingsTab
+ *
  * Obsidian settings tab UI for Map View.
  * Renders all plugin configuration controls, dynamic list editors for map
  * sources, custom "Open In" actions, and URL parsing rules, plus launchers for

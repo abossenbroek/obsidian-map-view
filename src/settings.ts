@@ -1,4 +1,6 @@
 /**
+ * @module settings
+ *
  * Persistent plugin settings schema, default configuration, tile URL helpers,
  * and forward-migration routines for Map View.
  * Covers tile source configuration (including hostname-exact CartoDB detection,

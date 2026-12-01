@@ -1,4 +1,6 @@
 /**
+ * @module markerSelectDialog
+ *
  * Modal picker and async helper for selecting an existing `FileMarker` from the
  * plugin's `layerCache`, optionally sorted by distance from a reference map center.
  */

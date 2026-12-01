@@ -1,4 +1,6 @@
 /**
+ * @module svelte
+ *
  * Bridge between Obsidian's `Modal` API and Svelte components.
  * Hosts Svelte 4/5 components inside standard Obsidian modal dialogs with
  * consistent plugin context props and automatic unmount cleanup.

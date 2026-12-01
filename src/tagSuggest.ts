@@ -1,4 +1,6 @@
 /**
+ * @module tagSuggest
+ *
  * Editor autocomplete provider for inline-location `tag:` annotations.
  * Activates exclusively on Markdown lines that already contain an inline
  * geolocation link so typing `tag:` in regular prose never pops up suggestions.

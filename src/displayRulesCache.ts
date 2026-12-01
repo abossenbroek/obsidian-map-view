@@ -45,7 +45,8 @@ export class DisplayRulesCache {
     }
 
     /**
-     * Clone the baseline icon, path, and badge options from the `preset: true` default display rule.
+     * Clone the baseline icon and path options from the `preset: true` default display rule
+     * and initialize an empty badge list.
      * @returns A tuple `[iconDetails, pathOptions, badgeOptions]` starting with an empty badge array.
      */
     public getDefaults(): [IconOptions, PathOptions, IconBadgeOptions[]] {

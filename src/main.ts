@@ -822,7 +822,7 @@ export default class MapViewPlugin extends Plugin {
      * @param openBehavior Leaf-selection strategy (`replaceCurrent`, `dedicatedPane`, `dedicatedTab`, `alwaysNewPane`, `alwaysNewTab`).
      * @param state Optional target `MapState` to apply once the leaf is active.
      * @returns Promise resolving to the opened `MainMapView`, or `null` if the leaf view is not a `MainMapView`.
-     * @throws Error When `openBehavior` is `'lastUsed'` (unsupported for opening a map leaf).
+     * @throws When `openBehavior` is `'lastUsed'` (unsupported for opening a map leaf).
      */
     public async openMap(
         openBehavior: OpenBehavior,
@@ -983,7 +983,7 @@ export default class MapViewPlugin extends Plugin {
      * @param view Owning Obsidian `FileView` providing `view.file`.
      * @param alsoFrontMatter When `true`, falls back to frontmatter coordinates on a `location` line.
      * @returns Tuple `[LatLng, name]` if a valid location is found, or `null` otherwise.
-     * @throws Error If `verifyLocation` rejects out-of-range coordinates.
+     * @throws If `verifyLocation` rejects out-of-range coordinates.
      */
     private getLocationOnEditorLine(
         editor: Editor,

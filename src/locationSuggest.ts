@@ -1,4 +1,6 @@
 /**
+ * @module locationSuggest
+ *
  * Editor autocomplete provider for inline Markdown geolinks (`[place](geo:)`).
  * Enforces a zero-leak trigger invariant: only empty/unfinished `[...](geo:)`
  * links trigger geocoding, ensuring that placing the cursor inside an already
