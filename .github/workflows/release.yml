@@ -3,7 +3,7 @@ name: Release
 on:
     push:
         tags:
-            - 'v*'
+            - '[0-9]+.[0-9]+.[0-9]+*'
 
 permissions:
     contents: write
@@ -27,13 +27,21 @@ jobs:
             - name: Verify version matches tag
               id: ver
               run: |
-                  TAG_VERSION="${GITHUB_REF_NAME#v}"
                   MANIFEST_VERSION=$(node -p "require('./manifest.json').version")
-                  if [ "$TAG_VERSION" != "$MANIFEST_VERSION" ]; then
-                      echo "Tag version ($TAG_VERSION) does not match manifest.json version ($MANIFEST_VERSION)"
+                  if [ "$GITHUB_REF_NAME" != "$MANIFEST_VERSION" ]; then
+                      echo "Tag ($GITHUB_REF_NAME) does not match manifest.json version ($MANIFEST_VERSION)"
                       exit 1
                   fi
                   echo "version=$MANIFEST_VERSION" >> "$GITHUB_OUTPUT"
+
+            - name: Stylecheck
+              run: npm run stylecheck
+
+            - name: Lint
+              run: npm run lint
+
+            - name: Test
+              run: npm test
 
             - name: Build plugin
               run: npm run build

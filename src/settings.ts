@@ -4,7 +4,6 @@ import { type MapState, type LegacyMapState, mergeStates } from 'src/mapState';
 import type MapViewPlugin from 'src/main';
 import * as consts from 'src/consts';
 
-export type GeoHelperType = 'url' | 'commandline';
 export type LegacyOpenBehavior = 'samePane' | 'secondPane' | 'alwaysNew';
 export type OpenBehavior =
     | 'replaceCurrent'
@@ -61,10 +60,6 @@ export type PluginSettings = {
     autoAddLocationIfEmptyProperty: boolean;
     autoAddLocationExclude: string;
     fixFrontMatterOnPaste: boolean;
-    geoHelperPreferApp: boolean;
-    geoHelperType: GeoHelperType;
-    geoHelperCommand: string;
-    geoHelperUrl: string;
     tagForGeolocationNotes: string;
     handleGeolinksInNotes: boolean;
     handlePathEmbeds: boolean;
@@ -339,10 +334,6 @@ export const DEFAULT_SETTINGS: PluginSettings = {
     autoAddLocationIfEmptyProperty: true,
     autoAddLocationExclude: 'template',
     fixFrontMatterOnPaste: true,
-    geoHelperPreferApp: false,
-    geoHelperType: 'url',
-    geoHelperCommand: 'chrome',
-    geoHelperUrl: 'https://esm7.github.io/obsidian-geo-helper/',
     tagForGeolocationNotes: '',
     handleGeolinksInNotes: true,
     handlePathEmbeds: true,
@@ -432,25 +423,36 @@ export function convertLegacyDefaultState(
     return false;
 }
 
-function isLegacyCartoSource(source: TileSource): boolean {
-    const legacyHostPattern = /\bcarto(?:cdn|db)?\./i;
+function isCartoUrl(url?: string): boolean {
+    return /\bcarto(?:cdn|db)?\./i.test(url ?? '');
+}
+
+function isCartoSource(item: TileSource): boolean {
     return (
-        source.name?.toLowerCase() === 'cartodb' ||
-        legacyHostPattern.test(source.urlLight ?? '') ||
-        legacyHostPattern.test(source.urlDark ?? '')
+        (item.name ?? '').trim().toLowerCase() === 'cartodb' ||
+        isCartoUrl(item.urlLight)
     );
 }
 
 export function getTileSubdomains(mapSourceUrl: string): string[] {
-    const lowerUrl = mapSourceUrl.toLowerCase();
-    if (lowerUrl.includes('mt{s}')) {
-        return ['0', '1', '2', '3'];
-    }
-    if (
-        lowerUrl.includes('google.com') ||
-        lowerUrl.includes('googleapis.com')
-    ) {
-        return ['mt0', 'mt1', 'mt2', 'mt3'];
+    try {
+        const sanitized = mapSourceUrl
+            .replace(/\{s\}/gi, '__sub__')
+            .replace(/\{[^}]+\}/g, '0');
+        const hostname = new URL(sanitized).hostname.toLowerCase();
+        if (hostname.includes('mt__sub__')) {
+            return ['0', '1', '2', '3'];
+        }
+        if (
+            hostname === 'google.com' ||
+            hostname.endsWith('.google.com') ||
+            hostname === 'googleapis.com' ||
+            hostname.endsWith('.googleapis.com')
+        ) {
+            return ['mt0', 'mt1', 'mt2', 'mt3'];
+        }
+    } catch {
+        // Fall back to default subdomains for invalid or non-standard URLs.
     }
     return ['a', 'b', 'c'];
 }
@@ -459,6 +461,7 @@ export function removeLegacyPresets1(
     settings: PluginSettings & DepracatedFields,
 ): boolean {
     let changed = false;
+    settings.urlParsingRules ??= [];
     const googleMapsParsingRule = settings.urlParsingRules.findIndex(
         (rule) => rule.name == 'Google Maps' && rule.preset,
     );
@@ -467,42 +470,80 @@ export function removeLegacyPresets1(
         changed = true;
     }
 
+    settings.mapSources ??= [];
     const defaultSource = DEFAULT_SETTINGS.mapSources[0];
-    const hasLegacySource = settings.mapSources.some(isLegacyCartoSource);
-    if (hasLegacySource) {
-        let hasDefaultSource = settings.mapSources.some(
-            (item) =>
-                !isLegacyCartoSource(item) && item.name === defaultSource.name,
-        );
-        const migratedSources: TileSource[] = [];
-        for (const item of settings.mapSources) {
-            if (isLegacyCartoSource(item)) {
-                if (!hasDefaultSource) {
-                    migratedSources.push({ ...defaultSource });
-                    hasDefaultSource = true;
-                }
-            } else {
-                migratedSources.push(item);
-            }
+    const migratedSources: TileSource[] = [];
+    const indexMap = new Map<number, number>();
+    const removedIndices: number[] = [];
+
+    for (let oldIndex = 0; oldIndex < settings.mapSources.length; oldIndex++) {
+        const item = settings.mapSources[oldIndex];
+        if (!item || isCartoSource(item)) {
+            removedIndices.push(oldIndex);
+            changed = true;
+            continue;
         }
-        settings.mapSources = migratedSources;
-        if (
-            settings.defaultState &&
-            settings.defaultState.chosenMapSource >= settings.mapSources.length
-        ) {
-            settings.defaultState.chosenMapSource = 0;
+        if (isCartoUrl(item.urlDark)) {
+            delete item.urlDark;
+            changed = true;
         }
+        indexMap.set(oldIndex, migratedSources.length);
+        migratedSources.push(item);
+    }
+
+    let osmIndex = migratedSources.findIndex(
+        (item) => item.name === defaultSource.name,
+    );
+    if (osmIndex === -1) {
+        migratedSources.unshift({ ...defaultSource });
+        for (const [oldIndex, newIndex] of indexMap.entries()) {
+            indexMap.set(oldIndex, newIndex + 1);
+        }
+        osmIndex = 0;
         changed = true;
     }
 
-    if (
-        settings.mapSources.findIndex(
-            (item) => item.name == defaultSource.name,
-        ) === -1
-    ) {
-        settings.mapSources.unshift({ ...defaultSource });
-        changed = true;
+    for (const oldIndex of removedIndices) {
+        indexMap.set(oldIndex, osmIndex);
     }
+
+    settings.mapSources = migratedSources;
+
+    const remapSourceIndex = (idx: unknown): number => {
+        if (typeof idx !== 'number' || !Number.isInteger(idx)) {
+            return 0;
+        }
+        const mapped = indexMap.get(idx);
+        if (
+            mapped !== undefined &&
+            mapped >= 0 &&
+            mapped < settings.mapSources.length
+        ) {
+            return mapped;
+        }
+        return 0;
+    };
+
+    if (settings.defaultState) {
+        const remapped = remapSourceIndex(
+            settings.defaultState.chosenMapSource,
+        );
+        if (remapped !== settings.defaultState.chosenMapSource) {
+            settings.defaultState.chosenMapSource = remapped;
+            changed = true;
+        }
+    }
+
+    for (const preset of settings.savedStates ?? []) {
+        if (preset && preset.chosenMapSource !== undefined) {
+            const remapped = remapSourceIndex(preset.chosenMapSource);
+            if (remapped !== preset.chosenMapSource) {
+                preset.chosenMapSource = remapped;
+                changed = true;
+            }
+        }
+    }
+
     return changed;
 }
 

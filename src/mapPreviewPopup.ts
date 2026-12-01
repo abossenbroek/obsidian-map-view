@@ -108,6 +108,7 @@ export class MapPreviewPopup {
         this.popupDiv?.removeClass('show');
         this.popupObserver?.disconnect();
         this.popperInstance?.destroy();
+        this.map?.mapContainer?.onClose();
         // The animation makes it difficult to find the right time to clean up the popup div, so
         // we're just doing it a second after the popup closes
         window.setTimeout(() => {

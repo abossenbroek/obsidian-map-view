@@ -10,6 +10,7 @@ export class EmbeddedComponent extends Component {
     private app: App;
     private file: TFile;
     private settings: PluginSettings;
+    private map: EmbeddedMap | null = null;
 
     public constructor(
         contentEl: HTMLElement,
@@ -28,11 +29,10 @@ export class EmbeddedComponent extends Component {
     }
 
     loadFile() {}
-    unload() {}
 
     onload() {
         const query = `path:"${this.file.path}"`;
-        let map = new EmbeddedMap(
+        this.map = new EmbeddedMap(
             this.contentEl,
             null,
             this.app,
@@ -46,8 +46,11 @@ export class EmbeddedComponent extends Component {
             lock: true,
             autoFit: true,
         });
-        void map.open(fullState);
+        void this.map.open(fullState);
     }
 
-    onunload() {}
+    onunload() {
+        this.map?.mapContainer?.onClose();
+        this.map = null;
+    }
 }

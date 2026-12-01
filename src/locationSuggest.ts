@@ -20,9 +20,9 @@ class SuggestInfo extends GeoSearchResult {
 }
 
 export class LocationSuggest extends EditorSuggest<SuggestInfo> {
-    // Match [...](geo:), where the part inside the square brackets cannot be more square brackets (any character
-    // except '[' and ']')
-    private cursorInsideGeolinkFinder = /\[([^[\]]*?)\]\(geo:.*?\)/g;
+    // Match only empty/unfinished [...](geo:) links so moving the cursor into an existing
+    // geolink with coordinates never triggers external geocoding queries.
+    private cursorInsideGeolinkFinder = /\[([^[\]]*?)\]\(geo:\s*\)/g;
     private lastSearchTime = 0;
     private settings: PluginSettings;
     private searcher: GeoSearcher;
@@ -91,6 +91,7 @@ export class LocationSuggest extends EditorSuggest<SuggestInfo> {
             currentCursor,
             value.context.editor,
         );
+        if (!linkOfCursor) return;
         const finalResult = `[${value.context.query}](geo:${value.location.lat},${value.location.lng})`;
         value.context.editor.replaceRange(
             finalResult,

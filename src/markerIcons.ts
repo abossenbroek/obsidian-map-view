@@ -50,11 +50,232 @@ export function getIconFromRules(
     ];
 }
 
+const SAFE_CSS_COLOR_RE =
+    /^(#[0-9a-fA-F]{3,8}|[a-zA-Z]{1,30}(?:-[a-zA-Z]{1,15})?|rgba?\(\s*\d{1,3}(?:\s*,\s*\d{1,3}){2}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)|hsla?\(\s*\d{1,3}\s*,\s*\d{1,3}%\s*,\s*\d{1,3}%(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$/;
+
+const DANGEROUS_VALUE_RE = /url\s*\(|expression\s*\(|@import|javascript:|\\/i;
+
+const ALLOWED_ICON_TAGS = new Set([
+    'div',
+    'span',
+    'i',
+    'p',
+    'b',
+    'strong',
+    'em',
+    'small',
+    'svg',
+    'path',
+    'circle',
+    'rect',
+    'line',
+    'polyline',
+    'polygon',
+    'g',
+]);
+
+const ALLOWED_ICON_ATTRS = new Set([
+    'class',
+    'title',
+    'role',
+    'aria-label',
+    'aria-hidden',
+    'viewbox',
+    'd',
+    'fill',
+    'stroke',
+    'stroke-width',
+    'stroke-linecap',
+    'stroke-linejoin',
+    'cx',
+    'cy',
+    'r',
+    'x',
+    'y',
+    'x1',
+    'y1',
+    'x2',
+    'y2',
+    'width',
+    'height',
+    'points',
+    'xmlns',
+    'style',
+]);
+
+const ALLOWED_STYLE_PROPS = new Set([
+    'color',
+    'background-color',
+    'opacity',
+    'transform',
+    'top',
+    'left',
+    'margin',
+    'width',
+    'height',
+]);
+
+const SAFE_CSS_OPACITY_RE = /^(?:0|1|0?\.\d+)$/;
+const SAFE_CSS_LENGTH_RE =
+    /^(?:auto|0|-?\d+(?:\.\d+)?(?:px|%|em|rem))(?:\s+(?:auto|0|-?\d+(?:\.\d+)?(?:px|%|em|rem))){0,3}$/i;
+const SAFE_CSS_TRANSFORM_RE =
+    /^(?:none|(?:(?:translate[XY]?|scale[XY]?|rotate|matrix)\(\s*[-+\d.,\s%a-zA-Z]+\s*\)\s*)+)$/i;
+
+function hasControlChars(value: string): boolean {
+    for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        if (code <= 0x1f || code === 0x7f) return true;
+    }
+    return false;
+}
+
+export function sanitizeCssColor(value: string | undefined): string {
+    if (typeof value !== 'string') return '';
+    const trimmed = value.trim();
+    if (
+        !trimmed ||
+        hasControlChars(trimmed) ||
+        /[;{}\\]/.test(trimmed) ||
+        DANGEROUS_VALUE_RE.test(trimmed)
+    ) {
+        return '';
+    }
+    return SAFE_CSS_COLOR_RE.test(trimmed) ? trimmed : '';
+}
+
+function sanitizeInlineStyle(styleValue: string): string {
+    if (
+        !styleValue ||
+        hasControlChars(styleValue) ||
+        /[{}]/.test(styleValue) ||
+        DANGEROUS_VALUE_RE.test(styleValue)
+    ) {
+        return '';
+    }
+    const safeDeclarations: string[] = [];
+    for (const part of styleValue.split(';')) {
+        const colonIdx = part.indexOf(':');
+        if (colonIdx === -1) continue;
+        const prop = part.slice(0, colonIdx).trim().toLowerCase();
+        const val = part.slice(colonIdx + 1).trim();
+        if (!ALLOWED_STYLE_PROPS.has(prop) || !val) continue;
+        if (prop === 'color' || prop === 'background-color') {
+            const lowerVal = val.toLowerCase();
+            if (
+                lowerVal === 'transparent' ||
+                lowerVal === 'currentcolor' ||
+                lowerVal === 'inherit'
+            ) {
+                safeDeclarations.push(`${prop}: ${val}`);
+            } else {
+                const safeColor = sanitizeCssColor(val);
+                if (safeColor) safeDeclarations.push(`${prop}: ${safeColor}`);
+            }
+        } else if (prop === 'opacity') {
+            if (SAFE_CSS_OPACITY_RE.test(val)) {
+                safeDeclarations.push(`${prop}: ${val}`);
+            }
+        } else if (prop === 'transform') {
+            if (SAFE_CSS_TRANSFORM_RE.test(val)) {
+                safeDeclarations.push(`${prop}: ${val}`);
+            }
+        } else if (SAFE_CSS_LENGTH_RE.test(val)) {
+            safeDeclarations.push(`${prop}: ${val}`);
+        }
+    }
+    return safeDeclarations.join('; ');
+}
+
+function removeAttr(el: Element, attr: Attr) {
+    if (attr.namespaceURI) {
+        el.removeAttributeNS(attr.namespaceURI, attr.localName);
+    } else {
+        el.removeAttribute(attr.name);
+    }
+}
+
+function sanitizeImportedNode(node: Node): Node | null {
+    if (node.nodeType === Node.TEXT_NODE) {
+        return node;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) {
+        return null;
+    }
+    const el = node as Element;
+    const tag = el.tagName.toLowerCase();
+    if (!ALLOWED_ICON_TAGS.has(tag)) {
+        return null;
+    }
+
+    for (const attr of Array.from(el.attributes)) {
+        const lowerName = attr.name.toLowerCase();
+        if (!ALLOWED_ICON_ATTRS.has(lowerName)) {
+            removeAttr(el, attr);
+            continue;
+        }
+        const rawVal = attr.value;
+        if (hasControlChars(rawVal)) {
+            removeAttr(el, attr);
+            continue;
+        }
+
+        if (lowerName === 'style') {
+            const safeStyle = sanitizeInlineStyle(rawVal);
+            if (safeStyle) {
+                el.setAttribute('style', safeStyle);
+            } else {
+                removeAttr(el, attr);
+            }
+        } else if (lowerName === 'fill' || lowerName === 'stroke') {
+            const trimmed = rawVal.trim();
+            const lowerVal = trimmed.toLowerCase();
+            if (
+                lowerVal === 'none' ||
+                lowerVal === 'currentcolor' ||
+                lowerVal === 'transparent' ||
+                sanitizeCssColor(trimmed) !== ''
+            ) {
+                el.setAttribute(attr.name, trimmed);
+            } else {
+                removeAttr(el, attr);
+            }
+        } else if (lowerName === 'xmlns') {
+            if (rawVal.trim() !== 'http://www.w3.org/2000/svg') {
+                removeAttr(el, attr);
+            }
+        } else if (DANGEROUS_VALUE_RE.test(rawVal)) {
+            removeAttr(el, attr);
+        }
+    }
+
+    for (const child of Array.from(el.childNodes)) {
+        if (!sanitizeImportedNode(child)) {
+            el.removeChild(child);
+        }
+    }
+    return el;
+}
+
 export function getIconFromOptions(
     iconSpec: IconOptions,
     badgeOptions: IconBadgeOptions[],
     iconFactory: IconFactory,
 ): leaflet.Icon | leaflet.DivIcon {
+    // Strip untrusted innerHTML and sanitize color fields before constructing icons
+    const {
+        innerHTML: _ignoredInnerHtml,
+        iconColor,
+        markerColor,
+        ...restSpec
+    } = (iconSpec ?? {}) as IconOptions & { innerHTML?: unknown };
+    const safeIconColor = sanitizeCssColor(iconColor);
+    const safeMarkerColor = sanitizeCssColor(markerColor);
+    const safeSpec: IconOptions = {
+        ...restSpec,
+        ...(safeIconColor ? { iconColor: safeIconColor } : {}),
+        ...(safeMarkerColor ? { markerColor: safeMarkerColor } : {}),
+    };
+
     // Ugly hack for obsidian-leaflet compatability, see https://github.com/esm7/obsidian-map-view/issues/6
     // @ts-ignore
     const backupL = L;
@@ -62,21 +283,19 @@ export function getIconFromOptions(
     try {
         // @ts-ignore
         L = localL;
-        if (iconSpec?.shape == 'simple-circle') {
-            icon = createSimpleCircleMarker(iconSpec, iconFactory);
+        if (safeSpec.shape == 'simple-circle') {
+            icon = createSimpleCircleMarker(safeSpec, iconFactory);
         } else {
-            // We check for iconSpec.icon to allow a custom innerHTML specification for some rules,
-            // and in such a case, do not wish to override the innerHTML by the icon rendition. See getIconFromRules above
             const extraMarkerOptions: leaflet.ExtraMarkers.IconOptions =
-                iconSpec.icon
+                safeSpec.icon
                     ? {
-                          ...(iconSpec as leaflet.ExtraMarkers.IconOptions),
+                          ...(safeSpec as leaflet.ExtraMarkers.IconOptions),
                           innerHTML: getInternalIconFromOptions(
-                              iconSpec,
+                              safeSpec,
                               iconFactory,
                           ),
                       }
-                    : (iconSpec as leaflet.ExtraMarkers.IconOptions);
+                    : (safeSpec as leaflet.ExtraMarkers.IconOptions);
             icon = leaflet.ExtraMarkers.icon(extraMarkerOptions);
         }
     } finally {
@@ -131,13 +350,28 @@ function createBadge(
 ) {
     const badgeDiv = iconDiv.createDiv();
     badgeDiv.classList.add('mv-badge', badgePositionClass);
-    badgeDiv.style.backgroundColor = badgeOptions.backColor;
-    badgeDiv.style.color = badgeOptions.textColor;
-    if (badgeOptions.border) badgeDiv.style.border = badgeOptions.border;
+    const backColor = sanitizeCssColor(badgeOptions.backColor);
+    if (backColor) badgeDiv.style.backgroundColor = backColor;
+    const textColor = sanitizeCssColor(badgeOptions.textColor);
+    if (textColor) badgeDiv.style.color = textColor;
+    if (
+        badgeOptions.border &&
+        !hasControlChars(badgeOptions.border) &&
+        !/[;{}\\]/.test(badgeOptions.border) &&
+        !DANGEROUS_VALUE_RE.test(badgeOptions.border)
+    ) {
+        badgeDiv.style.border = badgeOptions.border;
+    }
     const textSpan = badgeDiv.createSpan('mv-badge-text');
     textSpan.setText(badgeOptions.badge);
-    if (badgeOptions.cssFilters)
+    if (
+        badgeOptions.cssFilters &&
+        !hasControlChars(badgeOptions.cssFilters) &&
+        !/[;{}\\]/.test(badgeOptions.cssFilters) &&
+        !DANGEROUS_VALUE_RE.test(badgeOptions.cssFilters)
+    ) {
         textSpan.style.filter = badgeOptions.cssFilters;
+    }
 }
 
 export function createIconElement(
@@ -147,32 +381,22 @@ export function createIconElement(
     if ('html' in icon.options) {
         const element = containerEl.createDiv();
         const html = icon.options.html;
+        const doc = containerEl.ownerDocument;
         if (typeof html === 'string') {
             const parsed = new DOMParser().parseFromString(html, 'text/html');
-            for (const dangerous of Array.from(
-                parsed.body.querySelectorAll('script, iframe, object, embed'),
-            )) {
-                dangerous.remove();
-            }
-            for (const el of Array.from(parsed.body.querySelectorAll('*'))) {
-                for (const attr of Array.from(el.attributes)) {
-                    if (
-                        attr.name.toLowerCase().startsWith('on') ||
-                        attr.value
-                            .trim()
-                            .toLowerCase()
-                            .startsWith('javascript:')
-                    ) {
-                        el.removeAttribute(attr.name);
-                    }
+            for (const child of Array.from(parsed.body.childNodes)) {
+                const sanitized = sanitizeImportedNode(
+                    doc.importNode(child, true),
+                );
+                if (sanitized) {
+                    element.appendChild(sanitized);
                 }
             }
-            const doc = containerEl.ownerDocument;
-            for (const child of Array.from(parsed.body.childNodes)) {
-                element.appendChild(doc.importNode(child, true));
-            }
         } else if (html instanceof HTMLElement) {
-            element.appendChild(html.cloneNode(true));
+            const sanitized = sanitizeImportedNode(doc.importNode(html, true));
+            if (sanitized) {
+                element.appendChild(sanitized);
+            }
         }
         return element;
     } else return icon.createIcon();
@@ -192,6 +416,7 @@ function getInternalIconFromOptions(
     iconFactory: IconFactory,
 ): string {
     const errorIcon = '<p class="mv-emoji-icon" style="color:white">❓</p>';
+    if (!iconSpec.icon) return errorIcon;
     if (isFontAwesome(iconSpec.icon)) {
         // The behavior of Leaflet Extra Markers is to render Font Awesome with Web Fonts & CSS, which has
         // proven too slow for displaying hundreds of markers.
@@ -202,7 +427,7 @@ function getInternalIconFromOptions(
         return icon ? new XMLSerializer().serializeToString(icon) : errorIcon;
     } else if (isText(iconSpec.icon)) {
         // Emoji or other short textual icon
-        const color = escapeHtml(iconSpec.iconColor ?? 'white');
+        const color = sanitizeCssColor(iconSpec.iconColor) || 'white';
         const safeIcon = escapeHtml(iconSpec.icon);
         return `<p class="mv-emoji-icon" style="color:${color}">${safeIcon}</p>`;
     } else return errorIcon;
@@ -251,7 +476,7 @@ export class IconFactory {
         const newIcon = faIcon(newIconDef);
         if (!newIcon) return null;
         const iconNode = newIcon.node[0] as SVGElement;
-        iconNode.style.color = iconSpec.iconColor ?? 'white';
+        iconNode.style.color = sanitizeCssColor(iconSpec.iconColor) || 'white';
         return iconNode;
     }
 }
@@ -278,10 +503,13 @@ function createSimpleCircleMarker(
     iconFactory: IconFactory,
 ): leaflet.DivIcon {
     const internalIcon = getInternalIconFromOptions(iconSpec, iconFactory);
-    const markerColor = escapeHtml(iconSpec.markerColor ?? '');
+    const markerColor = sanitizeCssColor(iconSpec.markerColor);
+    const styleAttr = markerColor
+        ? ` style="background-color: ${markerColor}"`
+        : '';
     const circleIcon = leaflet.divIcon({
         className: '',
-        html: `<div class="mv-simple-circle-marker" style="background-color: ${markerColor}">
+        html: `<div class="mv-simple-circle-marker"${styleAttr}>
 		           ${internalIcon}
 		       </div>`,
         iconSize: [30, 30],

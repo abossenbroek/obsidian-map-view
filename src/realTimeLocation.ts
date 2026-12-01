@@ -14,7 +14,7 @@ export type RealTimeLocation = {
 let initialized = false;
 let stopTrying = false;
 let containers: MapContainer[] = [];
-let watchId = 0;
+let watchId: number | null = null;
 let lastLocation: RealTimeLocation = null;
 let stalenessTimeout: number | null = null;
 let everReceivedLocation = false;
@@ -105,7 +105,9 @@ function onUpdate(position: GeolocationPosition) {
     for (const container of containers) {
         container.setRealTimeLocation(location);
     }
-    scheduleStalenessTimeout();
+    if (containers.length > 0) {
+        scheduleStalenessTimeout();
+    }
 }
 
 function onError(error: GeolocationPositionError) {
@@ -120,7 +122,11 @@ function onError(error: GeolocationPositionError) {
         console.warn(
             'Map View will stop querying the real-time location for this session.',
         );
-        navigator.geolocation.clearWatch(watchId);
+        if (watchId !== null) {
+            navigator.geolocation?.clearWatch(watchId);
+            watchId = null;
+        }
+        initialized = false;
         stopTrying = true;
         stopStalenessWatcher();
     }
@@ -162,10 +168,22 @@ export function registerToLocationUpdates(
 export function unregisterLocationUpdates(mapContainer: MapContainer) {
     containers.remove(mapContainer);
     if (containers.length === 0) {
-        if (watchId !== 0) {
-            navigator.geolocation.clearWatch(watchId);
-            initialized = false;
-            stopStalenessWatcher();
+        if (watchId !== null) {
+            navigator.geolocation?.clearWatch(watchId);
+            watchId = null;
         }
+        initialized = false;
+        stopStalenessWatcher();
     }
+}
+
+export function cleanupRealTimeLocation(): void {
+    if (watchId !== null) {
+        navigator.geolocation?.clearWatch(watchId);
+        watchId = null;
+    }
+    stopStalenessWatcher();
+    containers = [];
+    initialized = false;
+    lastLocation = null;
 }

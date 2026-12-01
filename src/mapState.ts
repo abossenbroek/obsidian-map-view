@@ -1,5 +1,4 @@
 import * as leaflet from 'leaflet';
-import queryString from 'query-string';
 import type { ViewSettings } from './mapContainer';
 
 /** Represents a logical state of the map, in separation from the map display */
@@ -113,19 +112,33 @@ export function stateToRawObject(state: MapState) {
 }
 
 export function stateToUrl(state: MapState) {
-    return queryString.stringify(stateToRawObject(state));
+    const params = new URLSearchParams();
+    const raw = stateToRawObject(state);
+    for (const key of Object.keys(raw).sort()) {
+        const value = raw[key as keyof typeof raw];
+        if (value !== undefined && value !== null) {
+            params.set(key, String(value));
+        }
+    }
+    return params.toString();
 }
 
 function parseOptionalInt(value: unknown): number | null {
-    if (typeof value === 'number') return Math.trunc(value);
-    if (typeof value === 'string' && value.length > 0)
-        return parseInt(value, 10);
+    if (typeof value === 'number')
+        return Number.isNaN(value) ? null : Math.trunc(value);
+    if (typeof value === 'string' && value.length > 0) {
+        const parsed = parseInt(value, 10);
+        return Number.isNaN(parsed) ? null : parsed;
+    }
     return null;
 }
 
 function parseOptionalFloat(value: unknown): number | null {
-    if (typeof value === 'number') return value;
-    if (typeof value === 'string' && value.length > 0) return parseFloat(value);
+    if (typeof value === 'number') return Number.isNaN(value) ? null : value;
+    if (typeof value === 'string' && value.length > 0) {
+        const parsed = parseFloat(value);
+        return Number.isNaN(parsed) ? null : parsed;
+    }
     return null;
 }
 

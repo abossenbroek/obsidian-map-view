@@ -72,7 +72,7 @@ export class BasesMapView extends BasesView {
     }
 
     onunload() {
-        // TODO
+        this.mapContainer?.onClose();
     }
 
     setHeight(height: number) {

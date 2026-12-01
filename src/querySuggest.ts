@@ -50,10 +50,13 @@ export class QuerySuggest extends PopoverSuggest<Suggestion> {
     }
 
     open() {
+        const rect =
+            this.sourceElement.getClientRects()[0] ??
+            this.sourceElement.getBoundingClientRect();
+        if (!rect) return;
         this.suggestionsDiv = this.app.workspace.containerEl.createDiv({
-            cls: 'suggestion-container mod-search-suggestion',
+            cls: 'suggestion-container mod-search-suggestion mv-query-suggest',
         });
-        const rect = this.sourceElement.getClientRects()[0];
         this.suggestionsDiv.setCssProps({
             top: `${rect.bottom}px`,
             left: `${rect.left}px`,
@@ -126,8 +129,10 @@ export class QuerySuggest extends PopoverSuggest<Suggestion> {
     }
 
     clear() {
-        while (this.suggestionsDiv.firstChild)
-            this.suggestionsDiv.removeChild(this.suggestionsDiv.firstChild);
+        if (this.suggestionsDiv) {
+            while (this.suggestionsDiv.firstChild)
+                this.suggestionsDiv.removeChild(this.suggestionsDiv.firstChild);
+        }
         this.selection = null;
         this.lastSuggestions = [];
     }
@@ -255,10 +260,11 @@ export class QuerySuggest extends PopoverSuggest<Suggestion> {
     }
 
     close() {
-        this.suggestionsDiv.remove();
+        this.suggestionsDiv?.remove();
         this.clear();
         for (const [eventName, handler] of this.eventHandlers)
             this.sourceElement.removeEventListener(eventName, handler);
+        this.eventHandlers = [];
     }
 
     updateSelection(newSelection: Suggestion) {

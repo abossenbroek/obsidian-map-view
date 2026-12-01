@@ -31,6 +31,41 @@ export type RoutingResult = {
     path: GeoJSON;
 };
 
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function sanitizeExtraParams(
+    extra: Record<string, unknown> | null | undefined,
+): Record<string, unknown> {
+    const clean: Record<string, unknown> = {};
+    if (!extra || typeof extra !== 'object') return clean;
+    for (const [key, value] of Object.entries(extra)) {
+        if (!FORBIDDEN_KEYS.has(key)) {
+            clean[key] = value;
+        }
+    }
+    return clean;
+}
+
+function redactApiKey(value: unknown, apiKey?: string): string {
+    let text =
+        value instanceof Error
+            ? value.message
+            : typeof value === 'string'
+              ? value
+              : typeof value === 'number' || typeof value === 'boolean'
+                ? String(value)
+                : 'Unknown error';
+    text = text.replace(/((?:api_?)?key=)[^&\s'"]+/gi, '$1[REDACTED]');
+    if (apiKey) {
+        text = text.split(apiKey).join('[REDACTED]');
+        const encoded = encodeURIComponent(apiKey);
+        if (encoded !== apiKey) {
+            text = text.split(encoded).join('[REDACTED]');
+        }
+    }
+    return text;
+}
+
 export async function calcRoute(
     from: leaflet.LatLng,
     to: leaflet.LatLng,
@@ -44,6 +79,7 @@ export async function calcRoute(
         );
     }
     const requestBody = {
+        ...sanitizeExtraParams(settings.routingGraphHopperExtra),
         profile: params.profile,
         points: [
             [from.lng, from.lat],
@@ -52,16 +88,35 @@ export async function calcRoute(
         instructions: false,
         points_encoded: false,
         elevation: true,
-        ...(settings.routingGraphHopperExtra ?? {}),
     };
-    const resultContent = await request({
-        url: `https://graphhopper.com/api/1/route?key=${settings.routingGraphHopperApiKey}`,
-        method: 'POST',
-        body: JSON.stringify(requestBody),
-        headers: {
-            'Content-Type': 'application/json',
-        },
-    });
+    let resultContent: string;
+    try {
+        resultContent = await request({
+            url: `https://graphhopper.com/api/1/route?key=${encodeURIComponent(settings.routingGraphHopperApiKey)}`,
+            method: 'POST',
+            body: JSON.stringify(requestBody),
+            headers: {
+                'Content-Type': 'application/json',
+            },
+        });
+    } catch (e) {
+        const redactedMessage = redactApiKey(
+            e,
+            settings.routingGraphHopperApiKey,
+        );
+        if (e instanceof Error) {
+            e.message = redactedMessage;
+            if (e.stack) {
+                e.stack = redactApiKey(
+                    e.stack,
+                    settings.routingGraphHopperApiKey,
+                );
+            }
+            throw e;
+        }
+        const error = new Error(redactedMessage);
+        throw error;
+    }
     const result = JSON.parse(resultContent) as GraphHopperResponse;
     if (
         !result?.paths ||
@@ -107,6 +162,9 @@ export async function doRouting(
         map.addFloatingRoute(routingResult);
     } catch (e) {
         new Notice('Routing error, see log for more details.');
-        console.error('Routing error:', e);
+        console.error(
+            'Routing error:',
+            redactApiKey(e, settings.routingGraphHopperApiKey),
+        );
     }
 }

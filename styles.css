@@ -357,20 +357,20 @@ div.map-view-highlight.marker-cluster {
     width: 100%;
 }
 
-.mv-setting-input-medium {
+.setting-item-control input.mv-setting-input-medium {
     width: 10em;
 }
 
-.mv-setting-input-short {
+.setting-item-control input.mv-setting-input-short {
     width: 3em;
 }
 
-.mv-setting-compact {
+.setting-item.mv-setting-compact {
     padding: 5px;
     border-top: none;
 }
 
-.mv-setting-flush {
+.setting-item.mv-setting-flush {
     padding: 0;
     border-top: none;
 }
@@ -379,10 +379,11 @@ div.map-view-highlight.marker-cluster {
     padding-right: 10px;
 }
 
-.mv-setting-input-error {
+.setting-item-control input.mv-setting-input-error {
     border-color: var(--text-error);
 }
 
+.workspace-leaf-content .view-content.mv-map-parent,
 .mv-map-parent {
     padding: 0;
 }
@@ -393,6 +394,10 @@ div.map-view-highlight.marker-cluster {
     height: 100%;
 }
 
-.mv-new-preset-input {
+.newPresetDialogLine input.mv-new-preset-input {
     width: 100%;
+}
+
+.mv-query-suggest {
+    position: fixed;
 }

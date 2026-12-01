@@ -177,9 +177,16 @@ async function doDownloadJob(job: Job) {
             });
             if (job.abortController.signal.aborted) break;
         } catch (error) {
-            console.error(`Failed to download tile: ${tile.url}`, error);
+            const redactedUrl = tile.url.split('?')[0];
+            const rawDetails =
+                error instanceof Error ? error.message : String(error);
+            const redactedDetails = rawDetails.replace(
+                /(https?:\/\/[^\s?]+)\?[^\s'"]*/gi,
+                '$1?[REDACTED]',
+            );
             console.error(
-                `Error details: ${error instanceof Error ? error.message : String(error)}`,
+                `Failed to download tile: ${redactedUrl}`,
+                redactedDetails,
             );
             new Notice(
                 'Offline tiles downloaded failed, see the console for more details.',

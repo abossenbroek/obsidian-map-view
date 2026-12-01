@@ -14,7 +14,6 @@ import {
     Notice,
 } from 'obsidian';
 
-import 'core-js/actual/structured-clone';
 import { ViewPlugin } from '@codemirror/view';
 import * as consts from 'src/consts';
 import * as leaflet from 'leaflet';
@@ -37,9 +36,11 @@ import { IconFactory } from 'src/markerIcons';
 import { DisplayRulesCache } from 'src/displayRulesCache';
 import {
     askForLocation,
+    cleanupRealTimeLocation,
     isLocationPossiblyAvailable,
 } from 'src/realTimeLocation';
 import {
+    getLinkReplaceDomEventHandlers,
     getLinkReplaceEditorPlugin,
     type GeoLinkReplacePlugin,
     replaceLinksPostProcessor,
@@ -73,53 +74,6 @@ import { MapPreviewPopup } from 'src/mapPreviewPopup';
 import { LayerCache } from 'src/layerCache';
 import { BaseGeoLayer, cacheTagsFromLayers } from 'src/baseGeoLayer';
 import { makeSettingsReactive } from 'src/settingsReactive.svelte';
-
-interface MapViewWindow extends Window {
-    handleMapViewGeoLink?: (
-        event: PointerEvent,
-        documentLocation: number,
-        markerId: string,
-        lat: string,
-        lng: string,
-    ) => void;
-    handleMapViewContextMenu?: (
-        event: PointerEvent,
-        documentLocation: number,
-        markerId: string,
-        lat: string,
-        lng: string,
-        name: string,
-    ) => void;
-    handlePointerUp?: (
-        event: PointerEvent,
-        documentLocation: number,
-        markerId: string,
-        lat: string,
-        lng: string,
-    ) => void;
-    handlePointerDown?: (
-        event: PointerEvent,
-        documentLocation: number,
-        markerId: string,
-        lat: string,
-        lng: string,
-    ) => void;
-    handleTouchStart?: (
-        event: PointerEvent,
-        documentLocation: number,
-        markerId: string,
-        lat: string,
-        lng: string,
-    ) => void;
-    createMapPopup?: (
-        event: PointerEvent,
-        documentLocation: number,
-        markerId: string,
-        lat: string,
-        lng: string,
-    ) => void;
-    closeMapPopup?: (event: PointerEvent) => void;
-}
 
 export default class MapViewPlugin extends Plugin {
     settings: PluginSettings;
@@ -167,7 +121,10 @@ export default class MapViewPlugin extends Plugin {
         });
 
         this.editorLinkReplacePlugin = getLinkReplaceEditorPlugin(this);
-        this.registerEditorExtension(this.editorLinkReplacePlugin);
+        this.registerEditorExtension([
+            this.editorLinkReplacePlugin,
+            getLinkReplaceDomEventHandlers(this),
+        ]);
 
         this.displayRulesCache = new DisplayRulesCache(this.app);
         this.displayRulesCache.build(this.settings.displayRules);
@@ -632,161 +589,6 @@ export default class MapViewPlugin extends Plugin {
 
         this.addSettingTab(new SettingsTab(this.app, this));
 
-        // As part of geoLinkReplacers.ts, geolinks in notes are embedded with mouse events that
-        // override the default Obsidian behavior.
-        // We can only add these as strings, so to make this work, the functions that handle these mouse
-        // events need to be global.
-        const mapViewWindow = window as MapViewWindow;
-        // This one handles a geolink in a note.
-        mapViewWindow.handleMapViewGeoLink = (
-            event: PointerEvent,
-            documentLocation: number,
-            markerId: string,
-            lat: string,
-            lng: string,
-        ) => {
-            event.preventDefault();
-            // Special iOS behavior (https://github.com/esm7/obsidian-map-view/issues/301)
-            if (!Platform.isIosApp) event.stopImmediatePropagation();
-            const location = new leaflet.LatLng(
-                parseFloat(lat),
-                parseFloat(lng),
-            );
-            void this.openMapWithLocation(
-                location,
-                utils.mouseEventToOpenMode(this.settings, event, 'openMap'),
-                null,
-                null,
-                false,
-                markerId,
-            );
-            this.mapPreviewPopup?.close(event);
-        };
-
-        mapViewWindow.handleMapViewContextMenu = (
-            event: PointerEvent,
-            documentLocation: number,
-            markerId: string,
-            lat: string,
-            lng: string,
-            name: string,
-        ) => {
-            // Special iOS behavior (https://github.com/esm7/obsidian-map-view/issues/301)
-            if (!this.settings.handleGeolinkContextMenu || Platform.isIosApp)
-                return;
-            event.preventDefault();
-            event.stopImmediatePropagation();
-            const location = new leaflet.LatLng(
-                parseFloat(lat),
-                parseFloat(lng),
-            );
-            this.mapPreviewPopup?.close(event);
-            let menu = new Menu();
-            menus.addShowOnMap(
-                menu,
-                location,
-                null,
-                null,
-                this,
-                this.settings,
-                markerId,
-            );
-            menus.addOpenWith(menu, location, name, this.settings);
-            menu.showAtPosition(event);
-        };
-
-        mapViewWindow.handlePointerUp = (
-            event: PointerEvent,
-            documentLocation: number,
-            markerId: string,
-            lat: string,
-            lng: string,
-        ) => {
-            // Special iOS behavior (https://github.com/esm7/obsidian-map-view/issues/301)
-            if (!Platform.isIosApp) {
-                event.preventDefault();
-                event.stopImmediatePropagation();
-            }
-        };
-
-        mapViewWindow.handlePointerDown = (
-            event: PointerEvent,
-            documentLocation: number,
-            markerId: string,
-            lat: string,
-            lng: string,
-        ) => {
-            // Special iOS behavior (https://github.com/esm7/obsidian-map-view/issues/301)
-            if (!Platform.isIosApp) {
-                event.preventDefault();
-                event.stopImmediatePropagation();
-            }
-            this.mapPreviewPopup?.close(event);
-        };
-
-        mapViewWindow.handleTouchStart = (
-            event: PointerEvent,
-            documentLocation: number,
-            markerId: string,
-            lat: string,
-            lng: string,
-        ) => {
-            // Special iOS behavior (https://github.com/esm7/obsidian-map-view/issues/301)
-            // Unfortunately this means that a single tap launches the link in iOS, even if the user intended to drag.
-            if (Platform.isIosApp) {
-                mapViewWindow.handleMapViewGeoLink?.(
-                    event,
-                    documentLocation,
-                    markerId,
-                    lat,
-                    lng,
-                );
-            }
-        };
-
-        // As part of geoLinkReplacers.ts, geolinks in notes are embedded with mouse events that
-        // override the default Obsidian behavior.
-        // We can only add these as strings, so to make this work, the functions that handle these mouse
-        // events need to be global.
-        // This one opens a map preview popup on mouse enter.
-        mapViewWindow.createMapPopup = (
-            event: PointerEvent,
-            documentLocation: number,
-            markerId: string,
-            lat: string,
-            lng: string,
-        ) => {
-            if (!this.settings.showGeolinkPreview) return;
-            if (this.mapPreviewPopup) {
-                this.mapPreviewPopup.close(event);
-                this.mapPreviewPopup = null;
-            }
-            // See the class comment in MapPreviewPopup.
-            // This is inefficient: the map is loaded every time a user hovers a link, which can be time-consuming
-            // for huge vaults.
-            this.mapPreviewPopup = new MapPreviewPopup(
-                this.settings,
-                this,
-                this.app,
-            );
-            void this.mapPreviewPopup.open(
-                event,
-                documentLocation,
-                markerId,
-                lat,
-                lng,
-            );
-        };
-
-        // As part of geoLinkReplacers.ts, geolinks in notes are embedded with mouse events that
-        // override the default Obsidian behavior.
-        // We can only add these as strings, so to make this work, the functions that handle these mouse
-        // events need to be global.
-        // This one closes the map preview popup on mouse leave.
-        mapViewWindow.closeMapPopup = (event: PointerEvent) => {
-            this.mapPreviewPopup?.close(event);
-        };
-
         // Add items to the file context menu (run when the context menu is built)
         // This is the context menu in the File Explorer and clicking "More options" (three dots) from within a file.
         this.registerEvent(
@@ -1113,15 +915,146 @@ export default class MapViewPlugin extends Plugin {
         return null;
     }
 
+    public openGeoLink(
+        event: MouseEvent | TouchEvent,
+        _documentLocation: number | null,
+        markerId: string | null,
+        lat: string,
+        lng: string,
+    ) {
+        const parsedLat = parseFloat(lat);
+        const parsedLng = parseFloat(lng);
+        if (!Number.isFinite(parsedLat) || !Number.isFinite(parsedLng)) return;
+        event.preventDefault();
+        // Special iOS behavior (https://github.com/esm7/obsidian-map-view/issues/301)
+        if (!Platform.isIosApp) event.stopImmediatePropagation();
+        const location = new leaflet.LatLng(parsedLat, parsedLng);
+        const openMode =
+            'button' in event
+                ? utils.mouseEventToOpenMode(this.settings, event, 'openMap')
+                : this.settings.openMapBehavior;
+        void this.openMapWithLocation(
+            location,
+            openMode,
+            null,
+            null,
+            false,
+            markerId,
+        );
+        this.closeGeoLinkPreview();
+    }
+
+    public openGeoLinkContextMenu(
+        event: MouseEvent,
+        _documentLocation: number | null,
+        markerId: string | null,
+        lat: string,
+        lng: string,
+        name: string,
+    ): boolean {
+        // Special iOS behavior (https://github.com/esm7/obsidian-map-view/issues/301)
+        if (!this.settings.handleGeolinkContextMenu || Platform.isIosApp)
+            return false;
+        const parsedLat = parseFloat(lat);
+        const parsedLng = parseFloat(lng);
+        if (!Number.isFinite(parsedLat) || !Number.isFinite(parsedLng))
+            return false;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        const location = new leaflet.LatLng(parsedLat, parsedLng);
+        this.closeGeoLinkPreview();
+        let menu = new Menu();
+        menus.addShowOnMap(
+            menu,
+            location,
+            null,
+            null,
+            this,
+            this.settings,
+            markerId,
+        );
+        menus.addOpenWith(menu, location, name, this.settings);
+        menu.showAtPosition(event);
+        return true;
+    }
+
+    public handleGeoLinkPointerUp(event: PointerEvent): boolean {
+        // Special iOS behavior (https://github.com/esm7/obsidian-map-view/issues/301)
+        if (!Platform.isIosApp) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            return true;
+        }
+        return false;
+    }
+
+    public handleGeoLinkPointerDown(event: PointerEvent): boolean {
+        // Special iOS behavior (https://github.com/esm7/obsidian-map-view/issues/301)
+        this.closeGeoLinkPreview();
+        if (!Platform.isIosApp) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            return true;
+        }
+        return false;
+    }
+
+    public handleGeoLinkTouchStart(
+        event: TouchEvent,
+        documentLocation: number | null,
+        markerId: string | null,
+        lat: string,
+        lng: string,
+    ): boolean {
+        // Special iOS behavior (https://github.com/esm7/obsidian-map-view/issues/301)
+        // Unfortunately this means that a single tap launches the link in iOS, even if the user intended to drag.
+        if (Platform.isIosApp) {
+            this.openGeoLink(event, documentLocation, markerId, lat, lng);
+            return true;
+        }
+        return false;
+    }
+
+    public openGeoLinkPreview(
+        event: MouseEvent,
+        documentLocation: number | null,
+        markerId: string | null,
+        lat: string,
+        lng: string,
+    ) {
+        if (!this.settings.showGeolinkPreview) return;
+        const parsedLat = parseFloat(lat);
+        const parsedLng = parseFloat(lng);
+        if (!Number.isFinite(parsedLat) || !Number.isFinite(parsedLng)) return;
+        if (this.mapPreviewPopup) {
+            this.mapPreviewPopup.close(null);
+            this.mapPreviewPopup = null;
+        }
+        // See the class comment in MapPreviewPopup.
+        // This is inefficient: the map is loaded every time a user hovers a link, which can be time-consuming
+        // for huge vaults.
+        this.mapPreviewPopup = new MapPreviewPopup(
+            this.settings,
+            this,
+            this.app,
+        );
+        void this.mapPreviewPopup.open(
+            event as PointerEvent,
+            documentLocation,
+            markerId,
+            lat,
+            lng,
+        );
+    }
+
+    public closeGeoLinkPreview() {
+        this.mapPreviewPopup?.close(null);
+        this.mapPreviewPopup = null;
+    }
+
     onunload() {
-        const mapViewWindow = window as MapViewWindow;
-        delete mapViewWindow.handleMapViewGeoLink;
-        delete mapViewWindow.handleMapViewContextMenu;
-        delete mapViewWindow.handlePointerUp;
-        delete mapViewWindow.handlePointerDown;
-        delete mapViewWindow.handleTouchStart;
-        delete mapViewWindow.createMapPopup;
-        delete mapViewWindow.closeMapPopup;
+        this.closeGeoLinkPreview();
+        cleanupRealTimeLocation();
         if (this.settings.handlePathEmbeds) {
             const embedRegistry: EmbedRegistry = this.app.embedRegistry;
             if (embedRegistry) {
@@ -1472,7 +1405,7 @@ export default class MapViewPlugin extends Plugin {
                     'This happened on container:',
                     mapContainer,
                     'which:',
-                    activeDocument.contains(mapContainer.display.mapDiv),
+                    Boolean(mapContainer.display.mapDiv?.isConnected),
                 );
             }
         }
@@ -1532,7 +1465,7 @@ export default class MapViewPlugin extends Plugin {
     private maintainMapContainersList() {
         const cleanedContainers = this.allMapContainers.filter(
             (mapContainer) => {
-                return activeDocument.contains(mapContainer.display.mapDiv);
+                return Boolean(mapContainer.display.mapDiv?.isConnected);
             },
         );
 

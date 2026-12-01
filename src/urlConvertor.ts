@@ -1,17 +1,123 @@
-import { App, Editor, TFile, request } from 'obsidian';
-import queryString from 'query-string';
+import { App, Editor, TFile, requestUrl } from 'obsidian';
 
 import * as leaflet from 'leaflet';
 import { type PluginSettings, type UrlParsingRule } from 'src/settings';
 import * as utils from 'src/utils';
 
-interface GooglePlaceTextSearchResponse {
-    results?: Array<{
-        location?: {
-            lat?: number;
-            lng?: number;
-        };
-    }>;
+function isPrivateOrReservedIpv4(
+    a: number,
+    b: number,
+    c: number,
+    d: number,
+): boolean {
+    if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+    return (
+        a === 0 || // 0.0.0.0/8
+        a === 10 || // 10.0.0.0/8 (RFC1918)
+        a === 127 || // 127.0.0.0/8 (loopback)
+        (a === 169 && b === 254) || // 169.254.0.0/16 (link-local)
+        (a === 172 && b >= 16 && b <= 31) || // 172.16.0.0/12 (RFC1918)
+        (a === 192 && b === 168) || // 192.168.0.0/16 (RFC1918)
+        (a === 100 && b >= 64 && b <= 127) // 100.64.0.0/10 (shared address space)
+    );
+}
+
+function parseIpv6Groups(address: string): number[] | null {
+    const clean = address.split('%')[0].toLowerCase();
+    const parts = clean.split('::');
+    if (parts.length > 2) return null;
+
+    const expandSide = (side: string): number[] | null => {
+        if (!side) return [];
+        const tokens = side.split(':');
+        const groups: number[] = [];
+        for (let i = 0; i < tokens.length; i++) {
+            const token = tokens[i];
+            if (token.includes('.')) {
+                if (i !== tokens.length - 1) return null;
+                const ipv4 =
+                    /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(token);
+                if (!ipv4) return null;
+                const octets = ipv4.slice(1).map(Number);
+                if (octets.some((o) => o > 255)) return null;
+                groups.push((octets[0] << 8) | octets[1]);
+                groups.push((octets[2] << 8) | octets[3]);
+            } else {
+                if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+                groups.push(parseInt(token, 16));
+            }
+        }
+        return groups;
+    };
+
+    const left = expandSide(parts[0]);
+    if (!left) return null;
+    if (parts.length === 1) {
+        return left.length === 8 ? left : null;
+    }
+    const right = expandSide(parts[1]);
+    if (!right) return null;
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return null;
+    return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function parseAndValidateFetchUrl(url: string): URL | null {
+    let parsed: URL;
+    try {
+        parsed = new URL(url);
+    } catch {
+        return null;
+    }
+    if (parsed.protocol !== 'https:') return null;
+
+    const rawHost = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+    const host =
+        rawHost.startsWith('[') && rawHost.endsWith(']')
+            ? rawHost.slice(1, -1)
+            : rawHost;
+    if (!host) return null;
+
+    if (
+        host === 'localhost' ||
+        host.endsWith('.localhost') ||
+        host.endsWith('.local') ||
+        host.endsWith('.internal')
+    ) {
+        return null;
+    }
+
+    const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (ipv4Match) {
+        const [a, b, c, d] = ipv4Match.slice(1).map(Number);
+        return isPrivateOrReservedIpv4(a, b, c, d) ? null : parsed;
+    }
+
+    if (host.includes(':')) {
+        const groups = parseIpv6Groups(host);
+        if (!groups) return null;
+        const isUnspecified = groups.every((g) => g === 0);
+        const isLoopback =
+            groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1;
+        const isUniqueLocal = (groups[0] & 0xfe00) === 0xfc00; // fc00::/7
+        const isLinkLocal = (groups[0] & 0xffc0) === 0xfe80; // fe80::/10
+        if (isUnspecified || isLoopback || isUniqueLocal || isLinkLocal) {
+            return null;
+        }
+        // IPv4-mapped (::ffff:0:0/96) or IPv4-compatible (::/96)
+        const isIpv4Embedded =
+            groups.slice(0, 5).every((g) => g === 0) &&
+            (groups[5] === 0xffff || groups[5] === 0);
+        if (isIpv4Embedded) {
+            const a = groups[6] >> 8;
+            const b = groups[6] & 0xff;
+            const c = groups[7] >> 8;
+            const d = groups[7] & 0xff;
+            if (isPrivateOrReservedIpv4(a, b, c, d)) return null;
+        }
+    }
+
+    return parsed;
 }
 
 export type ParsedLocation = {
@@ -33,14 +139,42 @@ export class UrlConvertor {
     }
 
     /**
-     * Parse the current editor line using the user defined URL parsers.
-     * Returns leaflet.LatLng on success and null on failure.
+     * Synchronously check whether the current editor line matches any user-defined URL parsing rule.
+     * Never triggers network fetches.
      * @param editor The Obsidian Editor instance to use
      */
     hasMatchInLine(editor: Editor): boolean {
         const cursor = editor.getCursor();
-        const result = this.parseLocationFromUrl(editor.getLine(cursor.line));
-        return result != null;
+        const line = editor.getLine(cursor.line);
+        for (const rule of this.settings.urlParsingRules) {
+            try {
+                const regexp = new RegExp(rule.regExp, 'g');
+                const results = line.matchAll(regexp);
+                for (const result of results) {
+                    if (rule.ruleType === 'fetch') {
+                        const url = result[1];
+                        if (url && parseAndValidateFetchUrl(url) !== null) {
+                            return true;
+                        }
+                    } else if (result[1] && result[2]) {
+                        const lat =
+                            rule.ruleType === 'latLng'
+                                ? parseFloat(result[1])
+                                : parseFloat(result[2]);
+                        const lng =
+                            rule.ruleType === 'latLng'
+                                ? parseFloat(result[2])
+                                : parseFloat(result[1]);
+                        if (!Number.isNaN(lat) && !Number.isNaN(lng)) {
+                            return true;
+                        }
+                    }
+                }
+            } catch {
+                // Ignore invalid regex and continue checking remaining rules
+            }
+        }
+        return false;
     }
 
     /**
@@ -48,8 +182,6 @@ export class UrlConvertor {
      * Will try each url parsing rule until one succeeds.
      * The returned value can either be a parsed & ready geolocation, or it can be a promise that still needs
      * to be resolved in the background (in the case of parsing a URL).
-     * To just check if the line contains a string that can be parsed, the result can be compared to null,
-     * but to use the value, you must await in case it's a Promise.
      * @param line The string to decode
      */
     parseLocationFromUrl(
@@ -100,9 +232,16 @@ export class UrlConvertor {
         userTextMatchIndex: number,
         userTextMatchLength: number,
     ): Promise<ParsedLocation> {
-        const urlContent = await request({ url: url });
-        if (this.settings.debug)
-            console.debug('Fetch result for URL', url, ':', urlContent);
+        const parsed = parseAndValidateFetchUrl(url);
+        if (!parsed) {
+            console.warn(
+                'Map View: blocked unsafe or non-HTTPS URL fetch for rule',
+                rule.name,
+            );
+            return null;
+        }
+        const response = await requestUrl({ url: parsed.toString() });
+        const urlContent = response.text;
         const contentMatch = urlContent.match(rule.contentParsingRegExp);
         if (!contentMatch) return null;
         let geolocation: leaflet.LatLng = null;
@@ -132,45 +271,6 @@ export class UrlConvertor {
                 matchLength: userTextMatchLength,
                 ruleName: rule.name,
             };
-    }
-
-    async getGeolocationFromGoogleLink(
-        url: string,
-        settings: PluginSettings,
-    ): Promise<leaflet.LatLng> {
-        const content = await request({ url: url });
-        if (this.settings.debug)
-            console.debug('Google link: searching url', url);
-        const placeNameMatch = content.match(
-            /<meta content="([^"]*)" itemprop="name">/,
-        );
-        if (placeNameMatch) {
-            const placeName = placeNameMatch[1];
-            if (this.settings.debug)
-                console.debug('Google link: found place name = ', placeName);
-            const googleApiKey = settings.geocodingApiKey;
-            const params = {
-                query: placeName,
-                key: googleApiKey,
-            };
-            const googleUrl =
-                'https://maps.googleapis.com/maps/api/place/textsearch/json?' +
-                queryString.stringify(params);
-            const googleContent = await request({ url: googleUrl });
-            const jsonContent = JSON.parse(
-                googleContent,
-            ) as GooglePlaceTextSearchResponse;
-            if (
-                jsonContent &&
-                'results' in jsonContent &&
-                jsonContent.results &&
-                jsonContent.results.length > 0
-            ) {
-                const location = jsonContent.results[0].location;
-                if (location && location.lat && location.lng)
-                    return new leaflet.LatLng(location.lat, location.lng);
-            }
-        }
         return null;
     }
 

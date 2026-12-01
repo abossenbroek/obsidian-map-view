@@ -9,6 +9,7 @@ import {
     Notice,
     MenuItem,
     BasesQueryResult,
+    type EventRef,
 } from 'obsidian';
 import * as leaflet from 'leaflet';
 // Ugly hack for obsidian-leaflet compatability, see https://github.com/esm7/obsidian-map-view/issues/6
@@ -218,6 +219,7 @@ export class MapContainer {
     private inDragMode = false;
     private touchMoveListener: ((ev: TouchEvent) => void) | null = null;
     private popupCheckInterval: number | null = null;
+    private cssChangeEventRef: EventRef | null = null;
 
     /**
      * Construct a new map instance
@@ -247,7 +249,7 @@ export class MapContainer {
         );
         this.parentEl = parentEl;
 
-        this.app.workspace.on('css-change', () => {
+        this.cssChangeEventRef = this.app.workspace.on('css-change', () => {
             void this.refreshMap();
         });
     }
@@ -364,6 +366,10 @@ export class MapContainer {
 
     onClose() {
         this.isOpen = false;
+        if (this.cssChangeEventRef) {
+            this.app.workspace.offref(this.cssChangeEventRef);
+            this.cssChangeEventRef = null;
+        }
         if (this.touchMoveListener) {
             this.parentEl.doc.removeEventListener(
                 'touchmove',
@@ -374,6 +380,9 @@ export class MapContainer {
         if (this.popupCheckInterval !== null) {
             window.clearInterval(this.popupCheckInterval);
             this.popupCheckInterval = null;
+        }
+        if (this.display.popupDiv) {
+            this.closeMarkerPopup(true);
         }
         unregisterLocationUpdates(this);
     }
@@ -517,19 +526,24 @@ export class MapContainer {
         return getTileSubdomains(mapSourceUrl);
     }
 
-    private getTileAttribution(
-        mapSourceUrl: string,
-        chosenMapSource: TileSource,
-    ): string {
-        const lowerUrl = mapSourceUrl.toLowerCase();
-        if (lowerUrl.includes('opentopomap.org')) {
+    private getTileAttribution(mapSourceUrl: string): string {
+        let hostname = '';
+        try {
+            const normalizedUrl = mapSourceUrl.replace(/\{[^}]+\}/g, 'a');
+            hostname = new URL(normalizedUrl).hostname.toLowerCase();
+        } catch {
+            return '';
+        }
+        const matchesHost = (domain: string) =>
+            hostname === domain || hostname.endsWith(`.${domain}`);
+        if (matchesHost('opentopomap.org')) {
             return 'Map data: &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors | Map style: &copy; <a href="https://opentopomap.org">OpenTopoMap</a> (<a href="https://creativecommons.org/licenses/by-sa/3.0/">CC-BY-SA</a>)';
         }
-        if (
-            lowerUrl.includes('openstreetmap.org') ||
-            chosenMapSource.urlLight === DEFAULT_SETTINGS.mapSources[0].urlLight
-        ) {
+        if (matchesHost('openstreetmap.org')) {
             return '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
+        }
+        if (matchesHost('arcgisonline.com') || matchesHost('arcgis.com')) {
+            return 'Tiles &copy; <a href="https://www.esri.com/">Esri</a>';
         }
         return '';
     }
@@ -553,10 +567,7 @@ export class MapContainer {
                     mapSourceUrl = chosenMapSource.urlDark;
                 else revertMap = true;
             }
-            const attribution = this.getTileAttribution(
-                mapSourceUrl,
-                chosenMapSource,
-            );
+            const attribution = this.getTileAttribution(mapSourceUrl);
             const subdomains = this.getTileSubdomains(mapSourceUrl);
             const neededClassName = revertMap ? 'dark-mode' : '';
             const maxNativeZoom =
@@ -1148,12 +1159,16 @@ export class MapContainer {
             opacity: marker.opacity,
         });
 
-        if (this.state.markerLabels && this.state.markerLabels != 'off')
-            newMarker.bindTooltip(marker.name, {
+        if (this.state.markerLabels && this.state.markerLabels != 'off') {
+            const labelEl = this.parentEl.doc.win.createSpan({
+                text: marker.name,
+            });
+            newMarker.bindTooltip(labelEl, {
                 permanent: true,
                 direction: this.state.markerLabels,
                 className: 'mv-marker-label',
             });
+        }
 
         newMarker.on('click', (event: leaflet.LeafletMouseEvent) => {
             if (!utils.isMobile(this.app)) {
@@ -1553,8 +1568,11 @@ export class MapContainer {
         });
         const marker = this.display.searchResult;
         marker.on('mouseover', (_event: leaflet.LeafletMouseEvent) => {
+            const popupEl = this.parentEl.doc.win.createSpan({
+                text: details.name,
+            });
             marker
-                .bindPopup(details.name, {
+                .bindPopup(popupEl, {
                     closeButton: true,
                     className: 'marker-popup',
                 })
@@ -1852,11 +1870,11 @@ export class MapContainer {
 
             const marker = this.display.routingSource;
             marker.on('mouseover', (_event: leaflet.LeafletMouseEvent) => {
+                const popupEl = this.parentEl.doc.win.createSpan({
+                    text: name ? `Routing source: ${name}` : 'Routing source',
+                });
                 this.display.routingSource
-                    .bindPopup(
-                        name ? `Routing source: ${name}` : 'Routing source',
-                        { autoClose: true },
-                    )
+                    .bindPopup(popupEl, { autoClose: true })
                     .openPopup();
             });
             marker.on('mouseout', (_event: leaflet.LeafletMouseEvent) => {

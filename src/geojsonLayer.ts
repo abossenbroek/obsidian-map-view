@@ -5,7 +5,6 @@ import 'leaflet-extra-markers/dist/css/leaflet.extra-markers.min.css';
 import { App, TFile, Notice } from 'obsidian';
 import { type GeoJSON } from 'geojson';
 import * as toGeoJson from '@tmcw/togeojson';
-import { DOMParser } from '@xmldom/xmldom';
 
 import { BaseGeoLayer, addTagsToLayer } from 'src/baseGeoLayer';
 import {
@@ -141,17 +140,24 @@ export function convertToGeoJson(content: string, extension: string): GeoJSON {
     try {
         if (extension === 'geojson') {
             geojson = JSON.parse(content) as GeoJSON;
-        } else {
-            const domParser = new DOMParser();
-            const doc = domParser.parseFromString(content, 'text/xml');
+        } else if (
+            extension === 'gpx' ||
+            extension === 'kml' ||
+            extension === 'tcx'
+        ) {
+            const DomParserCtor =
+                typeof window !== 'undefined' ? window.DOMParser : DOMParser;
+            const domParser = new DomParserCtor();
+            const doc = domParser.parseFromString(content, 'application/xml');
+            if (doc.getElementsByTagName('parsererror').length > 0) {
+                return null;
+            }
             geojson =
                 extension === 'gpx'
                     ? toGeoJson.gpx(doc)
                     : extension === 'kml'
                       ? toGeoJson.kml(doc)
-                      : extension === 'tcx'
-                        ? toGeoJson.tcx(doc)
-                        : null;
+                      : toGeoJson.tcx(doc);
         }
     } catch (e) {
         console.error(`Error parsing path of type ${extension}:`, e);

@@ -5,7 +5,7 @@ import { type FileMarker } from 'src/fileMarker';
 import { type PluginSettings } from 'src/settings';
 import type MapViewPlugin from 'src/main';
 import { SvelteModal } from 'src/svelte';
-import { appendGeolocationToNote } from 'src/utils';
+import { appendGeolocationToNote, joinVaultPath } from 'src/utils';
 import * as utils from 'src/utils';
 import TextBoxDialog from './components/TextBoxDialog.svelte';
 
@@ -23,12 +23,14 @@ export async function renameMarker(
         existingText: marker.name,
         onOk: (text: string) => {
             if (marker.isFrontmatterMarker) {
-                const parentName = marker.file.parent?.name ?? '';
-                const fileName = `${text}.${marker.file.extension}`;
-                const newPath = parentName
-                    ? `${parentName}/${fileName}`
-                    : fileName;
-                void app.vault.rename(marker.file, newPath);
+                const newFileName = `${text}.${marker.file.extension}`;
+                const newPath = joinVaultPath(
+                    marker.file.parent?.isRoot()
+                        ? ''
+                        : (marker.file.parent?.path ?? ''),
+                    newFileName,
+                );
+                void app.fileManager.renameFile(marker.file, newPath);
             } else if (marker.geolocationMatch?.groups) {
                 void utils.updateInlineGeolocation(
                     app,

@@ -6,7 +6,7 @@ import { Query } from 'src/query';
 import { FileMarker } from 'src/fileMarker';
 import type { LayerCache } from 'src/layerCache';
 import type { PluginSettings } from 'src/settings';
-import type { ExtraLocationData } from 'src/utils';
+import { type ExtraLocationData, scrubApiKeys } from 'src/utils';
 
 type MapViewPlugin = Plugin & {
     focusNoteInMap: (file: TFile) => void;
@@ -14,11 +14,26 @@ type MapViewPlugin = Plugin & {
     layerCache: LayerCache | null;
 };
 
+export { scrubApiKeys };
+
 export function registerCliHandlers(
     plugin: MapViewPlugin,
     app: App,
     settings: PluginSettings,
 ) {
+    const formatCliError = (e: unknown): string => {
+        const message =
+            e instanceof Error
+                ? e.message
+                : typeof e === 'string'
+                  ? e
+                  : JSON.stringify(e);
+        return scrubApiKeys(message, [
+            settings.routingGraphHopperApiKey,
+            settings.geocodingApiKey,
+        ]);
+    };
+
     const nameAndExtraDataFlags = {
         name: {
             value: '<query>',
@@ -40,20 +55,24 @@ export function registerCliHandlers(
         'Search for a location by name and return up to 10 results',
         nameAndExtraDataFlags,
         async (params: CliData) => {
-            const results = await new GeoSearcher(app, settings).search(
-                params.name,
-            );
-            if (!results.length) return 'No results found.';
-            const wantExtra = hasExtraDataFlag(params);
-            return results
-                .slice(0, 10)
-                .map((r, i) => {
-                    const line = `${i + 1}. ${r.name} [${r.location.lat}, ${r.location.lng}]`;
-                    return wantExtra
-                        ? line + '\n' + formatExtraData(r.extraLocationData)
-                        : line;
-                })
-                .join('\n');
+            try {
+                const results = await new GeoSearcher(app, settings).search(
+                    params.name,
+                );
+                if (!results.length) return 'No results found.';
+                const wantExtra = hasExtraDataFlag(params);
+                return results
+                    .slice(0, 10)
+                    .map((r, i) => {
+                        const line = `${i + 1}. ${r.name} [${r.location.lat}, ${r.location.lng}]`;
+                        return wantExtra
+                            ? line + '\n' + formatExtraData(r.extraLocationData)
+                            : line;
+                    })
+                    .join('\n');
+            } catch (e: unknown) {
+                return `Geosearch error: ${formatCliError(e)}`;
+            }
         },
     );
 
@@ -62,17 +81,23 @@ export function registerCliHandlers(
         'Search for a location and return it as a front matter property',
         nameAndExtraDataFlags,
         async (params: CliData) => {
-            const results = await new GeoSearcher(app, settings).search(
-                params.name,
-            );
-            if (!results.length) return 'No results found.';
-            const { lat, lng } = results[0].location;
-            const main = `${settings.frontMatterKey}: "${lat},${lng}"`;
-            if (hasExtraDataFlag(params))
-                return (
-                    main + '\n' + formatExtraData(results[0].extraLocationData)
+            try {
+                const results = await new GeoSearcher(app, settings).search(
+                    params.name,
                 );
-            return main;
+                if (!results.length) return 'No results found.';
+                const { lat, lng } = results[0].location;
+                const main = `${settings.frontMatterKey}: "${lat},${lng}"`;
+                if (hasExtraDataFlag(params))
+                    return (
+                        main +
+                        '\n' +
+                        formatExtraData(results[0].extraLocationData)
+                    );
+                return main;
+            } catch (e: unknown) {
+                return `Geosearch error: ${formatCliError(e)}`;
+            }
         },
     );
 
@@ -81,17 +106,23 @@ export function registerCliHandlers(
         'Search for a location and return it as an inline geolink',
         nameAndExtraDataFlags,
         async (params: CliData) => {
-            const results = await new GeoSearcher(app, settings).search(
-                params.name,
-            );
-            if (!results.length) return 'No results found.';
-            const { lat, lng } = results[0].location;
-            const main = `[${params.name}](geo:${lat},${lng})`;
-            if (hasExtraDataFlag(params))
-                return (
-                    main + '\n' + formatExtraData(results[0].extraLocationData)
+            try {
+                const results = await new GeoSearcher(app, settings).search(
+                    params.name,
                 );
-            return main;
+                if (!results.length) return 'No results found.';
+                const { lat, lng } = results[0].location;
+                const main = `[${params.name}](geo:${lat},${lng})`;
+                if (hasExtraDataFlag(params))
+                    return (
+                        main +
+                        '\n' +
+                        formatExtraData(results[0].extraLocationData)
+                    );
+                return main;
+            } catch (e: unknown) {
+                return `Geosearch error: ${formatCliError(e)}`;
+            }
         },
     );
 
@@ -174,13 +205,7 @@ export function registerCliHandlers(
                     `Descent: ${Math.round(result.totalDescentMeters)} m`,
                 ].join('\n');
             } catch (e: unknown) {
-                const message =
-                    e instanceof Error
-                        ? e.message
-                        : typeof e === 'string'
-                          ? e
-                          : JSON.stringify(e);
-                return `Routing error: ${message}`;
+                return `Routing error: ${formatCliError(e)}`;
             }
         },
     );

@@ -24,7 +24,7 @@ import dayjs from 'dayjs';
 /**
  * Pure TypeScript vault path join/normalizer (desktop & mobile safe, no Node.js `path`).
  */
-function joinVaultPath(...parts: string[]): string {
+export function joinVaultPath(...parts: string[]): string {
     const segments: string[] = [];
     for (const part of parts) {
         if (!part) continue;
@@ -59,13 +59,26 @@ export function getLastUsedValidMarkdownLeaf() {
     return null;
 }
 
+const FORBIDDEN_JSON_PATH_PARTS = new Set([
+    '__proto__',
+    'constructor',
+    'prototype',
+]);
+
 function resolveJsonPath(json: unknown, path: string): string | undefined {
     // Convert a string path like "some.path.to.data.0" to the value at that path in JSON
     // Remove leading/trailing curly braces and split the path into parts
     const pathParts = path.replace(/[{}]/g, '').split('.');
-    // Use reduce with safe record lookups to traverse the path
+    // Use reduce with safe own-property record lookups to traverse the path
     const value = pathParts.reduce<unknown>((current, part) => {
-        if (current !== null && typeof current === 'object') {
+        if (FORBIDDEN_JSON_PATH_PARTS.has(part)) {
+            return undefined;
+        }
+        if (
+            current !== null &&
+            typeof current === 'object' &&
+            Object.prototype.hasOwnProperty.call(current, part)
+        ) {
             return (current as Record<string, unknown>)[part];
         }
         return undefined;
@@ -632,4 +645,20 @@ export function formatTime(minutes: number) {
         const remainingMinutes = Math.floor(minutes % 60);
         return `${hours}:${remainingMinutes.toString().padStart(2, '0')} hours`;
     }
+}
+
+export function scrubApiKeys(
+    text: string,
+    secrets: Array<string | undefined> = [],
+): string {
+    let scrubbed = text.replace(
+        /([?&](?:api_?key|key)=)[^&\s'"`)]+/gi,
+        '$1[REDACTED]',
+    );
+    for (const secret of secrets) {
+        if (secret && secret.length >= 6) {
+            scrubbed = scrubbed.split(secret).join('[REDACTED]');
+        }
+    }
+    return scrubbed;
 }

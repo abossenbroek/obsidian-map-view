@@ -61,6 +61,26 @@ export function addShowOnMap(
     }
 }
 
+const ALLOWED_EXTERNAL_PROTOCOLS = new Set(['https:', 'http:', 'geo:']);
+
+export function openSafeExternalUrl(rawUrl: string): boolean {
+    let parsed: URL;
+    try {
+        parsed = new URL(rawUrl);
+    } catch {
+        new Notice('Blocked invalid external URL.');
+        return false;
+    }
+    if (!ALLOWED_EXTERNAL_PROTOCOLS.has(parsed.protocol)) {
+        new Notice(
+            `Blocked external URL with unsupported protocol: ${parsed.protocol}`,
+        );
+        return false;
+    }
+    window.open(parsed.href, '_blank', 'noopener,noreferrer');
+    return true;
+}
+
 export function addOpenWith(
     menu: Menu,
     geolocation: leaflet.LatLng,
@@ -73,7 +93,16 @@ export function addOpenWith(
             item.setIcon('map-pin');
             item.setSection('mapview');
             item.onClick((_ev) => {
-                open(`geo:${geolocation.lat},${geolocation.lng}`);
+                if (
+                    !Number.isFinite(geolocation.lat) ||
+                    !Number.isFinite(geolocation.lng)
+                ) {
+                    new Notice('Cannot open location: invalid coordinates.');
+                    return;
+                }
+                openSafeExternalUrl(
+                    `geo:${encodeURIComponent(geolocation.lat.toString())},${encodeURIComponent(geolocation.lng.toString())}`,
+                );
             });
         });
         // Populate menu items from user defined "Open In" strings
@@ -93,18 +122,23 @@ export function populateOpenInItems(
     name: string,
     settings: settings.PluginSettings,
 ) {
+    if (!Number.isFinite(location.lat) || !Number.isFinite(location.lng))
+        return;
+    const encodedLat = encodeURIComponent(location.lat.toString());
+    const encodedLng = encodeURIComponent(location.lng.toString());
+    const encodedName = encodeURIComponent(name || '');
     for (let setting of settings.openIn) {
         if (!setting.name || !setting.urlPattern) continue;
         const fullUrl = setting.urlPattern
-            .replace(/{x}/g, location.lat.toString())
-            .replace(/{y}/g, location.lng.toString())
-            .replace(/{name}/g, name || '');
+            .replace(/{x}/g, encodedLat)
+            .replace(/{y}/g, encodedLng)
+            .replace(/{name}/g, encodedName);
         menu.addItem((item: MenuItem) => {
             item.setTitle(`Open in ${setting.name}`);
             item.setIcon('map-pin');
             item.setSection('mapview');
             item.onClick((_ev) => {
-                open(fullUrl);
+                openSafeExternalUrl(fullUrl);
             });
         });
     }
@@ -566,13 +600,34 @@ export function populateRouteToPoint(
     menu.addItem((item: MenuItem) => {
         item.setTitle('With external service');
         item.onClick(() => {
+            if (
+                !Number.isFinite(routingSource.lat) ||
+                !Number.isFinite(routingSource.lng) ||
+                !Number.isFinite(geolocation.lat) ||
+                !Number.isFinite(geolocation.lng)
+            ) {
+                new Notice('Cannot open route: invalid coordinates.');
+                return;
+            }
             const routingTemplate = settings.routingUrl;
             const url = routingTemplate
-                .replace('{x0}', routingSource.lat.toString())
-                .replace('{y0}', routingSource.lng.toString())
-                .replace('{x1}', geolocation.lat.toString())
-                .replace('{y1}', geolocation.lng.toString());
-            open(url);
+                .replace(
+                    /{x0}/g,
+                    encodeURIComponent(routingSource.lat.toString()),
+                )
+                .replace(
+                    /{y0}/g,
+                    encodeURIComponent(routingSource.lng.toString()),
+                )
+                .replace(
+                    /{x1}/g,
+                    encodeURIComponent(geolocation.lat.toString()),
+                )
+                .replace(
+                    /{y1}/g,
+                    encodeURIComponent(geolocation.lng.toString()),
+                );
+            openSafeExternalUrl(url);
         });
     });
     const profiles = settings.routingGraphHopperProfiles.split(',');
