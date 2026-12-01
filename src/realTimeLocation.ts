@@ -1,30 +1,74 @@
+/**
+ * @module realTimeLocation
+ * Manages live device geolocation tracking, progressive high-accuracy GPS acquisition,
+ * horizontal accuracy classification/styling, and shared broadcasting to registered
+ * {@link MapContainer} instances.
+ *
+ * Key invariants:
+ * - Uses progressive `watchPosition(enableHighAccuracy: true, maximumAge: 0)` instead of
+ *   one-shot `getCurrentPosition` so iOS WKWebView / CoreLocation GNSS fixes can converge
+ *   past initial coarse cell/Wi-Fi readings.
+ * - Rejects readings with `accuracy < 0` or non-finite coordinates/accuracy (iOS CoreLocation
+ *   uses negative `horizontalAccuracy` to denote invalid readings).
+ * - Automatically expires cached fixes after {@link REAL_TIME_LOCATION_STALE_MS} and routes
+ *   timers through `activeWindow` when available for Obsidian pop-out window safety.
+ */
 import * as leaflet from 'leaflet';
 import { App, Notice } from 'obsidian';
 import { REAL_TIME_LOCATION_STALE_MS } from 'src/consts';
 import type { MapContainer } from 'src/mapContainer';
 import { type PluginSettings } from 'src/settings';
 
+/**
+ * Snapshot of a device geolocation fix normalized for Leaflet rendering and telemetry.
+ */
 export type RealTimeLocation = {
+    /** Geographic coordinate (with optional altitude stored on `LatLng.alt`). */
     center: leaflet.LatLng;
+    /** Horizontal accuracy radius in meters (68% confidence interval per W3C Geolocation). */
     accuracy: number;
+    /** Compass heading in degrees clockwise from true north, or `null` when unavailable. */
     direction: number | null;
+    /** Epoch timestamp in milliseconds when the fix was recorded. */
     timestamp: number;
+    /** Altitude in meters above the WGS84 ellipsoid, or `null` when unavailable. */
     altitude?: number | null;
+    /** Vertical accuracy radius in meters, or `null` when unavailable. */
     altitudeAccuracy?: number | null;
+    /** Ground speed in meters per second, or `null` when unavailable. */
     speed?: number | null;
 };
 
+/**
+ * Discrete horizontal accuracy tier derived from GPS accuracy radius in meters:
+ * - `'high'`: `<= 15 m`
+ * - `'medium'`: `<= 60 m`
+ * - `'low'`: `< 1000 m`, or non-finite / negative readings
+ * - `'approximate'`: `>= 1000 m` (e.g. iOS Precise Location disabled)
+ */
 export type AccuracyQuality = 'high' | 'medium' | 'low' | 'approximate';
 
+/**
+ * Leaflet circle styling and human-readable label corresponding to an {@link AccuracyQuality} tier.
+ */
 export type AccuracyVisualStyle = {
+    /** Classified accuracy tier. */
     quality: AccuracyQuality;
+    /** Stroke color for the accuracy ring. */
     color: string;
+    /** Fill color for the accuracy ring. */
     fillColor: string;
+    /** Fill opacity in `[0, 1]`. */
     fillOpacity: number;
+    /** SVG stroke dash pattern, or `null` for a solid ring. */
     dashArray: string | null;
+    /** Short UI badge label describing fix quality. */
     label: string;
 };
 
+/**
+ * Configuration options controlling {@link startLocationAcquisition} and {@link askForLocation}.
+ */
 export type AcquireLocationOptions = {
     /** Stop refining early once horizontal accuracy reaches this threshold (meters). Default: 12 */
     targetAccuracyMeters?: number;
@@ -48,7 +92,12 @@ export type AcquireLocationOptions = {
     onError?: (error: GeolocationPositionError) => void;
 };
 
+/**
+ * Control handle returned by {@link startLocationAcquisition} allowing callers to await,
+ * lock early, or cancel an in-flight GPS refinement session.
+ */
 export type AcquireLocationHandle = {
+    /** Resolves with the locked fix, or `null` on timeout, error, unsupported device, or cancellation. */
     promise: Promise<RealTimeLocation | null>;
     /** Lock in the best fix received so far and stop watching immediately. */
     lockNow: () => RealTimeLocation | null;
@@ -78,6 +127,14 @@ let lastLocation: RealTimeLocation | null = null;
 let stalenessTimeout: number | null = null;
 let everReceivedLocation = false;
 
+/**
+ * Classifies a horizontal GPS accuracy radius into a qualitative tier.
+ * Non-finite or negative values (such as iOS CoreLocation invalid readings) are
+ * downgraded to `'low'`.
+ *
+ * @param accuracyMeters Horizontal accuracy radius in meters.
+ * @returns The {@link AccuracyQuality} tier for the given radius.
+ */
 export function classifyAccuracy(accuracyMeters: number): AccuracyQuality {
     if (!Number.isFinite(accuracyMeters) || accuracyMeters < 0) {
         return 'low';
@@ -88,6 +145,12 @@ export function classifyAccuracy(accuracyMeters: number): AccuracyQuality {
     return 'approximate';
 }
 
+/**
+ * Maps a horizontal accuracy radius in meters to Leaflet circle styling and a UI label.
+ *
+ * @param accuracyMeters Horizontal accuracy radius in meters.
+ * @returns Visual style descriptor matching the classified {@link AccuracyQuality} tier.
+ */
 export function getAccuracyVisualStyle(
     accuracyMeters: number,
 ): AccuracyVisualStyle {
@@ -132,6 +195,12 @@ export function getAccuracyVisualStyle(
     }
 }
 
+/**
+ * Formats a horizontal accuracy radius for compact UI display (e.g. `±8 m`, `±1.4 km`, or `±?`).
+ *
+ * @param accuracyMeters Horizontal accuracy radius in meters.
+ * @returns Formatted accuracy string with `±` prefix, or `'±?'` for invalid/negative values.
+ */
 export function formatAccuracyMeters(accuracyMeters: number): string {
     if (!Number.isFinite(accuracyMeters) || accuracyMeters < 0) return '±?';
     if (accuracyMeters >= 1000) {
@@ -143,6 +212,12 @@ export function formatAccuracyMeters(accuracyMeters: number): string {
 /**
  * Computes the ground radius (in meters) of a thumb/pointer press at the map's
  * current zoom level so thumb-dropped pins show an honest zoom-scale precision ring.
+ * Falls back to Web Mercator ground resolution if the map projection is not yet initialized.
+ *
+ * @param map Active Leaflet map instance used for projection and geodesic distance.
+ * @param center Geographic coordinate where the touch/press occurred.
+ * @param touchRadiusPx Screen-space touch radius in CSS pixels. Defaults to `18`.
+ * @returns Estimated ground precision radius in meters (at least `1`).
  */
 export function computeZoomTouchPrecisionMeters(
     map: leaflet.Map,
@@ -167,6 +242,12 @@ export function computeZoomTouchPrecisionMeters(
     return Math.max(1, Math.round(metersPerPixel * touchRadiusPx));
 }
 
+/**
+ * Returns the most recently cached real-time location if it is still within
+ * {@link REAL_TIME_LOCATION_STALE_MS}; otherwise clears the cache and returns `null`.
+ *
+ * @returns The latest non-stale {@link RealTimeLocation}, or `null` if unavailable or expired.
+ */
 export function getLastRealTimeLocation(): RealTimeLocation | null {
     if (
         lastLocation &&
@@ -177,6 +258,15 @@ export function getLastRealTimeLocation(): RealTimeLocation | null {
     return lastLocation;
 }
 
+/**
+ * Compares two real-time location snapshots for visual equivalence.
+ * Two non-null fixes are considered the same when their centers are less than 1 meter
+ * apart and both their accuracy and compass direction match.
+ *
+ * @param loc1 First location snapshot, or `null`.
+ * @param loc2 Second location snapshot, or `null`.
+ * @returns `true` if both snapshots represent the same rendered position/state; otherwise `false`.
+ */
 export function isSame(
     loc1: RealTimeLocation | null,
     loc2: RealTimeLocation | null,
@@ -212,7 +302,14 @@ function makeRealTimeLocation(position: GeolocationPosition): RealTimeLocation {
     };
 }
 
-/* Returns whether it's worth trying to get a location. This is used to avoid spamming non-supporting devices. */
+/**
+ * Returns whether attempting geolocation is worthwhile in the current session.
+ * Used to avoid spamming geolocation calls on devices that previously failed before
+ * ever producing a fix or when real-time geolocation is disabled in settings.
+ *
+ * @param settings Current plugin settings.
+ * @returns `true` if geolocation is enabled and has not been disabled for this session.
+ */
 export function isLocationPossiblyAvailable(settings: PluginSettings) {
     return settings.supportRealTimeGeolocation && !stopTrying;
 }
@@ -232,9 +329,20 @@ function getTimerHost(): TimerHost {
 
 /**
  * Progressive high-accuracy location acquisition optimized for iOS WKWebView / CoreLocation.
- * Uses watchPosition(enableHighAccuracy: true, maximumAge: 0) instead of one-shot
- * getCurrentPosition so iOS GNSS satellites can converge past the initial coarse cell/Wi-Fi fix,
+ * Uses `watchPosition({ enableHighAccuracy: true, maximumAge: 0 })` instead of one-shot
+ * `getCurrentPosition` so iOS GNSS satellites can converge past initial coarse cell/Wi-Fi fixes,
  * while locking immediately if the user is driving or already has a warm high-accuracy fix.
+ *
+ * Invariants:
+ * - Rejects invalid CoreLocation fixes (`accuracy < 0` or non-finite coordinates/accuracy).
+ * - Filters cached OS fixes older than `maxFixAgeMs` from polluting global state, keeping
+ *   the sharpest fix within 60 seconds only as a timeout/error fallback.
+ * - Guards against synchronous `watchPosition` callbacks settling before `localWatchId` is assigned.
+ *
+ * @param _app Obsidian App instance (reserved for signature parity with callers).
+ * @param settings Current plugin settings; acquisition short-circuits to `null` if disabled.
+ * @param options Optional accuracy targets, timeouts, cache thresholds, and lifecycle callbacks.
+ * @returns An {@link AcquireLocationHandle} exposing the result promise, early `lockNow()`, and `cancel()`.
  */
 export function startLocationAcquisition(
     _app: App,
@@ -467,7 +575,15 @@ export function startLocationAcquisition(
     };
 }
 
-/* A single-time query for a high-accuracy location (backward-compatible helper) */
+/**
+ * Performs a single-shot progressive high-accuracy location query with Obsidian notices
+ * enabled by default. Thin backward-compatible wrapper around {@link startLocationAcquisition}.
+ *
+ * @param app Obsidian App instance.
+ * @param settings Current plugin settings.
+ * @param options Optional acquisition overrides (merged over `{ showNotices: true }`).
+ * @returns Promise resolving to the acquired {@link RealTimeLocation}, or `null` if unavailable, timed out, or failed.
+ */
 export async function askForLocation(
     app: App,
     settings: PluginSettings,
@@ -480,6 +596,14 @@ export async function askForLocation(
     return handle.promise;
 }
 
+/**
+ * Starts the shared background `navigator.geolocation.watchPosition` subscription if not
+ * already active and not permanently halted for the current session.
+ *
+ * @param _app Obsidian App instance (reserved for signature parity).
+ * @param _settings Current plugin settings (reserved for signature parity).
+ * @param _mapContainer Map container triggering initialization (reserved for signature parity).
+ */
 export function initRealTimeLocation(
     _app: App,
     _settings: PluginSettings,
@@ -561,6 +685,14 @@ function stopStalenessWatcher() {
     }
 }
 
+/**
+ * Subscribes a {@link MapContainer} to live geolocation updates, starts the shared
+ * geolocation watcher if needed, and immediately pushes any fresh cached fix to the container.
+ *
+ * @param app Obsidian App instance.
+ * @param settings Current plugin settings.
+ * @param mapContainer Map container that will receive `setRealTimeLocation` updates.
+ */
 export function registerToLocationUpdates(
     app: App,
     settings: PluginSettings,
@@ -574,6 +706,13 @@ export function registerToLocationUpdates(
     if (fresh) mapContainer.setRealTimeLocation(fresh);
 }
 
+/**
+ * Unsubscribes a {@link MapContainer} from live geolocation updates.
+ * When the last container unregisters, clears the underlying `watchPosition` handle and
+ * cancels the staleness timer to conserve battery.
+ *
+ * @param mapContainer Map container to remove from the broadcast list.
+ */
 export function unregisterLocationUpdates(mapContainer: MapContainer) {
     containers.remove(mapContainer);
     if (containers.length === 0) {
@@ -586,6 +725,10 @@ export function unregisterLocationUpdates(mapContainer: MapContainer) {
     }
 }
 
+/**
+ * Tears down all real-time geolocation watchers, timers, container subscriptions,
+ * and module-level session flags. Called on plugin unload.
+ */
 export function cleanupRealTimeLocation(): void {
     if (watchId !== null) {
         navigator.geolocation?.clearWatch(watchId);

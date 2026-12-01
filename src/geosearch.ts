@@ -1,3 +1,16 @@
+/**
+ * @module geosearch
+ * Unified geocoding and place-search layer supporting local URL/coordinate extraction
+ * via {@link UrlConvertor}, OpenStreetMap Nominatim (`leaflet-geosearch`), and direct
+ * Google Places API (New) REST requests.
+ *
+ * Security & privacy invariants:
+ * - Queries matching URLs, `geo:` URIs, or raw `lat,lng` pairs are handled locally or
+ *   short-circuited so they are never leaked to external geocoding providers.
+ * - Uses Google Places REST (`POST https://places.googleapis.com/v1/places:searchText`)
+ *   rather than `leaflet-geosearch`'s `GoogleProvider` to avoid remote script injection.
+ * - Redacts API keys from error logs before printing to the console.
+ */
 import * as leaflet from 'leaflet';
 import * as geosearch from 'leaflet-geosearch';
 import { App, Notice, request } from 'obsidian';
@@ -12,14 +25,19 @@ interface GooglePlacesApiResponse {
 }
 
 /**
- * A generic result of a geosearch
+ * Normalized location search result returned by {@link GeoSearcher}, {@link googlePlacesSearch},
+ * or vault marker suggestions.
  */
 export class GeoSearchResult {
-    // The name to display
+    /** Display label presented in suggestion lists and CLI output. */
     name: string;
+    /** Geographic coordinate of the result. */
     location: leaflet.LatLng;
+    /** Origin category distinguishing external geocoder hits, parsed URLs, and existing vault markers. */
     resultType: 'searchResult' | 'url' | 'existingMarker';
+    /** Reference to the matched vault marker when `resultType` is `'existingMarker'`. */
     existingMarker?: FileMarker;
+    /** Optional provider-specific metadata (e.g. Google Places fields) for template expansion. */
     extraLocationData?: utils.ExtraLocationData;
 }
 
@@ -47,11 +65,23 @@ function redactApiKey(value: unknown, apiKey?: string): string {
     return text;
 }
 
+/**
+ * Coordinates location searches across {@link UrlConvertor} rules and the configured
+ * external geocoding provider (`'osm'` Nominatim or `'google'` Places API).
+ */
 export class GeoSearcher {
     private searchProvider: geosearch.OpenStreetMapProvider | null = null;
     private settings: PluginSettings;
     private urlConvertor: UrlConvertor;
 
+    /**
+     * Initializes the searcher with the active provider from plugin settings.
+     * When `settings.searchProvider` is `'osm'` and `settings.osmUser` is empty, displays an
+     * Obsidian `Notice` and leaves the Nominatim provider uninitialized per Nominatim policy.
+     *
+     * @param app Obsidian App instance forwarded to {@link UrlConvertor}.
+     * @param settings Current plugin settings controlling provider selection and credentials.
+     */
     constructor(app: App, settings: PluginSettings) {
         this.settings = settings;
         this.urlConvertor = new UrlConvertor(app, settings);
@@ -71,6 +101,22 @@ export class GeoSearcher {
         }
     }
 
+    /**
+     * Searches for locations matching `query`.
+     *
+     * Behavior & invariants:
+     * - First evaluates configured URL parsing rules via {@link UrlConvertor.parseLocationFromUrl};
+     *   if matched, returns immediately without contacting external geocoders.
+     * - Short-circuits queries starting with `http://`, `https://`, `geo:`, or raw `lat,lng`
+     *   coordinate pairs so unmatched URLs/coordinates are never sent to third-party APIs.
+     * - For `'google'`, calls {@link googlePlacesSearch} biased around `searchArea`'s center
+     *   and logs only API-key-redacted errors on failure.
+     * - For `'osm'`, queries Nominatim and truncates results to {@link consts.MAX_EXTERNAL_SEARCH_SUGGESTIONS}.
+     *
+     * @param query Free-text place query, URL, or coordinate string.
+     * @param searchArea Optional map viewport bounds used to bias Google Places results around its center.
+     * @returns Promise resolving to an array of {@link GeoSearchResult} matches (empty if none or on error).
+     */
     async search(
         query: string,
         searchArea: leaflet.LatLngBounds | null = null,
@@ -149,6 +195,20 @@ export class GeoSearcher {
     }
 }
 
+/**
+ * Queries the Google Places API (New) `places:searchText` REST endpoint directly via Obsidian's
+ * `request` helper (avoiding remote script injection).
+ *
+ * Always requests `displayName`, `formattedAddress`, and `location` in `X-Goog-FieldMask`,
+ * merged with any comma-separated field names in `settings.googlePlacesDataFields`.
+ * When `centerOfSearch` is supplied, applies a 5 km circular `locationBias`.
+ * On network or parse failures, logs a redacted error (never exposing `geocodingApiKey`) and returns `[]`.
+ *
+ * @param query Free-text search query sent as `textQuery`.
+ * @param settings Current plugin settings supplying `searchProvider`, `geocodingApiKey`, and `googlePlacesDataFields`.
+ * @param centerOfSearch Optional map center used for a 5 km circular location bias, or `null` for unbiased search.
+ * @returns Promise resolving to matching {@link GeoSearchResult} entries (empty if Google provider/key is unconfigured or on error).
+ */
 export async function googlePlacesSearch(
     query: string,
     settings: PluginSettings,
@@ -245,6 +305,14 @@ export async function googlePlacesSearch(
     }
 }
 
+/**
+ * Returns the effective autocomplete debounce delay in milliseconds for the active search provider.
+ * Enforces a minimum 1000 ms floor when using OpenStreetMap Nominatim to comply with its
+ * public rate-limiting policy.
+ *
+ * @param settings Current plugin settings containing `searchProvider` and `searchDelayMs`.
+ * @returns Debounce delay in milliseconds.
+ */
 export function searchDelayMs(settings: PluginSettings) {
     const MIN_OSM_DELAY_MS = 1000;
     if (
