@@ -68,6 +68,7 @@ const DEFAULT_WARM_CACHE_MAX_AGE_MS = 3000;
 const DEFAULT_DRIVING_SPEED_MS = 3;
 const DEFAULT_DRIVING_ACCEPTABLE_ACCURACY_M = 50;
 const CLOCK_SKEW_TOLERANCE_MS = 2000;
+const MAX_STALE_FALLBACK_AGE_MS = 60000;
 
 let initialized = false;
 let stopTrying = false;
@@ -279,13 +280,14 @@ export function startLocationAcquisition(
     }
 
     // Fast path: reuse an already-warm fresh high-accuracy fix (e.g. while driving with map open)
-    if (lastLocation) {
+    if (warmCacheMaxAgeMs > 0 && lastLocation) {
         const cacheAge = Date.now() - lastLocation.timestamp;
         const warmAccuracyLimit = Math.max(targetAccuracyMeters * 2, 25);
         if (
             cacheAge >= -CLOCK_SKEW_TOLERANCE_MS &&
             cacheAge <= warmCacheMaxAgeMs &&
             Number.isFinite(lastLocation.accuracy) &&
+            lastLocation.accuracy >= 0 &&
             lastLocation.accuracy <= warmAccuracyLimit
         ) {
             const cached = lastLocation;
@@ -356,14 +358,24 @@ export function startLocationAcquisition(
         localWatchId = navigator.geolocation.watchPosition(
             (position) => {
                 if (settled) return;
+                // On iOS CoreLocation, horizontalAccuracy < 0 or non-finite coords indicate an invalid reading
+                if (
+                    !Number.isFinite(position.coords.latitude) ||
+                    !Number.isFinite(position.coords.longitude) ||
+                    !Number.isFinite(position.coords.accuracy) ||
+                    position.coords.accuracy < 0
+                ) {
+                    return;
+                }
                 const loc = makeRealTimeLocation(position);
                 const fixAgeMs = Date.now() - loc.timestamp;
 
                 // Reject stale cached OS fixes before polluting global lastLocation or emitting progress
                 if (fixAgeMs > maxFixAgeMs) {
                     if (
-                        !fallbackStale ||
-                        loc.accuracy < fallbackStale.accuracy
+                        fixAgeMs <= MAX_STALE_FALLBACK_AGE_MS &&
+                        (!fallbackStale ||
+                            loc.accuracy < fallbackStale.accuracy)
                     ) {
                         fallbackStale = loc;
                     }
@@ -381,7 +393,7 @@ export function startLocationAcquisition(
 
                 const isDrivingLock =
                     isMovingFast &&
-                    Number.isFinite(loc.accuracy) &&
+                    loc.accuracy >= 0 &&
                     loc.accuracy <= DEFAULT_DRIVING_ACCEPTABLE_ACCURACY_M;
 
                 // When moving fast, prefer the newest fresh reading; when stationary, keep sharpest accuracy
@@ -397,7 +409,7 @@ export function startLocationAcquisition(
                 }
 
                 if (
-                    (Number.isFinite(loc.accuracy) &&
+                    (loc.accuracy >= 0 &&
                         loc.accuracy <= targetAccuracyMeters) ||
                     isDrivingLock
                 ) {
@@ -435,6 +447,11 @@ export function startLocationAcquisition(
                 timeout: maxWaitMs + 5000,
             },
         );
+        // Guard against synchronous watchPosition callbacks that already settled before watchId was assigned
+        if (settled && localWatchId !== null) {
+            navigator.geolocation?.clearWatch(localWatchId);
+            localWatchId = null;
+        }
     });
 
     return {

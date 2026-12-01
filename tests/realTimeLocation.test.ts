@@ -336,4 +336,57 @@ describe('iOS high-accuracy geolocation acquisition', () => {
         vi.advanceTimersByTime(65_000);
         expect(getLastRealTimeLocation()).toBeNull();
     });
+
+    it('ignores invalid CoreLocation readings (accuracy < 0 or NaN), enforces warmCacheMaxAgeMs: 0, and cleans up synchronous watchPosition', async () => {
+        // Seed warm cache with forward clock skew
+        const seed = startLocationAcquisition(app, settings, {
+            targetAccuracyMeters: 12,
+        });
+        watchSuccess?.(
+            makeGeoPosition(-26.51, 29.18, 6, {
+                timestamp: Date.now() + 500,
+            }),
+        );
+        await seed.promise;
+
+        // warmCacheMaxAgeMs: 0 MUST bypass cache even with forward clock skew
+        watchPositionMock.mockClear();
+        clearWatchMock.mockClear();
+        const retry = startLocationAcquisition(app, settings, {
+            warmCacheMaxAgeMs: 0,
+            targetAccuracyMeters: 12,
+            maxWaitMs: 3000,
+        });
+        expect(watchPositionMock).toHaveBeenCalledTimes(1);
+
+        // Invalid iOS reading (horizontalAccuracy = -1) must be discarded, NOT auto-locked!
+        watchSuccess?.(makeGeoPosition(-26.9, 29.9, -1));
+        expect(clearWatchMock).not.toHaveBeenCalledWith(42);
+
+        // Extremely old stale reading (> 60s) must NOT be kept as fallback
+        watchSuccess?.(
+            makeGeoPosition(-26.8, 29.8, 15, {
+                timestamp: Date.now() - 120_000,
+            }),
+        );
+        vi.advanceTimersByTime(3100);
+        await expect(retry.promise).resolves.toBeNull();
+
+        // Synchronous watchPosition settlement must still clear the returned watchId
+        clearWatchMock.mockClear();
+        watchPositionMock.mockImplementationOnce(
+            (success: PositionCallback) => {
+                success(makeGeoPosition(-26.52, 29.19, 5));
+                return 99;
+            },
+        );
+        const syncHandle = startLocationAcquisition(app, settings, {
+            warmCacheMaxAgeMs: 0,
+            targetAccuracyMeters: 12,
+        });
+        await expect(syncHandle.promise).resolves.toMatchObject({
+            accuracy: 5,
+        });
+        expect(clearWatchMock).toHaveBeenCalledWith(99);
+    });
 });
