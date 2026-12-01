@@ -146,7 +146,7 @@ export class SettingsTab extends PluginSettingTab {
                 );
             });
 
-        const pluginDataPath = `${this.app.vault.configDir}/plugins/obsidian-map-view/data.json`;
+        const pluginDataPath = `${this.app.vault.configDir}/plugins/${this.plugin.manifest.id}/data.json`;
 
         apiKeyControl = new Setting(containerEl)
             .setName('Geocoding API key')
@@ -229,7 +229,6 @@ export class SettingsTab extends PluginSettingTab {
             .addSlider((slider) => {
                 slider
                     .setLimits(100, 2000, 50)
-                    .setDynamicTooltip()
                     .setValue(
                         this.plugin.settings.searchDelayMs ??
                             DEFAULT_SETTINGS.searchDelayMs,
@@ -288,7 +287,6 @@ export class SettingsTab extends PluginSettingTab {
             .addSlider((slider) => {
                 slider
                     .setLimits(0, 200, 5)
-                    .setDynamicTooltip()
                     .setValue(
                         this.plugin.settings.maxClusterRadiusPixels ??
                             DEFAULT_SETTINGS.maxClusterRadiusPixels,
@@ -306,7 +304,6 @@ export class SettingsTab extends PluginSettingTab {
             .addSlider((component) => {
                 component
                     .setLimits(1, 18, 1)
-                    .setDynamicTooltip()
                     .setValue(
                         this.plugin.settings.zoomOnGoFromNote ??
                             DEFAULT_SETTINGS.zoomOnGoFromNote,
@@ -452,7 +449,6 @@ export class SettingsTab extends PluginSettingTab {
             .addSlider((component) => {
                 component
                     .setLimits(1, 18, 1)
-                    .setDynamicTooltip()
                     .setValue(
                         this.plugin.settings.zoomOnGeolinkPreview ??
                             DEFAULT_SETTINGS.zoomOnGeolinkPreview,

@@ -501,7 +501,7 @@ function addPatchyMiddleClickHandler(
     if (itemDom) {
         itemDom.addEventListener('mousedown', (ev: MouseEvent) => {
             if (ev.button === 1) {
-                menu.close();
+                menu.hide();
                 void handler(ev);
             }
         });
