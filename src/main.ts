@@ -30,6 +30,7 @@ import { EmbeddedComponent } from 'src/embeddedComponent';
 import { EmbeddedMap } from 'src/embeddedMap';
 import {
     buildAndAppendFileMarkers,
+    FileMarker,
     getFrontMatterLocation,
     matchInlineLocation,
 } from 'src/fileMarker';
@@ -59,11 +60,21 @@ import {
 import { IconFactory } from 'src/markerIcons';
 import * as menus from 'src/menus';
 import { purgeTilesBySettings } from 'src/offlineTiles.svelte';
+import {
+    appendPinToNote,
+    buildEmbeddedListMapCodeBlock,
+    detectGeoListRange,
+    formatCoordinatePair,
+    formatDefaultPinLabel,
+} from 'src/pinListUtils';
 import { findOpenMapView } from 'src/pluginHelpers';
 import {
     askForLocation,
+    classifyAccuracy,
     cleanupRealTimeLocation,
+    formatAccuracyMeters,
     isLocationPossiblyAvailable,
+    startLocationAcquisition,
 } from 'src/realTimeLocation';
 import {
     convertLegacySettings,
@@ -100,6 +111,7 @@ export default class MapViewPlugin extends Plugin {
     // and actual Obsidian tags
     public allTags: Set<string>;
     private allMapContainers: MapContainer[] = [];
+    private noteHeaderPinButtons = new Map<MarkdownView, HTMLElement>();
 
     async onload() {
         await this.loadSettings();
@@ -422,6 +434,26 @@ export default class MapViewPlugin extends Plugin {
         });
 
         this.addCommand({
+            id: 'insert-note-list-map',
+            name: 'Insert interactive list map for this note',
+            icon: 'map',
+            editorCallback: (editor: Editor, ctx) => {
+                this.insertInteractiveListMap(editor, ctx.file);
+            },
+        });
+
+        this.addCommand({
+            id: 'gps-quick-drop-inline',
+            name: 'Drop GPS pin at cursor',
+            icon: 'map-pin-plus',
+            editorCallback: (editor: Editor, ctx) => {
+                if (ctx.file) {
+                    void this.quickDropGpsPinInEditor(editor, ctx.file);
+                }
+            },
+        });
+
+        this.addCommand({
             id: 'focus-note-in-map-view',
             name: 'Focus current note in map',
             icon: 'map-pinned',
@@ -433,157 +465,137 @@ export default class MapViewPlugin extends Plugin {
             },
         });
 
-        if (this.settings.supportRealTimeGeolocation) {
-            this.addCommand({
-                id: 'gps-focus-in-map-view',
-                name: 'GPS: find location and focus',
-                icon: 'locate',
-                callback: async () => {
-                    const location = await askForLocation(
-                        this.app,
-                        this.settings,
-                    );
-                    if (location) {
-                        const newState = {
-                            mapCenter: location.center,
-                            mapZoom: this.settings.zoomOnGoFromNote,
-                        } as MapState;
-                        await this.openMapWithState(newState, 'replaceCurrent');
-                    }
-                },
-            });
+        this.addCommand({
+            id: 'gps-focus-in-map-view',
+            name: 'GPS: find location and focus',
+            icon: 'locate',
+            callback: async () => {
+                const location = await askForLocation(this.app, this.settings);
+                if (location) {
+                    const newState = {
+                        mapCenter: location.center,
+                        mapZoom: this.settings.zoomOnGoFromNote,
+                    } as MapState;
+                    await this.openMapWithState(newState, 'replaceCurrent');
+                }
+            },
+        });
 
-            this.addCommand({
-                id: 'gps-follow-me-with-map-view',
-                name: 'GPS: focus and follow me',
-                icon: 'locate',
-                callback: async () => {
-                    const location = await askForLocation(
-                        this.app,
-                        this.settings,
-                    );
-                    if (location) {
-                        const newState = {
-                            mapCenter: location.center,
-                            mapZoom: this.settings.zoomOnGoFromNote,
-                            followMyLocation: true,
-                        } as MapState;
+        this.addCommand({
+            id: 'gps-follow-me-with-map-view',
+            name: 'GPS: focus and follow me',
+            icon: 'locate',
+            callback: async () => {
+                const location = await askForLocation(this.app, this.settings);
+                if (location) {
+                    const newState = {
+                        mapCenter: location.center,
+                        mapZoom: this.settings.zoomOnGoFromNote,
+                        followMyLocation: true,
+                    } as MapState;
 
-                        await this.openMapWithState(newState, 'replaceCurrent');
-                    }
-                },
-            });
+                    await this.openMapWithState(newState, 'replaceCurrent');
+                }
+            },
+        });
 
-            this.addCommand({
-                id: 'gps-copy-inline-location',
-                name: 'GPS: copy inline location',
-                icon: 'map-pin-check',
-                callback: async () => {
-                    const location = await askForLocation(
+        this.addCommand({
+            id: 'gps-copy-inline-location',
+            name: 'GPS: copy inline location',
+            icon: 'map-pin-check',
+            callback: async () => {
+                const location = await askForLocation(this.app, this.settings);
+                if (location) {
+                    const dialog = new SvelteModal(
+                        TextBoxDialog,
                         this.app,
+                        this,
                         this.settings,
-                    );
-                    if (location) {
-                        const dialog = new SvelteModal(
-                            TextBoxDialog,
-                            this.app,
-                            this,
-                            this.settings,
-                            {
-                                label: 'Select a name for the new marker:',
-                                existingText: '',
-                                onOk: (text: string) => {
-                                    void navigator.clipboard.writeText(
-                                        `[${text}](geo:${location.center.lat},${location.center.lng})`,
-                                    );
-                                },
+                        {
+                            label: 'Select a name for the new marker:',
+                            existingText: '',
+                            onOk: (text: string) => {
+                                void navigator.clipboard.writeText(
+                                    `[${text}](geo:${location.center.lat},${location.center.lng})`,
+                                );
                             },
-                        );
-                        dialog.open();
-                    }
-                },
-            });
-
-            this.addCommand({
-                id: 'gps-new-note-here',
-                name: 'GPS: new geolocation note',
-                icon: 'map-pin-plus-inside',
-                callback: async () => {
-                    const location = await askForLocation(
-                        this.app,
-                        this.settings,
+                        },
                     );
-                    if (location) {
-                        await this.newFrontMatterNote(
-                            location.center,
-                            null,
-                            '',
-                            {},
-                        );
-                    }
-                },
-            });
+                    dialog.open();
+                }
+            },
+        });
 
-            this.addCommand({
-                id: 'gps-add-to-current-note-front-matter',
-                name: 'GPS: add geolocation (front matter) to current note',
-                icon: 'map-pin-plus',
-                editorCallback: async (_editor: Editor, ctx) => {
-                    const location = await askForLocation(
-                        this.app,
-                        this.settings,
+        this.addCommand({
+            id: 'gps-new-note-here',
+            name: 'GPS: new geolocation note',
+            icon: 'map-pin-plus-inside',
+            callback: async () => {
+                const location = await askForLocation(this.app, this.settings);
+                if (location) {
+                    await this.newFrontMatterNote(
+                        location.center,
+                        null,
+                        '',
+                        {},
                     );
+                }
+            },
+        });
 
-                    if (location) {
-                        const locationString = `"${location.center.lat},${location.center.lng}"`;
-                        await utils.verifyOrAddFrontMatter(
-                            this.app,
-                            ctx.file,
-                            this.settings.frontMatterKey,
-                            locationString,
-                            false,
-                        );
-                    }
-                },
-            });
+        this.addCommand({
+            id: 'gps-add-to-current-note-front-matter',
+            name: 'GPS: add geolocation (front matter) to current note',
+            icon: 'map-pin-plus',
+            editorCallback: async (_editor: Editor, ctx) => {
+                const location = await askForLocation(this.app, this.settings);
 
-            this.addCommand({
-                id: 'gps-add-to-current-note-inline',
-                name: 'GPS: add geolocation (inline) at current position',
-                icon: 'map-pin-pen',
-                editorCallback: async (editor: Editor, ctx) => {
-                    const location = await askForLocation(
+                if (location) {
+                    const locationString = `"${location.center.lat},${location.center.lng}"`;
+                    await utils.verifyOrAddFrontMatter(
                         this.app,
-                        this.settings,
+                        ctx.file,
+                        this.settings.frontMatterKey,
+                        locationString,
+                        false,
                     );
-                    if (location) {
-                        const dialog = new SvelteModal(
-                            TextBoxDialog,
-                            this.app,
-                            this,
-                            this.settings,
-                            {
-                                label: 'Select a name for the new marker:',
-                                existingText: '',
-                                onOk: (text: string) => {
-                                    void utils.insertLocationToEditor(
-                                        this.app,
-                                        location.center,
-                                        editor,
-                                        ctx.file,
-                                        this.settings,
-                                        null,
-                                        null,
-                                        text,
-                                    );
-                                },
+                }
+            },
+        });
+
+        this.addCommand({
+            id: 'gps-add-to-current-note-inline',
+            name: 'GPS: add geolocation (inline) at current position',
+            icon: 'map-pin-pen',
+            editorCallback: async (editor: Editor, ctx) => {
+                const location = await askForLocation(this.app, this.settings);
+                if (location) {
+                    const dialog = new SvelteModal(
+                        TextBoxDialog,
+                        this.app,
+                        this,
+                        this.settings,
+                        {
+                            label: 'Select a name for the new marker:',
+                            existingText: '',
+                            onOk: (text: string) => {
+                                void utils.insertLocationToEditor(
+                                    this.app,
+                                    location.center,
+                                    editor,
+                                    ctx.file,
+                                    this.settings,
+                                    null,
+                                    null,
+                                    text,
+                                );
                             },
-                        );
-                        dialog.open();
-                    }
-                },
-            });
-        }
+                        },
+                    );
+                    dialog.open();
+                }
+            },
+        });
 
         if ('registerCliHandler' in this) {
             registerCliHandlers(this, this.app, this.settings);
@@ -612,8 +624,19 @@ export default class MapViewPlugin extends Plugin {
                     utils.lastUsedLeaves.remove(leaf);
                 }
                 utils.lastUsedLeaves.unshift(leaf);
+                this.syncNoteHeaderPinButtons();
             }),
         );
+
+        this.registerEvent(
+            this.app.workspace.on('layout-change', () => {
+                this.syncNoteHeaderPinButtons();
+            }),
+        );
+
+        this.app.workspace.onLayoutReady(() => {
+            this.syncNoteHeaderPinButtons();
+        });
 
         // Currently frozen until I have time to work on this feature's quirks
         // if (this.app.workspace.layoutReady) this.initMiniMap()
@@ -1055,6 +1078,7 @@ export default class MapViewPlugin extends Plugin {
     }
 
     onunload() {
+        this.removeAllNoteHeaderPinButtons();
         this.closeGeoLinkPreview();
         for (const container of [...this.allMapContainers]) {
             container.onClose();
@@ -1180,6 +1204,40 @@ export default class MapViewPlugin extends Plugin {
                     menus.addOpenWith(menu, location, name, this.settings);
                 }
             }
+            const lines = editor.getValue().split('\n');
+            const selectionRange = editor.somethingSelected()
+                ? {
+                      fromLine: editor.getCursor('from').line,
+                      toLine: editor.getCursor('to').line,
+                  }
+                : undefined;
+            const detectedList = detectGeoListRange(
+                lines,
+                editor.getCursor().line,
+                selectionRange,
+            );
+            if (detectedList) {
+                menu.addItem((item) => {
+                    item.setTitle(
+                        `View list on interactive map (${detectedList.pinCount} ${detectedList.pinCount === 1 ? 'pin' : 'pins'})`,
+                    );
+                    item.setIcon('map');
+                    item.setSection('mapview');
+                    item.onClick(() => {
+                        this.insertInteractiveListMap(editor, view.file);
+                    });
+                });
+            }
+            if (this.settings.supportRealTimeGeolocation && view.file) {
+                menu.addItem((item) => {
+                    item.setTitle('Drop GPS pin here');
+                    item.setIcon('map-pin-plus');
+                    item.setSection('mapview');
+                    item.onClick(() => {
+                        void this.quickDropGpsPinInEditor(editor, view.file);
+                    });
+                });
+            }
             menus.addUrlConversionItems(
                 this.app,
                 menu,
@@ -1250,6 +1308,277 @@ export default class MapViewPlugin extends Plugin {
             'Quick map embed: search for an address, landmark or business name to center the map on.',
         );
         searchDialog.open();
+    }
+
+    public syncNoteHeaderPinButtons() {
+        if (this.settings.showNotePinDropButton === false) {
+            this.removeAllNoteHeaderPinButtons();
+            return;
+        }
+        const activeViews = new Set<MarkdownView>();
+        for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+            if (leaf.view instanceof MarkdownView) {
+                activeViews.add(leaf.view);
+                const existing = this.noteHeaderPinButtons.get(leaf.view);
+                if (!existing?.isConnected) {
+                    const btn = leaf.view.addAction(
+                        'map-pin-plus',
+                        'Drop GPS pin in note',
+                        () => {
+                            void this.quickDropGpsPinInView(
+                                leaf.view as MarkdownView,
+                            );
+                        },
+                    );
+                    this.noteHeaderPinButtons.set(leaf.view, btn);
+                }
+            }
+        }
+        for (const [view, btn] of [...this.noteHeaderPinButtons.entries()]) {
+            if (!activeViews.has(view)) {
+                btn.remove();
+                this.noteHeaderPinButtons.delete(view);
+            }
+        }
+    }
+
+    private removeAllNoteHeaderPinButtons() {
+        for (const btn of this.noteHeaderPinButtons.values()) {
+            btn.remove();
+        }
+        this.noteHeaderPinButtons.clear();
+    }
+
+    public insertInteractiveListMap(editor: Editor, _file: TFile | null) {
+        const lines = editor.getValue().split('\n');
+        const selectionRange = editor.somethingSelected()
+            ? {
+                  fromLine: editor.getCursor('from').line,
+                  toLine: editor.getCursor('to').line,
+              }
+            : undefined;
+        const detected = detectGeoListRange(
+            lines,
+            editor.getCursor().line,
+            selectionRange,
+        );
+        const codeBlock = buildEmbeddedListMapCodeBlock({
+            heading: detected?.heading ?? null,
+            connectOrder: true,
+            embeddedHeight: this.settings.defaultState.embeddedHeight || 320,
+        });
+
+        if (detected) {
+            // Insert right above the detected list while keeping the Markdown list intact
+            const insertLine = detected.startLine;
+            const prefix =
+                insertLine > 0 && lines[insertLine - 1].trim().length > 0
+                    ? '\n'
+                    : '';
+            const textToInsert = `${prefix}${codeBlock}\n\n`;
+            editor.replaceRange(textToInsert, { line: insertLine, ch: 0 });
+            new Notice(
+                `Inserted interactive map above ${detected.pinCount} ${detected.pinCount === 1 ? 'pin' : 'pins'}.`,
+            );
+        } else {
+            const cursor = editor.getCursor();
+            const currentLine = editor.getLine(cursor.line);
+            const prefix = currentLine.trim().length > 0 ? '\n\n' : '';
+            const textToInsert = `${prefix}${codeBlock}\n`;
+            editor.replaceRange(textToInsert, cursor);
+            editor.setCursor({
+                line: cursor.line + textToInsert.split('\n').length - 1,
+                ch: 0,
+            });
+            new Notice('Inserted interactive list map for this note.');
+        }
+    }
+
+    public async quickDropGpsPinInView(view: MarkdownView) {
+        if (!view.file) return;
+        if (view.getMode() === 'source' && view.editor) {
+            await this.quickDropGpsPinInEditor(view.editor, view.file);
+            return;
+        }
+        // Reading mode: acquire location and append cleanly to the note
+        const loc = await askForLocation(this.app, this.settings, {
+            showNotices: true,
+        });
+        if (!loc) return;
+        const label = formatDefaultPinLabel(
+            this.settings.quickPinLabelFormat ?? 'time',
+            this.countInlinePinsInFile(view.file),
+        );
+        await appendPinToNote(
+            this.app,
+            view.file,
+            this.settings,
+            {
+                lat: loc.center.lat,
+                lng: loc.center.lng,
+                label,
+            },
+            { asBullet: this.settings.quickPinAsBullet ?? true },
+        );
+        new Notice(`Pin dropped (${formatAccuracyMeters(loc.accuracy)})`);
+    }
+
+    private countInlinePinsInFile(file: TFile): number {
+        let count = 0;
+        if (this.layerCache) {
+            for (const layer of this.layerCache.layers) {
+                if (
+                    layer instanceof FileMarker &&
+                    layer.file?.path === file.path
+                ) {
+                    count++;
+                }
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Zero-modal, non-blocking GPS pin drop for mobile driving / fieldwork:
+     * immediately inserts a placeholder link and puts the cursor right after it so
+     * typing or voice dictation starts with 0ms wait, then progressively updates the
+     * coordinates in-place as iOS CoreLocation converges.
+     */
+    public async quickDropGpsPinInEditor(editor: Editor, file: TFile) {
+        if (!this.settings.supportRealTimeGeolocation) {
+            new Notice(
+                'Enable "Support real-time geolocation" in Map View settings to drop GPS pins.',
+            );
+            return;
+        }
+
+        const label = formatDefaultPinLabel(
+            this.settings.quickPinLabelFormat ?? 'time',
+            this.countInlinePinsInFile(file),
+        );
+        const token = `pending-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+        const pendingLink = `[${label ? `${label} ` : ''}⏳](geo:${token})`;
+
+        const cursor = editor.getCursor();
+        const currentLine = editor.getLine(cursor.line);
+        const asBullet = this.settings.quickPinAsBullet ?? true;
+
+        let insertText: string;
+        let insertPos = cursor;
+        if (asBullet) {
+            if (currentLine.trim().length === 0) {
+                insertPos = { line: cursor.line, ch: 0 };
+                insertText = `- ${pendingLink} `;
+            } else if (cursor.ch >= currentLine.length) {
+                insertText = `\n- ${pendingLink} `;
+            } else {
+                insertText = `${pendingLink} `;
+            }
+        } else {
+            insertText = `${pendingLink} `;
+        }
+
+        editor.replaceRange(insertText, insertPos, insertPos);
+        const insertLines = insertText.split('\n');
+        const targetLine = insertPos.line + insertLines.length - 1;
+        const targetCh =
+            insertLines.length === 1
+                ? insertPos.ch + insertLines[0].length
+                : insertLines[insertLines.length - 1].length;
+        editor.setCursor({ line: targetLine, ch: targetCh });
+
+        let currentTokenText = pendingLink;
+        let lastAccuracy: number | null = null;
+        let persistChain: Promise<void> = Promise.resolve();
+
+        const replaceTokenInFile = (nextTokenText: string) => {
+            const searchStr = currentTokenText;
+            currentTokenText = nextTokenText;
+            persistChain = persistChain
+                .then(async () => {
+                    // Prefer updating the open editor if it still belongs to this file so cursor & undo stay intact
+                    const activeMd =
+                        this.app.workspace.getActiveViewOfType(MarkdownView);
+                    if (activeMd?.file?.path === file.path && activeMd.editor) {
+                        const ed = activeMd.editor;
+                        const content = ed.getValue();
+                        const idx = content.indexOf(searchStr);
+                        if (idx >= 0) {
+                            const from = ed.offsetToPos(idx);
+                            const to = ed.offsetToPos(idx + searchStr.length);
+                            ed.replaceRange(nextTokenText, from, to);
+                            return;
+                        }
+                    }
+                    await this.app.vault.process(file, (content) => {
+                        const idx = content.indexOf(searchStr);
+                        if (idx < 0) return content;
+                        return (
+                            content.slice(0, idx) +
+                            nextTokenText +
+                            content.slice(idx + searchStr.length)
+                        );
+                    });
+                })
+                .catch((err: unknown) => {
+                    console.error('Map View quick GPS pin update failed:', err);
+                });
+        };
+
+        const handle = startLocationAcquisition(this.app, this.settings, {
+            targetAccuracyMeters: 12,
+            maxWaitMs: 7000,
+            showNotices: false,
+            onProgress: (loc) => {
+                lastAccuracy = loc.accuracy;
+                const coords = formatCoordinatePair(
+                    loc.center.lat,
+                    loc.center.lng,
+                );
+                replaceTokenInFile(`[${label}](geo:${coords})`);
+            },
+        });
+
+        const finalLoc = await handle.promise;
+        await persistChain;
+
+        if (!finalLoc) {
+            replaceTokenInFile(`[${label}](geo:)`);
+            await persistChain;
+            new Notice('Map View could not acquire a GPS fix.');
+            return;
+        }
+
+        const coords = formatCoordinatePair(
+            finalLoc.center.lat,
+            finalLoc.center.lng,
+        );
+        const finalLink = `[${label}](geo:${coords})`;
+        if (currentTokenText !== finalLink) {
+            replaceTokenInFile(finalLink);
+            await persistChain;
+        }
+
+        await utils.verifyOrAddFrontMatterForInline(
+            this.app,
+            null,
+            file,
+            this.settings,
+        );
+
+        const acc = lastAccuracy ?? finalLoc.accuracy;
+        const quality = classifyAccuracy(acc);
+        const accText = formatAccuracyMeters(acc);
+        if (quality === 'approximate') {
+            new Notice(
+                `Pin dropped (${accText}) — enable Precise Location in iOS Settings → Obsidian → Location.`,
+                6000,
+            );
+        } else if (quality === 'low') {
+            new Notice(`Pin dropped (${accText} — weak GPS)`, 4000);
+        } else {
+            new Notice(`Pin dropped (${accText})`, 2500);
+        }
     }
 
     async newFrontMatterNote(

@@ -1027,6 +1027,76 @@ export class SettingsTab extends PluginSettingTab {
                     });
             });
         new Setting(containerEl)
+            .setName('Show GPS pin-drop button in note header')
+            .setDesc(
+                'Display a one-tap pin button in the top-right header of every note to drop your current GPS location.',
+            )
+            .addToggle((component) => {
+                component
+                    .setValue(
+                        this.plugin.settings.showNotePinDropButton ??
+                            DEFAULT_SETTINGS.showNotePinDropButton,
+                    )
+                    .onChange(async (value) => {
+                        this.plugin.settings.showNotePinDropButton = value;
+                        await this.plugin.saveSettings();
+                        this.plugin.syncNoteHeaderPinButtons();
+                    });
+            });
+        new Setting(containerEl)
+            .setName('Quick pin label format')
+            .setDesc(
+                'Default label automatically filled when dropping a GPS or thumb pin without opening a modal dialog.',
+            )
+            .addDropdown((component) => {
+                component
+                    .addOption('time', 'Timestamp (HH:mm)')
+                    .addOption('sequential', 'Sequential (Pin 1, Pin 2...)')
+                    .addOption('empty', 'Blank')
+                    .setValue(
+                        this.plugin.settings.quickPinLabelFormat ??
+                            DEFAULT_SETTINGS.quickPinLabelFormat,
+                    )
+                    .onChange(
+                        async (value: 'time' | 'sequential' | 'empty') => {
+                            this.plugin.settings.quickPinLabelFormat = value;
+                            await this.plugin.saveSettings();
+                        },
+                    );
+            });
+        new Setting(containerEl)
+            .setName('Insert quick GPS pins as Markdown bullets')
+            .setDesc(
+                'When using the note header button or quick-drop command, format new pins as list bullets so you can write notes right next to them.',
+            )
+            .addToggle((component) => {
+                component
+                    .setValue(
+                        this.plugin.settings.quickPinAsBullet ??
+                            DEFAULT_SETTINGS.quickPinAsBullet,
+                    )
+                    .onChange(async (value) => {
+                        this.plugin.settings.quickPinAsBullet = value;
+                        await this.plugin.saveSettings();
+                    });
+            });
+        new Setting(containerEl)
+            .setName('Show accuracy circle on map')
+            .setDesc(
+                'Draw a map-scale accuracy ring around GPS and thumb-dropped pins at the current zoom level.',
+            )
+            .addToggle((component) => {
+                component
+                    .setValue(
+                        this.plugin.settings.showGpsAccuracyCircle ??
+                            DEFAULT_SETTINGS.showGpsAccuracyCircle,
+                    )
+                    .onChange(async (value) => {
+                        this.plugin.settings.showGpsAccuracyCircle = value;
+                        await this.plugin.saveSettings();
+                    });
+            });
+        new Setting(containerEl)
             .setName(
                 'Auto-add geolocation to an empty location proprty (mobile only)',
             )

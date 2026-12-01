@@ -1,5 +1,6 @@
 <script lang="ts">
     import { setIcon } from 'obsidian';
+    import { untrack } from 'svelte';
     import { formatAccuracyMeters } from '../realTimeLocation';
     import {
         formatCoordinatePair,
@@ -32,15 +33,12 @@
         onClose: () => void;
     }>();
 
-    let sheetState = $state<PinDropSheetState>(initialState);
-    let draftLabel = $state(
-        initialState.mode === 'pin' ? initialState.label : '',
-    );
-    let draftNote = $state(
-        initialState.mode === 'pin' ? initialState.note : '',
-    );
+    const seedState = untrack(() => initialState);
+    let sheetState = $state<PinDropSheetState>(seedState);
+    let draftLabel = $state(seedState.mode === 'pin' ? seedState.label : '');
+    let draftNote = $state(seedState.mode === 'pin' ? seedState.note : '');
     let draftTags = $state<string[]>(
-        initialState.mode === 'pin' ? [...initialState.tags] : [],
+        seedState.mode === 'pin' ? [...seedState.tags] : [],
     );
 
     export function updateState(
@@ -112,7 +110,7 @@
     }
 </script>
 
-<!-- svelte-ignore a11y_no_static_element_interactions -->
+<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 <div
     class="mv-pin-drop-sheet"
     onclick={stopMapPropagation}
