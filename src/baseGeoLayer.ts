@@ -36,6 +36,8 @@ export abstract class BaseGeoLayer {
     public geolocationMatch?: RegExpMatchArray;
     /** Optional extra name that can be set for geolocation links (this is the link name rather than the file name) */
     public extraName?: string;
+    /** Optional plain-text note written adjacent to an inline geolocation on the same line */
+    public inlineNote?: string;
     /** Tags that this marker includes */
     public tags: string[] = [];
     /** A custom field used for optimizations */

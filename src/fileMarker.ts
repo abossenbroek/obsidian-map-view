@@ -15,6 +15,7 @@ import {
 import { addTagsToLayer, BaseGeoLayer, verifyLocation } from 'src/baseGeoLayer';
 import * as consts from 'src/consts';
 import { getIconFromRules, type IconOptions } from 'src/markerIcons';
+import { parseInlinePinTail } from 'src/pinListUtils';
 import * as regex from 'src/regex';
 import { type PluginSettings } from 'src/settings';
 import * as utils from 'src/utils';
@@ -106,6 +107,7 @@ export class FileMarker extends BaseGeoLayer {
             this.fileLocation === other.fileLocation &&
             this.fileLine === other.fileLine &&
             this.extraName === other.extraName &&
+            this.inlineNote === other.inlineNote &&
             // TODO: need to compare the edges themselves
             this.edges.length == other.edges.length &&
             thisIconOptions?.iconUrl === otherIconOptions?.iconUrl &&
@@ -213,12 +215,34 @@ export async function getMarkersFromFileContent(
             if (match.groups.name && match.groups.name.length > 0)
                 marker.extraName = match.groups.name;
             if (match.groups.tags) addTagsToLayer(marker, match.groups.tags);
-            marker.tags = marker.tags.concat(fileTags);
             marker.fileLocation = match.index;
             marker.geolocationMatch = match;
-            marker.fileLine =
-                content.substring(0, marker.fileLocation).split('\n').length -
-                1;
+            const beforeMatch = content.substring(0, marker.fileLocation);
+            marker.fileLine = beforeMatch.split('\n').length - 1;
+            const lineStartOffset = beforeMatch.lastIndexOf('\n') + 1;
+            const nextNewlineOffset = content.indexOf(
+                '\n',
+                marker.fileLocation,
+            );
+            const lineText =
+                nextNewlineOffset >= 0
+                    ? content.slice(lineStartOffset, nextNewlineOffset)
+                    : content.slice(lineStartOffset);
+            const afterMatchInLine =
+                marker.fileLocation - lineStartOffset + match[0].length;
+            const { tags: lineTags, note: lineNote } = parseInlinePinTail(
+                lineText,
+                afterMatchInLine,
+            );
+            if (lineNote.length > 0) {
+                marker.inlineNote = lineNote;
+            }
+            for (const lineTag of lineTags) {
+                if (!marker.tags.includes(lineTag)) {
+                    marker.tags.push(lineTag);
+                }
+            }
+            marker.tags = marker.tags.concat(fileTags);
             const [heading, block] = getHeadingAndBlockForFilePosition(
                 metadata,
                 marker.fileLocation,

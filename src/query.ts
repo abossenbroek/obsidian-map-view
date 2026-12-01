@@ -39,6 +39,7 @@ export class Query {
             .replace(regex.LINKEDTO_QUERY_WITH_HEADER, '"linkedto:$1"')
             .replace(regex.LINKEDFROM_QUERY_WITH_HEADER, '"linkedfrom:$1"')
             .replace(regex.NAME_QUERY_WITH_HEADER, '"name:$1"')
+            .replace(regex.HEADING_QUERY_WITH_HEADER, '"heading:$1"')
             .replace(regex.DISTANCEFROM_QUERY_WITH_HEADER, '"distancefrom:$1"')
             .replace(/^\[(")(.+?)\1:/, "['$2':")
             .replace(/:(")(.+)?\1\]/, ":'$2']");
@@ -101,6 +102,17 @@ export class Query {
             const queryPath = value.replace('path:', '').toLowerCase();
             if (queryPath.length === 0) return false;
             return layer.file.path.toLowerCase().includes(queryPath);
+        } else if (value.startsWith('heading:')) {
+            const queryHeading = value
+                .replace('heading:', '')
+                .replace(/\\([\\"])/g, '$1')
+                .toLowerCase()
+                .trim();
+            if (queryHeading.length === 0) return false;
+            const layerHeading = layer.fileHeading?.heading
+                ?.toLowerCase()
+                .trim();
+            return Boolean(layerHeading && layerHeading === queryHeading);
         } else if (value.startsWith('linkedto:')) {
             const query = value.replace('linkedto:', '').toLowerCase();
             const linkedToDest = this.app.metadataCache.getFirstLinkpathDest(

@@ -1,0 +1,211 @@
+import * as leaflet from 'leaflet';
+import { App, TFile } from 'obsidian';
+import { FileMarker } from 'src/fileMarker';
+import {
+    appendPinToContent,
+    buildEmbeddedListMapCodeBlock,
+    deletePinInContent,
+    detectGeoListRange,
+    formatCoordinatePair,
+    formatDefaultPinLabel,
+    formatPinLine,
+    normalizePinTags,
+    parseInlinePinTail,
+    replacePinInContent,
+} from 'src/pinListUtils';
+import { Query } from 'src/query';
+import { describe, expect, it } from 'vitest';
+
+describe('pinListUtils — Markdown pin-list formatting & parsing', () => {
+    it('formats clean rounded coordinates, labels, tags, and notes', () => {
+        expect(formatCoordinatePair(-26.51234567, 29.18765432)).toBe(
+            '-26.512346,29.187654',
+        );
+        expect(
+            formatPinLine({
+                lat: -26.512345,
+                lng: 29.187654,
+                label: '17:14 [test]',
+                tags: ['vantage', '#plume', 'tag:VANTAGE'],
+                note: 'Gravel turnoff left\nstrong haze',
+            }),
+        ).toBe(
+            '- [17:14 test](geo:-26.512345,29.187654) #vantage #plume Gravel turnoff left strong haze',
+        );
+        expect(normalizePinTags(['#a', 'tag:b', '  ', '#A'])).toEqual([
+            '#a',
+            '#b',
+        ]);
+    });
+
+    it('generates default labels for time, sequential, and empty formats', () => {
+        const d = new Date(2026, 11, 1, 7, 5, 0);
+        expect(formatDefaultPinLabel('time', 3, d)).toBe('07:05');
+        expect(formatDefaultPinLabel('sequential', 3, d)).toBe('Pin 4');
+        expect(formatDefaultPinLabel('empty', 3, d)).toBe('');
+    });
+
+    it('parses adjacent inline #tags and plain-text notes without leaking into next geo link', () => {
+        const line =
+            '- [17:14](geo:-26.512,29.187) #vantage Gravel turnoff left #plume';
+        const afterLink = line.indexOf(')') + 1;
+        expect(parseInlinePinTail(line, afterLink)).toEqual({
+            tags: ['#vantage', '#plume'],
+            note: 'Gravel turnoff left',
+        });
+
+        const withDash = '- [17:14](geo:-26.512,29.187) — Ash dam overlook';
+        expect(parseInlinePinTail(withDash, withDash.indexOf(')') + 1)).toEqual(
+            {
+                tags: [],
+                note: 'Ash dam overlook',
+            },
+        );
+
+        const twoPins =
+            '- [A](geo:-26.5,29.1) first stop [B](geo:-26.6,29.2) second stop';
+        expect(parseInlinePinTail(twoPins, twoPins.indexOf(')') + 1)).toEqual({
+            tags: [],
+            note: 'first stop',
+        });
+    });
+
+    it('replaces and deletes pins safely even when earlier lines shifted', () => {
+        const content = [
+            '# Drive Log',
+            '',
+            '- [17:14](geo:-26.5123,29.1876) #vantage First stop',
+            '- [17:29](geo:-26.5481,29.1422) Second stop',
+        ].join('\n');
+
+        // Pass a slightly stale hintLine (1 instead of 2) — still resolves cleanly!
+        const updated = replacePinInContent(
+            content,
+            1,
+            new leaflet.LatLng(-26.5123, 29.1876),
+            {
+                lat: -26.5125,
+                lng: 29.1879,
+                label: 'Turnoff',
+                tags: ['#road'],
+                note: 'Updated gravel turnoff',
+            },
+        );
+        expect(updated).not.toBeNull();
+        expect(updated?.lineIndex).toBe(2);
+        expect(updated?.updatedContent.split('\n')[2]).toBe(
+            '- [Turnoff](geo:-26.5125,29.1879) #road Updated gravel turnoff',
+        );
+
+        const deleted = deletePinInContent(
+            updated?.updatedContent ?? '',
+            2,
+            new leaflet.LatLng(-26.5125, 29.1879),
+        );
+        expect(deleted).not.toBeNull();
+        expect(deleted?.updatedContent).toBe(
+            [
+                '# Drive Log',
+                '',
+                '- [17:29](geo:-26.5481,29.1422) Second stop',
+            ].join('\n'),
+        );
+    });
+
+    it('appends pins tightly under a target heading or at note end', () => {
+        const note = [
+            '# Recon',
+            '## Stops',
+            '- [17:14](geo:-26.51,29.18) Stop 1',
+            '',
+            '## Notes',
+            'Wind SW',
+        ].join('\n');
+
+        const underStops = appendPinToContent(
+            note,
+            '- [17:20](geo:-26.52,29.19) Stop 2',
+            'Stops',
+        );
+        expect(underStops.insertedLine).toBe(3);
+        expect(underStops.updatedContent.split('\n')[3]).toBe(
+            '- [17:20](geo:-26.52,29.19) Stop 2',
+        );
+        expect(underStops.updatedContent.split('\n')[5]).toBe('## Notes');
+
+        const atEnd = appendPinToContent(
+            note + '\n\n',
+            '- [17:30](geo:-26.53,29.2) Stop 3',
+        );
+        expect(
+            atEnd.updatedContent.endsWith('- [17:30](geo:-26.53,29.2) Stop 3'),
+        ).toBe(true);
+    });
+
+    it('detects a contiguous geo list and builds a heading-scoped listMode mapview block', () => {
+        const lines = [
+            '---',
+            'locations:',
+            '---',
+            '## Drive Log — R546',
+            '',
+            '- [17:14](geo:-26.51,29.18) First',
+            '- [17:29](geo:-26.54,29.14) Second',
+            '',
+            'Paragraph after list.',
+        ];
+        const detected = detectGeoListRange(lines, 6);
+        expect(detected).toEqual({
+            startLine: 5,
+            endLine: 6,
+            pinCount: 2,
+            heading: 'Drive Log — R546',
+        });
+
+        const block = buildEmbeddedListMapCodeBlock({
+            heading: detected?.heading,
+            connectOrder: true,
+            embeddedHeight: 300,
+        });
+        expect(block).toContain('```mapview');
+        expect(block).toContain('"listMode":true');
+        expect(block).toContain('"connectOrder":true');
+        expect(block).toContain(
+            'path:\\"$filename$\\" AND heading:\\"Drive Log — R546\\"',
+        );
+    });
+
+    it('evaluates heading:"..." queries accurately against FileMarker.fileHeading', () => {
+        const app = new App();
+        const file = new TFile();
+        file.path = 'Recon/Drive.md';
+        file.name = 'Drive.md';
+        file.basename = 'Drive';
+
+        const m1 = new FileMarker(file, new leaflet.LatLng(-26.51, 29.18));
+        m1.fileHeading = {
+            heading: 'Drive Log — R546',
+            level: 2,
+            position: {
+                start: { line: 3, col: 0, offset: 20 },
+                end: { line: 3, col: 20, offset: 40 },
+            },
+        };
+        const m2 = new FileMarker(file, new leaflet.LatLng(-26.55, 29.12));
+        m2.fileHeading = {
+            heading: 'Other Stops',
+            level: 2,
+            position: {
+                start: { line: 10, col: 0, offset: 120 },
+                end: { line: 10, col: 15, offset: 135 },
+            },
+        };
+
+        const q = new Query(
+            app,
+            'path:"Recon/Drive.md" AND heading:"Drive Log — R546"',
+        );
+        expect(q.testLayer(m1)).toBe(true);
+        expect(q.testLayer(m2)).toBe(false);
+    });
+});
