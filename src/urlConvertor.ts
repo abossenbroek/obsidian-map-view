@@ -16,8 +16,11 @@ function isPrivateOrReservedIpv4(
         a === 127 || // 127.0.0.0/8 (loopback)
         (a === 169 && b === 254) || // 169.254.0.0/16 (link-local)
         (a === 172 && b >= 16 && b <= 31) || // 172.16.0.0/12 (RFC1918)
+        (a === 192 && b === 0 && c === 0) || // 192.0.0.0/24 (IETF protocol assignments)
         (a === 192 && b === 168) || // 192.168.0.0/16 (RFC1918)
-        (a === 100 && b >= 64 && b <= 127) // 100.64.0.0/10 (shared address space)
+        (a === 198 && (b === 18 || b === 19)) || // 198.18.0.0/15 (benchmarking)
+        (a === 100 && b >= 64 && b <= 127) || // 100.64.0.0/10 (shared address space)
+        a >= 224 // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved
     );
 }
 
@@ -92,7 +95,11 @@ function parseAndValidateFetchUrl(url: string): URL | null {
         host === 'localhost' ||
         host.endsWith('.localhost') ||
         host.endsWith('.local') ||
-        host.endsWith('.internal')
+        host.endsWith('.internal') ||
+        host.endsWith('.lan') ||
+        host.endsWith('.home.arpa') ||
+        host.endsWith('.corp') ||
+        host.endsWith('.intranet')
     ) {
         return null;
     }
@@ -157,6 +164,12 @@ function parseAndValidateFetchUrl(url: string): URL | null {
             const d = groups[7] & 0xff;
             if (isPrivateOrReservedIpv4(a, b, c, d)) return null;
         }
+        return parsed;
+    }
+
+    // Reject single-label hostnames (e.g. "https://nas/...") that can only resolve on local networks
+    if (!host.includes('.')) {
+        return null;
     }
 
     return parsed;
