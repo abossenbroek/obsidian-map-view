@@ -5,20 +5,30 @@ import { normalizeLatLng } from 'src/pinListUtils';
 import { DEFAULT_SETTINGS, type PluginSettings } from 'src/settings';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { mockGetIconFromOptions, mockMount, mockUnmount, mockUpdateState } =
-    vi.hoisted(() => ({
-        mockGetIconFromOptions: vi.fn((_spec, badges, factory) => {
-            if (!Array.isArray(badges) || !factory) {
-                throw new TypeError(
-                    'getIconFromOptions requires (iconSpec, badgeOptions[], iconFactory)',
-                );
-            }
-            return new leaflet.Icon.Default();
-        }),
-        mockMount: vi.fn(),
-        mockUnmount: vi.fn(),
-        mockUpdateState: vi.fn(),
-    }));
+const {
+    mockGetIconFromOptions,
+    mockMount,
+    mockUnmount,
+    mockUpdateState,
+    mockStartLocationAcquisition,
+    mockNoteDialogState,
+} = vi.hoisted(() => ({
+    mockGetIconFromOptions: vi.fn((_spec, badges, factory) => {
+        if (!Array.isArray(badges) || !factory) {
+            throw new TypeError(
+                'getIconFromOptions requires (iconSpec, badgeOptions[], iconFactory)',
+            );
+        }
+        return new leaflet.Icon.Default();
+    }),
+    mockMount: vi.fn(),
+    mockUnmount: vi.fn(),
+    mockUpdateState: vi.fn(),
+    mockStartLocationAcquisition: vi.fn(),
+    mockNoteDialogState: {
+        autoSelectFile: null as TFile | null,
+    },
+}));
 
 vi.mock('leaflet', async (importOriginal) => {
     const actual = await importOriginal<typeof import('leaflet')>();
@@ -52,6 +62,15 @@ vi.mock('src/markerIcons', () => ({
     getIconFromOptions: mockGetIconFromOptions,
 }));
 
+vi.mock('src/realTimeLocation', async (importOriginal) => {
+    const actual =
+        await importOriginal<typeof import('src/realTimeLocation')>();
+    return {
+        ...actual,
+        startLocationAcquisition: mockStartLocationAcquisition,
+    };
+});
+
 vi.mock('svelte', () => ({
     mount: mockMount,
     unmount: mockUnmount,
@@ -63,7 +82,22 @@ vi.mock('src/components/PinDropSheet.svelte', () => ({
 
 vi.mock('src/noteSelectDialog', () => ({
     NoteSelectDialog: class {
-        open() {}
+        private cb: (sel: { file?: TFile }) => void;
+        constructor(
+            _app: unknown,
+            _plugin: unknown,
+            _settings: unknown,
+            cb: (sel: { file?: TFile }) => void,
+        ) {
+            this.cb = cb;
+        }
+        open() {
+            // Simulate Obsidian SuggestModal ordering: onClose() fires synchronously BEFORE onChooseSuggestion()!
+            this.onClose();
+            if (mockNoteDialogState.autoSelectFile) {
+                this.cb({ file: mockNoteDialogState.autoSelectFile });
+            }
+        }
         onClose() {}
     },
 }));
@@ -111,6 +145,8 @@ describe('PinDropController', () => {
         mockMount.mockReset();
         mockUnmount.mockReset();
         mockUpdateState.mockReset();
+        mockStartLocationAcquisition.mockReset();
+        mockNoteDialogState.autoSelectFile = null;
         lastSheetProps = null;
 
         mockMount.mockImplementation(
@@ -253,5 +289,99 @@ describe('PinDropController', () => {
         const norm = normalizeLatLng(new leaflet.LatLng(95, 390));
         expect(norm.lat).toBe(90);
         expect(norm.lng).toBeCloseTo(30, 5);
+    });
+
+    it('dropPinAtGps succeeds on synchronous warm-cache onProgress without TDZ ReferenceError', async () => {
+        const cachedLoc = {
+            center: new leaflet.LatLng(-26.5123, 29.1876),
+            accuracy: 6,
+            direction: null,
+            timestamp: Date.now(),
+            altitude: 1640,
+            altitudeAccuracy: 4,
+            speed: 0,
+        };
+        mockStartLocationAcquisition.mockImplementation(
+            (
+                _app: unknown,
+                _settings: unknown,
+                opts: {
+                    onProgress?: (
+                        loc: typeof cachedLoc,
+                        q: string,
+                        ref: boolean,
+                    ) => void;
+                },
+            ) => {
+                // Synchronous warm-cache callback before return (regression test for H1 TDZ crash)
+                opts.onProgress?.(cachedLoc, 'high', false);
+                return {
+                    promise: Promise.resolve(cachedLoc),
+                    lockNow: () => cachedLoc,
+                    cancel: () => {},
+                };
+            },
+        );
+
+        const controller = new PinDropController(
+            app,
+            plugin,
+            settings,
+            mapContainer,
+        );
+        await controller.dropPinAtGps();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        expect(controller.hasActiveSession()).toBe(true);
+        expect(
+            mapContainer.display.gpsPinControl?.setBusy,
+        ).toHaveBeenLastCalledWith(false);
+        expect(app.vault.process).toHaveBeenCalled();
+
+        controller.destroy();
+    });
+
+    it('resolves target note from NoteSelectDialog even when onClose runs before onChooseSuggestion', async () => {
+        // Clear sourceFile and active views so NoteSelectDialog path runs
+        mapContainer.sourceFile = null;
+        app.workspace.getActiveViewOfType = vi.fn(() => null);
+        app.workspace.getActiveFile = vi.fn(() => null);
+        mockNoteDialogState.autoSelectFile = file;
+
+        const controller = new PinDropController(
+            app,
+            plugin,
+            settings,
+            mapContainer,
+        );
+        await controller.dropPinAtLatLng(
+            new leaflet.LatLng(-26.51, 29.18),
+            'thumb',
+        );
+
+        expect(controller.hasActiveSession()).toBe(true);
+        const initialState = lastSheetProps?.initialState as {
+            targetNoteName: string;
+        };
+        expect(initialState.targetNoteName).toBe('Drive');
+
+        controller.destroy();
+    });
+
+    it('blocks pin drops when map is locked', async () => {
+        mapContainer.state.lock = true;
+        const controller = new PinDropController(
+            app,
+            plugin,
+            settings,
+            mapContainer,
+        );
+        await controller.dropPinAtLatLng(
+            new leaflet.LatLng(-26.51, 29.18),
+            'thumb',
+        );
+        expect(controller.hasActiveSession()).toBe(false);
+        expect(app.vault.process).not.toHaveBeenCalled();
+        controller.destroy();
     });
 });

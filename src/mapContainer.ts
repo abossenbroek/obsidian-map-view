@@ -1265,6 +1265,7 @@ export class MapContainer {
         newMarker.on('click', (event: leaflet.LeafletMouseEvent) => {
             if (
                 this.state.listMode &&
+                !this.state.lock &&
                 marker.fileLine !== undefined &&
                 this.pinDropController
             ) {
@@ -1899,7 +1900,11 @@ export class MapContainer {
                 mapPopup.showAtPosition(event.originalEvent);
             },
         );
-        if (this.settings.showGpsAccuracyCircle !== false && accuracy > 0) {
+        if (
+            this.settings.showGpsAccuracyCircle !== false &&
+            Number.isFinite(accuracy) &&
+            accuracy > 0
+        ) {
             const accStyle = getAccuracyVisualStyle(accuracy);
             this.display.realTimeLocationRadius = leaflet
                 .circle(center, {

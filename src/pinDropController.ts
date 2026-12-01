@@ -13,6 +13,7 @@ import {
     normalizePinTags,
     type PinDropSheetState,
     type PinLineData,
+    updatePinCoordsInNote,
     updatePinInNote,
 } from 'src/pinListUtils';
 import {
@@ -41,8 +42,15 @@ type ActivePinSession = {
     note: string;
     tags: string[];
     userMovedPin: boolean;
-    /** True once this session's pin has been persisted (or opened from an existing note line) */
+    /** True once a create/append write has been scheduled or pin came from an existing note line */
     persisted: boolean;
+    /** True if the pin's label, note, or tags were explicitly edited in this session */
+    metadataEdited: boolean;
+};
+
+type TargetNoteRef = {
+    file: TFile;
+    heading: string | null;
 };
 
 type PinDropSheetInstance = {
@@ -70,9 +78,12 @@ export class PinDropController {
 
     private session: ActivePinSession | null = null;
     private isCrosshairActive = false;
+    private crosshairTarget: TargetNoteRef | null = null;
     private acquisitionHandle: AcquireLocationHandle | null = null;
+    private acquisitionSeq = 0;
     private persistQueue: Promise<void> = Promise.resolve();
     private lastLongPressDropAt = 0;
+    private destroyed = false;
 
     // Long-press touch tracking for dropping a pin wherever the thumb presses
     private longPressTimer: number | null = null;
@@ -106,6 +117,10 @@ export class PinDropController {
         );
     }
 
+    private isLocked(): boolean {
+        return Boolean(this.mapContainer.state?.lock);
+    }
+
     public attachToMap() {
         const map = this.mapContainer.display.map;
         const mapDiv = this.mapContainer.display.mapDiv;
@@ -126,21 +141,28 @@ export class PinDropController {
         map.on('move', this.boundMapMove);
         map.on('zoomend', this.boundMapZoomEnd);
 
-        // Long-press anywhere on an interactive pin-drop-enabled map drops a pin under the thumb
+        // Long-press drops a pin directly under the thumb in listMode embeds or while
+        // crosshair pin-drop mode is active (preserving normal touch context menu in full Map View).
         this.boundTouchStart = (ev: TouchEvent) => {
-            if (
-                !this.mapContainer.viewSettings.showPinDropControls ||
-                this.mapContainer.state?.lock
-            ) {
+            const allowDirectLongPress =
+                !this.isLocked() &&
+                Boolean(this.mapContainer.viewSettings.showPinDropControls) &&
+                (Boolean(this.mapContainer.state?.listMode) ||
+                    this.isCrosshairActive);
+            if (!allowDirectLongPress) {
                 return;
             }
             if (ev.touches.length !== 1) {
                 this.cancelLongPress();
                 return;
             }
-            const target = ev.target as HTMLElement | null;
+            const rawTarget = ev.target;
+            const targetEl =
+                rawTarget instanceof Element
+                    ? rawTarget
+                    : ((rawTarget as Node | null)?.parentElement ?? null);
             if (
-                target?.closest(
+                targetEl?.closest(
                     '.mv-pin-drop-sheet, .leaflet-control, .leaflet-marker-icon, .marker-cluster, .leaflet-popup, .mv-marker-popup-container, .leaflet-interactive',
                 )
             ) {
@@ -151,11 +173,8 @@ export class PinDropController {
             this.clearLongPressTimer();
             this.longPressTimer = window.setTimeout(() => {
                 this.longPressTimer = null;
-                if (!this.longPressOrigin) return;
-                if (
-                    !this.mapContainer.viewSettings.showPinDropControls ||
-                    this.mapContainer.state?.lock
-                ) {
+                if (!this.longPressOrigin || this.destroyed) return;
+                if (this.isLocked()) {
                     this.longPressOrigin = null;
                     return;
                 }
@@ -205,13 +224,18 @@ export class PinDropController {
     }
 
     public destroy() {
+        this.destroyed = true;
         this.cancelLongPress();
-        this.stopAcquisition();
         this.flushPendingDraft();
+        if (this.session && !this.session.persisted) {
+            this.persistNewSession(this.session);
+        }
+        this.stopAcquisition();
         this.clearOverlays();
         this.unmountSheet();
         this.session = null;
         this.isCrosshairActive = false;
+        this.crosshairTarget = null;
 
         const map = this.mapContainer.display?.map;
         const mapDiv = this.mapContainer.display?.mapDiv;
@@ -249,14 +273,16 @@ export class PinDropController {
     }
 
     private async startCrosshairMode() {
+        if (this.isLocked()) {
+            new Notice('Unlock the map to drop pins.');
+            return;
+        }
         const target = await this.resolveTargetNote();
-        if (!target) return;
+        if (!target || this.destroyed || this.isLocked()) return;
 
-        this.flushPendingDraft();
-        this.stopAcquisition();
-        this.session = null;
-        this.clearOverlays();
+        this.closeAll();
         this.isCrosshairActive = true;
+        this.crosshairTarget = target;
         this.mapContainer.display.thumbPinControl?.updateIcon(true);
 
         const mapDiv = this.mapContainer.display.mapDiv;
@@ -264,10 +290,10 @@ export class PinDropController {
         this.crosshairEl.createDiv('mv-pin-crosshair-stem');
         this.crosshairEl.createDiv('mv-pin-crosshair-dot');
 
-        this.refreshCrosshairOverlay(target.file.basename);
+        this.refreshCrosshairOverlay();
     }
 
-    private refreshCrosshairOverlay(targetNoteName?: string) {
+    private refreshCrosshairOverlay() {
         const map = this.mapContainer.display.map;
         if (!map || !this.isCrosshairActive) return;
 
@@ -281,7 +307,7 @@ export class PinDropController {
         this.drawAccuracyCircle(center, precisionMeters, false);
 
         const resolvedName =
-            targetNoteName ??
+            this.crosshairTarget?.file.basename ??
             this.getPreferredTargetFile()?.basename ??
             'Active Note';
         this.renderSheet({
@@ -295,8 +321,12 @@ export class PinDropController {
     }
 
     public async dropPinAtGps() {
+        if (this.isLocked()) {
+            new Notice('Unlock the map to drop pins.');
+            return;
+        }
         const target = await this.resolveTargetNote();
-        if (!target) return;
+        if (!target || this.destroyed || this.isLocked()) return;
 
         this.closeAll();
         const map = this.mapContainer.display.map;
@@ -310,13 +340,16 @@ export class PinDropController {
         );
 
         let sessionStarted = false;
+        // Use a monotonic sequence ID (never reading `const handle` inside onProgress)
+        // so synchronous warm-cache onProgress callbacks cannot hit a TDZ ReferenceError.
+        const reqSeq = ++this.acquisitionSeq;
 
         const handle = startLocationAcquisition(this.app, this.settings, {
             targetAccuracyMeters: 12,
             maxWaitMs: 7000,
             showNotices: true,
             onProgress: (loc, _quality, isRefining) => {
-                if (this.acquisitionHandle !== handle) return;
+                if (this.destroyed || this.acquisitionSeq !== reqSeq) return;
                 if (!sessionStarted) {
                     sessionStarted = true;
                     this.startGpsPinSession(
@@ -335,11 +368,13 @@ export class PinDropController {
                 }
             },
         });
-        this.acquisitionHandle = handle;
+        // If warm cache already settled synchronously, avoid keeping an inert handle around
+        if (this.acquisitionSeq === reqSeq && !this.destroyed) {
+            this.acquisitionHandle = handle;
+        }
 
         const finalLoc = await handle.promise;
-        // Guard against a newer acquisition having superseded this handle (e.g. double-tap)
-        if (this.acquisitionHandle !== handle) return;
+        if (this.destroyed || this.acquisitionSeq !== reqSeq) return;
         this.acquisitionHandle = null;
         this.mapContainer.display.gpsPinControl?.setBusy(false);
 
@@ -357,7 +392,6 @@ export class PinDropController {
             );
         } else if (this.session && this.session.source === 'gps') {
             this.session.isRefining = false;
-            // If we deferred writing an approximate fix while waiting for GNSS convergence, persist now
             if (!this.session.persisted) {
                 this.persistNewSession(this.session);
             }
@@ -398,6 +432,7 @@ export class PinDropController {
             tags: [],
             userMovedPin: false,
             persisted: false,
+            metadataEdited: false,
         };
 
         this.drawDraggablePin(normalizedCenter);
@@ -418,14 +453,19 @@ export class PinDropController {
         const asBullet = this.settings.quickPinAsBullet ?? true;
 
         this.enqueuePersist(async () => {
-            const inserted = await appendPinToNote(
-                this.app,
-                file,
-                this.settings,
-                pinData,
-                { heading, asBullet },
-            );
-            targetSession.lineIndex = inserted.lineIndex;
+            try {
+                const inserted = await appendPinToNote(
+                    this.app,
+                    file,
+                    this.settings,
+                    pinData,
+                    { heading, asBullet },
+                );
+                targetSession.lineIndex = inserted.lineIndex;
+            } catch (err: unknown) {
+                targetSession.persisted = false;
+                throw err;
+            }
         });
     }
 
@@ -453,15 +493,14 @@ export class PinDropController {
             return;
         }
 
-        const pinData = this.sessionToPinData(activeSession);
         const file = activeSession.file;
         this.enqueuePersist(async () => {
-            const res = await updatePinInNote(
+            const res = await updatePinCoordsInNote(
                 this.app,
                 file,
                 activeSession.lineIndex,
                 prevLatLng,
-                pinData,
+                nextCenter,
                 prevLabel,
             );
             if (res && this.session === activeSession) {
@@ -473,9 +512,17 @@ export class PinDropController {
     public async dropPinAtLatLng(
         latlng: leaflet.LatLng,
         source: 'thumb' | 'crosshair',
+        explicitTarget?: TargetNoteRef,
     ) {
-        const target = await this.resolveTargetNote();
-        if (!target) return;
+        if (this.isLocked()) {
+            new Notice('Unlock the map to drop pins.');
+            return;
+        }
+        const target =
+            explicitTarget ??
+            this.crosshairTarget ??
+            (await this.resolveTargetNote());
+        if (!target || this.destroyed || this.isLocked()) return;
 
         this.closeAll();
         const map = this.mapContainer.display.map;
@@ -507,6 +554,7 @@ export class PinDropController {
             tags: [],
             userMovedPin: false,
             persisted: false,
+            metadataEdited: false,
         };
 
         this.drawDraggablePin(normalizedCenter);
@@ -516,6 +564,7 @@ export class PinDropController {
     }
 
     public openExistingMarker(marker: FileMarker) {
+        if (this.isLocked()) return;
         if (!marker.file || marker.fileLine === undefined) return;
         this.closeAll();
 
@@ -545,6 +594,7 @@ export class PinDropController {
             tags: inlineTags,
             userMovedPin: false,
             persisted: true,
+            metadataEdited: false,
         };
 
         this.drawDraggablePin(normalizedCenter);
@@ -609,8 +659,26 @@ export class PinDropController {
                 return;
             }
 
-            const pinData = this.sessionToPinData(activeSession);
             const file = activeSession.file;
+            // Pure drag without metadata edits updates only `(geo:lat,lng)` so existing `tag:foo` syntax stays untouched
+            if (!activeSession.metadataEdited) {
+                this.enqueuePersist(async () => {
+                    const res = await updatePinCoordsInNote(
+                        this.app,
+                        file,
+                        activeSession.lineIndex,
+                        prevLatLng,
+                        next,
+                        prevLabel,
+                    );
+                    if (res && this.session === activeSession) {
+                        activeSession.lineIndex = res.lineIndex;
+                    }
+                });
+                return;
+            }
+
+            const pinData = this.sessionToPinData(activeSession);
             this.enqueuePersist(async () => {
                 const res = await updatePinInNote(
                     this.app,
@@ -744,10 +812,12 @@ export class PinDropController {
                 initialState: sheetState,
                 onDropCrosshair: () => {
                     const center = this.mapContainer.display.map?.getCenter();
+                    const savedTarget = this.crosshairTarget ?? undefined;
                     if (center) {
                         void this.dropPinAtLatLng(
                             normalizeLatLng(center),
                             'crosshair',
+                            savedTarget,
                         );
                     }
                 },
@@ -774,6 +844,7 @@ export class PinDropController {
                     activeSession.label = updates.label;
                     activeSession.note = updates.note;
                     activeSession.tags = normalizedTags;
+                    activeSession.metadataEdited = true;
 
                     if (!activeSession.persisted) {
                         this.persistNewSession(activeSession);
@@ -844,7 +915,7 @@ export class PinDropController {
     }
 
     private retryGpsForCurrentPin() {
-        if (!this.session) return;
+        if (!this.session || this.isLocked()) return;
         this.stopAcquisition();
         const activeSession = this.session;
         activeSession.source = 'gps';
@@ -852,13 +923,14 @@ export class PinDropController {
         activeSession.isRefining = true;
         this.renderActivePinSheet();
 
+        const reqSeq = ++this.acquisitionSeq;
         const handle = startLocationAcquisition(this.app, this.settings, {
             targetAccuracyMeters: 12,
             maxWaitMs: 7000,
             warmCacheMaxAgeMs: 0,
             showNotices: false,
             onProgress: (loc, _q, isRefining) => {
-                if (this.acquisitionHandle !== handle) return;
+                if (this.destroyed || this.acquisitionSeq !== reqSeq) return;
                 if (
                     this.session === activeSession &&
                     !activeSession.userMovedPin
@@ -867,9 +939,11 @@ export class PinDropController {
                 }
             },
         });
-        this.acquisitionHandle = handle;
+        if (this.acquisitionSeq === reqSeq && !this.destroyed) {
+            this.acquisitionHandle = handle;
+        }
         void handle.promise.then((finalLoc) => {
-            if (this.acquisitionHandle !== handle) return;
+            if (this.destroyed || this.acquisitionSeq !== reqSeq) return;
             this.acquisitionHandle = null;
             if (this.session === activeSession) {
                 activeSession.isRefining = false;
@@ -908,18 +982,20 @@ export class PinDropController {
         }
         this.stopAcquisition();
         this.isCrosshairActive = false;
+        this.crosshairTarget = null;
         this.session = null;
         this.mapContainer.display.thumbPinControl?.updateIcon(false);
-        this.mapContainer.display.gpsPinControl?.setBusy(false);
         this.clearOverlays();
         this.unmountSheet();
     }
 
     private stopAcquisition() {
+        this.acquisitionSeq++;
         if (this.acquisitionHandle) {
             this.acquisitionHandle.cancel();
             this.acquisitionHandle = null;
         }
+        this.mapContainer.display?.gpsPinControl?.setBusy(false);
     }
 
     private clearOverlays() {
@@ -970,6 +1046,7 @@ export class PinDropController {
             .then(task)
             .catch((err: unknown) => {
                 console.error('Map View pin persistence error:', err);
+                new Notice('Map View could not save pin changes to note.');
             });
     }
 
@@ -997,10 +1074,7 @@ export class PinDropController {
         return activeFile?.extension === 'md' ? activeFile : null;
     }
 
-    private async resolveTargetNote(): Promise<{
-        file: TFile;
-        heading: string | null;
-    } | null> {
+    private async resolveTargetNote(): Promise<TargetNoteRef | null> {
         if (this.mapContainer.sourceFile) {
             return {
                 file: this.mapContainer.sourceFile,
@@ -1019,16 +1093,20 @@ export class PinDropController {
             return { file: preferred, heading: null };
         }
 
-        // Fall back to Obsidian's NoteSelectDialog when no note is open
+        // Fall back to Obsidian's NoteSelectDialog when no note is open.
+        // Defer the onClose() cancel fallback because Obsidian's SuggestModal fires
+        // onClose() synchronously BEFORE onChooseSuggestion().
         return new Promise((resolve) => {
             let resolved = false;
             class PinTargetNoteDialog extends NoteSelectDialog {
                 onClose() {
                     super.onClose();
-                    if (!resolved) {
-                        resolved = true;
-                        resolve(null);
-                    }
+                    window.setTimeout(() => {
+                        if (!resolved) {
+                            resolved = true;
+                            resolve(null);
+                        }
+                    }, 0);
                 }
             }
             const dialog = new PinTargetNoteDialog(
@@ -1036,6 +1114,7 @@ export class PinDropController {
                 this.plugin,
                 this.settings,
                 (selection) => {
+                    if (resolved) return;
                     resolved = true;
                     if (selection.file) {
                         if (editTools) editTools.noteToEdit = selection.file;
