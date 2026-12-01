@@ -1,3 +1,9 @@
+/**
+ * Context-aware query autocomplete popover for Map View filter inputs.
+ * Inspects the caret position inside the query input to suggest vault tags,
+ * note paths (`path:`, `linkedto:`, `linkedfrom:`), or top-level search and
+ * logical operators while keeping Svelte bindings synchronized on selection.
+ */
 import { App, PopoverSuggest, Scope } from 'obsidian';
 
 import * as consts from 'src/consts';
@@ -29,15 +35,34 @@ type Suggestion = {
     cursorOffset?: number;
 };
 
+/**
+ * Custom `PopoverSuggest` implementation anchored to a query `HTMLInputElement`.
+ * Manages its own floating container, keyboard navigation (skipping non-selectable
+ * group headers), diff-checked rerendering, and synthetic `input` event dispatch
+ * for Svelte reactivity.
+ */
 export class QuerySuggest extends PopoverSuggest<Suggestion> {
+    /** Floating DOM container rendering the active suggestion list. */
     suggestionsDiv: HTMLDivElement;
+    /** Active Map View plugin instance supplying `allTags`. */
     plugin: MapViewPlugin;
+    /** Bound query `<input>` element that owns focus and caret state. */
     sourceElement: HTMLInputElement;
+    /** Currently highlighted suggestion item, or `null` if none is selected. */
     selection: Suggestion = null;
+    /** Most recently rendered suggestion list, used for diffing and arrow-key wrapping. */
     lastSuggestions: Suggestion[];
-    // Event handers that were registered, in the format of [name, lambda]
+    /** Registered DOM listeners on `sourceElement` tracked as `[eventName, handler]` pairs for cleanup in `close()`. */
     eventHandlers: [string, EventListener][] = [];
 
+    /**
+     * Creates a query autocomplete popover bound to `sourceElement`.
+     *
+     * @param app Obsidian application instance.
+     * @param plugin Active Map View plugin instance.
+     * @param sourceElement Input element whose text and caret drive suggestions.
+     * @param scope Optional Obsidian keymap `Scope` passed to `PopoverSuggest`.
+     */
     constructor(
         app: App,
         plugin: MapViewPlugin,
@@ -49,6 +74,12 @@ export class QuerySuggest extends PopoverSuggest<Suggestion> {
         this.sourceElement = sourceElement;
     }
 
+    /**
+     * Mounts the floating suggestion popover positioned directly beneath
+     * `sourceElement`, attaches `keyup`, `mouseup`, and `keydown` listeners
+     * (supporting Enter confirmation and circular ArrowUp/ArrowDown navigation
+     * that skips group headers), and populates initial suggestions.
+     */
     open() {
         const rect =
             this.sourceElement.getClientRects()[0] ??
@@ -99,6 +130,11 @@ export class QuerySuggest extends PopoverSuggest<Suggestion> {
         this.doSuggestIfNeeded();
     }
 
+    /**
+     * Recomputes context-sensitive suggestions, truncates them to
+     * `MAX_QUERY_SUGGESTIONS`, and re-renders the popover only if the new list
+     * differs from `lastSuggestions`.
+     */
     doSuggestIfNeeded() {
         const suggestions = this.createSuggestions();
         if (!suggestions) return;
@@ -110,6 +146,15 @@ export class QuerySuggest extends PopoverSuggest<Suggestion> {
         }
     }
 
+    /**
+     * Performs an order-sensitive structural equality check across two
+     * suggestion lists (comparing display text and insertion metadata) to avoid
+     * redundant DOM rebuilds and selection resets.
+     *
+     * @param suggestions1 First suggestion list to compare.
+     * @param suggestions2 Second suggestion list to compare.
+     * @returns `true` if both lists are falsy or have identical length and matching fields at every index; `false` otherwise.
+     */
     compareSuggestions(suggestions1: Suggestion[], suggestions2: Suggestion[]) {
         if (!suggestions1 && !suggestions2) return true;
         if (!suggestions1 || !suggestions2) return false;
@@ -128,6 +173,9 @@ export class QuerySuggest extends PopoverSuggest<Suggestion> {
         return true;
     }
 
+    /**
+     * Empties `suggestionsDiv` and resets the active selection and cached list.
+     */
     clear() {
         if (this.suggestionsDiv) {
             while (this.suggestionsDiv.firstChild)
@@ -137,6 +185,14 @@ export class QuerySuggest extends PopoverSuggest<Suggestion> {
         this.lastSuggestions = [];
     }
 
+    /**
+     * Inspects `sourceElement.value` at `selectionStart` and generates context-
+     * appropriate suggestions: matching vault tags inside `tag:`, matching note
+     * paths inside `path:` / `linkedto:` / `linkedfrom:`, or the default catalog
+     * of search and logical operators.
+     *
+     * @returns Ordered array of group headers and selectable `Suggestion` items.
+     */
     createSuggestions(): Suggestion[] {
         const cursorPos = this.sourceElement.selectionStart;
         const input = this.sourceElement.value;
@@ -219,6 +275,14 @@ export class QuerySuggest extends PopoverSuggest<Suggestion> {
         }
     }
 
+    /**
+     * Builds escaped quoted-path completion suggestions for a path-based query
+     * operator (`path`, `linkedto`, or `linkedfrom`).
+     *
+     * @param pathMatch Regex match covering the operator and partial path under the caret.
+     * @param operator Query operator prefix to emit (e.g. `'path'`, `'linkedto'`, `'linkedfrom'`).
+     * @returns Suggestion list prefixed with a `'PATHS'` group header.
+     */
     createPathSuggestions(
         pathMatch: RegExpMatchArray,
         operator: string,
@@ -238,6 +302,13 @@ export class QuerySuggest extends PopoverSuggest<Suggestion> {
         return toReturn;
     }
 
+    /**
+     * Populates `el` with clickable and hover-selectable suggestion rows,
+     * styling group entries with `mod-group`.
+     *
+     * @param suggestions Suggestion items to render.
+     * @param el Container element receiving the rendered suggestion items.
+     */
     renderSuggestions(suggestions: Suggestion[], el: HTMLElement) {
         for (const suggestion of suggestions) {
             const element = el.createDiv({
@@ -259,6 +330,10 @@ export class QuerySuggest extends PopoverSuggest<Suggestion> {
         }
     }
 
+    /**
+     * Removes the floating popover from the DOM, clears cached state, and
+     * detaches all event listeners previously registered on `sourceElement`.
+     */
     close() {
         this.suggestionsDiv?.remove();
         this.clear();
@@ -267,6 +342,12 @@ export class QuerySuggest extends PopoverSuggest<Suggestion> {
         this.eventHandlers = [];
     }
 
+    /**
+     * Moves the visual `is-selected` highlight to `newSelection` unless it is a
+     * non-selectable group header.
+     *
+     * @param newSelection Candidate suggestion item to highlight.
+     */
     updateSelection(newSelection: Suggestion) {
         if (this.selection?.element) {
             this.selection.element.removeClass('is-selected');
@@ -277,10 +358,26 @@ export class QuerySuggest extends PopoverSuggest<Suggestion> {
         }
     }
 
+    /**
+     * Renders a single suggestion row's text label.
+     *
+     * @param value Suggestion item to display.
+     * @param el Container element for the suggestion row.
+     */
     renderSuggestion(value: Suggestion, el: HTMLElement) {
         el.setText(value.text);
     }
 
+    /**
+     * Inserts a non-group suggestion into `sourceElement` at `insertAt` (or the
+     * current caret), repositions the caret using `cursorOffset`, prevents
+     * focus loss, dispatches a bubbling `input` event so Svelte detects the
+     * change, blurs/refocuses to scroll the input to the caret, and refreshes
+     * suggestions.
+     *
+     * @param suggestion Selected suggestion item to insert.
+     * @param event Originating mouse or keyboard event whose default action is prevented.
+     */
     selectSuggestion(
         suggestion: Suggestion,
         event: MouseEvent | KeyboardEvent,
@@ -319,6 +416,13 @@ export class QuerySuggest extends PopoverSuggest<Suggestion> {
         }
     }
 
+    /**
+     * Returns vault Markdown file paths matching `search` (case-insensitively),
+     * or all Markdown file paths when `search` is empty.
+     *
+     * @param search Optional substring filter applied against `file.path`.
+     * @returns Matching vault-relative Markdown file paths.
+     */
     getAllPathNames(search: string): string[] {
         const allFiles = this.app.vault.getMarkdownFiles();
         const toReturn: string[] = [];
