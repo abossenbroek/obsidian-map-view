@@ -1,18 +1,16 @@
 import {
     App,
     Editor,
-    Notice,
-    EditorSuggest,
     type EditorPosition,
-    TFile,
-    type EditorSuggestTriggerInfo,
+    EditorSuggest,
     type EditorSuggestContext,
+    type EditorSuggestTriggerInfo,
+    Notice,
+    TFile,
 } from 'obsidian';
-import { GeoSearcher, searchDelayMs } from 'src/geosearch';
-
-import * as utils from 'src/utils';
+import { GeoSearcher, GeoSearchResult, searchDelayMs } from 'src/geosearch';
 import { type PluginSettings } from 'src/settings';
-import { GeoSearchResult } from 'src/geosearch';
+import * as utils from 'src/utils';
 import { debounce } from 'ts-debounce';
 
 class SuggestInfo extends GeoSearchResult {
@@ -23,7 +21,6 @@ export class LocationSuggest extends EditorSuggest<SuggestInfo> {
     // Match only empty/unfinished [...](geo:) links so moving the cursor into an existing
     // geolink with coordinates never triggers external geocoding queries.
     private cursorInsideGeolinkFinder = /\[([^[\]]*?)\]\(geo:\s*\)/g;
-    private lastSearchTime = 0;
     private settings: PluginSettings;
     private searcher: GeoSearcher;
     private initialized: boolean = false;
@@ -53,7 +50,7 @@ export class LocationSuggest extends EditorSuggest<SuggestInfo> {
     onTrigger(
         cursor: EditorPosition,
         editor: Editor,
-        file: TFile,
+        _file: TFile,
     ): EditorSuggestTriggerInfo | null {
         if (!this.initialized) this.init();
         const currentLink = this.getGeolinkOfCursor(cursor, editor);
@@ -71,7 +68,7 @@ export class LocationSuggest extends EditorSuggest<SuggestInfo> {
     ): Promise<SuggestInfo[]> {
         if (context.query.length < 3) return [];
         if (!this.initialized) this.init();
-        let suggestions = await this.debouncedSearch(context);
+        const suggestions = await this.debouncedSearch(context);
         return suggestions;
     }
 
@@ -125,7 +122,7 @@ export class LocationSuggest extends EditorSuggest<SuggestInfo> {
             .getLine(cursor.line)
             .matchAll(this.cursorInsideGeolinkFinder);
         if (!results) return null;
-        for (let result of results) {
+        for (const result of results) {
             const linkName = result[1];
             if (
                 cursor.ch >= result.index &&
@@ -141,7 +138,7 @@ export class LocationSuggest extends EditorSuggest<SuggestInfo> {
     }
 
     async doSearch(context: EditorSuggestContext): Promise<SuggestInfo[]> {
-        let suggestions: SuggestInfo[] = [];
+        const suggestions: SuggestInfo[] = [];
         const searchResults = await this.searcher.search(context.query);
         for (const result of searchResults)
             suggestions.push({

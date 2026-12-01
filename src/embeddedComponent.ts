@@ -1,8 +1,8 @@
-import { Component, TFile, App } from 'obsidian';
-import { type PluginSettings } from 'src/settings';
-import MapViewPlugin from 'src/main';
+import { App, Component, TFile } from 'obsidian';
 import { EmbeddedMap } from 'src/embeddedMap';
+import MapViewPlugin from 'src/main';
 import { mergeStates } from 'src/mapState';
+import { type PluginSettings } from 'src/settings';
 
 export class EmbeddedComponent extends Component {
     private plugin: MapViewPlugin;
@@ -18,7 +18,7 @@ export class EmbeddedComponent extends Component {
         app: App,
         settings: PluginSettings,
         file: TFile,
-        linkText: string | null,
+        _linkText: string | null,
     ) {
         super();
         this.contentEl = contentEl;

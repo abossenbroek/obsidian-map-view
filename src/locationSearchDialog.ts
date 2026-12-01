@@ -1,16 +1,15 @@
-import { Editor, App, SuggestModal, TFile, type Instruction } from 'obsidian';
 import * as leaflet from 'leaflet';
-
-import MapViewPlugin from 'src/main';
-import { type PluginSettings } from 'src/settings';
+import { App, Editor, type Instruction, SuggestModal, TFile } from 'obsidian';
+import * as consts from 'src/consts';
 import { GeoSearcher, GeoSearchResult, searchDelayMs } from 'src/geosearch';
+import MapViewPlugin from 'src/main';
 import {
-    getIconFromOptions,
     createIconElement,
+    getIconFromOptions,
     type IconOptions,
 } from 'src/markerIcons';
+import { type PluginSettings } from 'src/settings';
 import * as utils from 'src/utils';
-import * as consts from 'src/consts';
 import { debounce } from 'ts-debounce';
 
 interface SuggestModalInternal<T> {
@@ -37,7 +36,6 @@ export class LocationSearchDialog extends SuggestModal<SuggestInfo> {
     private hasIcons: boolean = false;
 
     private dialogAction: DialogAction;
-    private editor: Editor = null;
     private file: TFile = null;
     private debouncedSearch: (query: string) => Promise<void>;
 
@@ -56,7 +54,7 @@ export class LocationSearchDialog extends SuggestModal<SuggestInfo> {
         settings: PluginSettings,
         dialogAction: DialogAction,
         title: string,
-        editor: Editor = null,
+        _editor: Editor = null,
         file: TFile = null,
         includeResults: SuggestInfo[] = null,
         hasIcons: boolean = false,
@@ -67,7 +65,6 @@ export class LocationSearchDialog extends SuggestModal<SuggestInfo> {
         this.settings = settings;
         this.searcher = new GeoSearcher(app, settings);
         this.dialogAction = dialogAction;
-        this.editor = editor;
         this.file = file;
         this.includeResults = includeResults;
         this.hasIcons = hasIcons;
@@ -112,7 +109,7 @@ export class LocationSearchDialog extends SuggestModal<SuggestInfo> {
     getSuggestions(query: string) {
         let result: SuggestInfo[] = [];
         // Get results from the "to include" list, e.g. existing markers
-        let resultsToInclude: SuggestInfo[] = [];
+        const resultsToInclude: SuggestInfo[] = [];
         if (this.includeResults)
             for (const toInclude of this.includeResults) {
                 if (
@@ -139,21 +136,21 @@ export class LocationSearchDialog extends SuggestModal<SuggestInfo> {
     renderSuggestion(value: SuggestInfo, el: HTMLElement) {
         el.addClass('map-search-suggestion');
         if (this.hasIcons) {
-            let iconDiv = el.createDiv('search-icon-div');
+            const iconDiv = el.createDiv('search-icon-div');
             const compiledIcon = getIconFromOptions(
                 value.icon ?? consts.SEARCH_RESULT_MARKER,
                 [],
                 this.plugin.iconFactory,
             );
-            let iconElement: HTMLElement = createIconElement(
+            const iconElement: HTMLElement = createIconElement(
                 iconDiv,
                 compiledIcon,
             );
-            let style = iconElement.style;
+            const style = iconElement.style;
             style.marginLeft = style.marginTop = '0';
             style.position = 'relative';
             iconDiv.append(iconElement);
-            let textDiv = el.createDiv('search-text-div');
+            const textDiv = el.createDiv('search-text-div');
             textDiv.appendText(value.name);
         } else el.appendText(value.name);
     }
@@ -174,8 +171,8 @@ export class LocationSearchDialog extends SuggestModal<SuggestInfo> {
 
     async addToNote(
         location: leaflet.LatLng,
-        ev: MouseEvent | KeyboardEvent,
-        query: string,
+        _ev: MouseEvent | KeyboardEvent,
+        _query: string,
     ) {
         const locationString = `${location.lat},${location.lng}`;
         await utils.verifyOrAddFrontMatter(

@@ -1,8 +1,7 @@
-import { Modal, App } from 'obsidian';
-
-import { type PluginSettings } from 'src/settings';
+import { App, Modal } from 'obsidian';
 import MapViewPlugin from 'src/main';
-import { mount, unmount, type Component, type SvelteComponent } from 'svelte';
+import { type PluginSettings } from 'src/settings';
+import { type Component, mount, type SvelteComponent, unmount } from 'svelte';
 
 type ModalComponent =
     | typeof SvelteComponent<Record<string, unknown>>

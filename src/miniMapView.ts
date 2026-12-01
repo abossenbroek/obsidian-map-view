@@ -1,11 +1,9 @@
-import { TFile, WorkspaceLeaf, type ViewStateResult } from 'obsidian';
-
-import { type PluginSettings } from 'src/settings';
-import MapViewPlugin from 'src/main';
-
+import { TFile, type ViewStateResult, WorkspaceLeaf } from 'obsidian';
 import { BaseMapView } from 'src/baseMapView';
+import MapViewPlugin from 'src/main';
 import { type ViewSettings } from 'src/mapContainer';
 import { type MapState } from 'src/mapState';
+import { type PluginSettings } from 'src/settings';
 
 export class MiniMapView extends BaseMapView {
     constructor(

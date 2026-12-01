@@ -1,12 +1,12 @@
 import {
     ItemView,
-    MenuItem,
+    MarkdownView,
     Menu,
+    MenuItem,
     TFile,
     Vault,
-    WorkspaceLeaf,
-    MarkdownView,
     type ViewStateResult,
+    WorkspaceLeaf,
 } from 'obsidian';
 // Ugly hack for obsidian-leaflet compatability, see https://github.com/esm7/obsidian-map-view/issues/6
 import 'leaflet-fullscreen';
@@ -17,13 +17,12 @@ import 'leaflet.markercluster/dist/MarkerCluster.Default.css';
 import 'leaflet.markercluster';
 
 import * as consts from 'src/consts';
-import { type MapState, mergeStates, copyState } from 'src/mapState';
-import { type PluginSettings } from 'src/settings';
 import MapViewPlugin from 'src/main';
-import * as utils from 'src/utils';
-import { openManagerDialog } from 'src/offlineTiles.svelte';
-
 import { MapContainer, type ViewSettings } from 'src/mapContainer';
+import { copyState, type MapState, mergeStates } from 'src/mapState';
+import { openManagerDialog } from 'src/offlineTiles.svelte';
+import { type PluginSettings } from 'src/settings';
+import * as utils from 'src/utils';
 
 /*
  * The base class for all of the Map View views.
@@ -225,9 +224,9 @@ export abstract class BaseMapView extends ItemView {
         if (this.getState().followActiveNote) {
             if (file) {
                 if (!this.leaf || this.leaf.view == null) return;
-                let viewState = this.leaf?.getViewState();
+                const viewState = this.leaf?.getViewState();
                 if (viewState) {
-                    let mapState = viewState.state as MapState;
+                    const mapState = viewState.state as MapState;
                     const newQuery = utils.replaceFollowActiveNoteQuery(
                         file,
                         this.mapContainer.settings,

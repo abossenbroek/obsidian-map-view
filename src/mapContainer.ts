@@ -1,17 +1,17 @@
+import * as leaflet from 'leaflet';
 import {
     App,
-    TAbstractFile,
+    BasesQueryResult,
     Editor,
+    type EventRef,
     Menu,
+    MenuItem,
+    Notice,
+    TAbstractFile,
     TFile,
     Vault,
     WorkspaceLeaf,
-    Notice,
-    MenuItem,
-    BasesQueryResult,
-    type EventRef,
 } from 'obsidian';
-import * as leaflet from 'leaflet';
 // Ugly hack for obsidian-leaflet compatability, see https://github.com/esm7/obsidian-map-view/issues/6
 import 'leaflet-fullscreen';
 import '@geoman-io/leaflet-geoman-free';
@@ -24,67 +24,67 @@ import 'leaflet.markercluster/dist/MarkerCluster.css';
 import 'leaflet.markercluster/dist/MarkerCluster.Default.css';
 import 'leaflet.markercluster';
 import {
-    type TileLayerOffline,
-    tileLayerOffline,
-    hasTile,
-} from 'leaflet.offline';
-import { mount, unmount } from 'svelte';
-import * as consts from 'src/consts';
-import {
-    type MapState,
-    mergeStates,
-    stateToUrl,
-    getCodeBlock,
-    areStatesEqual,
-} from 'src/mapState';
-import {
-    type OpenBehavior,
-    type PluginSettings,
-    type TileSource,
-    DEFAULT_SETTINGS,
-    getTileSubdomains,
-} from 'src/settings';
-import { FileMarker, addEdgesToMarkers, moveFileMarker } from 'src/fileMarker';
-import { createMarkerInFile } from 'src/markerActions';
-import { FloatingMarker } from 'src/floatingMarker';
-import { FloatingPath } from 'src/floatingPath';
-import {
-    GeoJsonLayer,
-    createGeoJsonInFile,
-    editGeoJson,
-} from 'src/geojsonLayer';
-import { BaseGeoLayer } from 'src/baseGeoLayer';
-import { LayerCache } from 'src/layerCache';
-import { getIconFromOptions, type IconOptions } from 'src/markerIcons';
-import MapViewPlugin from 'src/main';
-import * as utils from 'src/utils';
-import {
-    ViewControls,
-    SearchControl,
-    RoutingControl,
-    RealTimeControl,
-    LockControl,
-    EditControl,
-    AddFileControl,
-} from 'src/viewControls';
-import { Query } from 'src/query';
-import { GeoSearchResult } from 'src/geosearch';
-import {
-    type RealTimeLocation,
-    registerToLocationUpdates,
-    unregisterLocationUpdates,
-    isSame,
-} from 'src/realTimeLocation';
-import * as menus from 'src/menus';
-import {
     createPopper,
     type Instance as PopperInstance,
     type VirtualElement,
 } from '@popperjs/core';
-import * as offlineTiles from 'src/offlineTiles.svelte';
-import MarkerPopup from './components/MarkerPopup.svelte';
-import { type RoutingResult } from 'src/routing';
+import {
+    hasTile,
+    type TileLayerOffline,
+    tileLayerOffline,
+} from 'leaflet.offline';
+import { BaseGeoLayer } from 'src/baseGeoLayer';
+import * as consts from 'src/consts';
+import { addEdgesToMarkers, FileMarker, moveFileMarker } from 'src/fileMarker';
+import { FloatingMarker } from 'src/floatingMarker';
+import { FloatingPath } from 'src/floatingPath';
+import {
+    createGeoJsonInFile,
+    editGeoJson,
+    GeoJsonLayer,
+} from 'src/geojsonLayer';
+import { GeoSearchResult } from 'src/geosearch';
+import { LayerCache } from 'src/layerCache';
+import MapViewPlugin from 'src/main';
+import {
+    areStatesEqual,
+    getCodeBlock,
+    type MapState,
+    mergeStates,
+    stateToUrl,
+} from 'src/mapState';
+import { createMarkerInFile } from 'src/markerActions';
+import { getIconFromOptions, type IconOptions } from 'src/markerIcons';
 import { getMarkerFromUser } from 'src/markerSelectDialog';
+import * as menus from 'src/menus';
+import * as offlineTiles from 'src/offlineTiles.svelte';
+import { Query } from 'src/query';
+import {
+    isSame,
+    type RealTimeLocation,
+    registerToLocationUpdates,
+    unregisterLocationUpdates,
+} from 'src/realTimeLocation';
+import { type RoutingResult } from 'src/routing';
+import {
+    DEFAULT_SETTINGS,
+    getTileSubdomains,
+    type OpenBehavior,
+    type PluginSettings,
+    type TileSource,
+} from 'src/settings';
+import * as utils from 'src/utils';
+import {
+    AddFileControl,
+    EditControl,
+    LockControl,
+    RealTimeControl,
+    RoutingControl,
+    SearchControl,
+    ViewControls,
+} from 'src/viewControls';
+import { mount, unmount } from 'svelte';
+import MarkerPopup from './components/MarkerPopup.svelte';
 
 interface MarkerClusterEvent extends leaflet.LeafletEvent {
     propagatedFrom: leaflet.MarkerCluster & { activePopup?: HTMLDivElement };
@@ -214,8 +214,6 @@ export class MapContainer {
     public updateCodeBlockFromMapViewCallback: () => Promise<void>;
     /** On a Bases map view, this is set by the parent view object so it can update view properties according to user-led state changs. */
     public onStateChangedByUserCallback: (newState: MapState) => void;
-    /** Internal URL for a pre-generated "error" tile */
-    private errorTileUrl = '';
     private inDragMode = false;
     private touchMoveListener: ((ev: TouchEvent) => void) | null = null;
     private popupCheckInterval: number | null = null;
@@ -393,7 +391,7 @@ export class MapContainer {
      */
     public async internalSetViewState(
         state: MapState,
-        updateControls: boolean = false,
+        _updateControls: boolean = false,
         considerAutoFit: boolean = false,
         freezeMap: boolean = false,
     ) {
@@ -858,7 +856,7 @@ export class MapContainer {
         this.display.map.on(
             'contextmenu',
             (event: leaflet.LeafletMouseEvent) => {
-                let mapPopup = new Menu();
+                const mapPopup = new Menu();
                 menus.addMapContextMenuItems(
                     mapPopup,
                     event.latlng,
@@ -886,10 +884,7 @@ export class MapContainer {
     }
 
     private async checkStaleMarkerPopup() {
-        if (
-            this.display.popupDiv &&
-            this.display.popupDiv.hasClass('visible')
-        ) {
+        if (this.display.popupDiv?.hasClass('visible')) {
             if (utils.isMobile(this.app)) return;
             // If the popup is displayed, we're not on mobile (so it should be only displayed on hover) but
             // there's no popup element, close the popup
@@ -924,7 +919,7 @@ export class MapContainer {
      */
     async updateMarkersToState(
         state: MapState,
-        force: boolean = false,
+        _force: boolean = false,
         freezeMap: boolean = false,
     ) {
         const startTime = this.settings.debug ? performance.now() : 0;
@@ -961,7 +956,7 @@ export class MapContainer {
             // Also, in the case that we know the view is about to be changed immediately (e.g. due to a fitBounds call
             // that would follow this method), we want to skip the change too
             this.display.map.setView(this.state.mapCenter, this.state.mapZoom, {
-                animate: this.viewSettings.skipAnimations ? false : true,
+                animate: !this.viewSettings.skipAnimations,
                 duration: 0.1,
             });
         }
@@ -1001,7 +996,7 @@ export class MapContainer {
         queryString: string,
         basesQueryResult: BasesQueryResult | undefined,
     ) {
-        let results: BaseGeoLayer[] = [];
+        const results: BaseGeoLayer[] = [];
         const filesSet = basesQueryResult
             ? new Set(basesQueryResult.data.map((item) => item.file.path))
             : null;
@@ -1024,11 +1019,11 @@ export class MapContainer {
      */
     updateMapLayers(newLayers: Iterable<BaseGeoLayer>) {
         for (const layer of this.display.layers.layers) layer.touched = false;
-        let layersToAdd: BaseGeoLayer[] = [];
+        const layersToAdd: BaseGeoLayer[] = [];
         let totalLayers = 0;
-        for (let layer of newLayers) {
+        for (const layer of newLayers) {
             const existingLayer = this.display.layers.get(layer.id);
-            if (existingLayer && existingLayer.isSame(layer)) {
+            if (existingLayer?.isSame(layer)) {
                 // This layer exists, so just keep it
                 existingLayer.touched = true;
             } else {
@@ -1047,7 +1042,7 @@ export class MapContainer {
             }
             totalLayers++;
         }
-        let layersToRemove: BaseGeoLayer[] = [];
+        const layersToRemove: BaseGeoLayer[] = [];
         for (const layer of this.display.layers.layers) {
             if (!layer.touched) {
                 layersToRemove.push(layer);
@@ -1090,7 +1085,7 @@ export class MapContainer {
                         if (edge.polyline) {
                             continue;
                         }
-                        let polyline = leaflet.polyline(
+                        const polyline = leaflet.polyline(
                             [edge.marker1.location, edge.marker2.location],
                             {
                                 color: this.state.linkColor,
@@ -1153,7 +1148,7 @@ export class MapContainer {
             icon = new leaflet.Icon.Default();
         }
 
-        let newMarker = leaflet.marker(marker.location, {
+        const newMarker = leaflet.marker(marker.location, {
             icon: icon,
             autoPan: true,
             opacity: marker.opacity,
@@ -1258,7 +1253,7 @@ export class MapContainer {
         ev: MouseEvent,
     ) {
         this.setHighlight(mapMarker);
-        let mapPopup = new Menu();
+        const mapPopup = new Menu();
         if (marker instanceof FileMarker) {
             menus.populateOpenNote(this, marker, mapPopup, this.settings);
             if (this.state.editMode) {
@@ -1414,7 +1409,7 @@ export class MapContainer {
     }
 
     private openClusterPreviewPopup(event: MarkerClusterEvent) {
-        let content = this.display.viewDiv.createDiv();
+        const content = this.display.viewDiv.createDiv();
         content.classList.add('clusterPreviewContainer');
         for (const marker of event.propagatedFrom.getAllChildMarkers()) {
             const iconElement = marker.options.icon.createIcon();
@@ -1529,8 +1524,7 @@ export class MapContainer {
         }
         // Open the file and switch to it -- unless we created a new tab for it, on which case we should respect the user's
         // "always focus new tabs" Obsidian setting
-        let active = undefined; // Respect user's "always focus new tabs" settings
-        if (!createTab) active = true; // Focus the leaf
+        const active = createTab ? undefined : true; // Respect user's "always focus new tabs" settings
         await chosenLeaf.openFile(file, { active });
         const editor = utils.getEditor(this.app, chosenLeaf);
         if (editor && editorAction) await editorAction(editor);
@@ -1582,7 +1576,7 @@ export class MapContainer {
             marker.closePopup();
         });
         marker.on('contextmenu', (event: leaflet.LeafletMouseEvent) => {
-            let mapPopup = new Menu();
+            const mapPopup = new Menu();
             // This is the same context menu when right-clicking a blank area of the map, but in contrast to a blank
             // area, in a search result marker we use the location of the marker and not the mouse pointer
             menus.addMapContextMenuItems(
@@ -1629,7 +1623,7 @@ export class MapContainer {
         floatingPath.geoLayer = geoJsonLayer;
 
         geoJsonLayer.on('contextmenu', (event: leaflet.LeafletMouseEvent) => {
-            let menu = new Menu();
+            const menu = new Menu();
             menus.addPathAddToNote(
                 menu,
                 route.path,
@@ -1703,7 +1697,7 @@ export class MapContainer {
 
     setHighlight(mapOrFileMarker: leaflet.Layer | BaseGeoLayer) {
         // The Marker object that should be highlighted
-        let highlight: leaflet.Layer = mapOrFileMarker
+        const highlight: leaflet.Layer = mapOrFileMarker
             ? mapOrFileMarker instanceof leaflet.Layer
                 ? mapOrFileMarker
                 : this.getGeoLayer(mapOrFileMarker)
@@ -1744,7 +1738,7 @@ export class MapContainer {
         file: TAbstractFile,
         fileLine: number | null = null,
     ): BaseGeoLayer | null {
-        for (let [_, fileMarker] of this.display.layers.map) {
+        for (const [_, fileMarker] of this.display.layers.map) {
             if (fileMarker.file == file) {
                 if (!fileLine) return fileMarker;
                 if (fileLine == fileMarker.fileLine) return fileMarker;
@@ -1783,7 +1777,7 @@ export class MapContainer {
         this.display.realTimeLocationMarker.on(
             'contextmenu',
             (event: leaflet.LeafletMouseEvent) => {
-                let mapPopup = new Menu();
+                const mapPopup = new Menu();
                 // This is the same context menu when right-clicking a blank area of the map, but in contrast to a blank
                 // area, we use the location of the marker and not the mouse pointer
                 menus.addMapContextMenuItems(
@@ -1833,7 +1827,7 @@ export class MapContainer {
     goToRealTimeLocation() {
         const location = this.lastRealTimeLocation;
         if (location) {
-            let newState: Partial<MapState> = {};
+            const newState: Partial<MapState> = {};
             if (this.state.mapZoom < this.settings.zoomOnGoFromNote)
                 newState.mapZoom = this.settings.zoomOnGoFromNote;
             // If the new zoom is higher than the current zoom, OR the new center isn't already visible, change
@@ -1881,7 +1875,7 @@ export class MapContainer {
                 marker.closePopup();
             });
             marker.on('contextmenu', (ev: leaflet.LeafletMouseEvent) => {
-                let routingSourcePopup = new Menu();
+                const routingSourcePopup = new Menu();
                 routingSourcePopup.addItem((item: MenuItem) => {
                     item.setTitle('Remove routing source');
                     item.setIcon('trash');
@@ -2089,7 +2083,7 @@ export class MapContainer {
                     layer.on(
                         'contextmenu',
                         (event: leaflet.LeafletMouseEvent) => {
-                            let menu = new Menu();
+                            const menu = new Menu();
                             menus.addPathContextMenuItems(
                                 menu,
                                 marker,
@@ -2135,7 +2129,7 @@ export class MapContainer {
                 leafletMarker.on(
                     'contextmenu',
                     (event: leaflet.LeafletMouseEvent) => {
-                        let menu = new Menu();
+                        const menu = new Menu();
                         menus.addPathContextMenuItems(
                             menu,
                             marker,

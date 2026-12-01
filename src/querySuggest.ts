@@ -1,13 +1,13 @@
 import { App, PopoverSuggest, Scope } from 'obsidian';
 
 import * as consts from 'src/consts';
-import {
-    matchByPosition,
-    getTagUnderCursor,
-    escapeDoubleQuotes,
-} from 'src/utils';
-import * as regex from 'src/regex';
 import MapViewPlugin from 'src/main';
+import * as regex from 'src/regex';
+import {
+    escapeDoubleQuotes,
+    getTagUnderCursor,
+    matchByPosition,
+} from 'src/utils';
 
 type Suggestion = {
     // What to show in the menu, and what to insert if textToInsert doesn't exist
@@ -170,7 +170,7 @@ export class QuerySuggest extends PopoverSuggest<Suggestion> {
                         .toLowerCase()
                         .includes(noPound(tagQuery).toLowerCase()),
             );
-            let toReturn: Suggestion[] = [{ text: 'TAGS', group: true }];
+            const toReturn: Suggestion[] = [{ text: 'TAGS', group: true }];
             for (const tagName of allTagNames) {
                 toReturn.push({
                     text: tagName,
@@ -225,7 +225,7 @@ export class QuerySuggest extends PopoverSuggest<Suggestion> {
     ): Suggestion[] {
         const pathQuery = pathMatch[3] ?? pathMatch[4];
         const allPathNames = this.getAllPathNames(pathQuery);
-        let toReturn: Suggestion[] = [{ text: 'PATHS', group: true }];
+        const toReturn: Suggestion[] = [{ text: 'PATHS', group: true }];
         for (const pathName of allPathNames) {
             const escapedPathName = escapeDoubleQuotes(pathName);
             toReturn.push({
@@ -268,7 +268,7 @@ export class QuerySuggest extends PopoverSuggest<Suggestion> {
     }
 
     updateSelection(newSelection: Suggestion) {
-        if (this.selection && this.selection.element) {
+        if (this.selection?.element) {
             this.selection.element.removeClass('is-selected');
         }
         if (!newSelection.group) {
@@ -321,7 +321,7 @@ export class QuerySuggest extends PopoverSuggest<Suggestion> {
 
     getAllPathNames(search: string): string[] {
         const allFiles = this.app.vault.getMarkdownFiles();
-        let toReturn: string[] = [];
+        const toReturn: string[] = [];
         for (const file of allFiles) {
             if (
                 !search ||

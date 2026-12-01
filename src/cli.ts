@@ -1,10 +1,10 @@
-import { App, Plugin, TFile, type CliData } from 'obsidian';
 import * as leaflet from 'leaflet';
-import { GeoSearcher } from 'src/geosearch';
-import { calcRoute } from 'src/routing';
-import { Query } from 'src/query';
+import { App, type CliData, Plugin, TFile } from 'obsidian';
 import { FileMarker } from 'src/fileMarker';
+import { GeoSearcher } from 'src/geosearch';
 import type { LayerCache } from 'src/layerCache';
+import { Query } from 'src/query';
+import { calcRoute } from 'src/routing';
 import type { PluginSettings } from 'src/settings';
 import { type ExtraLocationData, scrubApiKeys } from 'src/utils';
 

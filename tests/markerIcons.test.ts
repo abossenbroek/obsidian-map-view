@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('leaflet', async (importOriginal) => {
     const actual = await importOriginal<typeof import('leaflet')>();
@@ -16,10 +16,10 @@ vi.mock('leaflet', async (importOriginal) => {
 
 import {
     checkTagPatternMatch,
-    IconFactory,
+    createIconElement,
     getIconFromOptions,
     getIconFromRules,
-    createIconElement,
+    IconFactory,
 } from 'src/markerIcons';
 
 describe('checkTagPatternMatch', () => {

@@ -1,11 +1,10 @@
 import * as leaflet from 'leaflet';
 import 'leaflet-extra-markers';
 import 'leaflet-extra-markers/dist/css/leaflet.extra-markers.min.css';
-import { TFile } from 'obsidian';
 import { type GeoJSON } from 'geojson';
-import { type RoutingResult } from 'src/routing';
-
+import { TFile } from 'obsidian';
 import { BaseGeoLayer } from 'src/baseGeoLayer';
+import { type RoutingResult } from 'src/routing';
 
 /*
  * An object that represents a path that is not stored in a note in the regular Map View manner,

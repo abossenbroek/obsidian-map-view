@@ -1,11 +1,10 @@
-import { App, SuggestModal, type Instruction } from 'obsidian';
-
+import * as leaflet from 'leaflet';
+import { App, type Instruction, SuggestModal } from 'obsidian';
+import { BaseGeoLayer } from 'src/baseGeoLayer';
+import * as consts from 'src/consts';
+import { FileMarker } from 'src/fileMarker';
 import MapViewPlugin from 'src/main';
 import { type PluginSettings } from 'src/settings';
-import { FileMarker } from 'src/fileMarker';
-import * as consts from 'src/consts';
-import * as leaflet from 'leaflet';
-import { BaseGeoLayer } from 'src/baseGeoLayer';
 
 export async function getMarkerFromUser(
     center: leaflet.LatLng | null,
@@ -21,7 +20,7 @@ export async function getMarkerFromUser(
             plugin,
             settings,
             (selection: SuggestInfo, evt: MouseEvent | KeyboardEvent) => {
-                if (selection && selection.layer) {
+                if (selection?.layer) {
                     resolve([selection.layer, evt]);
                 } else {
                     resolve(null);
@@ -48,7 +47,6 @@ export class SuggestInfo {
 
 export class MarkerSelectDialog extends SuggestModal<SuggestInfo> {
     private plugin: MapViewPlugin;
-    private settings: PluginSettings;
     private sortByCenter: leaflet.LatLng | null;
 
     // If dialogAction is 'custom', this will launch upon selection
@@ -60,7 +58,7 @@ export class MarkerSelectDialog extends SuggestModal<SuggestInfo> {
     constructor(
         app: App,
         plugin: MapViewPlugin,
-        settings: PluginSettings,
+        _settings: PluginSettings,
         action: (
             selection: SuggestInfo,
             evt: MouseEvent | KeyboardEvent,
@@ -71,12 +69,11 @@ export class MarkerSelectDialog extends SuggestModal<SuggestInfo> {
     ) {
         super(app);
         this.plugin = plugin;
-        this.settings = settings;
         this.customOnSelect = action;
         this.sortByCenter = sortByCenter;
 
         this.setPlaceholder(title);
-        let instructions = [{ command: 'enter', purpose: 'to use' }].concat(
+        const instructions = [{ command: 'enter', purpose: 'to use' }].concat(
             customInstuctions,
         );
         this.setInstructions(instructions);
@@ -108,7 +105,7 @@ export class MarkerSelectDialog extends SuggestModal<SuggestInfo> {
     }
 
     getSuggestions(query: string) {
-        let results: SuggestInfo[] = [];
+        const results: SuggestInfo[] = [];
         for (const layer of this.plugin.layerCache.layers) {
             if (
                 layer.name.toLowerCase().includes(query.toLowerCase()) &&

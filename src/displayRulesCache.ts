@@ -1,9 +1,9 @@
+import { type PathOptions } from 'leaflet';
 import { App } from 'obsidian';
-import { type DisplayRule, type IconBadgeOptions } from 'src/settings';
+import { BaseGeoLayer } from 'src/baseGeoLayer';
 import { type IconOptions } from 'src/markerIcons';
 import { Query } from 'src/query';
-import { BaseGeoLayer } from 'src/baseGeoLayer';
-import { type PathOptions } from 'leaflet';
+import { type DisplayRule, type IconBadgeOptions } from 'src/settings';
 
 export class DisplayRulesCache {
     private displayRuleQueries: Query[] = [];

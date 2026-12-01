@@ -1,25 +1,24 @@
 import {
     App,
+    DropdownComponent,
     Notice,
-    TextComponent,
     PluginSettingTab,
     Setting,
-    DropdownComponent,
     type SplitDirection,
+    TextComponent,
 } from 'obsidian';
-
-import MapViewPlugin from 'src/main';
-import {
-    type OpenBehavior,
-    type UrlParsingRuleType,
-    type UrlParsingContentType,
-    type LinkNamePopupBehavior,
-    DEFAULT_SETTINGS,
-} from 'src/settings';
 import { BaseMapView } from 'src/baseMapView';
 import * as consts from 'src/consts';
 import { DEFAULT_MAX_TILE_ZOOM, MAX_ZOOM } from 'src/consts';
+import MapViewPlugin from 'src/main';
 import { openManagerDialog } from 'src/offlineTiles.svelte';
+import {
+    DEFAULT_SETTINGS,
+    type LinkNamePopupBehavior,
+    type OpenBehavior,
+    type UrlParsingContentType,
+    type UrlParsingRuleType,
+} from 'src/settings';
 import { SvelteModal } from 'src/svelte';
 import DisplayRules from './components/DisplayRules.svelte';
 
@@ -40,7 +39,7 @@ export class SettingsTab extends PluginSettingTab {
     }
 
     display(): void {
-        let { containerEl } = this;
+        const { containerEl } = this;
 
         containerEl.empty();
 
@@ -171,7 +170,7 @@ export class SettingsTab extends PluginSettingTab {
                     !this.plugin.settings.geocodingApiKey,
                 );
             });
-        let googlePlacesControl = new Setting(containerEl)
+        const googlePlacesControl = new Setting(containerEl)
             .setName('Use Google Places for searches')
             .setDesc(
                 'Use Google Places API instead of Google Geocoding to get higher-quality results. Your API key must have a specific "Google Places (New)" permission turned on! See the plugin documentation for more details.',
@@ -187,7 +186,7 @@ export class SettingsTab extends PluginSettingTab {
                         await this.plugin.saveSettings();
                     });
             });
-        let googlePlacesDataFields = new Setting(containerEl)
+        const googlePlacesDataFields = new Setting(containerEl)
             .setName('Google Places data fields to query')
             .setDesc(
                 'To use Places API templates (see the documentation -- i.e. "googleMapsPlaceData.place_id"), enlist here the fields you are interested to query, separated by commas, e.g. place_id,business_status.',
@@ -1002,7 +1001,7 @@ export class SettingsTab extends PluginSettingTab {
                     )
                     .onChange(async (value) => {
                         const numValue = parseFloat(value);
-                        if (!isNaN(numValue) && numValue >= 0) {
+                        if (!Number.isNaN(numValue) && numValue >= 0) {
                             this.plugin.settings.offlineMaxStorageGb = numValue;
                             await this.plugin.saveSettings();
                         }
@@ -1219,7 +1218,7 @@ export class SettingsTab extends PluginSettingTab {
             const parsingRuleDiv = containerEl.createDiv('parsing-rule');
             const line1 = parsingRuleDiv.createDiv('parsing-rule-line-1');
             let line2: HTMLDivElement = null;
-            let adjustToRuleType = (ruleType: UrlParsingRuleType) => {
+            const adjustToRuleType = (ruleType: UrlParsingRuleType) => {
                 text.setPlaceholder(
                     ruleType === 'fetch'
                         ? 'Regex with 1 capture group'

@@ -1,79 +1,83 @@
+import { ViewPlugin } from '@codemirror/view';
+import * as leaflet from 'leaflet';
 import {
     Editor,
     FileView,
-    MarkdownView,
-    Platform,
     type MarkdownFileInfo,
-    Menu,
-    TFile,
-    Plugin,
-    WorkspaceLeaf,
-    TAbstractFile,
-    type ObsidianProtocolData,
     type MarkdownPostProcessorContext,
+    MarkdownView,
+    Menu,
     Notice,
+    type ObsidianProtocolData,
+    Platform,
+    Plugin,
+    TAbstractFile,
+    TFile,
+    WorkspaceLeaf,
 } from 'obsidian';
-
-import { ViewPlugin } from '@codemirror/view';
-import * as consts from 'src/consts';
-import * as leaflet from 'leaflet';
-import { LocationSuggest } from 'src/locationSuggest';
-import { UrlConvertor } from 'src/urlConvertor';
-import { mergeStates, stateFromParsedUrl, getCodeBlock } from 'src/mapState';
-import * as menus from 'src/menus';
-import { purgeTilesBySettings } from 'src/offlineTiles.svelte';
-import type { EmbedRegistry, EmbedContext } from 'obsidian-typings';
-import { EmbeddedComponent } from 'src/embeddedComponent';
+import type { EmbedContext, EmbedRegistry } from 'obsidian-typings';
+import {
+    BaseGeoLayer,
+    cacheTagsFromLayers,
+    verifyLocation,
+} from 'src/baseGeoLayer';
 import { BasesMapView } from 'src/basesMapView';
-import { SvelteModal } from 'src/svelte';
-import TextBoxDialog from './components/TextBoxDialog.svelte';
-
-import { MainMapView } from 'src/mainMapView';
+import { registerCliHandlers } from 'src/cli';
+import * as consts from 'src/consts';
+import { DisplayRulesCache } from 'src/displayRulesCache';
+import { EmbeddedComponent } from 'src/embeddedComponent';
 // import { MiniMapView } from 'src/miniMapView';
 import { EmbeddedMap } from 'src/embeddedMap';
+import {
+    buildAndAppendFileMarkers,
+    getFrontMatterLocation,
+    matchInlineLocation,
+} from 'src/fileMarker';
+import {
+    buildGeoJsonLayers,
+    GEOJSON_EVERYTHING,
+    GEOJSON_FILE_FILTER,
+} from 'src/geojsonLayer';
+import {
+    type GeoLinkReplacePlugin,
+    getLinkReplaceDomEventHandlers,
+    getLinkReplaceEditorPlugin,
+    replaceLinksPostProcessor,
+} from 'src/geoLinkReplacers';
+import { LayerCache } from 'src/layerCache';
+import { LocationSearchDialog } from 'src/locationSearchDialog';
+import { LocationSuggest } from 'src/locationSuggest';
+import { MainMapView } from 'src/mainMapView';
 import { MapContainer, type ViewSettings } from 'src/mapContainer';
+import { MapPreviewPopup } from 'src/mapPreviewPopup';
+import {
+    getCodeBlock,
+    type MapState,
+    mergeStates,
+    stateFromParsedUrl,
+} from 'src/mapState';
 import { IconFactory } from 'src/markerIcons';
-import { DisplayRulesCache } from 'src/displayRulesCache';
+import * as menus from 'src/menus';
+import { purgeTilesBySettings } from 'src/offlineTiles.svelte';
+import { findOpenMapView } from 'src/pluginHelpers';
 import {
     askForLocation,
     cleanupRealTimeLocation,
     isLocationPossiblyAvailable,
 } from 'src/realTimeLocation';
 import {
-    getLinkReplaceDomEventHandlers,
-    getLinkReplaceEditorPlugin,
-    type GeoLinkReplacePlugin,
-    replaceLinksPostProcessor,
-} from 'src/geoLinkReplacers';
-
-import {
-    type PluginSettings,
-    DEFAULT_SETTINGS,
     convertLegacySettings,
+    DEFAULT_SETTINGS,
     type OpenBehavior,
+    type PluginSettings,
 } from 'src/settings';
-import { type MapState } from 'src/mapState';
-import {
-    getFrontMatterLocation,
-    matchInlineLocation,
-    buildAndAppendFileMarkers,
-} from 'src/fileMarker';
-import {
-    buildGeoJsonLayers,
-    GEOJSON_FILE_FILTER,
-    GEOJSON_EVERYTHING,
-} from 'src/geojsonLayer';
-import { verifyLocation } from 'src/baseGeoLayer';
-import { SettingsTab } from 'src/settingsTab';
-import { LocationSearchDialog } from 'src/locationSearchDialog';
-import { TagSuggest } from 'src/tagSuggest';
-import { registerCliHandlers } from 'src/cli';
-import * as utils from 'src/utils';
-import { findOpenMapView } from 'src/pluginHelpers';
-import { MapPreviewPopup } from 'src/mapPreviewPopup';
-import { LayerCache } from 'src/layerCache';
-import { BaseGeoLayer, cacheTagsFromLayers } from 'src/baseGeoLayer';
 import { makeSettingsReactive } from 'src/settingsReactive.svelte';
+import { SettingsTab } from 'src/settingsTab';
+import { SvelteModal } from 'src/svelte';
+import { TagSuggest } from 'src/tagSuggest';
+import { UrlConvertor } from 'src/urlConvertor';
+import * as utils from 'src/utils';
+import TextBoxDialog from './components/TextBoxDialog.svelte';
 
 export default class MapViewPlugin extends Plugin {
     settings: PluginSettings;
@@ -146,7 +150,7 @@ export default class MapViewPlugin extends Plugin {
                                       parseFloat(params.centerLng),
                                   )
                                 : null;
-                        let newState = {
+                        const newState = {
                             mapCenter: location,
                             mapZoom: this.settings.zoomOnGoFromNote,
                         } as MapState;
@@ -220,7 +224,7 @@ export default class MapViewPlugin extends Plugin {
                         state.query,
                         utils.escapeDoubleQuotes(ctx.sourcePath),
                     );
-                    let map = new EmbeddedMap(
+                    const map = new EmbeddedMap(
                         el,
                         ctx,
                         this.app,
@@ -241,7 +245,7 @@ export default class MapViewPlugin extends Plugin {
             this.registerMarkdownCodeBlockProcessor(
                 'geojson',
                 async (
-                    source: string,
+                    _source: string,
                     el: HTMLElement,
                     ctx: MarkdownPostProcessorContext,
                 ) => {
@@ -249,7 +253,7 @@ export default class MapViewPlugin extends Plugin {
                     if (sectionInfo) {
                         const lineStart = sectionInfo.lineStart;
                         const query = `path:"${ctx.sourcePath}" AND lines:${lineStart}-${lineStart}`;
-                        let map = new EmbeddedMap(
+                        const map = new EmbeddedMap(
                             el,
                             ctx,
                             this.app,
@@ -345,7 +349,7 @@ export default class MapViewPlugin extends Plugin {
             id: 'insert-geolink',
             name: 'Add inline geolocation link',
             icon: 'link-2',
-            editorCallback: (editor, view) => {
+            editorCallback: (editor, _view) => {
                 const positionBeforeInsert = editor.getCursor();
                 editor.replaceSelection('[](geo:)');
                 editor.setCursor({
@@ -412,7 +416,7 @@ export default class MapViewPlugin extends Plugin {
             id: 'quick-map-embed',
             name: 'Add an embedded map',
             icon: 'log-in',
-            editorCallback: (editor: Editor, ctx) => {
+            editorCallback: (editor: Editor, _ctx) => {
                 this.openQuickEmbed(editor);
             },
         });
@@ -422,7 +426,7 @@ export default class MapViewPlugin extends Plugin {
             name: 'Focus current note in map',
             icon: 'map-pinned',
             editorCallback: (
-                editor: Editor,
+                _editor: Editor,
                 ctx: MarkdownView | MarkdownFileInfo,
             ) => {
                 this.focusNoteInMap(ctx.file);
@@ -440,7 +444,7 @@ export default class MapViewPlugin extends Plugin {
                         this.settings,
                     );
                     if (location) {
-                        let newState = {
+                        const newState = {
                             mapCenter: location.center,
                             mapZoom: this.settings.zoomOnGoFromNote,
                         } as MapState;
@@ -459,7 +463,7 @@ export default class MapViewPlugin extends Plugin {
                         this.settings,
                     );
                     if (location) {
-                        let newState = {
+                        const newState = {
                             mapCenter: location.center,
                             mapZoom: this.settings.zoomOnGoFromNote,
                             followMyLocation: true,
@@ -524,7 +528,7 @@ export default class MapViewPlugin extends Plugin {
                 id: 'gps-add-to-current-note-front-matter',
                 name: 'GPS: add geolocation (front matter) to current note',
                 icon: 'map-pin-plus',
-                editorCallback: async (editor: Editor, ctx) => {
+                editorCallback: async (_editor: Editor, ctx) => {
                     const location = await askForLocation(
                         this.app,
                         this.settings,
@@ -822,7 +826,7 @@ export default class MapViewPlugin extends Plugin {
         highlightMarkerId: string = null,
     ) {
         const mapView = await this.openMap(openBehavior, state);
-        if (mapView && mapView.mapContainer) {
+        if (mapView?.mapContainer) {
             const map = mapView.mapContainer;
             if (forceAutoFit || state.autoFit) await map.autoFitMapToMarkers();
             if (highlightFile) {
@@ -961,7 +965,7 @@ export default class MapViewPlugin extends Plugin {
         event.stopImmediatePropagation();
         const location = new leaflet.LatLng(parsedLat, parsedLng);
         this.closeGeoLinkPreview();
-        let menu = new Menu();
+        const menu = new Menu();
         menus.addShowOnMap(
             menu,
             location,
@@ -1200,7 +1204,7 @@ export default class MapViewPlugin extends Plugin {
             if (anchorLine != headLine) {
                 const fromLine = Math.min(anchorLine, headLine);
                 const toLine = Math.max(anchorLine, headLine);
-                let geolocations: leaflet.LatLng[] = [];
+                const geolocations: leaflet.LatLng[] = [];
                 for (let line = fromLine; line <= toLine; line++) {
                     const [geolocationOnLine, _] =
                         this.getLocationOnEditorLine(
@@ -1296,17 +1300,17 @@ export default class MapViewPlugin extends Plugin {
         if (this.layerCacheInitStarted) return;
         const startTime = this.settings.debug ? performance.now() : 0;
         this.layerCacheInitStarted = true;
-        let files = this.app.vault.getMarkdownFiles();
-        let geoJsonFiles = this.app.vault
+        const files = this.app.vault.getMarkdownFiles();
+        const geoJsonFiles = this.app.vault
             .getFiles()
             .filter((file) => GEOJSON_EVERYTHING.includes(file.extension));
-        let newMarkers = await buildAndAppendFileMarkers(
+        const newMarkers = await buildAndAppendFileMarkers(
             files,
             this.settings,
             this.app,
             this,
         );
-        let geoJsonLayers = await buildGeoJsonLayers(
+        const geoJsonLayers = await buildGeoJsonLayers(
             geoJsonFiles,
             this.settings,
             this.app,
@@ -1314,7 +1318,7 @@ export default class MapViewPlugin extends Plugin {
         );
         const allLayers = Array.combine([newMarkers, geoJsonLayers]);
         cacheTagsFromLayers(allLayers, this.allTags);
-        let layerCache = new LayerCache();
+        const layerCache = new LayerCache();
         // We do this on a variable rather than directly on the member so Map Views will be able to easily know when the initialization
         // was done
         for (const layer of allLayers) layerCache.add(layer);
@@ -1344,7 +1348,7 @@ export default class MapViewPlugin extends Plugin {
     public async updateMarkersWithRelationToFile(
         fileRemoved: string,
         fileAddedOrChanged: TAbstractFile,
-        skipMetadata: boolean,
+        _skipMetadata: boolean,
     ): Promise<BaseGeoLayer[]> {
         if (!this.layerCache) return;
         if (fileRemoved) {
@@ -1362,7 +1366,7 @@ export default class MapViewPlugin extends Plugin {
             );
 
             if (GEOJSON_EVERYTHING.includes(fileAddedOrChanged.extension)) {
-                let geoJsonLayers = await buildGeoJsonLayers(
+                const geoJsonLayers = await buildGeoJsonLayers(
                     [fileAddedOrChanged],
                     this.settings,
                     this.app,

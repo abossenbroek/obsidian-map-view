@@ -1,8 +1,8 @@
+import { type GeoJSON } from 'geojson';
+import * as leaflet from 'leaflet';
+import { Notice, request } from 'obsidian';
 import { MapContainer } from 'src/mapContainer';
 import { type PluginSettings } from 'src/settings';
-import * as leaflet from 'leaflet';
-import { request, Notice } from 'obsidian';
-import { type GeoJSON } from 'geojson';
 import { scrubApiKeys } from 'src/utils';
 
 type RoutingProvider = 'graphhopper';
@@ -71,7 +71,7 @@ function redactApiKey(value: unknown, apiKey?: string): string {
 export async function calcRoute(
     from: leaflet.LatLng,
     to: leaflet.LatLng,
-    provider: RoutingProvider,
+    _provider: RoutingProvider,
     params: RoutingParams,
     settings: PluginSettings,
 ): Promise<RoutingResult> {

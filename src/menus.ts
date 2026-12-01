@@ -1,36 +1,34 @@
-import {
-    Editor,
-    MenuItem,
-    Menu,
-    App,
-    TFile,
-    TAbstractFile,
-    Notice,
-    type Pos,
-} from 'obsidian';
+import { type GeoJSON } from 'geojson';
 
 import * as leaflet from 'leaflet';
-
-import * as settings from 'src/settings';
-import * as utils from 'src/utils';
+import {
+    App,
+    Editor,
+    Menu,
+    MenuItem,
+    Notice,
+    type Pos,
+    TAbstractFile,
+    TFile,
+} from 'obsidian';
+import { BaseGeoLayer } from 'src/baseGeoLayer';
+import { FileMarker } from 'src/fileMarker';
+import { createGeoJsonInFile, GeoJsonLayer } from 'src/geojsonLayer';
 import { LocationSearchDialog } from 'src/locationSearchDialog';
-import { UrlConvertor } from 'src/urlConvertor';
 import { LocationSuggest } from 'src/locationSuggest';
-import { type MapState } from 'src/mapState';
 import MapViewPlugin from 'src/main';
 import { MapContainer } from 'src/mapContainer';
-import { type PluginSettings } from 'src/settings';
-import { FileMarker } from 'src/fileMarker';
-import { renameMarker, createMarkerInFile } from 'src/markerActions';
-import { createGeoJsonInFile } from 'src/geojsonLayer';
-import { SvelteModal } from 'src/svelte';
-import TextBoxDialog from './components/TextBoxDialog.svelte';
-import ImportDialog from './components/ImportDialog.svelte';
-import { doRouting } from 'src/routing';
-import { type GeoJSON } from 'geojson';
-import { BaseGeoLayer } from 'src/baseGeoLayer';
-import { GeoJsonLayer } from 'src/geojsonLayer';
+import { type MapState } from 'src/mapState';
+import { createMarkerInFile, renameMarker } from 'src/markerActions';
 import { getMarkerFromUser } from 'src/markerSelectDialog';
+import { doRouting } from 'src/routing';
+import * as settings from 'src/settings';
+import { type PluginSettings } from 'src/settings';
+import { SvelteModal } from 'src/svelte';
+import { UrlConvertor } from 'src/urlConvertor';
+import * as utils from 'src/utils';
+import ImportDialog from './components/ImportDialog.svelte';
+import TextBoxDialog from './components/TextBoxDialog.svelte';
 
 export function addShowOnMap(
     menu: Menu,
@@ -127,7 +125,7 @@ export function populateOpenInItems(
     const encodedLat = encodeURIComponent(location.lat.toString());
     const encodedLng = encodeURIComponent(location.lng.toString());
     const encodedName = encodeURIComponent(name || '');
-    for (let setting of settings.openIn) {
+    for (const setting of settings.openIn) {
         if (!setting.name || !setting.urlPattern) continue;
         const fullUrl = setting.urlPattern
             .replace(/{x}/g, encodedLat)
@@ -412,7 +410,7 @@ export function addImport(
         item.setTitle('Import geolocations from file...');
         item.setIcon('map-pin-plus-inside');
         item.setSection('mapview');
-        item.onClick(async (evt: MouseEvent) => {
+        item.onClick(async (_evt: MouseEvent) => {
             const dialog = new SvelteModal(
                 ImportDialog,
                 app,
@@ -453,7 +451,7 @@ export function populateOpenNote(
 }
 
 export function populateRename(
-    mapContainer: MapContainer,
+    _mapContainer: MapContainer,
     fileMarker: FileMarker,
     menu: Menu,
     settings: PluginSettings,
@@ -474,9 +472,9 @@ export function addStartEditMode(
     mapContainer: MapContainer,
     fileMarker: FileMarker,
     menu: Menu,
-    settings: PluginSettings,
-    app: App,
-    plugin: MapViewPlugin,
+    _settings: PluginSettings,
+    _app: App,
+    _plugin: MapViewPlugin,
 ) {
     if (!fileMarker.file) return;
     if (!mapContainer.viewSettings.showEdit) return;
@@ -692,7 +690,7 @@ export function addPathAddToNote(
     mapContainer: MapContainer,
     settings: settings.PluginSettings,
     app: App,
-    plugin: MapViewPlugin,
+    _plugin: MapViewPlugin,
     doAfterAdd: () => void,
 ) {
     const enabled =
@@ -758,12 +756,12 @@ export function addMapContextMenuItems(
 export function addPathContextMenuItems(
     menu: Menu,
     layer: GeoJsonLayer,
-    leafletLayer: leaflet.Layer,
+    _leafletLayer: leaflet.Layer,
     mouseEvent: MouseEvent,
     mapContainer: MapContainer,
     settings: settings.PluginSettings,
     app: App,
-    plugin: MapViewPlugin,
+    _plugin: MapViewPlugin,
 ) {
     // In the case of an embedded JSON...
     if (layer.sourceType === 'geojson' && layer.fileLocation > 0) {
@@ -792,7 +790,7 @@ export function addPathContextMenuItems(
             file: TFile;
             position: Pos | null;
         };
-        let results: FoundFile[] = [];
+        const results: FoundFile[] = [];
         for (const file of app.vault.getFiles()) {
             const linksFrom = app.metadataCache.getFileCache(file);
             const linksWithPosition = [

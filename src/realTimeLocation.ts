@@ -1,8 +1,8 @@
 import * as leaflet from 'leaflet';
-import { type PluginSettings } from 'src/settings';
 import { App, Notice } from 'obsidian';
-import { MapContainer } from 'src/mapContainer';
 import { REAL_TIME_LOCATION_STALE_MS } from 'src/consts';
+import { MapContainer } from 'src/mapContainer';
+import { type PluginSettings } from 'src/settings';
 
 export type RealTimeLocation = {
     center: leaflet.LatLng;
@@ -50,7 +50,7 @@ export function isLocationPossiblyAvailable(settings: PluginSettings) {
 
 /* A single-time query for a location */
 export async function askForLocation(
-    app: App,
+    _app: App,
     settings: PluginSettings,
 ): Promise<RealTimeLocation | null> {
     if (!settings.supportRealTimeGeolocation) return null;
@@ -78,9 +78,9 @@ export async function askForLocation(
 }
 
 export function initRealTimeLocation(
-    app: App,
-    settings: PluginSettings,
-    mapContainer: MapContainer,
+    _app: App,
+    _settings: PluginSettings,
+    _mapContainer: MapContainer,
 ) {
     if (initialized || stopTrying) return;
     if (!navigator.geolocation) {

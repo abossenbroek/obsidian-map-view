@@ -1,10 +1,10 @@
-import { type PluginSettings } from 'src/settings';
-import { EmbeddedMap } from 'src/embeddedMap';
-import MapViewPlugin from './main';
-import { App } from 'obsidian';
-import { type MapState, mergeStates } from 'src/mapState';
-import * as leaflet from 'leaflet';
 import { createPopper, type Instance as PopperInstance } from '@popperjs/core';
+import * as leaflet from 'leaflet';
+import { App } from 'obsidian';
+import { EmbeddedMap } from 'src/embeddedMap';
+import { type MapState, mergeStates } from 'src/mapState';
+import { type PluginSettings } from 'src/settings';
+import MapViewPlugin from './main';
 
 /***
  * Ideally I would have loved to have a single MapPreviewPopup object and recycle it throughout the app's
@@ -24,7 +24,6 @@ export class MapPreviewPopup {
     private plugin: MapViewPlugin;
     private app: App;
     private popperInstance: PopperInstance;
-    private isOpen: boolean = false;
 
     constructor(settings: PluginSettings, plugin: MapViewPlugin, app: App) {
         this.settings = settings;
@@ -53,14 +52,14 @@ export class MapPreviewPopup {
 
     async open(
         event: PointerEvent,
-        documentLocation: number,
+        _documentLocation: number,
         markerId: string,
         lat: string,
         lng: string,
     ) {
         // We don't know how to place the element
         const target = event.targetNode;
-        if (!target || !target.instanceOf(HTMLElement)) return;
+        if (!target?.instanceOf(HTMLElement)) return;
         this.targetElement = target;
 
         // This causes some recalculation of the DOM which for some reason is required to make the animations
@@ -88,7 +87,6 @@ export class MapPreviewPopup {
             placement: 'bottom-start',
         });
         await this.popperInstance.update();
-        this.isOpen = true;
         this.popupDiv.addClass('show');
 
         const state: Partial<MapState> = {
@@ -103,8 +101,7 @@ export class MapPreviewPopup {
         if (marker) this.map.mapContainer.setHighlight(marker);
     }
 
-    close(event: PointerEvent) {
-        this.isOpen = false;
+    close(_event: PointerEvent) {
         this.popupDiv?.removeClass('show');
         this.popupObserver?.disconnect();
         this.popperInstance?.destroy();

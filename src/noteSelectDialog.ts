@@ -15,9 +15,6 @@ export class SuggestInfo {
 }
 
 export class NoteSelectDialog extends SuggestModal<SuggestInfo> {
-    private plugin: MapViewPlugin;
-    private settings: PluginSettings;
-
     // If dialogAction is 'custom', this will launch upon selection
     public customOnSelect: (
         selection: SuggestInfo,
@@ -26,8 +23,8 @@ export class NoteSelectDialog extends SuggestModal<SuggestInfo> {
 
     constructor(
         app: App,
-        plugin: MapViewPlugin,
-        settings: PluginSettings,
+        _plugin: MapViewPlugin,
+        _settings: PluginSettings,
         action: (
             selection: SuggestInfo,
             evt: MouseEvent | KeyboardEvent,
@@ -35,12 +32,10 @@ export class NoteSelectDialog extends SuggestModal<SuggestInfo> {
         title: string,
     ) {
         super(app);
-        this.plugin = plugin;
-        this.settings = settings;
         this.customOnSelect = action;
 
         this.setPlaceholder(title);
-        let instructions = [{ command: 'enter', purpose: 'to use' }];
+        const instructions = [{ command: 'enter', purpose: 'to use' }];
         this.setInstructions(instructions);
         this.inputEl.addEventListener('keypress', (ev: KeyboardEvent) => {
             // In the case of a custom select function, trigger it also for Shift+Enter.
@@ -70,7 +65,7 @@ export class NoteSelectDialog extends SuggestModal<SuggestInfo> {
     }
 
     getSuggestions(query: string) {
-        let results: SuggestInfo[] = [];
+        const results: SuggestInfo[] = [];
         for (const file of this.app.vault.getMarkdownFiles()) {
             if (file.basename.toLowerCase().includes(query.toLowerCase())) {
                 results.push({ file });

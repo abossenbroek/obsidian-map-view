@@ -1,19 +1,19 @@
-import { requestUrl, Notice } from 'obsidian';
 import * as leaflet from 'leaflet';
 import {
-    hasTile,
-    saveTile,
     getStorageInfo,
+    hasTile,
     removeTile,
-    type TileLayerOffline,
-    type TileInfo,
     type StoredTile,
+    saveTile,
+    type TileInfo,
+    type TileLayerOffline,
 } from 'leaflet.offline';
-import type { PluginSettings } from 'src/settings';
+import { Notice, requestUrl } from 'obsidian';
 import MapViewPlugin from 'src/main';
+import { MapContainer } from 'src/mapContainer';
+import type { PluginSettings } from 'src/settings';
 import { SvelteModal } from 'src/svelte';
 import OfflineManagerDialog from './components/OfflineManagerDialog.svelte';
-import { MapContainer } from 'src/mapContainer';
 
 interface Job {
     id: number;

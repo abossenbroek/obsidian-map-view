@@ -2,22 +2,22 @@ import * as leaflet from 'leaflet';
 import { type PathOptions } from 'leaflet';
 import 'leaflet-extra-markers';
 import 'leaflet-extra-markers/dist/css/leaflet.extra-markers.min.css';
-import { App, TFile, Notice } from 'obsidian';
-import { type GeoJSON } from 'geojson';
 import * as toGeoJson from '@tmcw/togeojson';
+import { type GeoJSON } from 'geojson';
+import { App, Notice, TFile } from 'obsidian';
 
-import { BaseGeoLayer, addTagsToLayer } from 'src/baseGeoLayer';
-import {
-    djb2Hash,
-    hasFrontMatterLocations,
-    verifyOrAddFrontMatterForInline,
-    appendToNoteAtHeadingOrEnd,
-    makeInlineTagsList,
-    getHeadingAndBlockForFilePosition,
-} from 'src/utils';
-import { type PluginSettings } from 'src/settings';
-import * as regex from 'src/regex';
+import { addTagsToLayer, BaseGeoLayer } from 'src/baseGeoLayer';
 import type MapViewPlugin from 'src/main';
+import * as regex from 'src/regex';
+import { type PluginSettings } from 'src/settings';
+import {
+    appendToNoteAtHeadingOrEnd,
+    djb2Hash,
+    getHeadingAndBlockForFilePosition,
+    hasFrontMatterLocations,
+    makeInlineTagsList,
+    verifyOrAddFrontMatterForInline,
+} from 'src/utils';
 
 // File extensions supported for paths
 export const GEOJSON_FILE_FILTER = ['gpx', 'geojson', 'kml', 'tcx'];
@@ -171,7 +171,7 @@ export async function buildGeoJsonLayers(
     app: App,
     plugin: MapViewPlugin,
 ): Promise<BaseGeoLayer[]> {
-    let layers: BaseGeoLayer[] = [];
+    const layers: BaseGeoLayer[] = [];
     const startTime = settings.debug ? performance.now() : 0;
     for (const file of files) {
         if (file.extension === 'md') {
@@ -295,7 +295,7 @@ export async function createGeoJsonInFile(
 export async function editGeoJson(
     layer: GeoJsonLayer,
     geojson: GeoJSON,
-    settings: PluginSettings,
+    _settings: PluginSettings,
     app: App,
 ) {
     if (layer.sourceType !== 'geojson') {

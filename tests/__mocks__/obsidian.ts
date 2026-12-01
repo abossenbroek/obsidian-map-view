@@ -129,7 +129,10 @@ export class TextComponent {
 }
 
 export class Notice {
-    constructor(_message: string, _timeout?: number) {}
+    message: string;
+    constructor(message: string, _timeout?: number) {
+        this.message = message;
+    }
 }
 
 export class Menu {
@@ -167,12 +170,15 @@ export class Modal {
 }
 
 export class Setting {
+    containerEl: HTMLElement;
     settingEl: HTMLElement = document.createElement('div');
     infoEl: HTMLElement = document.createElement('div');
     nameEl: HTMLElement = document.createElement('div');
     descEl: HTMLElement = document.createElement('div');
     controlEl: HTMLElement = document.createElement('div');
-    constructor(_container: HTMLElement) {}
+    constructor(container: HTMLElement) {
+        this.containerEl = container;
+    }
     setName(_name: string) {
         return this;
     }
@@ -278,7 +284,7 @@ export type ReferenceCache = {
     displayText?: string;
     position: any;
 };
-export type MarkdownFileInfo = {};
+export type MarkdownFileInfo = Record<string, unknown>;
 export type ObsidianProtocolData = Record<string, string>;
 export type MarkdownPostProcessorContext = {
     docId: string;
@@ -287,4 +293,4 @@ export type MarkdownPostProcessorContext = {
     addChild(_child: any): void;
     getSectionInfo(_el: HTMLElement): any;
 };
-export type ViewState = {};
+export type ViewState = Record<string, unknown>;

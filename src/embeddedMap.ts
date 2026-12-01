@@ -1,17 +1,15 @@
 import {
     App,
+    type MarkdownPostProcessorContext,
     MarkdownRenderChild,
     Notice,
-    type MarkdownPostProcessorContext,
 } from 'obsidian';
-
-import { type PluginSettings } from 'src/settings';
 import MapViewPlugin from 'src/main';
-
 import { MapContainer, type ViewSettings } from 'src/mapContainer';
-import { type MapState, getCodeBlock } from 'src/mapState';
-import { getEditor } from 'src/utils';
+import { getCodeBlock, type MapState } from 'src/mapState';
 import { findOpenMapView } from 'src/pluginHelpers';
+import { type PluginSettings } from 'src/settings';
+import { getEditor } from 'src/utils';
 
 export class EmbeddedMap {
     public mapContainer: MapContainer;
@@ -113,7 +111,7 @@ export class EmbeddedMap {
             // If the cursor was in an invisible location of the document (e.g. above the current viewport),
             // calling replaceRange above would scroll back to it. In order to prevent such a jump, and ensure
             // the map stays in view after the replacement, we move the cursor to be next to it
-            let freeLine;
+            let freeLine: number;
             if (sectionInfo.lineEnd != editor.lastLine())
                 freeLine = sectionInfo.lineEnd + 1;
             else freeLine = sectionInfo.lineStart - 1;

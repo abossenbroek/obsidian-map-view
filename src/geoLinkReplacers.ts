@@ -1,19 +1,19 @@
-import {
-    type DecorationSet,
-    EditorView,
-    Decoration,
-    type PluginValue,
-    ViewUpdate,
-    ViewPlugin,
-} from '@codemirror/view';
 import { type Extension, RangeSetBuilder } from '@codemirror/state';
 import {
+    Decoration,
+    type DecorationSet,
+    EditorView,
+    type PluginValue,
+    ViewPlugin,
+    ViewUpdate,
+} from '@codemirror/view';
+import {
     editorInfoField,
-    MarkdownView,
     type MarkdownPostProcessorContext,
+    MarkdownView,
 } from 'obsidian';
+import { generateMarkerId, matchInlineLocation } from './fileMarker';
 import MapViewPlugin from './main';
-import { matchInlineLocation, generateMarkerId } from './fileMarker';
 import * as regex from './regex';
 
 export type GeoLinkReplacePlugin = PluginValue;
@@ -105,7 +105,7 @@ export function getLinkReplaceEditorPlugin(mapViewPlugin: MapViewPlugin) {
                     return builder.finish();
                 if (view == null || view.state == null) return builder.finish();
 
-                let matches: {
+                const matches: {
                     markerId: string;
                     lat: string;
                     lng: string;
@@ -125,7 +125,7 @@ export function getLinkReplaceEditorPlugin(mapViewPlugin: MapViewPlugin) {
                         ? editorInfo?.file?.name
                         : null;
                 // Search for inline geolocations
-                let inlineMatches = matchInlineLocation(text);
+                const inlineMatches = matchInlineLocation(text);
                 for (const match of inlineMatches) {
                     const lat = match.groups.lat;
                     const lng = match.groups.lng;
@@ -339,12 +339,7 @@ export const replaceLinksPostProcessor = (mapViewPlugin: MapViewPlugin) => {
                 // In Reading View we don't have a reliable way to calculate the document position
                 // of the links, and thus don't have a marker ID to highlight.
                 const match = link.href.substring(4).match(regex.COORDINATES);
-                if (
-                    match &&
-                    match.groups &&
-                    match.groups.lat &&
-                    match.groups.lng
-                ) {
+                if (match?.groups?.lat && match.groups.lng) {
                     const lat = match.groups.lat;
                     const lng = match.groups.lng;
                     const name = link.textContent?.trim() ?? '';

@@ -2,11 +2,11 @@ import * as leaflet from 'leaflet';
 import { App, TFile } from 'obsidian';
 
 import { type FileMarker } from 'src/fileMarker';
-import { type PluginSettings } from 'src/settings';
 import type MapViewPlugin from 'src/main';
+import { type PluginSettings } from 'src/settings';
 import { SvelteModal } from 'src/svelte';
-import { appendGeolocationToNote, joinVaultPath } from 'src/utils';
 import * as utils from 'src/utils';
+import { appendGeolocationToNote, joinVaultPath } from 'src/utils';
 import TextBoxDialog from './components/TextBoxDialog.svelte';
 
 export async function renameMarker(

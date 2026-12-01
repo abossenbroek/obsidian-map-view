@@ -1,11 +1,10 @@
-import { BasesView, QueryController, type BasesAllOptions } from 'obsidian';
-
-import { type PluginSettings } from 'src/settings';
+import * as leaflet from 'leaflet';
+import { type BasesAllOptions, BasesView, QueryController } from 'obsidian';
 import MapViewPlugin from 'src/main';
 
 import { MapContainer, type ViewSettings } from 'src/mapContainer';
 import { type MapState, mergeStates } from 'src/mapState';
-import * as leaflet from 'leaflet';
+import { type PluginSettings } from 'src/settings';
 
 /*
  * A view for Obsidian Bases.
@@ -119,7 +118,7 @@ export class BasesMapView extends BasesView {
     public onDataUpdated(): void {
         const [partialState, partialViewSettings] =
             this.viewConfigToMapStructures();
-        let fullState = mergeStates(this.settings.defaultState, partialState);
+        const fullState = mergeStates(this.settings.defaultState, partialState);
         this.mapContainer.basesQueryResult = this.data;
         void this.mapContainer.highLevelSetViewStateAsync(fullState, true);
         this.mapContainer.display.controls.setViewSettings(partialViewSettings);

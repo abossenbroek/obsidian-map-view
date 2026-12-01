@@ -1,25 +1,25 @@
-import {
-    WorkspaceLeaf,
-    MarkdownView,
-    Editor,
-    type EditorPosition,
-    App,
-    TFile,
-    getAllTags,
-    getFrontMatterInfo,
-    Platform,
-    type CachedMetadata,
-    type HeadingCache,
-    type BlockCache,
-    type FrontMatterCache,
-    Notice,
-} from 'obsidian';
+import dayjs from 'dayjs';
 
 import * as leaflet from 'leaflet';
-import * as settings from './settings';
-import * as regex from './regex';
+import {
+    App,
+    type BlockCache,
+    type CachedMetadata,
+    Editor,
+    type EditorPosition,
+    type FrontMatterCache,
+    getAllTags,
+    getFrontMatterInfo,
+    type HeadingCache,
+    MarkdownView,
+    Notice,
+    Platform,
+    TFile,
+    WorkspaceLeaf,
+} from 'obsidian';
 import wildcard from 'wildcard';
-import dayjs from 'dayjs';
+import * as regex from './regex';
+import * as settings from './settings';
 
 /**
  * Pure TypeScript vault path join/normalizer (desktop & mobile safe, no Node.js `path`).
@@ -44,7 +44,7 @@ export function joinVaultPath(...parts: string[]): string {
  * An ordered stack (latest first) of the latest used leaves.
  * Maintained by the main plugin object.
  */
-export let lastUsedLeaves: WorkspaceLeaf[] = [];
+export const lastUsedLeaves: WorkspaceLeaf[] = [];
 
 export function getLastUsedValidMarkdownLeaf() {
     for (const leaf of lastUsedLeaves) {
@@ -80,7 +80,7 @@ export function resolveJsonPath(
         if (
             current !== null &&
             typeof current === 'object' &&
-            Object.prototype.hasOwnProperty.call(current, part)
+            Object.keys(current).includes(part)
         ) {
             return (current as Record<string, unknown>)[part];
         }
@@ -202,8 +202,8 @@ export async function newNote(
 
     const templateFrontMatterInfo = getFrontMatterInfo(templateContent);
 
-    let newFrontMatterContents;
-    let contentsBody;
+    let newFrontMatterContents: string;
+    let contentsBody: string;
     // `$CURSOR$` is used to set the cursor
     if (newNoteType === 'singleLocation') {
         newFrontMatterContents = `${frontMatterKey}: "${location}"`;
@@ -257,7 +257,7 @@ export async function goToEditorLocation(
     highlight: boolean,
 ) {
     if (fileLocation) {
-        let pos = editor.offsetToPos(fileLocation);
+        const pos = editor.offsetToPos(fileLocation);
         if (highlight) {
             const lineContent = editor.getLine(pos.line);
             editor.setSelection(
@@ -341,7 +341,7 @@ export async function updateInlineGeolocation(
     newName: string | null,
 ): Promise<void> {
     const content = await app.vault.read(file);
-    let groups = geolocationMatch?.groups;
+    const groups = geolocationMatch?.groups;
     if (groups) {
         const newGeoLocationText = `[${newName ?? groups.name}](geo:${newLocation.lat},${newLocation.lng})`;
         // We want to replace just the part containing the coordinates, not optional tags that follow and are
@@ -358,9 +358,9 @@ export async function updateInlineGeolocation(
             );
             return;
         }
-        let oldGeolocationText = matchWithoutTags[0];
-        let before = content.slice(0, fileLocation);
-        let after = content.slice(fileLocation + oldGeolocationText.length);
+        const oldGeolocationText = matchWithoutTags[0];
+        const before = content.slice(0, fileLocation);
+        const after = content.slice(fileLocation + oldGeolocationText.length);
         await app.vault.modify(file, `${before}${newGeoLocationText}${after}`);
     }
 }
@@ -373,7 +373,7 @@ export function replaceFollowActiveNoteQuery(
 }
 
 export function getView(app: App, leafToUse?: WorkspaceLeaf): MarkdownView {
-    let view =
+    const view =
         leafToUse && leafToUse.view instanceof MarkdownView
             ? leafToUse.view
             : app.workspace.getActiveViewOfType(MarkdownView);
@@ -381,13 +381,13 @@ export function getView(app: App, leafToUse?: WorkspaceLeaf): MarkdownView {
 }
 
 export function getEditor(app: App, leafToUse?: WorkspaceLeaf): Editor {
-    let view = getView(app, leafToUse);
+    const view = getView(app, leafToUse);
     if (view) return view.editor;
     return null;
 }
 
 export function getFile(app: App, leafToUse?: WorkspaceLeaf): TFile {
-    let view = getView(app, leafToUse);
+    const view = getView(app, leafToUse);
     if (view) return view.file;
     return null;
 }
@@ -445,7 +445,7 @@ export function matchByPosition(
     return null;
 }
 
-export function isMobile(app: App): boolean {
+export function isMobile(_app: App): boolean {
     return Platform.isMobile;
 }
 

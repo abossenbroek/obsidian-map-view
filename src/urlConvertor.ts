@@ -1,6 +1,5 @@
-import { App, Editor, TFile, requestUrl } from 'obsidian';
-
 import * as leaflet from 'leaflet';
+import { App, Editor, requestUrl, TFile } from 'obsidian';
 import { type PluginSettings, type UrlParsingRule } from 'src/settings';
 import * as utils from 'src/utils';
 

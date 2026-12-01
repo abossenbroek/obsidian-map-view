@@ -1,11 +1,10 @@
-import { request, App, Notice } from 'obsidian';
-import * as geosearch from 'leaflet-geosearch';
 import * as leaflet from 'leaflet';
-
+import * as geosearch from 'leaflet-geosearch';
+import { App, Notice, request } from 'obsidian';
+import * as consts from 'src/consts';
+import { FileMarker } from 'src/fileMarker';
 import { type PluginSettings } from 'src/settings';
 import { UrlConvertor } from 'src/urlConvertor';
-import { FileMarker } from 'src/fileMarker';
-import * as consts from 'src/consts';
 import * as utils from 'src/utils';
 
 interface GooglePlacesApiResponse {
@@ -187,7 +186,7 @@ export async function googlePlacesSearch(
             .split(',')
             .map((field) => field.trim())
             .filter((field) => field !== '');
-        let queryFields = ALWAYS_FIELDS.concat(userFields).map(
+        const queryFields = ALWAYS_FIELDS.concat(userFields).map(
             (fieldName) => `places.${fieldName}`,
         );
         const googleContent = await request({
@@ -205,7 +204,7 @@ export async function googlePlacesSearch(
             googleContent,
         ) as GooglePlacesApiResponse;
 
-        let results: GeoSearchResult[] = [];
+        const results: GeoSearchResult[] = [];
         if (
             jsonContent &&
             'places' in jsonContent &&
