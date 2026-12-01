@@ -1,27 +1,27 @@
-import * as leaflet from 'leaflet';
-
+import {
+    config as faConfig,
+    icon as faIcon,
+    findIconDefinition,
+    type IconName,
+    type IconPrefix,
+    library,
+} from '@fortawesome/fontawesome-svg-core';
+import { fab } from '@fortawesome/free-brands-svg-icons';
+import { far } from '@fortawesome/free-regular-svg-icons';
 // import '@fortawesome/fontawesome-free/js/all.min';
 import { fas } from '@fortawesome/free-solid-svg-icons';
-import { far } from '@fortawesome/free-regular-svg-icons';
-import { fab } from '@fortawesome/free-brands-svg-icons';
-import {
-    library,
-    type IconPrefix,
-    type IconName,
-    config as faConfig,
-    findIconDefinition,
-    icon as faIcon,
-} from '@fortawesome/fontawesome-svg-core';
+import * as leaflet from 'leaflet';
 
 import 'leaflet-extra-markers';
 import 'leaflet-extra-markers/dist/css/leaflet.extra-markers.min.css';
+
 // Ugly hack for obsidian-leaflet compatability, see https://github.com/esm7/obsidian-map-view/issues/6
-// @ts-ignore
-let localL = L;
-import wildcard from 'wildcard';
+const localL = window.L;
+
+import type { FileMarker } from 'src/fileMarker';
 
 import { type IconBadgeOptions } from 'src/settings';
-import type { FileMarker } from 'src/fileMarker';
+import wildcard from 'wildcard';
 import type { DisplayRulesCache } from './displayRulesCache';
 
 // An extended Map View icon options, adding 'simple-circle' to the options of the 'shape' field.
@@ -277,12 +277,10 @@ export function getIconFromOptions(
     };
 
     // Ugly hack for obsidian-leaflet compatability, see https://github.com/esm7/obsidian-map-view/issues/6
-    // @ts-ignore
-    const backupL = L;
+    const backupL = window.L;
     let icon: leaflet.Icon | leaflet.DivIcon;
     try {
-        // @ts-ignore
-        L = localL;
+        window.L = localL;
         if (safeSpec.shape == 'simple-circle') {
             icon = createSimpleCircleMarker(safeSpec, iconFactory);
         } else {
@@ -331,8 +329,7 @@ export function getIconFromOptions(
             icon = leaflet.ExtraMarkers.icon(extraMarkerOptions);
         }
     } finally {
-        // @ts-ignore
-        L = backupL;
+        window.L = backupL;
     }
     return addBadges(icon, badgeOptions);
 }
@@ -346,7 +343,7 @@ function addBadges(
         oldIcon?: HTMLElement,
     ) => HTMLElement;
     // The following wraps the createIcon function with one that adds a badge div if such exists.
-    leafletIcon.createIcon = function (oldIcon?: HTMLElement): HTMLElement {
+    leafletIcon.createIcon = (oldIcon?: HTMLElement): HTMLElement => {
         const iconDiv = oldCreator(oldIcon);
         if (iconDiv) {
             // We support up to 4 badges, at the 4 corners of the icon, starting from the top left.
@@ -489,7 +486,7 @@ function isText(iconName: string) {
 export class IconFactory {
     initialized: boolean = false;
 
-    constructor(containerEl: HTMLElement) {
+    constructor(_containerEl: HTMLElement) {
         faConfig.observeMutations = false;
         faConfig.autoReplaceSvg = false;
     }

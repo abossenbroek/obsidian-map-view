@@ -12,7 +12,6 @@
 .map-view-graph-controls {
     left: 8px;
     top: 8px;
-    padding: 8px 20px 8px 8px;
     background-color: var(--background-primary-alt);
     max-width: 240px;
     border: 1px solid var(--background-modifier-border);
@@ -61,6 +60,17 @@ a.mv-icon-button.on {
     margin-right: 0;
 }
 
+.mv-emoji-icon {
+    text-shadow:
+        0 0 1px #fff,
+        -1px -1px 1px #fff,
+        1px -1px 1px #fff,
+        -1px 1px 1px #fff,
+        0 0 2px #fff;
+    top: -2px;
+    position: relative;
+}
+
 .setting-item-control .mv-emoji-icon {
     margin: 12px 0;
 }
@@ -95,6 +105,10 @@ a.mv-icon-button.on {
     line-height: 1.5;
     background-color: var(--background-primary);
     align-items: center;
+}
+
+.leaflet-marker-icon {
+    transition: filter 0.1s;
 }
 
 .clusterPreviewContainer .leaflet-marker-icon {
@@ -185,20 +199,10 @@ a.mv-icon-button.on {
     display: flex;
 }
 
-.suggestion-item .search-icon-div .leaflet-marker-icon .mv-emoji-icon {
-    position: relative;
-    margin: 0;
-    top: 10px;
-}
-
 .search-text-div {
     display: flex;
     align-items: center;
     padding-left: 10px;
-}
-
-.leaflet-marker-icon {
-    transition: filter 0.1s;
 }
 
 .map-view-highlight {
@@ -222,17 +226,6 @@ div.map-view-highlight.marker-cluster {
     margin: 10px;
     width: 15px;
     height: 15px;
-}
-
-.mv-emoji-icon {
-    text-shadow:
-        0 0 1px #fff,
-        -1px -1px 1px #fff,
-        1px -1px 1px #fff,
-        -1px 1px 1px #fff,
-        0 0 2px #fff;
-    top: -2px;
-    position: relative;
 }
 
 .mv-map-control {
@@ -303,6 +296,12 @@ div.map-view-highlight.marker-cluster {
 
 .mv-simple-circle-marker .mv-emoji-icon {
     top: 0;
+}
+
+.suggestion-item .search-icon-div .leaflet-marker-icon .mv-emoji-icon {
+    position: relative;
+    margin: 0;
+    top: 10px;
 }
 
 .mv-highlight-offline img.mv-offline {
