@@ -3,7 +3,6 @@ import * as leaflet from 'leaflet';
 import {
     Editor,
     FileView,
-    getFrontMatterInfo,
     type MarkdownFileInfo,
     type MarkdownPostProcessorContext,
     MarkdownView,
@@ -64,7 +63,9 @@ import { purgeTilesBySettings } from 'src/offlineTiles.svelte';
 import {
     appendPinToNote,
     buildEmbeddedListMapCodeBlock,
+    computeQuickDropInsertion,
     detectGeoListRange,
+    findYamlFrontmatterEndLine,
     formatCoordinatePair,
     formatDefaultPinLabel,
 } from 'src/pinListUtils';
@@ -1353,12 +1354,6 @@ export default class MapViewPlugin extends Plugin {
         this.noteHeaderPinButtons.clear();
     }
 
-    private getFirstBodyLine(editor: Editor): number {
-        const fm = getFrontMatterInfo(editor.getValue());
-        if (!fm.exists) return 0;
-        return editor.offsetToPos(fm.contentStart).line;
-    }
-
     public insertInteractiveListMap(editor: Editor, file: TFile | null) {
         const lines = editor.getValue().split('\n');
         const selectionRange = editor.somethingSelected()
@@ -1378,10 +1373,10 @@ export default class MapViewPlugin extends Plugin {
             embeddedHeight: this.settings.defaultState.embeddedHeight || 320,
         });
 
-        const minBodyLine = this.getFirstBodyLine(editor);
+        const bodyStartLine = findYamlFrontmatterEndLine(lines);
         if (detected) {
             // Insert right above the detected list while keeping the Markdown list intact
-            const insertLine = Math.max(minBodyLine, detected.startLine);
+            const insertLine = Math.max(bodyStartLine, detected.startLine);
             const prefix =
                 insertLine > 0 && lines[insertLine - 1].trim().length > 0
                     ? '\n'
@@ -1391,9 +1386,20 @@ export default class MapViewPlugin extends Plugin {
             new Notice(
                 `Inserted interactive map above ${detected.pinCount} ${detected.pinCount === 1 ? 'pin' : 'pins'}.`,
             );
+        } else if (bodyStartLine >= lines.length && bodyStartLine > 0) {
+            // Frontmatter closes on the last line with no trailing newline — append cleanly AFTER `---`
+            const lastIdx = lines.length - 1;
+            const insertPos = { line: lastIdx, ch: lines[lastIdx].length };
+            const textToInsert = `\n\n${codeBlock}\n`;
+            editor.replaceRange(textToInsert, insertPos);
+            editor.setCursor({
+                line: lastIdx + textToInsert.split('\n').length - 1,
+                ch: 0,
+            });
+            new Notice('Inserted interactive list map for this note.');
         } else {
             const rawCursor = editor.getCursor();
-            const safeLine = Math.max(minBodyLine, rawCursor.line);
+            const safeLine = Math.max(bodyStartLine, rawCursor.line);
             const insertPos =
                 safeLine > rawCursor.line
                     ? { line: safeLine, ch: 0 }
@@ -1425,32 +1431,38 @@ export default class MapViewPlugin extends Plugin {
     }
 
     public async quickDropGpsPinInView(view: MarkdownView) {
-        if (!view.file) return;
+        const targetFile = view.file;
+        if (!targetFile) return;
         if (view.getMode() === 'source' && view.editor) {
-            await this.quickDropGpsPinInEditor(view.editor, view.file);
+            await this.quickDropGpsPinInEditor(view.editor, targetFile);
             return;
         }
-        // Reading mode: acquire location and append cleanly to the note
+        // Reading mode: acquire location and append cleanly to the originating note
         const loc = await askForLocation(this.app, this.settings, {
             showNotices: true,
         });
         if (!loc) return;
         const label = formatDefaultPinLabel(
             this.settings.quickPinLabelFormat ?? 'time',
-            this.countInlinePinsInFile(view.file),
+            this.countInlinePinsInFile(targetFile),
         );
-        await appendPinToNote(
-            this.app,
-            view.file,
-            this.settings,
-            {
-                lat: loc.center.lat,
-                lng: loc.center.lng,
-                label,
-            },
-            { asBullet: this.settings.quickPinAsBullet ?? true },
-        );
-        new Notice(`Pin dropped (${formatAccuracyMeters(loc.accuracy)})`);
+        try {
+            await appendPinToNote(
+                this.app,
+                targetFile,
+                this.settings,
+                {
+                    lat: loc.center.lat,
+                    lng: loc.center.lng,
+                    label,
+                },
+                { asBullet: this.settings.quickPinAsBullet ?? true },
+            );
+            new Notice(`Pin dropped (${formatAccuracyMeters(loc.accuracy)})`);
+        } catch (err: unknown) {
+            console.error('Map View reading-mode GPS pin drop failed:', err);
+            new Notice('Map View could not save the GPS pin to this note.');
+        }
     }
 
     private countInlinePinsInFile(file: TFile): number {
@@ -1563,43 +1575,17 @@ export default class MapViewPlugin extends Plugin {
         const pendingToken = `pending-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
         const pendingLink = `[${label ? `${label} ` : ''}⏳](geo:${pendingToken})`;
 
-        const minBodyLine = this.getFirstBodyLine(editor);
-        const rawCursor = editor.getCursor();
-        const cursor =
-            rawCursor.line < minBodyLine
-                ? { line: minBodyLine, ch: 0 }
-                : rawCursor;
-        const currentLine = editor.getLine(cursor.line) ?? '';
-        const asBullet = this.settings.quickPinAsBullet ?? true;
-        const isEmptyBulletLine =
-            /^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?$/.test(currentLine);
+        const plan = computeQuickDropInsertion(
+            editor.getValue(),
+            editor.getCursor(),
+            this.settings.quickPinAsBullet ?? true,
+            pendingLink,
+        );
 
-        let insertText: string;
-        let insertPos = cursor;
-        if (asBullet) {
-            if (isEmptyBulletLine) {
-                insertPos = { line: cursor.line, ch: currentLine.length };
-                insertText = `${pendingLink} `;
-            } else if (currentLine.trim().length === 0) {
-                insertPos = { line: cursor.line, ch: 0 };
-                insertText = `- ${pendingLink} `;
-            } else if (cursor.ch >= currentLine.length) {
-                insertText = `\n- ${pendingLink} `;
-            } else {
-                insertText = `${pendingLink} `;
-            }
-        } else {
-            insertText = `${pendingLink} `;
-        }
-
-        editor.replaceRange(insertText, insertPos, insertPos);
-        const insertLines = insertText.split('\n');
-        let trackedLine = insertPos.line + insertLines.length - 1;
-        const targetCh =
-            insertLines.length === 1
-                ? insertPos.ch + insertLines[0].length
-                : insertLines[insertLines.length - 1].length;
-        editor.setCursor({ line: trackedLine, ch: targetCh });
+        const insertPos = { line: plan.insertLine, ch: plan.insertCh };
+        editor.replaceRange(plan.insertText, insertPos, insertPos);
+        let trackedLine = plan.trackedLine;
+        editor.setCursor({ line: plan.cursorLine, ch: plan.cursorCh });
         editor.focus();
 
         // Track only the `(geo:...)` token after the first ⏳ swap so renaming the label
@@ -1641,8 +1627,9 @@ export default class MapViewPlugin extends Plugin {
                             trackedLine = match.lineIndex;
                             replacedPendingEmoji = true;
                             currentNeedle = nextNeedle;
-                            return;
                         }
+                        // Never fall back to disk vault.process while a live editor for this file is open
+                        return;
                     }
 
                     await this.app.vault.process(file, (content) => {
