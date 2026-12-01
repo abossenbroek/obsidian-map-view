@@ -62,6 +62,17 @@ function parseIpv6Groups(address: string): number[] | null {
     return [...left, ...new Array<number>(missing).fill(0), ...right];
 }
 
+/**
+ * Best-effort client-side guard for user-configured `fetch` URL parsing rules.
+ * Enforces HTTPS and rejects localhost/internal hostnames as well as private,
+ * loopback, link-local, NAT64, 6to4, Teredo, documentation, discard, multicast,
+ * and IPv4-embedded reserved IP literals.
+ *
+ * Security note: Obsidian's `requestUrl` does not expose DNS resolution hooks
+ * or a redirect-disable option, so DNS rebinding and server-side HTTP redirects
+ * cannot be intercepted here. Users should only configure trusted HTTPS hosts
+ * in custom `fetch` rules.
+ */
 function parseAndValidateFetchUrl(url: string): URL | null {
     let parsed: URL;
     try {
@@ -96,12 +107,44 @@ function parseAndValidateFetchUrl(url: string): URL | null {
     if (host.includes(':')) {
         const groups = parseIpv6Groups(host);
         if (!groups) return null;
-        const isUnspecified = groups.every((g) => g === 0);
+        const isUnspecified = groups.every((g) => g === 0); // ::/128
         const isLoopback =
-            groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1;
+            groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1; // ::1/128
         const isUniqueLocal = (groups[0] & 0xfe00) === 0xfc00; // fc00::/7
         const isLinkLocal = (groups[0] & 0xffc0) === 0xfe80; // fe80::/10
-        if (isUnspecified || isLoopback || isUniqueLocal || isLinkLocal) {
+        const isMulticast = (groups[0] & 0xff00) === 0xff00; // ff00::/8
+        const isNat64WellKnown =
+            groups[0] === 0x0064 &&
+            groups[1] === 0xff9b &&
+            groups[2] === 0 &&
+            groups[3] === 0 &&
+            groups[4] === 0 &&
+            groups[5] === 0; // 64:ff9b::/96 (RFC 6052)
+        const isNat64Local =
+            groups[0] === 0x0064 &&
+            groups[1] === 0xff9b &&
+            groups[2] === 0x0001; // 64:ff9b:1::/48 (RFC 8215)
+        const is6to4 = groups[0] === 0x2002; // 2002::/16 (RFC 3056)
+        const isTeredo = groups[0] === 0x2001 && groups[1] === 0x0000; // 2001:0000::/32 (RFC 4380)
+        const isDocumentation = groups[0] === 0x2001 && groups[1] === 0x0db8; // 2001:db8::/32 (RFC 3849)
+        const isDiscard =
+            groups[0] === 0x0100 &&
+            groups[1] === 0 &&
+            groups[2] === 0 &&
+            groups[3] === 0; // 100::/64 (RFC 6666)
+        if (
+            isUnspecified ||
+            isLoopback ||
+            isUniqueLocal ||
+            isLinkLocal ||
+            isMulticast ||
+            isNat64WellKnown ||
+            isNat64Local ||
+            is6to4 ||
+            isTeredo ||
+            isDocumentation ||
+            isDiscard
+        ) {
             return null;
         }
         // IPv4-mapped (::ffff:0:0/96) or IPv4-compatible (::/96)
