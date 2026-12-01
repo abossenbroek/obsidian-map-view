@@ -1,3 +1,12 @@
+/**
+ * @module main
+ * Obsidian plugin entry point (`MapViewPlugin`). Registers all Map View views,
+ * Obsidian Bases view, Markdown code-block processors, spatial file embeds,
+ * `obsidian://mapview` protocol handlers, CLI handlers, editor extensions,
+ * commands, context menus, and vault/metadata listeners that maintain the
+ * global `LayerCache` across all active `MapContainer` instances.
+ */
+
 import { ViewPlugin } from '@codemirror/view';
 import * as leaflet from 'leaflet';
 import {
@@ -92,29 +101,52 @@ import { UrlConvertor } from 'src/urlConvertor';
 import * as utils from 'src/utils';
 import TextBoxDialog from './components/TextBoxDialog.svelte';
 
+/**
+ * Main Obsidian `Plugin` class for Map View.
+ *
+ * Owns the global `LayerCache` of vault geolocations and GeoJSON/GPX/KML paths,
+ * tracks live `MapContainer` instances for incremental updates and cleanup, and
+ * integrates Map View into Obsidian's workspace, editor, protocol, and Bases APIs.
+ */
 export default class MapViewPlugin extends Plugin {
+    /** Reactive global plugin settings persisted via Obsidian's plugin data store. */
     settings: PluginSettings;
-    /*
-     * This object keeps a single global repository of the layers (markers & paths) that are known to Map View.
-     * These layers are mapped to files they belong to, and they have a mapping from a container ID to
-     * "physical" leaflet.Layer objects on the various map containers that are currently active, if any.
-     * If null, it means that the layer cache was not yet initialized.
+    /**
+     * Global repository of all layers (markers and paths) known to Map View.
+     * Layers are indexed by originating file and map each active `MapContainer` ID
+     * to its live `leaflet.Layer`. Remains `null` until `buildInitialLayersCache` finishes.
      */
     public layerCache: LayerCache | null = null;
     private layerCacheInitStarted: boolean = false;
+    /** Shared factory generating cached Leaflet marker icons. */
     public iconFactory: IconFactory;
+    /** Compiled cache of user-configured marker/path display rules. */
     public displayRulesCache: DisplayRulesCache;
     private suggestor: LocationSuggest;
     private tagSuggestor: TagSuggest;
     private urlConvertor: UrlConvertor;
     private mapPreviewPopup: MapPreviewPopup;
+    /** CodeMirror 6 `ViewPlugin` decorating inline `geo:` links in Live Preview. */
     public editorLinkReplacePlugin: ViewPlugin<GeoLinkReplacePlugin>;
-    // Includes all the known tags that are within layers, both inline (which are not necessarily known to Obsidian)
-    // and actual Obsidian tags
+    /**
+     * Union of all known tags present across indexed layers, covering both
+     * Obsidian vault tags and inline geolocation tags.
+     */
     public allTags: Set<string>;
     private allMapContainers: MapContainer[] = [];
     private noteHeaderPinButtons = new Map<MarkdownView, HTMLElement>();
 
+    /**
+     * Obsidian plugin initialization hook.
+     *
+     * Loads and migrates settings, registers views (`MainMapView`, `BasesMapView`),
+     * code-block processors (`mapview`, optional `geojson`), spatial file embeds,
+     * `obsidian://mapview` protocol handlers (blocking silent GPS tracking from
+     * external URIs), CodeMirror extensions, commands, CLI handlers, context menus,
+     * and vault/metadata listeners for incremental layer synchronization.
+     *
+     * @returns Promise resolving after settings load and registrations complete.
+     */
     async onload() {
         await this.loadSettings();
         await convertLegacySettings(this.settings, this);
@@ -759,21 +791,39 @@ export default class MapViewPlugin extends Plugin {
         void purgeTilesBySettings(this.settings);
     }
 
+    /**
+     * Finds the first currently open `MainMapView` workspace leaf, if any.
+     *
+     * @returns The first matching `WorkspaceLeaf`, or `null` if no main Map View is open.
+     */
     public findOpenMainView(): WorkspaceLeaf {
         const maps = this.app.workspace.getLeavesOfType(consts.MAP_VIEW_NAME);
         if (maps && maps.length > 0) return maps[0];
         else return null;
     }
 
-    /*
-     * The plugin needs to keep track of which map containers are active.
-     * This is tricky, and even more when it comes to EmbeddedMap objects, as Obsidian doesn't give any tools to do that
-     * reliably.
+    /**
+     * Registers a `MapContainer` so vault/metadata changes can incrementally
+     * synchronize its layers and `onunload` can cleanly tear it down.
+     *
+     * @param mapContainer Newly constructed `MapContainer` instance to track.
      */
     public registerMapContainer(mapContainer: MapContainer) {
         this.allMapContainers.push(mapContainer);
     }
 
+    /**
+     * Opens or focuses a `MainMapView` according to `openBehavior`, optionally
+     * applying a specific `MapState`.
+     *
+     * When reusing an existing Map View leaf and `state` is omitted, preserves
+     * the user's current map viewport rather than resetting to `defaultState`.
+     *
+     * @param openBehavior Leaf-selection strategy (`replaceCurrent`, `dedicatedPane`, `dedicatedTab`, `alwaysNewPane`, `alwaysNewTab`).
+     * @param state Optional target `MapState` to apply once the leaf is active.
+     * @returns Promise resolving to the opened `MainMapView`, or `null` if the leaf view is not a `MainMapView`.
+     * @throws Error When `openBehavior` is `'lastUsed'` (unsupported for opening a map leaf).
+     */
     public async openMap(
         openBehavior: OpenBehavior,
         state?: MapState,
@@ -832,6 +882,12 @@ export default class MapViewPlugin extends Plugin {
         return null;
     }
 
+    /**
+     * Opens a Map View filtered to all markers belonging to `file` and auto-fits
+     * the viewport to those markers.
+     *
+     * @param file Vault note to focus on the map.
+     */
     public focusNoteInMap(file: TFile) {
         void this.openMapWithState(
             {
@@ -842,6 +898,18 @@ export default class MapViewPlugin extends Plugin {
         );
     }
 
+    /**
+     * Opens a `MainMapView` with `state`, optionally auto-fitting all matched
+     * markers and highlighting a specific marker by file/line or marker ID.
+     *
+     * @param state Target `MapState` to apply to the opened view.
+     * @param openBehavior Leaf-selection strategy for opening the map.
+     * @param forceAutoFit When `true`, forces `autoFitMapToMarkers()` even if `state.autoFit` is falsy.
+     * @param highlightFile Optional file whose marker (at `highlightFileLine`) should be highlighted.
+     * @param highlightFileLine Optional zero-based line number within `highlightFile` for inline markers.
+     * @param highlightMarkerId Optional marker ID to highlight when `highlightFile` is not supplied.
+     * @returns Promise resolving once the view is opened, fitted, and highlighted.
+     */
     public async openMapWithState(
         state: MapState,
         openBehavior: OpenBehavior,
@@ -868,13 +936,16 @@ export default class MapViewPlugin extends Plugin {
     }
 
     /**
-     * Open an instance of the map at the given geolocation.
-     * The active query is cleared so we'll be sure that the location is actually displayed.
-     * @param location The geolocation to open the map at
-     * @param openBehavior the behavior to use
-     * @param file the file this location belongs to (for highlighting)
-     * @param fileLine the line in the file (if it's an inline link)
-     * @param keepZoom don't zoom the map
+     * Opens a Map View centered on `location` with an empty query so the target
+     * location is guaranteed not to be filtered out.
+     *
+     * @param location Target geographic coordinates to center on.
+     * @param openBehavior Leaf-selection strategy for opening the map.
+     * @param file Optional file owning the marker to highlight.
+     * @param fileLine Optional zero-based line number of an inline marker within `file`.
+     * @param keepZoom When `true`, preserves the existing map zoom instead of applying `zoomOnGoFromNote`.
+     * @param markerIdToHighlight Optional marker ID to highlight when `file` is omitted.
+     * @returns Promise resolving once the map has opened and highlighted the target.
      */
     async openMapWithLocation(
         location: leaflet.LatLng,
@@ -903,10 +974,16 @@ export default class MapViewPlugin extends Plugin {
     }
 
     /**
-     * Get the geolocation on the current editor line and its name
-     * @param editor obsidian Editor instance
-     * @param view obsidian FileView instance
-     * @private
+     * Extracts and validates the geolocation (and display name) found on a given
+     * editor line, optionally falling back to the note's frontmatter location
+     * when the line contains `'location'`.
+     *
+     * @param editor Active Obsidian `Editor` instance.
+     * @param lineNumber Zero-based line number to inspect.
+     * @param view Owning Obsidian `FileView` providing `view.file`.
+     * @param alsoFrontMatter When `true`, falls back to frontmatter coordinates on a `location` line.
+     * @returns Tuple `[LatLng, name]` if a valid location is found, or `null` otherwise.
+     * @throws Error If `verifyLocation` rejects out-of-range coordinates.
      */
     private getLocationOnEditorLine(
         editor: Editor,
@@ -942,6 +1019,18 @@ export default class MapViewPlugin extends Plugin {
         return null;
     }
 
+    /**
+     * Handles clicks/taps on decorated inline `geo:` links by opening Map View
+     * at `(lat, lng)`, highlighting `markerId`, and dismissing any active preview.
+     *
+     * Skips `stopImmediatePropagation()` on iOS to work around touch-handling quirks.
+     *
+     * @param event Triggering mouse or touch event.
+     * @param _documentLocation Character offset in the document (unused).
+     * @param markerId Optional marker ID to highlight once opened.
+     * @param lat Latitude string parsed via `parseFloat`.
+     * @param lng Longitude string parsed via `parseFloat`.
+     */
     public openGeoLink(
         event: MouseEvent | TouchEvent,
         _documentLocation: number | null,
@@ -971,6 +1060,18 @@ export default class MapViewPlugin extends Plugin {
         this.closeGeoLinkPreview();
     }
 
+    /**
+     * Displays a Map View context menu ("Show on map", "Open with...") when
+     * right-clicking a decorated `geo:` link on non-iOS platforms.
+     *
+     * @param event Triggering contextmenu mouse event.
+     * @param _documentLocation Character offset in the document (unused).
+     * @param markerId Optional marker ID to highlight if "Show on map" is chosen.
+     * @param lat Latitude string parsed via `parseFloat`.
+     * @param lng Longitude string parsed via `parseFloat`.
+     * @param name Display label passed to external "Open with" URL templates.
+     * @returns `true` if the custom menu was opened and the event consumed; `false` otherwise.
+     */
     public openGeoLinkContextMenu(
         event: MouseEvent,
         _documentLocation: number | null,
@@ -1005,6 +1106,13 @@ export default class MapViewPlugin extends Plugin {
         return true;
     }
 
+    /**
+     * Suppresses default Obsidian link-handling on `pointerup` for decorated
+     * `geo:` links on non-iOS platforms so click handling stays in Map View.
+     *
+     * @param event Pointer-up event on a `geo:` link element.
+     * @returns `true` if the event was intercepted (non-iOS); `false` on iOS.
+     */
     public handleGeoLinkPointerUp(event: PointerEvent): boolean {
         // Special iOS behavior (https://github.com/esm7/obsidian-map-view/issues/301)
         if (!Platform.isIosApp) {
@@ -1015,6 +1123,13 @@ export default class MapViewPlugin extends Plugin {
         return false;
     }
 
+    /**
+     * Closes any active hover preview on `pointerdown` and suppresses default
+     * pointer handling on non-iOS platforms.
+     *
+     * @param event Pointer-down event on a `geo:` link element.
+     * @returns `true` if the event was intercepted (non-iOS); `false` on iOS.
+     */
     public handleGeoLinkPointerDown(event: PointerEvent): boolean {
         // Special iOS behavior (https://github.com/esm7/obsidian-map-view/issues/301)
         this.closeGeoLinkPreview();
@@ -1026,6 +1141,17 @@ export default class MapViewPlugin extends Plugin {
         return false;
     }
 
+    /**
+     * Handles `touchstart` on `geo:` links specifically on iOS, where standard
+     * pointer/click interception is bypassed by CodeMirror/WebKit.
+     *
+     * @param event Touch-start event on a `geo:` link element.
+     * @param documentLocation Optional character offset in the document.
+     * @param markerId Optional marker ID to highlight.
+     * @param lat Latitude string.
+     * @param lng Longitude string.
+     * @returns `true` on iOS after launching `openGeoLink`; `false` on other platforms.
+     */
     public handleGeoLinkTouchStart(
         event: TouchEvent,
         documentLocation: number | null,
@@ -1042,6 +1168,16 @@ export default class MapViewPlugin extends Plugin {
         return false;
     }
 
+    /**
+     * Opens a fresh `MapPreviewPopup` anchored to the hovered `geo:` link when
+     * `settings.showGeolinkPreview` is enabled, replacing any previously open preview.
+     *
+     * @param event Hover mouse event providing the anchor `targetNode`.
+     * @param documentLocation Optional character offset in the document.
+     * @param markerId Optional marker ID to highlight in the preview map.
+     * @param lat Latitude string parsed via `parseFloat`.
+     * @param lng Longitude string parsed via `parseFloat`.
+     */
     public openGeoLinkPreview(
         event: MouseEvent,
         documentLocation: number | null,
@@ -1074,11 +1210,19 @@ export default class MapViewPlugin extends Plugin {
         );
     }
 
+    /**
+     * Dismisses and clears the currently active `MapPreviewPopup`, if any.
+     */
     public closeGeoLinkPreview() {
         this.mapPreviewPopup?.close(null);
         this.mapPreviewPopup = null;
     }
 
+    /**
+     * Obsidian plugin teardown hook. Removes injected note-header buttons, closes
+     * hover previews and all tracked `MapContainer` instances, stops global
+     * real-time GPS watchers, and unregisters spatial file embed extensions.
+     */
     onunload() {
         this.removeAllNoteHeaderPinButtons();
         this.closeGeoLinkPreview();
@@ -1095,18 +1239,31 @@ export default class MapViewPlugin extends Plugin {
         }
     }
 
-    /** Initialise the plugin settings from Obsidian's cache */
+    /**
+     * Loads persisted plugin settings merged onto a deep clone of
+     * `DEFAULT_SETTINGS` and wraps them in a reactive Svelte store proxy.
+     *
+     * @returns Promise resolving once settings are loaded and reactive.
+     */
     async loadSettings() {
         this.settings = Object.assign({}, structuredClone(DEFAULT_SETTINGS));
         Object.assign(this.settings, await this.loadData());
         this.settings = makeSettingsReactive(this.settings);
     }
 
-    /** Save the plugin settings to Obsidian's cache so it can be reused later. */
+    /**
+     * Persists the current plugin settings object to Obsidian's plugin data store.
+     *
+     * @returns Promise resolving once data has been written.
+     */
     async saveSettings() {
         await this.saveData(this.settings);
     }
 
+    /**
+     * Opens a `MiniMapView` in the right sidebar if one is not already present.
+     * Currently unused while the mini-map feature is frozen.
+     */
     initMiniMap() {
         if (
             this.app.workspace.getLeavesOfType(consts.MINI_MAP_VIEW_NAME).length
@@ -1117,6 +1274,17 @@ export default class MapViewPlugin extends Plugin {
             .setViewState({ type: consts.MINI_MAP_VIEW_NAME });
     }
 
+    /**
+     * Populates Obsidian's file context menu (File Explorer and note header
+     * "More options" menu) with Map View actions for frontmatter geolocations,
+     * note focusing, and import. On mobile, also delegates to `onEditorMenu`
+     * since mobile lacks a separate editor context menu.
+     *
+     * @param menu Obsidian `Menu` to populate.
+     * @param file Target vault file or folder.
+     * @param _source Context menu invocation source string (unused).
+     * @param leaf Optional workspace leaf associated with the menu.
+     */
     onFileMenu(
         menu: Menu,
         file: TAbstractFile,
@@ -1166,6 +1334,16 @@ export default class MapViewPlugin extends Plugin {
         }
     }
 
+    /**
+     * Populates the Markdown editor right-click menu with contextual Map View
+     * items: focus multi-line selections, show/open current line's location,
+     * insert an interactive list map above a detected geo-list, drop a GPS pin,
+     * convert pasted URLs, and embed a map.
+     *
+     * @param menu Obsidian `Menu` to populate.
+     * @param editor Active Obsidian `Editor`.
+     * @param view Hosting `MarkdownView`.
+     */
     onEditorMenu(menu: Menu, editor: Editor, view: MarkdownView) {
         if (!editor) return;
         if (view instanceof FileView) {
@@ -1253,6 +1431,13 @@ export default class MapViewPlugin extends Plugin {
         }
     }
 
+    /**
+     * Collects all inline geolocations within the first multi-line selection of `editor`.
+     *
+     * @param editor Active Obsidian `Editor`.
+     * @param view Hosting `MarkdownView`.
+     * @returns Tuple `[fromLine, toLine, geolocations]`, or `[null, null, []]` if the selection does not span multiple lines.
+     */
     geolocationsWithinSelection(
         editor: Editor,
         view: MarkdownView,
@@ -1281,6 +1466,13 @@ export default class MapViewPlugin extends Plugin {
         return [null, null, []];
     }
 
+    /**
+     * Opens a `LocationSearchDialog` and inserts a fenced `mapview` code block
+     * centered on the selected result (clamped to at least `MIN_QUICK_EMBED_ZOOM`)
+     * at the current cursor position.
+     *
+     * @param editor Target Obsidian `Editor` where the code block will be inserted.
+     */
     openQuickEmbed(editor: Editor) {
         const searchDialog = new LocationSearchDialog(
             this.app,
@@ -1312,6 +1504,11 @@ export default class MapViewPlugin extends Plugin {
         searchDialog.open();
     }
 
+    /**
+     * Synchronizes the "Drop GPS pin in note" header action button across all
+     * open `MarkdownView` leaves, removing stale buttons from closed views or
+     * removing all buttons when geolocation/header-button settings are disabled.
+     */
     public syncNoteHeaderPinButtons() {
         if (
             !this.settings.supportRealTimeGeolocation ||
@@ -1347,6 +1544,9 @@ export default class MapViewPlugin extends Plugin {
         }
     }
 
+    /**
+     * Removes every injected note-header GPS pin button from the DOM and clears tracking state.
+     */
     private removeAllNoteHeaderPinButtons() {
         for (const btn of this.noteHeaderPinButtons.values()) {
             btn.remove();
@@ -1354,6 +1554,17 @@ export default class MapViewPlugin extends Plugin {
         this.noteHeaderPinButtons.clear();
     }
 
+    /**
+     * Inserts an interactive `listMode` embedded `mapview` code block into `editor`.
+     *
+     * When a geolocation list is detected near the cursor/selection, places the
+     * block immediately above that list (scoped to its heading if present) while
+     * preserving YAML frontmatter boundaries; otherwise inserts at a safe cursor
+     * line after frontmatter and ensures inline-location frontmatter exists.
+     *
+     * @param editor Active Obsidian `Editor`.
+     * @param file Backing `TFile` (used to verify/add inline-location frontmatter), or `null`.
+     */
     public insertInteractiveListMap(editor: Editor, file: TFile | null) {
         const lines = editor.getValue().split('\n');
         const selectionRange = editor.somethingSelected()
@@ -1430,6 +1641,14 @@ export default class MapViewPlugin extends Plugin {
         }
     }
 
+    /**
+     * Drops a GPS pin into `view`: delegates to `quickDropGpsPinInEditor` in
+     * source/Live Preview mode, or acquires a fix and appends the pin directly
+     * to the file in Reading mode.
+     *
+     * @param view Active `MarkdownView` receiving the GPS pin.
+     * @returns Promise resolving once the pin drop finishes or fails gracefully.
+     */
     public async quickDropGpsPinInView(view: MarkdownView) {
         const targetFile = view.file;
         if (!targetFile) return;
@@ -1465,6 +1684,13 @@ export default class MapViewPlugin extends Plugin {
         }
     }
 
+    /**
+     * Counts cached `FileMarker` layers currently indexed for `file` to derive
+     * sequential default pin labels.
+     *
+     * @param file Vault note to inspect.
+     * @returns Number of cached `FileMarker` layers belonging to `file`.
+     */
     private countInlinePinsInFile(file: TFile): number {
         let count = 0;
         if (this.layerCache) {
@@ -1480,6 +1706,15 @@ export default class MapViewPlugin extends Plugin {
         return count;
     }
 
+    /**
+     * Locates a currently open `Editor` for `file` (preferring `preferredEditor`
+     * if still mounted on the same file) so progressive GPS updates write through
+     * the live editor buffer instead of conflicting with disk writes.
+     *
+     * @param file Target vault file.
+     * @param preferredEditor Optional originally active editor instance to prefer.
+     * @returns Matching live `Editor`, or `null` if the file is no longer open in any Markdown leaf.
+     */
     private findOpenEditorForFile(
         file: TFile,
         preferredEditor?: Editor,
@@ -1508,6 +1743,16 @@ export default class MapViewPlugin extends Plugin {
         return null;
     }
 
+    /**
+     * Searches outward from `hintLine` for the nearest occurrence of `needle`,
+     * enabling resilient in-place replacement even if the user inserts or deletes
+     * lines while a GPS fix is converging.
+     *
+     * @param lines Document lines to search.
+     * @param hintLine Last known zero-based line index of the token.
+     * @param needle Exact substring to locate.
+     * @returns Match coordinates `{ lineIndex, chStart, chEnd }`, or `null` if not found.
+     */
     private findSubstringNearLine(
         lines: string[],
         hintLine: number,
@@ -1539,10 +1784,16 @@ export default class MapViewPlugin extends Plugin {
     }
 
     /**
-     * Zero-modal, non-blocking GPS pin drop for mobile driving / fieldwork:
-     * immediately inserts a placeholder link and puts the cursor right after it so
-     * typing or voice dictation starts with 0ms wait, then progressively updates the
-     * coordinates in-place as iOS CoreLocation converges.
+     * Zero-modal, non-blocking GPS pin drop designed for mobile fieldwork:
+     * ensures inline frontmatter before insertion, immediately inserts a pending
+     * placeholder link and places the cursor right after it so typing or voice
+     * dictation starts with zero delay, then progressively refines the `(geo:...)`
+     * coordinates in place (or removes only the placeholder on failure) via a
+     * serialized persistence chain.
+     *
+     * @param editor Active Obsidian `Editor` where the pin is inserted.
+     * @param file Backing `TFile` for frontmatter verification and disk fallback if the leaf closes mid-fix.
+     * @returns Promise resolving once location acquisition settles and all pending replacements complete.
      */
     public async quickDropGpsPinInEditor(editor: Editor, file: TFile) {
         if (!this.settings.supportRealTimeGeolocation) {
@@ -1728,6 +1979,17 @@ export default class MapViewPlugin extends Plugin {
         }
     }
 
+    /**
+     * Creates a new Markdown note populated with a frontmatter geolocation for
+     * `location` (using configured name format and template) and opens it either
+     * via an open `MainMapView.mapContainer.goToFile` or in the current leaf.
+     *
+     * @param location Coordinates to store in frontmatter.
+     * @param ev Optional mouse/keyboard event; `ctrlKey` opens in a dedicated pane when a Map View is open.
+     * @param query Search query or label interpolated into `newNoteNameFormat`.
+     * @param extraLocationData Additional template variables (e.g. reverse-geocoded metadata).
+     * @returns Promise resolving once the note is created, opened, and cursor positioned.
+     */
     async newFrontMatterNote(
         location: leaflet.LatLng,
         ev: MouseEvent | KeyboardEvent | null,
@@ -1768,6 +2030,14 @@ export default class MapViewPlugin extends Plugin {
         }
     }
 
+    /**
+     * Scans all Markdown and GeoJSON/GPX/KML files in the vault once to populate
+     * `this.layerCache` and `this.allTags`. Guarded by `layerCacheInitStarted`
+     * so concurrent callers from `onLayoutReady` and early `MapContainer` opens
+     * only perform one vault scan, publishing `this.layerCache` atomically on completion.
+     *
+     * @returns Promise resolving once the initial `LayerCache` is published.
+     */
     private async buildInitialLayersCache() {
         // This initialization can happen from two places:
         // 1. From the layout-ready event, if the settings allow it.
@@ -1813,13 +2083,17 @@ export default class MapViewPlugin extends Plugin {
     }
 
     /**
-     * Run when a file is deleted, renamed or *changed*.
-     * When a file is changed, the same is populated in fileRemoved and fileAddedOrChanged, so its layers are removed and then re-added.
-     * WARNING: THIS METHOD RUNS A LOT. When a Map View is open and a note is edited anywhere in Obsidian,
-     * this method can be called repeatedly during typing, and thus must be very efficient to not cause
-     * delays for the user.
-     * @param fileRemoved The old file path
-     * @param fileAddedOrChanged The new file data
+     * Incrementally updates the global `layerCache` and every connected
+     * `MapContainer` when a vault file is created, modified, or deleted.
+     *
+     * On file modification, both `fileRemoved` and `fileAddedOrChanged` reference
+     * the same file so old layers are pruned and re-parsed. Hot path: called
+     * repeatedly during typing while any Map View is open.
+     *
+     * @param fileRemoved Previous vault path whose layers should be removed, or `null` on creation.
+     * @param fileAddedOrChanged Created or modified vault file to re-index, or `null` on deletion.
+     * @param _skipMetadata Reserved flag for skipping metadata lookups (currently unused).
+     * @returns Promise resolving to the newly constructed layers for `fileAddedOrChanged`, or `undefined` if `layerCache` is not yet initialized.
      */
     public async updateMarkersWithRelationToFile(
         fileRemoved: string,
@@ -1894,15 +2168,17 @@ export default class MapViewPlugin extends Plugin {
         return newLayers;
     }
 
-    /*
-     * What I would have liked to do in the case a file is renamed, is to handle it with the updateMarkersWithRelationToFile
-     * method above.
-     * In theory, we could remove the old path and re-add the layers from 'file'.
-     * However, Obsidian puts us in an awkward position: the 'file' object does not yet have metadata built for it, and
-     * there is no way to register for a metadata change event in the case of a rename (as of 2025-07). Seems like the API
-     * was built under the assumption that handling rename is straight-forward.
-     * So, we are left with no choice but to create a special flow for rename, which is basically simple: we need to iterate
-     * over all the layer cache structures (both the main one and the mapContainer internal ones) and update them.
+    /**
+     * Updates cached file-path indices in the global `layerCache`, every live
+     * `MapContainer`'s layer cache, and each affected `BaseGeoLayer` in place
+     * when a vault file is renamed.
+     *
+     * Uses a dedicated in-place rename path because Obsidian does not rebuild
+     * `metadataCache` or emit a metadata change event on file renames.
+     *
+     * @param oldPath Former vault path of the renamed file.
+     * @param file Renamed vault file object.
+     * @returns Promise resolving after all cache references have been updated.
      */
     public async renameFile(oldPath: string, file: TAbstractFile) {
         if (file instanceof TFile) {
@@ -1916,6 +2192,12 @@ export default class MapViewPlugin extends Plugin {
         }
     }
 
+    /**
+     * Ensures initial vault layer indexing has started and polls every 100ms
+     * until `this.layerCache` is populated.
+     *
+     * @returns Promise resolving once `this.layerCache` is non-null.
+     */
     public async waitForInitialization() {
         if (!this.layerCacheInitStarted) await this.buildInitialLayersCache();
         while (true) {
@@ -1924,6 +2206,10 @@ export default class MapViewPlugin extends Plugin {
         }
     }
 
+    /**
+     * Recompiles `displayRulesCache` from `settings.displayRules` and re-evaluates
+     * icon/path display rules for every layer in `layerCache`.
+     */
     public refreshDisplayRules() {
         this.displayRulesCache.build(this.settings.displayRules);
         for (const layer of this.layerCache.layers) {
@@ -1931,18 +2217,20 @@ export default class MapViewPlugin extends Plugin {
         }
     }
 
+    /**
+     * Triggers `refreshMap()` on every tracked `MapContainer` instance (e.g.
+     * after settings changes that affect tiles, clustering, or display rules).
+     */
     public refreshAllMapViews() {
         for (const mapContainer of this.allMapContainers) {
             void mapContainer.refreshMap();
         }
     }
 
-    /*
-     * Try to find map containers that are no longer used (i.e. not displayed or loaded anywhere) and clean their references
-     * from the layer maps.
-     * Since map containers can exist in many forms (full Map View instances, embedded maps, map previews...), there is no
-     * reliable way that Obsidian provides to track them, so we make a best effort here.
-     * This method needs to be pretty fast (as it's called from editor updates).
+    /**
+     * Prunes disconnected `MapContainer` instances (`!mapDiv?.isConnected`) from
+     * `allMapContainers` and deletes their `containerId` entries from every
+     * cached layer's `geoLayers` map to prevent detached-DOM memory leaks.
      */
     private maintainMapContainersList() {
         const cleanedContainers = this.allMapContainers.filter(
@@ -1975,6 +2263,15 @@ export default class MapViewPlugin extends Plugin {
         this.allMapContainers = cleanedContainers;
     }
 
+    /**
+     * On mobile, automatically fills an empty (`null`) frontmatter location
+     * property on `file` with the current GPS fix when
+     * `settings.autoAddLocationIfEmptyProperty` is enabled and `file.path` is
+     * not excluded. Hot path invoked on file open and metadata change.
+     *
+     * @param file Vault note whose frontmatter is checked.
+     * @returns Promise resolving after checking or populating the frontmatter key.
+     */
     private async addFrontMatterLocationIfEmpty(file: TFile) {
         // Warning: this needs to be very efficient, as it runs many times on file changes!
         if (!file) return;

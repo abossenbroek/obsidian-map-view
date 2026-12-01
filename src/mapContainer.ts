@@ -1,3 +1,13 @@
+/**
+ * @module mapContainer
+ * Core Leaflet map controller (`MapContainer`) shared across all Map View
+ * surfaces (`MainMapView`, `MiniMapView`, `BasesMapView`, `EmbeddedMap`, and
+ * `MapPreviewPopup`). Manages Leaflet initialization, tile sources and offline
+ * tile caching, marker clustering, query/Bases filtering, link and ordered-route
+ * polylines, marker popups, Leaflet-Geoman editing, routing, real-time GPS
+ * overlays, pin-drop delegation, and lock state.
+ */
+
 import * as leaflet from 'leaflet';
 import {
     App,
@@ -97,43 +107,79 @@ interface MarkerClusterEvent extends leaflet.LeafletEvent {
 type VaultWithConfig = Vault & { getConfig?: (key: string) => unknown };
 type WorkspaceLeafWithParent = WorkspaceLeaf & { parent?: unknown };
 
+/**
+ * Per-view UI and behavior configuration supplied when instantiating a `MapContainer`.
+ * Controls which map controls are mounted and how auto-zoom/animations behave.
+ */
 export type ViewSettings = {
+    /** Show the collapse/minimize button on the top control bar. */
     showMinimizeButton: boolean;
+    /** Show Leaflet `+`/`-` zoom controls when the map is unlocked. */
     showZoomButtons: boolean;
+    /** Mount the top `ViewControls` toolbar panel. */
     showMapControls: boolean;
+    /** Show the query/filter section inside `ViewControls`. */
     showFilters: boolean;
+    /** Show the view options (map source, links, labels) section inside `ViewControls`. */
     showView: boolean;
+    /** Show the link-edges toggle inside `ViewControls`. */
     showLinks: boolean;
+    /** Layout variant for the view tab (`'regular'` for full views, `'mini'` for compact/embedded views). */
     viewTabType: 'regular' | 'mini';
+    /** Show embedded-map persistence controls (Save to code block / Copy from Map View). */
     showEmbeddedControls: boolean;
+    /** Show saved-presets selector inside `ViewControls`. */
     showPresets: boolean;
+    /** Show edit-mode toggle and Leaflet-Geoman drawing tools. */
     showEdit: boolean;
+    /** Show the map search control. */
     showSearch: boolean;
+    /** Show the routing control. */
     showRouting: boolean;
+    /** Show a button to open this map's state in a full `MainMapView`. */
     showOpenButton: boolean;
+    /** Show the real-time GPS focus/follow control (when enabled in global settings). */
     showRealTimeButton: boolean;
+    /** Show one-tap GPS and thumb/crosshair pin-drop controls. */
     showPinDropControls?: boolean;
+    /** Show the lock/unlock button; views without this flag refuse to enter locked state. */
     showLockButton: boolean;
 
-    // Override the global settings auto zoom.
-    // Unlike the global auto zoom, the view auto zoom also happens on every setState, so when a new view opens,
-    // it makes sure to zoom
+    /**
+     * Override the global `autoZoom` setting for this view.
+     * Unlike the global option, view-level `autoZoom` also re-fits on `setState`
+     * transitions such as opening a new view or switching notes.
+     */
     autoZoom?: boolean;
+    /** When `true`, `autoFitMapToMarkers` resets to `defaultState` if zero markers match. */
     emptyFitRevertsToDefault?: boolean;
+    /** Disable Leaflet pan/zoom animations (used by hover previews). */
     skipAnimations?: boolean;
 };
 
+/**
+ * Self-contained Leaflet map controller mounted inside an arbitrary `HTMLElement`.
+ *
+ * Separates logical `state` (`MapState`) from live Leaflet/DOM objects (`display`),
+ * coordinates concurrency guards (`freezeMap`, `ongoingChanges`) during user
+ * interactions, and registers itself with `MapViewPlugin` for incremental file updates.
+ */
 export class MapContainer {
     private app: App;
+    /** Global Map View plugin settings. */
     public settings: PluginSettings;
+    /** Feature visibility and behavior settings for this container instance. */
     public viewSettings: ViewSettings;
     private parentEl: HTMLElement;
-    /** If this container is based on a Bases query, the query result object. */
+    /** If this container is backed by an Obsidian Bases query, the active query result. */
     public basesQueryResult: BasesQueryResult | null = null;
-    /** The displayed controls and objects of the map, separated from its logical state.
-     * Must only be updated in updateMarkersToState */
+    /**
+     * Current logical state of the map, kept separate from live Leaflet display
+     * objects. Should only be replaced inside `updateMarkersToState` or
+     * `updateStateAfterMapChange`.
+     */
     public state: MapState;
-    /** The map data */
+    /** Live DOM elements, Leaflet instances, controls, and active overlays for this map. */
     public display = new (class {
         /** The main HTML element holding the entire view (map and controls) */
         viewDiv: HTMLDivElement;
@@ -193,16 +239,19 @@ export class MapContainer {
         /** Part of an ugly mechanism that's required to cache loaded tiles */
         offlineHelperCanvas: HTMLCanvasElement = null;
     })();
-    /*
-     * An array of one-time actions to be done in the next time the map is updated and valid (has a size).
-     * The doPostUpdateActions method clears the array after they are done.
+    /**
+     * Queue of one-shot callbacks executed once the map has finished updating and
+     * reports a non-zero pixel size. Drained and cleared by `doPostUpdateActions`.
      */
     public postUpdateActions: (() => void)[] = [];
+    /** Reference count of in-flight Leaflet pan/zoom interactions used to suppress competing state writes. */
     public ongoingChanges = 0;
+    /** When `true`, suppresses programmatic `setView` / marker updates while syncing user-driven map movement. */
     public freezeMap: boolean = false;
     private plugin: MapViewPlugin;
-    /** The default state as saved in the plugin settings, or something else that the view sets */
+    /** Baseline fallback state initialized from plugin settings or overridden by an embedded view. */
     public defaultState: MapState;
+    /** Most recent real-time GPS reading rendered on this map, or `null` if unavailable. */
     public lastRealTimeLocation: RealTimeLocation = null;
     /**
      * The Workspace Leaf that a note was last opened in when a new pane was created.
@@ -237,10 +286,15 @@ export class MapContainer {
     private cssChangeEventRef: EventRef | null = null;
 
     /**
-     * Construct a new map instance
-     * @param settings The plugin settings
-     * @param viewSettings The settings for what to display in this view
-     * @param plugin The plugin instance
+     * Constructs a new `MapContainer`, assigns a unique monotonically increasing
+     * `containerId`, registers with `MapViewPlugin`, and subscribes to Obsidian
+     * `css-change` events so theme switches refresh tiles automatically.
+     *
+     * @param parentEl Host DOM element into which the map and controls will be mounted on `onOpen`.
+     * @param settings Global plugin settings.
+     * @param viewSettings Feature/control visibility configuration for this view.
+     * @param plugin Owning `MapViewPlugin` instance.
+     * @param app Obsidian `App` instance.
      */
     constructor(
         parentEl: HTMLElement,
@@ -269,10 +323,19 @@ export class MapContainer {
         });
     }
 
+    /**
+     * Returns the current logical `MapState` for this container.
+     *
+     * @returns Current `MapState` instance.
+     */
     getState(): MapState {
         return this.state;
     }
 
+    /**
+     * Copies an `obsidian://mapview?do=open&...` deep link representing the
+     * current map state to the system clipboard and displays a confirmation notice.
+     */
     copyStateUrl() {
         const params = stateToUrl(this.state);
         const url = `obsidian://mapview?do=open&${params}`;
@@ -280,6 +343,10 @@ export class MapContainer {
         new Notice('Copied state URL to clipboard');
     }
 
+    /**
+     * Copies a fenced ```` ```mapview ```` code block representing the current
+     * map state to the system clipboard and displays a confirmation notice.
+     */
     copyCodeBlock() {
         const block = getCodeBlock(this.state);
         void navigator.clipboard.writeText(block);
@@ -288,10 +355,23 @@ export class MapContainer {
         );
     }
 
+    /**
+     * Returns the `LayerCache` of layers currently rendered on this map container.
+     *
+     * @returns Active `LayerCache` stored in `this.display.layers`.
+     */
     getMarkers() {
         return this.display.layers;
     }
 
+    /**
+     * Determines whether tiles and UI should use dark mode based on explicit
+     * settings or Obsidian's vault theme (checking `this.parentEl.doc.body` for
+     * popout-window safety when `theme === 'system'`).
+     *
+     * @param settings Plugin settings providing `chosenMapMode`.
+     * @returns `true` if dark mode is active; `false` otherwise.
+     */
     isDarkMode(settings: PluginSettings): boolean {
         if (settings.chosenMapMode === 'dark') return true;
         if (settings.chosenMapMode === 'light') return false;
@@ -306,6 +386,14 @@ export class MapContainer {
         return false;
     }
 
+    /**
+     * Mounts the map DOM tree (`viewDiv`, `controls`, `mapDiv`, hidden offline
+     * helper canvas, popup container), registers the popout-safe `touchmove`
+     * propagation guard, creates the Leaflet map, subscribes to real-time GPS
+     * updates if enabled, and initializes Popper.js on desktop.
+     *
+     * @returns Promise resolving once Leaflet and controls have been initialized.
+     */
     async onOpen() {
         this.isOpen = true;
         this.state = structuredClone(this.defaultState);
@@ -379,6 +467,12 @@ export class MapContainer {
         }
     }
 
+    /**
+     * Tears down all container-owned resources: `css-change` workspace listener,
+     * `parentEl.doc` touchmove listener, stale-popup polling interval, active
+     * Svelte marker popup, ordered polylines, `PinDropController`, and real-time
+     * GPS update registration.
+     */
     onClose() {
         this.isOpen = false;
         if (this.cssChangeEventRef) {
@@ -406,8 +500,18 @@ export class MapContainer {
     }
 
     /**
-     * This internal method of setting the state will NOT register the change to the Obsidian
-     * history stack. If you want that, use `this.leaf.setViewState(state)` instead.
+     * Applies `state` directly to tiles, markers, lock state, Geoman edit tools,
+     * and UI controls WITHOUT pushing an entry onto Obsidian's navigation history.
+     *
+     * Respects `freezeMap`, `this.freezeMap`, and `this.ongoingChanges > 0`
+     * concurrency guards so programmatic updates do not fight active user pan/zoom
+     * gestures. For history-tracked updates on full views, use `highLevelSetViewState`.
+     *
+     * @param state Target `MapState` merged onto `this.state`.
+     * @param _updateControls Reserved flag (controls are always synced when present).
+     * @param considerAutoFit When `true`, also honors global/view `autoZoom` in addition to `state.autoFit`.
+     * @param freezeMap When `true`, skips marker/viewport updates (used while echoing user gestures).
+     * @returns Promise resolving once markers, optional auto-fit, and controls have synced.
      */
     public async internalSetViewState(
         state: MapState,
@@ -471,11 +575,15 @@ export class MapContainer {
     }
 
     /**
-     * Change the view state according to a given partial state.
-     * In this class it just merges the states and calls internalSetViewState, but *this method gets overridden
-     * by BaseMapView, which adds to it an update to the Obsidian state for tracking history.
-     * This is deliberately *not* an async method, because in the version that calls the Obsidian setState method,
-     * we want to reliably get the status of freezeMap
+     * Merges `partialState` into the current state and triggers an update.
+     *
+     * Overridden by `BaseMapView` to route through `WorkspaceLeaf.setViewState`
+     * so Obsidian tracks navigation history. Intentionally synchronous so callers
+     * like `updateStateAfterMapChange` can bracket it with `this.freezeMap = true`.
+     *
+     * @param partialState Partial state fields to apply.
+     * @param forceUpdate When `true`, runs an update even if `partialState` has no keys.
+     * @returns Merged `MapState`, `undefined` when skipped as empty, or `null` if no current state exists.
      */
     public highLevelSetViewState(
         partialState: Partial<MapState>,
@@ -492,8 +600,12 @@ export class MapContainer {
     }
 
     /**
-     * Same as above, but an async version, that can be awaited, for cases that an updated map is required
-     * after the method returns.
+     * Awaitable counterpart to `highLevelSetViewState` that awaits
+     * `internalSetViewState` completion before resolving.
+     *
+     * @param partialState Partial state fields to merge.
+     * @param forceUpdate When `true`, runs an update even if `partialState` is empty.
+     * @returns Promise resolving to the merged `MapState`, `undefined` when skipped, or `null` if no state exists.
      */
     public async highLevelSetViewStateAsync(
         partialState: Partial<MapState>,
@@ -510,12 +622,14 @@ export class MapContainer {
     }
 
     /**
-     * This method saves in the state object a change that was already done in the map (e.g. by a user interaction
-     * with Leaflet).
-     * This is tricky: on one hand we want to sometimes save the state to the Obsidian history (thus
-     * the version of highLevelSetViewState set in BaseMapView calls setState), however we don't
-     * want setState to think it needs to update the map...
-     * For this purpose, this part of the flow is synchronuous.
+     * Records a viewport change that already occurred in Leaflet (e.g. user pan
+     * or zoom) into `this.state` and Obsidian history without causing Leaflet to
+     * re-apply the viewport.
+     *
+     * Brackets `highLevelSetViewState` with `this.freezeMap = true` synchronously
+     * and notifies `onStateChangedByUserCallback` (used by `BasesMapView`).
+     *
+     * @param partialState Updated viewport fields (typically `mapZoom` and `mapCenter`).
      */
     public updateStateAfterMapChange(partialState: Partial<MapState>) {
         const mergedState = mergeStates(this.state, partialState);
@@ -532,6 +646,12 @@ export class MapContainer {
         }
     }
 
+    /**
+     * Resolves the active `TileSource` for `this.state.chosenMapSource`, falling
+     * back to the first configured source or `DEFAULT_SETTINGS.mapSources[0]`.
+     *
+     * @returns Resolved `TileSource` descriptor.
+     */
     public getMapSource(): TileSource {
         return (
             this.settings.mapSources[this.state.chosenMapSource] ??
@@ -540,10 +660,23 @@ export class MapContainer {
         );
     }
 
+    /**
+     * Computes tile server subdomains for the given URL template.
+     *
+     * @param mapSourceUrl Tile URL template.
+     * @returns Array of subdomain identifiers for Leaflet.
+     */
     private getTileSubdomains(mapSourceUrl: string): string[] {
         return getTileSubdomains(mapSourceUrl);
     }
 
+    /**
+     * Returns required HTML attribution markup for known tile hosts
+     * (OpenTopoMap, OpenStreetMap, Esri/ArcGIS), or an empty string otherwise.
+     *
+     * @param mapSourceUrl Tile URL template whose hostname is inspected.
+     * @returns Attribution HTML string, or `''` for unknown/unparseable URLs.
+     */
     private getTileAttribution(mapSourceUrl: string): string {
         let hostname = '';
         try {
@@ -566,6 +699,13 @@ export class MapContainer {
         return '';
     }
 
+    /**
+     * Ensures the active Leaflet offline-capable tile layer matches
+     * `newState.chosenMapSource` and the current light/dark mode, recreating the
+     * tile layer if the source changed or none is mounted yet.
+     *
+     * @param newState Target state providing `chosenMapSource`.
+     */
     updateTileLayerByState(newState: MapState) {
         if (
             this.display.tileLayer &&
@@ -604,6 +744,12 @@ export class MapContainer {
         }
     }
 
+    /**
+     * Generates a retina-scaled fallback PNG data URL rendered by Leaflet when a
+     * map tile fails to load.
+     *
+     * @returns Data URL (`image/png`) displaying a "Tile unavailable" placeholder tile.
+     */
     createErrorTile() {
         const dpr = window.devicePixelRatio || 1;
         const tileSize = 256;
@@ -636,6 +782,12 @@ export class MapContainer {
         return canvas.toDataURL();
     }
 
+    /**
+     * Destroys and recreates the Leaflet map, tile layer, controls, and rendered
+     * layers while preserving `this.state` (called on theme/CSS or settings changes).
+     *
+     * @returns Promise resolving after the recreated map finishes rendering markers.
+     */
     async refreshMap() {
         this.display?.tileLayer?.remove();
         this.display.tileLayer = null;
@@ -648,6 +800,14 @@ export class MapContainer {
         this.display?.controls?.updateControlsToState();
     }
 
+    /**
+     * Instantiates the Leaflet map, tile layer, marker cluster group, map controls
+     * (lock, zoom, search, routing, real-time GPS, pin-drop, edit), `PinDropController`,
+     * Leaflet-Geoman event hooks, cluster preview popups, right-click context menu,
+     * and the stale-popup safety interval.
+     *
+     * @returns Promise resolving once the map and controls are attached.
+     */
     async createMap() {
         // Obsidian Leaflet compatability: disable tree-shaking for the full-screen module
         this.display.map = new leaflet.Map(this.display.mapDiv, {
@@ -932,6 +1092,13 @@ export class MapContainer {
         }, 500);
     }
 
+    /**
+     * Periodically verifies on desktop that an open hover popup still has the
+     * cursor over its owning marker, closing stale popups left behind by rapid
+     * mouseover/mouseout races.
+     *
+     * @returns Promise resolving after the check completes.
+     */
     private async checkStaleMarkerPopup() {
         if (this.display.popupDiv?.hasClass('visible')) {
             if (utils.isMobile(this.app)) return;
@@ -961,10 +1128,16 @@ export class MapContainer {
     }
 
     /**
-     * Set the map state
-     * @param state The map state to set
-     * @param force Force setting the state. Will ignore if the state is old
-     * @param freezeMap Do not update the map, because we know it will need another update after this one
+     * Waits for global `layerCache` initialization, filters layers for `state`,
+     * diffs them onto the Leaflet cluster group, and pans/zooms the viewport
+     * unless suppressed by `freezeMap`, `this.freezeMap`, or `ongoingChanges > 0`.
+     *
+     * Forces full layer recreation when `markerLabels` placement changes.
+     *
+     * @param state Target `MapState` to render.
+     * @param _force Reserved flag from earlier versions (currently unused).
+     * @param freezeMap When `true`, skips calling `leaflet.Map.setView` (e.g. when `autoFitMapToMarkers` will immediately follow).
+     * @returns Promise resolving once markers and viewport have been synchronized.
      */
     async updateMarkersToState(
         state: MapState,
@@ -1015,6 +1188,15 @@ export class MapContainer {
             );
     }
 
+    /**
+     * Filters `layers` against `state.query` and `this.basesQueryResult`, updates
+     * `state.queryError` on parse failure, and computes note-link edges between
+     * surviving markers when `state.showLinks` is enabled.
+     *
+     * @param layers Candidate layers to evaluate.
+     * @param state Map state whose `query`, `queryError`, and `showLinks` control filtering and edge creation.
+     * @returns Array of matching `BaseGeoLayer` objects ready for `updateMapLayers`.
+     */
     filterAndPrepareMarkers(
         layers: Iterable<BaseGeoLayer>,
         state: MapState,
@@ -1040,6 +1222,16 @@ export class MapContainer {
         return filteredLayers;
     }
 
+    /**
+     * Filters `allMarkers` by both the optional Obsidian Bases result file set
+     * and the compiled `Query` expression.
+     *
+     * @param allMarkers Iterable of candidate layers.
+     * @param queryString Map View query string compiled via `new Query(...)`.
+     * @param basesQueryResult Optional Bases query result restricting matching layers by file path.
+     * @returns Array of layers passing both Bases and query filters.
+     * @throws Error If `queryString` fails to parse in `Query`.
+     */
     filterMarkers(
         allMarkers: Iterable<BaseGeoLayer>,
         queryString: string,
@@ -1060,11 +1252,12 @@ export class MapContainer {
     }
 
     /**
-     * Update the actual Leaflet layers of the map according to a new list of logical layers.
-     * Unchanged layers are not touched, new layers are created and old layers that are not in the updated list are removed.
-     * Also, all the polylines (edge lines representing links) are cleared and redrawn, which is inefficient and can
-     * be optimized in the future.
-     * @param newLayer The new array of layers
+     * Incrementally reconciles the Leaflet `clusterGroup` and `this.display.layers`
+     * against `newLayers`: keeps unchanged layers in place, instantiates Leaflet
+     * markers/GeoJSON for new layers, removes disappeared layers and their link
+     * edges, and rebuilds link and ordered-route polylines.
+     *
+     * @param newLayers Complete iterable of logical layers that should be displayed.
      */
     updateMapLayers(newLayers: Iterable<BaseGeoLayer>) {
         for (const layer of this.display.layers.layers) layer.touched = false;
@@ -1120,6 +1313,9 @@ export class MapContainer {
             );
     }
 
+    /**
+     * Removes all ordered-list route polylines (`connectOrder`) from the Leaflet map.
+     */
     private clearOrderPolylines() {
         for (const poly of this.display.orderPolylines) {
             poly.remove();
@@ -1128,7 +1324,9 @@ export class MapContainer {
     }
 
     /**
-     * Builds all the non-existing polylines according to the edges stored in the layers, and adds them to the map.
+     * Builds missing note-link edge polylines (when `state.showLinks` is enabled)
+     * and redraws dashed document-order polylines per file (when `state.connectOrder`
+     * is enabled).
      */
     private buildPolylines() {
         if (this.state.showLinks) {
@@ -1191,6 +1389,15 @@ export class MapContainer {
         }
     }
 
+    /**
+     * Attaches hover (desktop) and tap (mobile) popup event listeners to a
+     * Leaflet marker or path layer. On mobile in unlocked `listMode`, defers
+     * inline `FileMarker` taps to `PinDropController.openExistingMarker`.
+     *
+     * @param leafletLayer Live Leaflet layer receiving DOM events.
+     * @param layer Backing logical `BaseGeoLayer`.
+     * @param popupPlacement Anchor strategy (`'element'` for markers, `'mouse'` for paths).
+     */
     private addPopupHandlingEvents(
         leafletLayer: leaflet.Layer,
         layer: BaseGeoLayer,
@@ -1238,6 +1445,15 @@ export class MapContainer {
         }
     }
 
+    /**
+     * Creates a configured `leaflet.Marker` for a `FileMarker`, binding permanent
+     * label tooltips (popout-safe via `this.parentEl.doc.win`), click/middle-click
+     * navigation (or `PinDropController.openExistingMarker` in unlocked `listMode`),
+     * context menus, popup events, and Leaflet-Geoman `pm:edit` drag persistence.
+     *
+     * @param marker Logical `FileMarker` to instantiate.
+     * @returns Configured `leaflet.Marker` ready to add to `clusterGroup`.
+     */
     private newLeafletMarker(marker: FileMarker): leaflet.Marker {
         let icon: leaflet.Icon<IconOptions> | leaflet.DivIcon;
         if (marker.icon) {
@@ -1356,6 +1572,14 @@ export class MapContainer {
         return newMarker;
     }
 
+    /**
+     * Highlights `mapMarker` and opens a context menu with open-note, rename /
+     * edit-mode, routing, and external "Open in..." actions.
+     *
+     * @param marker Logical layer represented by the marker.
+     * @param mapMarker Live Leaflet marker instance.
+     * @param ev Originating right-click mouse event.
+     */
     private openMarkerContextMenu(
         marker: BaseGeoLayer,
         mapMarker: leaflet.Marker,
@@ -1405,6 +1629,18 @@ export class MapContainer {
         if (ev) mapPopup.showAtPosition(ev);
     }
 
+    /**
+     * Mounts the Svelte `MarkerPopup` component (positioned via Popper.js on
+     * desktop or simple CSS placement on mobile), optionally triggers Obsidian's
+     * native `link-hover` page preview, and activates link-fade hover highlighting.
+     *
+     * Suppressed while Leaflet-Geoman drag mode (`inDragMode`) is active.
+     *
+     * @param layer Logical layer being hovered or tapped.
+     * @param leafletLayer Live Leaflet layer owning the event.
+     * @param event Leaflet mouse event providing target element and pointer coordinates.
+     * @param placement Anchor mode (`'element'` attaches to marker DOM; `'mouse'` creates a Popper virtual element at cursor).
+     */
     private showMarkerPopups(
         layer: BaseGeoLayer,
         leafletLayer: leaflet.Layer,
@@ -1501,10 +1737,14 @@ export class MapContainer {
         this.display.popupElement = leafletLayer;
     }
 
-    /*
-     * Popups can be closed in two ways:
-     * 1. A "soft" close, which means the user just hovered out of the popup element, and we may want the popup to fade away nicely, OR,
-     * 2. A "hard" close, which means a new popup needs to be opened right away, and there's no time for a fadeout.
+    /**
+     * Dismisses the marker popup and clears hover link-fade highlighting.
+     *
+     * Supports a soft close (`hardClose = false`, allowing CSS fade-out) and a
+     * hard close (`hardClose = true`, immediately unmounting the Svelte component
+     * before mounting a replacement or tearing down the container).
+     *
+     * @param hardClose When `true`, immediately unmounts the Svelte popup component and clears `popupElement`.
      */
     private closeMarkerPopup(hardClose: boolean) {
         this.endHoverHighlight();
@@ -1517,6 +1757,12 @@ export class MapContainer {
         }
     }
 
+    /**
+     * Opens a Leaflet popup over a marker cluster displaying up to
+     * `MAX_CLUSTER_PREVIEW_ICONS` icons of its child markers.
+     *
+     * @param event MarkerCluster mouseover (desktop) or contextmenu (mobile) event.
+     */
     private openClusterPreviewPopup(event: MarkerClusterEvent) {
         const content = this.display.viewDiv.createDiv();
         content.classList.add('clusterPreviewContainer');
@@ -1537,7 +1783,16 @@ export class MapContainer {
         event.propagatedFrom.activePopup = content;
     }
 
-    /** Zoom the map to fit all layers on the screen */
+    /**
+     * Fits the Leaflet viewport to the combined bounds of all currently displayed
+     * layers, capped at `min(zoomOnGoFromNote, tileSource.maxZoom)`.
+     *
+     * If the map does not yet have a non-zero pixel size, queues a deferred retry
+     * in `postUpdateActions`. If zero layers are displayed and
+     * `viewSettings.emptyFitRevertsToDefault` is true, resets to `defaultState`.
+     *
+     * @returns Promise resolving after `fitBounds` or `setView` has been invoked.
+     */
     public async autoFitMapToMarkers() {
         const mapSize = this.display?.map?.getSize();
         if (!(mapSize && mapSize.x > 0 && mapSize.y > 0)) {
@@ -1567,10 +1822,14 @@ export class MapContainer {
     }
 
     /**
-     * Open a file in an editor window
-     * @param file The file object to open
-     * @param openBehavior the required type of action
-     * @param editorAction Optional callback to run when the file is opened
+     * Opens a vault file in a workspace leaf chosen according to `openBehavior`
+     * (reusing `lastPaneLeaf` / `lastTabLeaf` for dedicated modes) and optionally
+     * runs an asynchronous action on the resulting `Editor`.
+     *
+     * @param file Vault file to open.
+     * @param openBehavior Leaf-selection strategy (`replaceCurrent`, `dedicatedPane`, `dedicatedTab`, `alwaysNewPane`, `alwaysNewTab`, `lastUsed`).
+     * @param editorAction Optional callback invoked with the file's `Editor` once opened.
+     * @returns Promise resolving after the file is opened and `editorAction` (if any) finishes.
      */
     async goToFile(
         file: TFile,
@@ -1640,11 +1899,14 @@ export class MapContainer {
     }
 
     /**
-     * Open and go to the editor location represented by the marker
-     * @param marker The marker to open
-     * @param openBehavior the required type of action
-     * @param highlight If true will highlight the line
-     * @param fileLocationOffset Go before or after the marker in the file
+     * Opens the note owning `marker` and scrolls/positions the editor at
+     * `marker.fileLocation + fileLocationOffset`.
+     *
+     * @param marker Logical marker or path layer whose source note should be opened.
+     * @param openBehavior Leaf-selection strategy for opening the note.
+     * @param highlight When `true`, briefly highlights the target line in the editor.
+     * @param fileLocationOffset Character offset added to `marker.fileLocation` (defaults to `0`).
+     * @returns Promise resolving after the note is opened and scrolled to the marker.
      */
     async goToMarker(
         marker: BaseGeoLayer,
@@ -1661,6 +1923,13 @@ export class MapContainer {
         });
     }
 
+    /**
+     * Places a temporary search-result marker on the map with a hover label and
+     * map-location context menu, then navigates the viewport to it.
+     *
+     * @param details Geocoded search result containing `location` and display `name`.
+     * @param keepZoom When `true`, avoids changing the current zoom level.
+     */
     addSearchResultMarker(details: GeoSearchResult, keepZoom: boolean) {
         this.display.searchResult = leaflet.marker(details.location, {
             icon: getIconFromOptions(
@@ -1703,6 +1972,13 @@ export class MapContainer {
         this.goToSearchResult(details.location, marker, keepZoom);
     }
 
+    /**
+     * Renders a calculated `RoutingResult` GeoJSON path as a temporary floating
+     * layer with popup/context-menu actions (save to note, remove route, clear all)
+     * and displays a summary distance/duration notice.
+     *
+     * @param route Routing result returned by the routing provider.
+     */
     addFloatingRoute(route: RoutingResult) {
         const distanceKmStr = (route.distanceMeters / 1000).toFixed(1);
         const floatingPath = new FloatingPath(null, route.path);
@@ -1769,6 +2045,14 @@ export class MapContainer {
         );
     }
 
+    /**
+     * Highlights `marker` and pans/zooms the map to `location`. When `keepZoom`
+     * is `true`, only pans if `location` lies outside the current viewport bounds.
+     *
+     * @param location Geographic coordinates of the search result.
+     * @param marker Associated `FileMarker` or temporary `leaflet.Marker` to highlight.
+     * @param keepZoom When `true`, preserves zoom and skips panning if already in view.
+     */
     goToSearchResult(
         location: leaflet.LatLng,
         marker: FileMarker | leaflet.Marker,
@@ -1792,6 +2076,9 @@ export class MapContainer {
         this.highLevelSetViewState(newState);
     }
 
+    /**
+     * Removes the temporary search-result marker from the map, if present.
+     */
     removeSearchResultMarker() {
         if (this.display.searchResult) {
             this.display.searchResult.removeFrom(this.display.map);
@@ -1799,11 +2086,22 @@ export class MapContainer {
         }
     }
 
+    /**
+     * Opens the in-map search UI over the currently rendered `display.layers`
+     * when `searchControls` are enabled for this view.
+     */
     openSearch() {
         if (this.display.searchControls)
             this.display.searchControls.openSearch(this.display.layers);
     }
 
+    /**
+     * Highlights a marker (or clears the highlight when `null`), automatically
+     * promoting the visual highlight to the enclosing visible cluster icon when
+     * the target marker is currently collapsed inside a `MarkerClusterGroup`.
+     *
+     * @param mapOrFileMarker Leaflet layer or `BaseGeoLayer` to highlight, or `null` to clear.
+     */
     setHighlight(mapOrFileMarker: leaflet.Layer | BaseGeoLayer) {
         // The Marker object that should be highlighted
         const highlight: leaflet.Layer = mapOrFileMarker
@@ -1842,7 +2140,14 @@ export class MapContainer {
         this.display.actualHighlight = actualHighlight;
     }
 
-    /** Try to find the marker that corresponds to a specific file (front matter) or a line in the file (inline) */
+    /**
+     * Searches currently rendered layers for one matching `file` (and optionally
+     * `fileLine` for inline geolocations).
+     *
+     * @param file Target vault file.
+     * @param fileLine Optional zero-based line number; when `null`, returns the first marker for `file`.
+     * @returns Matching `BaseGeoLayer`, or `null` if none is currently displayed.
+     */
     findMarkerByFileLine(
         file: TAbstractFile,
         fileLine: number | null = null,
@@ -1856,10 +2161,21 @@ export class MapContainer {
         return null;
     }
 
+    /**
+     * Looks up a currently rendered layer by its unique `markerId`.
+     *
+     * @param markerId Layer identifier to look up in `this.display.layers`.
+     * @returns Matching `BaseGeoLayer`, or `undefined` if not currently rendered.
+     */
     findMarkerById(markerId: string): BaseGeoLayer | undefined {
         return this.display.layers.get(markerId);
     }
 
+    /**
+     * Redraws the real-time GPS blue dot (`realTimeLocationMarker`) and accuracy
+     * halo (`realTimeLocationRadius`) from `this.lastRealTimeLocation`, enabling
+     * or disabling `realTimeControls` accordingly.
+     */
     updateRealTimeLocationMarkers() {
         if (this.display.realTimeLocationMarker)
             this.display.realTimeLocationMarker.removeFrom(this.display.map);
@@ -1921,14 +2237,29 @@ export class MapContainer {
         }
     }
 
+    /**
+     * Delegates a one-tap GPS pin drop to `pinDropController`.
+     *
+     * @returns Promise resolving once the pin-drop flow starts or completes.
+     */
     public async dropPinAtGps() {
         await this.pinDropController?.dropPinAtGps();
     }
 
+    /**
+     * Toggles the pan-and-drop crosshair pin placement overlay on `pinDropController`.
+     */
     public toggleCrosshairPinDrop() {
         this.pinDropController?.toggleCrosshairMode();
     }
 
+    /**
+     * Initiates interactive pin placement at `latlng` via `pinDropController`.
+     *
+     * @param latlng Target map coordinates for the new pin.
+     * @param source Interaction origin (`'thumb'` long-press or `'crosshair'` confirmation).
+     * @returns Promise resolving once the pin-drop flow finishes.
+     */
     public async dropPinAtLatLng(
         latlng: leaflet.LatLng,
         source: 'thumb' | 'crosshair' = 'thumb',
@@ -1936,6 +2267,14 @@ export class MapContainer {
         await this.pinDropController?.dropPinAtLatLng(latlng, source);
     }
 
+    /**
+     * Receives a real-time GPS update, redraws the location dot/accuracy circle
+     * when the reading changed (or `forceRefresh` is true), and flies or pans
+     * the viewport if `state.followMyLocation` is active.
+     *
+     * @param location Latest `RealTimeLocation` fix, or `null` when unavailable.
+     * @param forceRefresh When `true`, forces marker redraw even if the reading matches `lastRealTimeLocation`.
+     */
     setRealTimeLocation(
         location: RealTimeLocation | null,
         forceRefresh: boolean = false,
@@ -1963,6 +2302,11 @@ export class MapContainer {
         }
     }
 
+    /**
+     * Pans and/or zooms the map to `lastRealTimeLocation` if available, avoiding
+     * unnecessary recentering when the point is already visible and zoom would
+     * not increase. Displays a notice if no GPS reading is available.
+     */
     goToRealTimeLocation() {
         const location = this.lastRealTimeLocation;
         if (location) {
@@ -1984,6 +2328,13 @@ export class MapContainer {
         }
     }
 
+    /**
+     * Sets or clears the map's routing origin marker (rendered above other
+     * markers with `zIndexOffset: 1000`) and updates `routingControls`.
+     *
+     * @param location Origin coordinates for routing, or `null` to remove the routing source.
+     * @param name Optional label displayed in the routing-source hover popup.
+     */
     setRoutingSource(location: leaflet.LatLng, name?: string) {
         if (this.display.routingSource) {
             this.display.routingSource.removeFrom(this.display.map);
@@ -2054,6 +2405,12 @@ export class MapContainer {
         this.display.routingControls?.updateControlsToState();
     }
 
+    /**
+     * Removes all calculated floating route layers from the map and optionally
+     * clears the routing source marker as well.
+     *
+     * @param alsoSource When `true`, also removes the routing source marker.
+     */
     clearAllRouting(alsoSource: boolean) {
         for (const route of this.display.calculatedRoutes)
             this.display.map.removeLayer(route);
@@ -2061,11 +2418,21 @@ export class MapContainer {
         if (alsoSource) this.setRoutingSource(null);
     }
 
+    /**
+     * Updates `this.state.lock` and immediately applies the corresponding
+     * Leaflet interaction and control state via `applyLock()`.
+     *
+     * @param lock Desired lock state (`true` to disable pan/zoom, `false` to enable).
+     */
     setLock(lock: boolean) {
         this.state.lock = lock;
         this.applyLock();
     }
 
+    /**
+     * Adds Leaflet `+`/`-` zoom controls in the top-right corner when enabled
+     * by `viewSettings.showZoomButtons` and the map is not locked.
+     */
     addZoomButtons() {
         if (this.viewSettings.showZoomButtons && !this.state.lock) {
             this.display.zoomControls = leaflet.control
@@ -2076,6 +2443,14 @@ export class MapContainer {
         }
     }
 
+    /**
+     * Synchronizes Leaflet pan/zoom interaction handlers, zoom buttons, and
+     * active pin-drop sessions with `this.state.lock`.
+     *
+     * Invariant: views with `viewSettings.showLockButton === false` (e.g. full
+     * `MainMapView`) refuse to stay locked and automatically reset `lock` to
+     * `false`, preventing locked embedded states from locking a full view.
+     */
     applyLock() {
         // If the view does not support locking, refuse to lock.
         // This is important if the MapState is taken from another view, e.g. Open is clicked in a locked embedded map
@@ -2107,6 +2482,13 @@ export class MapContainer {
         }
     }
 
+    /**
+     * When `state.showLinks` is enabled, dims unrelated markers/edges and
+     * accentuates `markerToFocus`, its linked neighbor markers (or their visible
+     * cluster parents), and its connected edge polylines.
+     *
+     * @param markerToFocus Hovered or focused `BaseGeoLayer`.
+     */
     startHoverHighlight(markerToFocus: BaseGeoLayer) {
         if (!this.state.showLinks) return;
         this.display.mapDiv.addClass('mv-fade-active');
@@ -2145,6 +2527,10 @@ export class MapContainer {
         }
     }
 
+    /**
+     * Removes link-fade CSS classes (`mv-fade-active`, `mv-fade-marker-shown`,
+     * `mv-fade-edge-shown`) from the map, markers/clusters, and edge polylines.
+     */
     endHoverHighlight() {
         this.display.mapDiv.removeClass('mv-fade-active');
         for (const marker of this.display.layers.layers) {
@@ -2168,6 +2554,16 @@ export class MapContainer {
         }
     }
 
+    /**
+     * Creates an offline-capable `TileLayerOffline` whose `createTile` hook
+     * adds 1px seam overlap, tags tiles with `mv-offline` or `mv-online` CSS
+     * classes, and persists newly downloaded tiles when `settings.cacheAllTiles`
+     * is enabled.
+     *
+     * @param url Tile server URL template.
+     * @param options Leaflet `TileLayerOptions` (zoom limits, subdomains, attribution, error tile).
+     * @returns Configured `TileLayerOffline` instance.
+     */
     createTileLayer(
         url: string,
         options: leaflet.TileLayerOptions,
@@ -2207,6 +2603,14 @@ export class MapContainer {
         return tileLayer;
     }
 
+    /**
+     * Instantiates a `leaflet.GeoJSON` layer for `marker` with styled paths,
+     * point-to-marker conversion (`FloatingMarker`), popup and context-menu
+     * handlers, and Leaflet-Geoman `pm:edit` write-back via `editGeoJson`.
+     *
+     * @param marker Logical `GeoJsonLayer` to convert.
+     * @returns Configured `leaflet.GeoJSON` layer.
+     */
     private newLeafletGeoJson(marker: GeoJsonLayer): leaflet.GeoJSON {
         const geoJsonLayer = leaflet.geoJSON(marker.geojson, {
             style: {
@@ -2310,6 +2714,12 @@ export class MapContainer {
         return geoJsonLayer;
     }
 
+    /**
+     * Retrieves the Leaflet layer instance owned by this container from `layer.geoLayers`.
+     *
+     * @param layer Logical `BaseGeoLayer`.
+     * @returns Associated `leaflet.Marker` (for `FileMarker`) or `leaflet.Layer`, or `undefined` if not yet created for this container.
+     */
     private getGeoLayer<T extends BaseGeoLayer>(
         layer: T,
     ): T extends FileMarker ? leaflet.Marker : leaflet.Layer {
@@ -2318,6 +2728,11 @@ export class MapContainer {
             : leaflet.Layer;
     }
 
+    /**
+     * Drains and executes queued `postUpdateActions` once the Leaflet map
+     * reports positive pixel dimensions, clearing the queue beforehand to guard
+     * against recursive triggers (e.g. `autoFitMapToMarkers` firing `moveend`).
+     */
     private doPostUpdateActions() {
         const mapSize = this.display?.map?.getSize();
         if (
@@ -2336,10 +2751,20 @@ export class MapContainer {
         }
     }
 
+    /**
+     * Unique numeric identifier assigned to this `MapContainer`, used as the key
+     * in `BaseGeoLayer.geoLayers`.
+     *
+     * @returns Monotonically assigned container ID.
+     */
     get containerId() {
         return this.mapContainerId;
     }
 
+    /**
+     * Appends an Obsidian-styled indeterminate progress bar overlay to `mapDiv`
+     * while the global `layerCache` is still initializing.
+     */
     private createLoadAnimationDiv() {
         if (this.display.loadAnimationDiv) return;
         if (this.plugin.layerCache) return;

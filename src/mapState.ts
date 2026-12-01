@@ -1,45 +1,86 @@
+/**
+ * @module mapState
+ * Defines the serializable logical state of a Map View (`MapState`) along with
+ * utilities for cloning, merging, pixel-aware equality checking, URL/code-block
+ * serialization, and parsing.
+ */
+
 import * as leaflet from 'leaflet';
 import type { ViewSettings } from './mapContainer';
 
-/** Represents a logical state of the map, in separation from the map display */
+/**
+ * Serializable logical state of a map view, decoupled from the live Leaflet
+ * display objects in `MapContainer.display`.
+ */
 export type MapState = {
+    /** Optional human-readable preset name. */
     name: string;
+    /** Active Leaflet zoom level. */
     mapZoom: number;
+    /** Geographic center of the viewport. */
     mapCenter: leaflet.LatLng;
-    /** The query that the user entered */
+    /** Filter query string entered by the user or generated from a template. */
     query: string;
-    /** If true, the query was found to be erroneous */
+    /** True when the last evaluation of `query` threw a parse/runtime error. */
     queryError: boolean;
+    /** Zero-based index into `PluginSettings.mapSources`. */
     chosenMapSource: number;
+    /**
+     * One-shot flag requesting that the next `BaseMapView.setState` call push an
+     * entry to Obsidian's navigation history regardless of movement thresholds.
+     */
     forceHistorySave: boolean;
+    /** When true, updates `query` automatically as the active Markdown note changes. */
     followActiveNote: boolean;
+    /**
+     * When true, pans/flies the viewport to track real-time GPS updates.
+     * Deliberately excluded from URL/code-block/Bases deserialization for privacy.
+     */
     followMyLocation: boolean;
-    /** Used for embedded maps when >0 */
+    /** Fixed pixel height for embedded maps when `> 0`; `0` uses CSS default sizing. */
     embeddedHeight: number;
-    /** Ignore the zoom level and force auto-fit */
+    /** Ignore `mapZoom`/`mapCenter` on load and resize, fitting all visible markers instead. */
     autoFit: boolean;
-    /** Do not allow panning & zooming the map */
+    /** Disable user panning, zooming, and interactive pin-drop on views that support locking. */
     lock: boolean;
-    /** Whether to show links as edges on the map */
+    /** Whether to render Obsidian note links between markers as map polylines. */
     showLinks: boolean;
-    /** Color to use for edges */
+    /** CSS color string applied to link edges and ordered route polylines. */
     linkColor: string;
-    /** Marker labels */
+    /** Permanent marker tooltip placement, or `'off'` to hide labels. */
     markerLabels: 'off' | 'left' | 'right';
+    /** Whether Leaflet-Geoman drawing/editing controls are currently enabled. */
     editMode: boolean;
-    /** Interactive Google-Maps-style list mode bound to the containing note */
+    /** Interactive Google-Maps-style list mode bound to the containing note. */
     listMode?: boolean;
-    /** Draw an ordered dashed polyline connecting inline pins in document order */
+    /** Draw an ordered dashed polyline connecting inline pins in document order. */
     connectOrder?: boolean;
 };
 
-/** Fields that are deprecated */
+/**
+ * Legacy `MapState` shape from earlier plugin versions that stored a separate
+ * `tags` array prior to the unified `query` syntax.
+ */
 export type LegacyMapState = MapState & { tags: string[] };
 
+/**
+ * Creates a shallow copy of a `MapState` object.
+ *
+ * @param state Source map state to copy.
+ * @returns Shallow clone of `state`.
+ */
 export function copyState(state: MapState): MapState {
     return Object.assign({}, state);
 }
 
+/**
+ * Merges a partial state update onto a base `MapState`, ignoring any `null` or
+ * `undefined` properties in `state2`, and returns a deep clone via `structuredClone`.
+ *
+ * @param state1 Base state providing fallback values.
+ * @param state2 Partial overrides whose non-nullish properties replace those in `state1`.
+ * @returns Deep-cloned `MapState` combining `state1` and defined fields of `state2`.
+ */
 export function mergeStates(
     state1: MapState,
     state2: Partial<MapState>,
@@ -54,9 +95,18 @@ export function mergeStates(
 
 const xor = (a: unknown, b: unknown): boolean => Boolean(a) !== Boolean(b);
 
-/*
- * Returns whether the two points represent different states *with regard to the given map*.
- * The map is used to project LatLng points to pixels, so the current zoom is used to decide on the distance of points.
+/**
+ * Determines whether two `MapState` objects represent visually and logically
+ * equivalent map states.
+ *
+ * When `map` is provided, `mapCenter` coordinates are projected to Leaflet layer
+ * pixels at the current zoom and considered equal when within 5 pixels, avoiding
+ * spurious state updates from floating-point or sub-pixel drift.
+ *
+ * @param state1 First map state to compare.
+ * @param state2 Second map state to compare.
+ * @param map Optional Leaflet map used to project `mapCenter` to pixel coordinates.
+ * @returns `true` if both states are equivalent; `false` if either is falsy or any tracked field differs.
  */
 export function areStatesEqual(
     state1: MapState,
@@ -100,6 +150,17 @@ export function areStatesEqual(
     );
 }
 
+/**
+ * Converts a `MapState` into a flat, JSON- and URL-serializable plain object.
+ *
+ * Splits `mapCenter` into `centerLat`/`centerLng`, omits transient/privacy-sensitive
+ * fields (`followMyLocation`, `followActiveNote`, `editMode`, `forceHistorySave`,
+ * `queryError`), and includes optional flags (`embeddedHeight`, `listMode`,
+ * `connectOrder`) only when truthy.
+ *
+ * @param state Map state to serialize.
+ * @returns Plain object representation suitable for `JSON.stringify` or query encoding.
+ */
 export function stateToRawObject(state: MapState) {
     return {
         name: state.name,
@@ -119,6 +180,13 @@ export function stateToRawObject(state: MapState) {
     };
 }
 
+/**
+ * Encodes a `MapState` into a deterministically key-sorted URL query string
+ * (without a leading `?`) for `obsidian://mapview` protocol links.
+ *
+ * @param state Map state to encode.
+ * @returns URL-encoded query parameter string.
+ */
 export function stateToUrl(state: MapState) {
     const params = new URLSearchParams();
     const raw = stateToRawObject(state);
@@ -131,6 +199,12 @@ export function stateToUrl(state: MapState) {
     return params.toString();
 }
 
+/**
+ * Parses an unknown URL/JSON value into a truncated integer, returning `null` if invalid or empty.
+ *
+ * @param value Raw candidate value.
+ * @returns Parsed integer or `null`.
+ */
 function parseOptionalInt(value: unknown): number | null {
     if (typeof value === 'number')
         return Number.isNaN(value) ? null : Math.trunc(value);
@@ -141,6 +215,12 @@ function parseOptionalInt(value: unknown): number | null {
     return null;
 }
 
+/**
+ * Parses an unknown URL/JSON value into a floating-point number, returning `null` if invalid or empty.
+ *
+ * @param value Raw candidate value.
+ * @returns Parsed finite/float number or `null`.
+ */
 function parseOptionalFloat(value: unknown): number | null {
     if (typeof value === 'number') return Number.isNaN(value) ? null : value;
     if (typeof value === 'string' && value.length > 0) {
@@ -150,6 +230,12 @@ function parseOptionalFloat(value: unknown): number | null {
     return null;
 }
 
+/**
+ * Parses a boolean or literal `'true'`/`'false'` string, returning `undefined` for other values.
+ *
+ * @param value Raw candidate value.
+ * @returns Parsed boolean, or `undefined` when absent or unrecognized.
+ */
 function parseOptionalBoolean(value: unknown): boolean | undefined {
     if (typeof value === 'boolean') return value;
     if (value === 'true') return true;
@@ -157,6 +243,18 @@ function parseOptionalBoolean(value: unknown): boolean | undefined {
     return undefined;
 }
 
+/**
+ * Deserializes a `MapState` from a parsed `obsidian://mapview` parameter object
+ * or a parsed `mapview` code-block JSON object.
+ *
+ * Missing or malformed numeric/coordinate fields become `null`/`undefined` so
+ * callers can safely merge the result over `settings.defaultState` via `mergeStates`.
+ * `followMyLocation` is intentionally omitted so external links or embedded blocks
+ * cannot silently activate live GPS tracking.
+ *
+ * @param obj Key-value dictionary parsed from URL parameters or JSON.
+ * @returns Normalized `MapState` (potentially containing `null`/`undefined` fields intended for `mergeStates`).
+ */
 export function stateFromParsedUrl(obj: Record<string, unknown>): MapState {
     const lat = parseOptionalFloat(obj?.centerLat);
     const lng = parseOptionalFloat(obj?.centerLng);
@@ -199,6 +297,14 @@ export function stateFromParsedUrl(obj: Record<string, unknown>): MapState {
     } as MapState;
 }
 
+/**
+ * Serializes a `MapState` and optional `ViewSettings` overrides into a fenced
+ * ```` ```mapview ```` Markdown code block ready to embed in a note.
+ *
+ * @param state Map state to embed.
+ * @param customViewSettings Optional view-control overrides included under `customViewSettings`.
+ * @returns Fenced Markdown `mapview` code block string.
+ */
 export function getCodeBlock(
     state: MapState,
     customViewSettings?: Partial<ViewSettings>,

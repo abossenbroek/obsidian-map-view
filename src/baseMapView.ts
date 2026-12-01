@@ -1,3 +1,10 @@
+/**
+ * @module baseMapView
+ * Abstract Obsidian `ItemView` base class for workspace-leaf Map View instances
+ * (`MainMapView`, `MiniMapView`). Bridges Obsidian leaf history, pane menus,
+ * active-note tracking, and theme resolution onto `MapContainer`.
+ */
+
 import {
     ItemView,
     MarkdownView,
@@ -24,22 +31,30 @@ import { openManagerDialog } from 'src/offlineTiles.svelte';
 import { type PluginSettings } from 'src/settings';
 import * as utils from 'src/utils';
 
-/*
- * The base class for all of the Map View views.
- * This is confusing with BasesMapView and should probably be renamed...
+/**
+ * Abstract base `ItemView` shared by full-leaf Map View subclasses.
+ *
+ * Distinct from `BasesMapView` (which extends Obsidian's `BasesView` for
+ * Obsidian Bases integration). Owns a `MapContainer`, hooks
+ * `highLevelSetViewState` into `WorkspaceLeaf.setViewState` for Obsidian
+ * navigation history, and listens for active-file switches.
  */
 export abstract class BaseMapView extends ItemView {
+    /** Underlying map controller managing Leaflet, markers, and controls. */
     public mapContainer: MapContainer;
-    /** The state that was last saved to Obsidian's history stack */
+    /** The state that was last saved to Obsidian's history stack. */
     private lastSavedState: MapState;
     private plugin: MapViewPlugin;
     private settings: PluginSettings;
 
     /**
-     * Construct a new map instance
-     * @param leaf The leaf the map should be put in
-     * @param settings The plugin settings
-     * @param plugin The plugin instance
+     * Constructs a new workspace-leaf map view and wires `MapContainer` state
+     * updates through `this.leaf.setViewState`.
+     *
+     * @param leaf Workspace leaf hosting this view.
+     * @param settings Global Map View plugin settings.
+     * @param viewSettings Feature/control visibility flags for this specific view type.
+     * @param plugin Owning `MapViewPlugin` instance.
      */
     constructor(
         leaf: WorkspaceLeaf,
@@ -94,6 +109,16 @@ export abstract class BaseMapView extends ItemView {
         );
     }
 
+    /**
+     * Populates the Obsidian pane header menu with Map View actions (copy URL,
+     * copy embed code block, offline tile manager, and offline tile highlight toggle).
+     *
+     * Uses `this.containerEl.doc.body` rather than global `document.body` so
+     * popout windows toggle styling in their own document.
+     *
+     * @param menu Obsidian menu instance to populate.
+     * @param source Invocation source string provided by Obsidian.
+     */
     onPaneMenu(menu: Menu, source: string) {
         menu.addItem((item: MenuItem) => {
             item.setTitle('Copy Map View URL').onClick(() => {
@@ -134,9 +159,16 @@ export abstract class BaseMapView extends ItemView {
     }
 
     /**
-     * This is the native Obsidian setState method.
-     * You should *not* call it directly, but rather through this.leaf.setViewState(state), which will
-     * take care of preserving the Obsidian history if required.
+     * Native Obsidian `ItemView.setState` hook.
+     *
+     * Callers should not invoke this directly; use `this.leaf.setViewState(...)`
+     * (or `mapContainer.highLevelSetViewState`) so Obsidian can record history
+     * entries when `result.history` is flagged. Passes `this.mapContainer.freezeMap`
+     * through so user-initiated pans/zooms are not echoed back to Leaflet.
+     *
+     * @param state Target `MapState` supplied by Obsidian.
+     * @param result Mutable result object whose `history` flag controls navigation history recording.
+     * @returns Promise that resolves once `MapContainer` finishes applying the state.
      */
     async setState(state: MapState, result: ViewStateResult) {
         if (this.shouldSaveToHistory(state)) {
@@ -152,14 +184,23 @@ export abstract class BaseMapView extends ItemView {
     }
 
     /**
-     * Native Obsidian getState method.
+     * Native Obsidian `ItemView.getState` hook returning the current logical `MapState`.
+     *
+     * @returns Current `MapState` managed by `mapContainer`.
      */
     getState() {
         return this.mapContainer.state;
     }
 
-    /** Decides and returns true if the given state change, compared to the last saved state, is substantial
-     * enough to be saved as an Obsidian history state */
+    /**
+     * Determines whether transitioning to `newState` is substantial enough, relative
+     * to `lastSavedState`, to warrant a new entry in Obsidian's navigation history.
+     *
+     * Consumes and clears `newState.forceHistorySave` if set.
+     *
+     * @param newState Candidate incoming `MapState`.
+     * @returns `true` if the transition should be saved to Obsidian history; `false` otherwise.
+     */
     shouldSaveToHistory(newState: MapState) {
         if (!this.mapContainer.settings.saveHistory) return false;
         if (!this.lastSavedState) return true;
@@ -190,6 +231,14 @@ export abstract class BaseMapView extends ItemView {
         return false;
     }
 
+    /**
+     * Resolves whether this view should render in dark mode based on plugin
+     * settings and, in `'auto'` mode, the Obsidian vault theme and owning document
+     * body class (safe across popout windows).
+     *
+     * @param settings Plugin settings providing `chosenMapMode`.
+     * @returns `true` when dark tiles/styling should be used; `false` for light mode.
+     */
     isDarkMode(settings: PluginSettings): boolean {
         if (settings.chosenMapMode === 'dark') return true;
         if (settings.chosenMapMode === 'light') return false;
@@ -206,20 +255,44 @@ export abstract class BaseMapView extends ItemView {
         return false;
     }
 
+    /**
+     * Opens the underlying `MapContainer` and completes `ItemView` initialization.
+     *
+     * @returns Promise resolving when both the container and base view have opened.
+     */
     async onOpen() {
         await this.mapContainer.onOpen();
         return super.onOpen();
     }
 
+    /**
+     * Tears down the underlying `MapContainer` (listeners, timers, popups, GPS
+     * subscriptions) before closing the `ItemView`.
+     *
+     * @returns Promise returned by `ItemView.onClose`.
+     */
     onClose() {
         this.mapContainer.onClose();
         return super.onClose();
     }
 
+    /**
+     * Notifies Leaflet to recalculate container dimensions when the Obsidian leaf resizes.
+     */
     onResize() {
         this.mapContainer.display.map.invalidateSize();
     }
 
+    /**
+     * Responds to active Markdown note changes when `followActiveNote` is enabled.
+     *
+     * Updates the query only when the resolved query string actually changes (preserving
+     * manual pan/zoom on repeated clicks of the same note), unless `viewSettings.autoZoom`
+     * explicitly forces re-zooming on every switch.
+     *
+     * @param file Newly opened or focused vault file.
+     * @returns Promise resolving once any resulting state update finishes.
+     */
     async onFileOpen(file: TFile) {
         if (this.getState().followActiveNote) {
             if (file) {
