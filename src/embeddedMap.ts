@@ -3,6 +3,7 @@ import {
     type MarkdownPostProcessorContext,
     MarkdownRenderChild,
     Notice,
+    TFile,
 } from 'obsidian';
 import MapViewPlugin from 'src/main';
 import { MapContainer, type ViewSettings } from 'src/mapContainer';
@@ -48,6 +49,7 @@ export class EmbeddedMap {
             showSearch: false,
             showRouting: false,
             showRealTimeButton: false,
+            showPinDropControls: false,
             showLockButton: true,
             showOpenButton: true,
             autoZoom: true,
@@ -121,6 +123,33 @@ export class EmbeddedMap {
     }
 
     async open(state: MapState) {
+        if (this.markdownContext?.sourcePath) {
+            const abstractFile = this.app.vault.getAbstractFileByPath(
+                this.markdownContext.sourcePath,
+            );
+            if (abstractFile instanceof TFile) {
+                this.mapContainer.sourceFile = abstractFile;
+            }
+        }
+        if (state.query) {
+            const headingMatch = state.query.match(
+                /heading:"((?:[^"]|\\")+?)"/,
+            );
+            if (headingMatch) {
+                this.mapContainer.sourceHeading = headingMatch[1].replace(
+                    /\\([\\"])/g,
+                    '$1',
+                );
+            }
+        }
+        if (state.listMode) {
+            this.mapContainer.viewSettings.showPinDropControls = true;
+            this.mapContainer.viewSettings.showRealTimeButton = true;
+            // Ensure list-mode maps stay interactive unless user explicitly locked them
+            if (state.lock === undefined) {
+                state.lock = false;
+            }
+        }
         this.mapContainer.defaultState = state;
         await this.mapContainer.onOpen();
         this.resizeObserver = new ResizeObserver(() => {

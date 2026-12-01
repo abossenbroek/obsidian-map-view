@@ -639,3 +639,69 @@ export class RoutingControl extends leaflet.Control {
         }
     }
 }
+
+export class GpsPinDropControl extends leaflet.Control {
+    view: MapContainer;
+    button: HTMLAnchorElement;
+
+    constructor(options: leaflet.ControlOptions, view: MapContainer) {
+        super(options);
+        this.view = view;
+    }
+
+    onAdd(_map: leaflet.Map) {
+        const div = leaflet.DomUtil.create(
+            'div',
+            'leaflet-bar leaflet-control',
+        );
+        this.button = div.createEl('a', 'mv-icon-button');
+        this.button.title = 'Drop GPS pin into note';
+        const icon = getIcon('locate-fixed');
+        if (icon) this.button.appendChild(icon);
+        this.button.addEventListener('click', (ev: MouseEvent) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            void this.view.dropPinAtGps();
+        });
+        return div;
+    }
+
+    setBusy(busy: boolean) {
+        if (!this.button) return;
+        if (busy) this.button.addClass('mv-busy');
+        else this.button.removeClass('mv-busy');
+    }
+}
+
+export class ThumbPinDropControl extends leaflet.Control {
+    view: MapContainer;
+    button: HTMLAnchorElement;
+
+    constructor(options: leaflet.ControlOptions, view: MapContainer) {
+        super(options);
+        this.view = view;
+    }
+
+    onAdd(_map: leaflet.Map) {
+        const div = leaflet.DomUtil.create(
+            'div',
+            'leaflet-bar leaflet-control',
+        );
+        this.button = div.createEl('a', 'mv-icon-button');
+        this.button.title = 'Drop pin on map (pan & aim)';
+        const icon = getIcon('map-pin-plus');
+        if (icon) this.button.appendChild(icon);
+        this.button.addEventListener('click', (ev: MouseEvent) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            this.view.toggleCrosshairPinDrop();
+        });
+        return div;
+    }
+
+    updateIcon(active: boolean) {
+        if (!this.button) return;
+        if (active) this.button.addClass('on');
+        else this.button.removeClass('on');
+    }
+}

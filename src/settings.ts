@@ -76,6 +76,10 @@ export type PluginSettings = {
     loadLayersAhead: boolean;
     handleGeoJsonCodeBlocks: boolean;
     migratedFromCarto?: boolean;
+    showNotePinDropButton?: boolean;
+    quickPinLabelFormat?: 'time' | 'sequential' | 'empty';
+    quickPinAsBullet?: boolean;
+    showGpsAccuracyCircle?: boolean;
 };
 
 export type IconDetails = {
@@ -354,6 +358,10 @@ export const DEFAULT_SETTINGS: PluginSettings = {
     loadLayersAhead: true,
     handleGeoJsonCodeBlocks: true,
     migratedFromCarto: false,
+    showNotePinDropButton: true,
+    quickPinLabelFormat: 'time',
+    quickPinAsBullet: true,
+    showGpsAccuracyCircle: true,
 };
 
 export function convertLegacyMarkerIcons(

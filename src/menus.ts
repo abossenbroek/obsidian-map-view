@@ -731,6 +731,14 @@ export function addMapContextMenuItems(
     plugin: MapViewPlugin,
     originalEvent: MouseEvent,
 ) {
+    mapPopup.addItem((item: MenuItem) => {
+        item.setTitle('Drop pin here into note');
+        item.setIcon('map-pin-plus');
+        item.setSection('new');
+        item.onClick(() => {
+            void mapContainer.dropPinAtLatLng(geolocation, 'thumb');
+        });
+    });
     addNewNoteItems(mapPopup, geolocation, mapContainer, settings, app);
     addMarkerAddToNote(
         mapPopup,

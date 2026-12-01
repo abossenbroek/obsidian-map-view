@@ -194,4 +194,22 @@ describe('getCodeBlock', () => {
         expect(json.centerLng).toBe(35.0);
         expect(json.mapZoom).toBe(10);
     });
+
+    it('round-trips listMode and connectOrder through code blocks and URL params', () => {
+        const s: MapState = {
+            ...baseState(),
+            listMode: true,
+            connectOrder: true,
+        };
+        const raw = stateToRawObject(s);
+        expect(raw.listMode).toBe(true);
+        expect(raw.connectOrder).toBe(true);
+
+        const parsed = stateFromParsedUrl(raw as Record<string, unknown>);
+        expect(parsed.listMode).toBe(true);
+        expect(parsed.connectOrder).toBe(true);
+        expect(areStatesEqual(s, { ...baseState(), listMode: false })).toBe(
+            false,
+        );
+    });
 });

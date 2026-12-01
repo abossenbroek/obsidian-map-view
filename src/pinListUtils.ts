@@ -1,10 +1,37 @@
 import * as leaflet from 'leaflet';
 import { App, TFile } from 'obsidian';
+import type { AccuracyQuality } from 'src/realTimeLocation';
 import * as regex from 'src/regex';
 import type { PluginSettings } from 'src/settings';
 import { verifyOrAddFrontMatterForInline } from 'src/utils';
 
 export type QuickPinLabelFormat = 'time' | 'sequential' | 'empty';
+
+export type PinDropSheetState =
+    | {
+          mode: 'crosshair';
+          lat: number;
+          lng: number;
+          zoom: number;
+          precisionMeters: number;
+          targetNoteName: string;
+      }
+    | {
+          mode: 'pin';
+          source: 'gps' | 'thumb' | 'crosshair' | 'existing';
+          lat: number;
+          lng: number;
+          zoom: number;
+          accuracyMeters: number;
+          accuracyQuality: AccuracyQuality;
+          isRefining: boolean;
+          altitudeMeters: number | null;
+          label: string;
+          note: string;
+          tags: string[];
+          suggestedTags: string[];
+          targetNoteName: string;
+      };
 
 export type PinLineData = {
     lat: number;

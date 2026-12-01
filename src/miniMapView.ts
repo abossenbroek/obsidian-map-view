@@ -25,6 +25,7 @@ export class MiniMapView extends BaseMapView {
             showSearch: true,
             showRouting: false,
             showRealTimeButton: true,
+            showPinDropControls: true,
             showLockButton: false,
             showOpenButton: true,
             autoZoom: true,

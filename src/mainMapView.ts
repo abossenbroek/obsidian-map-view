@@ -24,6 +24,7 @@ export class MainMapView extends BaseMapView {
             showSearch: true,
             showRouting: true,
             showRealTimeButton: true,
+            showPinDropControls: true,
             showLockButton: false,
             showOpenButton: false,
         };

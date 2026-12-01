@@ -27,6 +27,10 @@ export type MapState = {
     /** Marker labels */
     markerLabels: 'off' | 'left' | 'right';
     editMode: boolean;
+    /** Interactive Google-Maps-style list mode bound to the containing note */
+    listMode?: boolean;
+    /** Draw an ordered dashed polyline connecting inline pins in document order */
+    connectOrder?: boolean;
 };
 
 /** Fields that are deprecated */
@@ -90,7 +94,9 @@ export function areStatesEqual(
         state1.followActiveNote == state2.followActiveNote &&
         state1.followMyLocation == state2.followMyLocation &&
         (state1.markerLabels || 'off') == (state2.markerLabels || 'off') &&
-        state1.editMode == state2.editMode
+        state1.editMode == state2.editMode &&
+        Boolean(state1.listMode) === Boolean(state2.listMode) &&
+        Boolean(state1.connectOrder) === Boolean(state2.connectOrder)
     );
 }
 
@@ -108,6 +114,8 @@ export function stateToRawObject(state: MapState) {
         linkColor: state.linkColor,
         markerLabels: state.markerLabels,
         ...(state.embeddedHeight && { embeddedHeight: state.embeddedHeight }),
+        ...(state.listMode ? { listMode: true } : {}),
+        ...(state.connectOrder ? { connectOrder: true } : {}),
     };
 }
 
@@ -153,6 +161,8 @@ export function stateFromParsedUrl(obj: Record<string, unknown>): MapState {
     const lat = parseOptionalFloat(obj?.centerLat);
     const lng = parseOptionalFloat(obj?.centerLng);
     const embeddedHeight = parseOptionalInt(obj?.embeddedHeight);
+    const listMode = parseOptionalBoolean(obj?.listMode);
+    const connectOrder = parseOptionalBoolean(obj?.connectOrder);
     const markerLabels =
         obj?.markerLabels === 'off' ||
         obj?.markerLabels === 'left' ||
@@ -184,6 +194,8 @@ export function stateFromParsedUrl(obj: Record<string, unknown>): MapState {
             typeof obj?.linkColor === 'string' ? obj.linkColor : undefined,
         markerLabels,
         ...(embeddedHeight ? { embeddedHeight } : {}),
+        ...(listMode !== undefined ? { listMode } : {}),
+        ...(connectOrder !== undefined ? { connectOrder } : {}),
     } as MapState;
 }
 
