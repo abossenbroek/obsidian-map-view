@@ -654,6 +654,7 @@ export class GpsPinDropControl extends leaflet.Control {
             'div',
             'leaflet-bar leaflet-control',
         );
+        leaflet.DomEvent.disableClickPropagation(div);
         this.button = div.createEl('a', 'mv-icon-button');
         this.button.title = 'Drop GPS pin into note';
         const icon = getIcon('locate-fixed');
@@ -687,6 +688,7 @@ export class ThumbPinDropControl extends leaflet.Control {
             'div',
             'leaflet-bar leaflet-control',
         );
+        leaflet.DomEvent.disableClickPropagation(div);
         this.button = div.createEl('a', 'mv-icon-button');
         this.button.title = 'Drop pin on map (pan & aim)';
         const icon = getIcon('map-pin-plus');

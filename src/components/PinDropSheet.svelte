@@ -54,6 +54,10 @@
         }
     }
 
+    export function flushDraft() {
+        commitDraft();
+    }
+
     function lucideIcon(node: HTMLElement, name: string) {
         setIcon(node, name);
         return {
@@ -100,11 +104,9 @@
     }
 
     function handleInputKeydown(ev: KeyboardEvent) {
-        if (ev.key === 'Enter') {
+        if (ev.key === 'Enter' || ev.key === 'Escape') {
             ev.preventDefault();
-            handleDone();
-        } else if (ev.key === 'Escape') {
-            ev.preventDefault();
+            ev.stopPropagation();
             handleDone();
         }
     }
@@ -116,6 +118,7 @@
     onclick={stopMapPropagation}
     ondblclick={stopMapPropagation}
     onmousedown={stopMapPropagation}
+    onpointerdown={stopMapPropagation}
     ontouchstart={stopMapPropagation}
     onwheel={stopMapPropagation}
 >

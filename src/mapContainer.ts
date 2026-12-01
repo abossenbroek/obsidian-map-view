@@ -902,6 +902,9 @@ export class MapContainer {
         this.display.map.on(
             'contextmenu',
             (event: leaflet.LeafletMouseEvent) => {
+                if (this.pinDropController?.shouldSuppressContextMenu()) {
+                    return;
+                }
                 const mapPopup = new Menu();
                 menus.addMapContextMenuItems(
                     mapPopup,
@@ -1168,7 +1171,11 @@ export class MapContainer {
             }
             for (const markers of byFile.values()) {
                 if (markers.length < 2) continue;
-                markers.sort((a, b) => (a.fileLine ?? 0) - (b.fileLine ?? 0));
+                markers.sort(
+                    (a, b) =>
+                        (a.fileLine ?? 0) - (b.fileLine ?? 0) ||
+                        (a.fileLocation ?? 0) - (b.fileLocation ?? 0),
+                );
                 const points = markers.map((m) => m.location);
                 const poly = leaflet
                     .polyline(points, {

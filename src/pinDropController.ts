@@ -9,6 +9,7 @@ import {
     appendPinToNote,
     deletePinFromNote,
     formatDefaultPinLabel,
+    normalizeLatLng,
     normalizePinTags,
     type PinDropSheetState,
     type PinLineData,
@@ -40,16 +41,20 @@ type ActivePinSession = {
     note: string;
     tags: string[];
     userMovedPin: boolean;
+    /** True once this session's pin has been persisted (or opened from an existing note line) */
+    persisted: boolean;
+};
+
+type PinDropSheetInstance = {
+    updateState: (next: PinDropSheetState, resetDraft?: boolean) => void;
+    flushDraft: () => void;
 };
 
 const DEFAULT_QUICK_TAGS = ['#vantage', '#road', '#plume', '#stop'];
 const LONG_PRESS_DURATION_MS = 480;
 const LONG_PRESS_MOVE_TOLERANCE_PX = 12;
+const LONG_PRESS_CONTEXTMENU_SUPPRESS_MS = 450;
 const PIN_DROP_MIN_ZOOM = 15;
-
-type PinDropSheetInstance = {
-    updateState: (next: PinDropSheetState, resetDraft?: boolean) => void;
-};
 
 export class PinDropController {
     private app: App;
@@ -67,6 +72,7 @@ export class PinDropController {
     private isCrosshairActive = false;
     private acquisitionHandle: AcquireLocationHandle | null = null;
     private persistQueue: Promise<void> = Promise.resolve();
+    private lastLongPressDropAt = 0;
 
     // Long-press touch tracking for dropping a pin wherever the thumb presses
     private longPressTimer: number | null = null;
@@ -89,6 +95,17 @@ export class PinDropController {
         this.mapContainer = mapContainer;
     }
 
+    public hasActiveSession(): boolean {
+        return this.session !== null || this.isCrosshairActive;
+    }
+
+    public shouldSuppressContextMenu(): boolean {
+        return (
+            Date.now() - this.lastLongPressDropAt <
+            LONG_PRESS_CONTEXTMENU_SUPPRESS_MS
+        );
+    }
+
     public attachToMap() {
         const map = this.mapContainer.display.map;
         const mapDiv = this.mapContainer.display.mapDiv;
@@ -109,8 +126,14 @@ export class PinDropController {
         map.on('move', this.boundMapMove);
         map.on('zoomend', this.boundMapZoomEnd);
 
-        // Long-press anywhere on the map with a single thumb drops a pin right under the thumb
+        // Long-press anywhere on an interactive pin-drop-enabled map drops a pin under the thumb
         this.boundTouchStart = (ev: TouchEvent) => {
+            if (
+                !this.mapContainer.viewSettings.showPinDropControls ||
+                this.mapContainer.state?.lock
+            ) {
+                return;
+            }
             if (ev.touches.length !== 1) {
                 this.cancelLongPress();
                 return;
@@ -118,7 +141,7 @@ export class PinDropController {
             const target = ev.target as HTMLElement | null;
             if (
                 target?.closest(
-                    '.mv-pin-drop-sheet, .leaflet-control, .leaflet-marker-icon',
+                    '.mv-pin-drop-sheet, .leaflet-control, .leaflet-marker-icon, .marker-cluster, .leaflet-popup, .mv-marker-popup-container, .leaflet-interactive',
                 )
             ) {
                 return;
@@ -129,13 +152,23 @@ export class PinDropController {
             this.longPressTimer = window.setTimeout(() => {
                 this.longPressTimer = null;
                 if (!this.longPressOrigin) return;
+                if (
+                    !this.mapContainer.viewSettings.showPinDropControls ||
+                    this.mapContainer.state?.lock
+                ) {
+                    this.longPressOrigin = null;
+                    return;
+                }
                 const rect = mapDiv.getBoundingClientRect();
                 const containerPt = leaflet.point(
                     this.longPressOrigin.x - rect.left,
                     this.longPressOrigin.y - rect.top,
                 );
-                const latlng = map.containerPointToLatLng(containerPt);
+                const latlng = normalizeLatLng(
+                    map.containerPointToLatLng(containerPt),
+                );
                 this.longPressOrigin = null;
+                this.lastLongPressDropAt = Date.now();
                 void this.dropPinAtLatLng(latlng, 'thumb');
             }, LONG_PRESS_DURATION_MS);
         };
@@ -174,8 +207,11 @@ export class PinDropController {
     public destroy() {
         this.cancelLongPress();
         this.stopAcquisition();
+        this.flushPendingDraft();
         this.clearOverlays();
         this.unmountSheet();
+        this.session = null;
+        this.isCrosshairActive = false;
 
         const map = this.mapContainer.display?.map;
         const mapDiv = this.mapContainer.display?.mapDiv;
@@ -216,6 +252,7 @@ export class PinDropController {
         const target = await this.resolveTargetNote();
         if (!target) return;
 
+        this.flushPendingDraft();
         this.stopAcquisition();
         this.session = null;
         this.clearOverlays();
@@ -234,7 +271,7 @@ export class PinDropController {
         const map = this.mapContainer.display.map;
         if (!map || !this.isCrosshairActive) return;
 
-        const center = map.getCenter();
+        const center = normalizeLatLng(map.getCenter());
         const zoom = map.getZoom();
         const precisionMeters = computeZoomTouchPrecisionMeters(
             map,
@@ -272,46 +309,46 @@ export class PinDropController {
             existingCount,
         );
 
-        let createdInNote = false;
+        let sessionStarted = false;
 
-        this.acquisitionHandle = startLocationAcquisition(
-            this.app,
-            this.settings,
-            {
-                targetAccuracyMeters: 12,
-                maxWaitMs: 7000,
-                showNotices: true,
-                onProgress: (loc, _quality, isRefining) => {
-                    if (!createdInNote) {
-                        createdInNote = true;
-                        void this.startGpsPinSession(
-                            target.file,
-                            target.heading,
-                            loc,
-                            defaultLabel,
-                            isRefining,
-                        );
-                    } else if (
-                        this.session &&
-                        this.session.source === 'gps' &&
-                        !this.session.userMovedPin
-                    ) {
-                        this.applyGpsRefinement(loc, isRefining);
-                    }
-                },
+        const handle = startLocationAcquisition(this.app, this.settings, {
+            targetAccuracyMeters: 12,
+            maxWaitMs: 7000,
+            showNotices: true,
+            onProgress: (loc, _quality, isRefining) => {
+                if (this.acquisitionHandle !== handle) return;
+                if (!sessionStarted) {
+                    sessionStarted = true;
+                    this.startGpsPinSession(
+                        target.file,
+                        target.heading,
+                        loc,
+                        defaultLabel,
+                        isRefining,
+                    );
+                } else if (
+                    this.session &&
+                    this.session.source === 'gps' &&
+                    !this.session.userMovedPin
+                ) {
+                    this.applyGpsRefinement(loc, isRefining);
+                }
             },
-        );
+        });
+        this.acquisitionHandle = handle;
 
-        const finalLoc = await this.acquisitionHandle.promise;
+        const finalLoc = await handle.promise;
+        // Guard against a newer acquisition having superseded this handle (e.g. double-tap)
+        if (this.acquisitionHandle !== handle) return;
         this.acquisitionHandle = null;
         this.mapContainer.display.gpsPinControl?.setBusy(false);
 
-        if (!finalLoc && !createdInNote) {
+        if (!finalLoc && !sessionStarted) {
             return;
         }
-        if (finalLoc && !createdInNote) {
-            createdInNote = true;
-            await this.startGpsPinSession(
+        if (finalLoc && !sessionStarted) {
+            sessionStarted = true;
+            this.startGpsPinSession(
                 target.file,
                 target.heading,
                 finalLoc,
@@ -320,11 +357,15 @@ export class PinDropController {
             );
         } else if (this.session && this.session.source === 'gps') {
             this.session.isRefining = false;
+            // If we deferred writing an approximate fix while waiting for GNSS convergence, persist now
+            if (!this.session.persisted) {
+                this.persistNewSession(this.session);
+            }
             this.renderActivePinSheet();
         }
     }
 
-    private async startGpsPinSession(
+    private startGpsPinSession(
         file: TFile,
         heading: string | null,
         loc: RealTimeLocation,
@@ -334,16 +375,21 @@ export class PinDropController {
         const map = this.mapContainer.display.map;
         if (!map) return;
 
+        const normalizedCenter = normalizeLatLng(loc.center);
         // Zoom in enough so the accuracy circle at zoom level is clearly visible
         const targetZoom = Math.max(map.getZoom(), PIN_DROP_MIN_ZOOM);
-        map.setView(loc.center, targetZoom, { animate: true });
+        map.setView(normalizedCenter, targetZoom, { animate: true });
+
+        const quality = classifyAccuracy(loc.accuracy);
+        // Avoid writing a ~km iOS Approximate Location tick prematurely while still refining
+        const deferWriteUntilSharper = quality === 'approximate' && isRefining;
 
         this.session = {
             source: 'gps',
             file,
             heading,
             lineIndex: undefined,
-            latlng: loc.center,
+            latlng: normalizedCenter,
             accuracyMeters: loc.accuracy,
             isRefining,
             altitudeMeters: loc.altitude ?? null,
@@ -351,50 +397,72 @@ export class PinDropController {
             note: '',
             tags: [],
             userMovedPin: false,
+            persisted: false,
         };
 
-        this.drawDraggablePin(loc.center);
-        this.drawAccuracyCircle(loc.center, loc.accuracy, true);
-        this.renderActivePinSheet();
+        this.drawDraggablePin(normalizedCenter);
+        this.drawAccuracyCircle(normalizedCenter, loc.accuracy, true);
+        this.renderActivePinSheet(true);
 
-        const snapshotSession = this.session;
-        const pinData = this.sessionToPinData(snapshotSession);
+        if (!deferWriteUntilSharper) {
+            this.persistNewSession(this.session);
+        }
+    }
+
+    private persistNewSession(targetSession: ActivePinSession) {
+        if (targetSession.persisted) return;
+        targetSession.persisted = true;
+        const pinData = this.sessionToPinData(targetSession);
+        const file = targetSession.file;
+        const heading = targetSession.heading;
+        const asBullet = this.settings.quickPinAsBullet ?? true;
+
         this.enqueuePersist(async () => {
             const inserted = await appendPinToNote(
                 this.app,
                 file,
                 this.settings,
                 pinData,
-                {
-                    heading,
-                    asBullet: this.settings.quickPinAsBullet ?? true,
-                },
+                { heading, asBullet },
             );
-            snapshotSession.lineIndex = inserted.lineIndex;
+            targetSession.lineIndex = inserted.lineIndex;
         });
     }
 
     private applyGpsRefinement(loc: RealTimeLocation, isRefining: boolean) {
         if (!this.session || this.session.userMovedPin) return;
-        const prevLatLng = this.session.latlng;
-        this.session.latlng = loc.center;
-        this.session.accuracyMeters = loc.accuracy;
-        this.session.altitudeMeters = loc.altitude ?? null;
-        this.session.isRefining = isRefining;
+        const activeSession = this.session;
+        const prevLatLng = activeSession.latlng;
+        const prevLabel = activeSession.label;
+        const nextCenter = normalizeLatLng(loc.center);
 
-        this.activeMarker?.setLatLng(loc.center);
-        this.drawAccuracyCircle(loc.center, loc.accuracy, true);
+        activeSession.latlng = nextCenter;
+        activeSession.accuracyMeters = loc.accuracy;
+        activeSession.altitudeMeters = loc.altitude ?? null;
+        activeSession.isRefining = isRefining;
+
+        this.activeMarker?.setLatLng(nextCenter);
+        this.drawAccuracyCircle(nextCenter, loc.accuracy, true);
         this.renderActivePinSheet();
 
-        const activeSession = this.session;
+        const quality = classifyAccuracy(loc.accuracy);
+        if (!activeSession.persisted) {
+            if (quality !== 'approximate' || !isRefining) {
+                this.persistNewSession(activeSession);
+            }
+            return;
+        }
+
         const pinData = this.sessionToPinData(activeSession);
+        const file = activeSession.file;
         this.enqueuePersist(async () => {
             const res = await updatePinInNote(
                 this.app,
-                activeSession.file,
+                file,
                 activeSession.lineIndex,
                 prevLatLng,
                 pinData,
+                prevLabel,
             );
             if (res && this.session === activeSession) {
                 activeSession.lineIndex = res.lineIndex;
@@ -413,6 +481,7 @@ export class PinDropController {
         const map = this.mapContainer.display.map;
         if (!map) return;
 
+        const normalizedCenter = normalizeLatLng(latlng);
         const existingCount = this.countPinsInFile(target.file);
         const label = formatDefaultPinLabel(
             this.settings.quickPinLabelFormat ?? 'time',
@@ -420,7 +489,7 @@ export class PinDropController {
         );
         const precisionMeters = computeZoomTouchPrecisionMeters(
             map,
-            latlng,
+            normalizedCenter,
             18,
         );
 
@@ -429,7 +498,7 @@ export class PinDropController {
             file: target.file,
             heading: target.heading,
             lineIndex: undefined,
-            latlng,
+            latlng: normalizedCenter,
             accuracyMeters: precisionMeters,
             isRefining: false,
             altitudeMeters: null,
@@ -437,27 +506,13 @@ export class PinDropController {
             note: '',
             tags: [],
             userMovedPin: false,
+            persisted: false,
         };
 
-        this.drawDraggablePin(latlng);
-        this.drawAccuracyCircle(latlng, precisionMeters, false);
-        this.renderActivePinSheet();
-
-        const snapshotSession = this.session;
-        const pinData = this.sessionToPinData(snapshotSession);
-        this.enqueuePersist(async () => {
-            const inserted = await appendPinToNote(
-                this.app,
-                target.file,
-                this.settings,
-                pinData,
-                {
-                    heading: target.heading,
-                    asBullet: this.settings.quickPinAsBullet ?? true,
-                },
-            );
-            snapshotSession.lineIndex = inserted.lineIndex;
-        });
+        this.drawDraggablePin(normalizedCenter);
+        this.drawAccuracyCircle(normalizedCenter, precisionMeters, false);
+        this.renderActivePinSheet(true);
+        this.persistNewSession(this.session);
     }
 
     public openExistingMarker(marker: FileMarker) {
@@ -466,25 +521,22 @@ export class PinDropController {
 
         const map = this.mapContainer.display.map;
         if (!map) return;
+        const normalizedCenter = normalizeLatLng(marker.location);
         const precisionMeters = computeZoomTouchPrecisionMeters(
             map,
-            marker.location,
+            normalizedCenter,
             18,
         );
 
-        const inlineTags = normalizePinTags(
-            marker.tags.filter((t) => {
-                // Keep only tags explicitly attached to this pin (exclude frontmatter-only file tags when editing line)
-                return t.length > 0;
-            }),
-        );
+        // Use strictly inlineTags (never frontmatter/other-line file tags)
+        const inlineTags = normalizePinTags(marker.inlineTags);
 
         this.session = {
             source: 'existing',
             file: marker.file,
             heading: marker.fileHeading?.heading ?? null,
             lineIndex: marker.fileLine,
-            latlng: marker.location,
+            latlng: normalizedCenter,
             accuracyMeters: precisionMeters,
             isRefining: false,
             altitudeMeters: null,
@@ -492,11 +544,12 @@ export class PinDropController {
             note: marker.inlineNote ?? '',
             tags: inlineTags,
             userMovedPin: false,
+            persisted: true,
         };
 
-        this.drawDraggablePin(marker.location);
-        this.drawAccuracyCircle(marker.location, precisionMeters, false);
-        this.renderActivePinSheet();
+        this.drawDraggablePin(normalizedCenter);
+        this.drawAccuracyCircle(normalizedCenter, precisionMeters, false);
+        this.renderActivePinSheet(true);
     }
 
     private drawDraggablePin(latlng: leaflet.LatLng) {
@@ -512,6 +565,7 @@ export class PinDropController {
                 icon: 'fa-map-pin',
                 markerColor: 'red',
             },
+            [],
             this.plugin.iconFactory,
         );
         const marker = leaflet.marker(latlng, {
@@ -521,7 +575,7 @@ export class PinDropController {
         });
 
         marker.on('drag', () => {
-            const next = marker.getLatLng();
+            const next = normalizeLatLng(marker.getLatLng());
             if (!this.session) return;
             this.session.userMovedPin = true;
             if (this.session.isRefining) {
@@ -534,30 +588,40 @@ export class PinDropController {
         });
 
         marker.on('dragend', () => {
-            const next = marker.getLatLng();
+            this.flushPendingDraft();
+            const next = normalizeLatLng(marker.getLatLng());
             if (!this.session) return;
-            const prevLatLng = this.session.latlng;
-            this.session.latlng = next;
-            this.session.userMovedPin = true;
-            this.session.source =
-                this.session.source === 'gps' ? 'thumb' : this.session.source;
+            const activeSession = this.session;
+            const prevLatLng = activeSession.latlng;
+            const prevLabel = activeSession.label;
+
+            activeSession.latlng = next;
+            activeSession.userMovedPin = true;
+            activeSession.source =
+                activeSession.source === 'gps' ? 'thumb' : activeSession.source;
             const touchMeters = computeZoomTouchPrecisionMeters(map, next, 18);
-            this.session.accuracyMeters = touchMeters;
+            activeSession.accuracyMeters = touchMeters;
             this.drawAccuracyCircle(next, touchMeters, false);
             this.renderActivePinSheet();
 
-            const snapshot = this.session;
-            const pinData = this.sessionToPinData(snapshot);
+            if (!activeSession.persisted) {
+                this.persistNewSession(activeSession);
+                return;
+            }
+
+            const pinData = this.sessionToPinData(activeSession);
+            const file = activeSession.file;
             this.enqueuePersist(async () => {
                 const res = await updatePinInNote(
                     this.app,
-                    snapshot.file,
-                    snapshot.lineIndex,
+                    file,
+                    activeSession.lineIndex,
                     prevLatLng,
                     pinData,
+                    prevLabel,
                 );
-                if (res) {
-                    snapshot.lineIndex = res.lineIndex;
+                if (res && this.session === activeSession) {
+                    activeSession.lineIndex = res.lineIndex;
                 }
             });
         });
@@ -667,6 +731,9 @@ export class PinDropController {
             return;
         }
 
+        if (this.sheetHostEl && !this.sheetHostEl.isConnected) {
+            this.sheetHostEl = null;
+        }
         if (!this.sheetHostEl) {
             this.sheetHostEl = mapDiv.createDiv('mv-pin-drop-sheet-host');
         }
@@ -678,7 +745,10 @@ export class PinDropController {
                 onDropCrosshair: () => {
                     const center = this.mapContainer.display.map?.getCenter();
                     if (center) {
-                        void this.dropPinAtLatLng(center, 'crosshair');
+                        void this.dropPinAtLatLng(
+                            normalizeLatLng(center),
+                            'crosshair',
+                        );
                     }
                 },
                 onCancelCrosshair: () => {
@@ -690,33 +760,46 @@ export class PinDropController {
                     tags: string[];
                 }) => {
                     if (!this.session) return;
+                    const activeSession = this.session;
+                    const normalizedTags = normalizePinTags(updates.tags);
                     const changed =
-                        updates.label !== this.session.label ||
-                        updates.note !== this.session.note ||
-                        updates.tags.join(',') !== this.session.tags.join(',');
+                        updates.label !== activeSession.label ||
+                        updates.note !== activeSession.note ||
+                        normalizedTags.join(',') !==
+                            activeSession.tags.join(',');
                     if (!changed) return;
-                    this.session.label = updates.label;
-                    this.session.note = updates.note;
-                    this.session.tags = normalizePinTags(updates.tags);
-                    const snapshot = this.session;
-                    const pinData = this.sessionToPinData(snapshot);
+
+                    const prevLabel = activeSession.label;
+                    const targetLatLng = activeSession.latlng;
+                    activeSession.label = updates.label;
+                    activeSession.note = updates.note;
+                    activeSession.tags = normalizedTags;
+
+                    if (!activeSession.persisted) {
+                        this.persistNewSession(activeSession);
+                        return;
+                    }
+
+                    const pinData = this.sessionToPinData(activeSession);
+                    const file = activeSession.file;
                     this.enqueuePersist(async () => {
                         const res = await updatePinInNote(
                             this.app,
-                            snapshot.file,
-                            snapshot.lineIndex,
-                            snapshot.latlng,
+                            file,
+                            activeSession.lineIndex,
+                            targetLatLng,
                             pinData,
+                            prevLabel,
                         );
-                        if (res) {
-                            snapshot.lineIndex = res.lineIndex;
+                        if (res && this.session === activeSession) {
+                            activeSession.lineIndex = res.lineIndex;
                         }
                     });
                 },
                 onLockGps: () => {
                     const locked = this.acquisitionHandle?.lockNow();
-                    if (locked && this.session) {
-                        this.applyGpsRefinement(locked, false);
+                    if (locked && this.session && !this.session.persisted) {
+                        this.persistNewSession(this.session);
                     }
                 },
                 onRetryGps: () => {
@@ -725,20 +808,28 @@ export class PinDropController {
                 },
                 onOpenInNote: () => {
                     if (!this.session) return;
-                    const file = this.session.file;
-                    const line = this.session.lineIndex;
-                    void this.jumpToNoteLine(file, line);
+                    this.flushPendingDraft();
+                    const activeSession = this.session;
+                    const file = activeSession.file;
+                    void this.persistQueue.then(() =>
+                        this.jumpToNoteLine(file, activeSession.lineIndex),
+                    );
                 },
                 onDeletePin: () => {
                     if (!this.session) return;
-                    const snapshot = this.session;
-                    this.closeAll();
+                    const activeSession = this.session;
+                    const targetLatLng = activeSession.latlng;
+                    const targetLabel = activeSession.label;
+                    const wasPersisted = activeSession.persisted;
+                    this.closeAll(false);
+                    if (!wasPersisted) return;
                     this.enqueuePersist(async () => {
                         const removed = await deletePinFromNote(
                             this.app,
-                            snapshot.file,
-                            snapshot.lineIndex,
-                            snapshot.latlng,
+                            activeSession.file,
+                            activeSession.lineIndex,
+                            targetLatLng,
+                            targetLabel,
                         );
                         if (removed) {
                             new Notice('Pin removed from note.');
@@ -755,35 +846,37 @@ export class PinDropController {
     private retryGpsForCurrentPin() {
         if (!this.session) return;
         this.stopAcquisition();
-        this.session.source = 'gps';
-        this.session.userMovedPin = false;
-        this.session.isRefining = true;
+        const activeSession = this.session;
+        activeSession.source = 'gps';
+        activeSession.userMovedPin = false;
+        activeSession.isRefining = true;
         this.renderActivePinSheet();
 
-        this.acquisitionHandle = startLocationAcquisition(
-            this.app,
-            this.settings,
-            {
-                targetAccuracyMeters: 12,
-                maxWaitMs: 7000,
-                warmCacheMaxAgeMs: 0,
-                showNotices: false,
-                onProgress: (loc, _q, isRefining) => {
-                    if (this.session && !this.session.userMovedPin) {
-                        this.applyGpsRefinement(loc, isRefining);
-                    }
-                },
-            },
-        );
-        void this.acquisitionHandle.promise.then((finalLoc) => {
-            this.acquisitionHandle = null;
-            if (this.session) {
-                if (finalLoc && !this.session.userMovedPin) {
-                    this.applyGpsRefinement(finalLoc, false);
-                } else {
-                    this.session.isRefining = false;
-                    this.renderActivePinSheet();
+        const handle = startLocationAcquisition(this.app, this.settings, {
+            targetAccuracyMeters: 12,
+            maxWaitMs: 7000,
+            warmCacheMaxAgeMs: 0,
+            showNotices: false,
+            onProgress: (loc, _q, isRefining) => {
+                if (this.acquisitionHandle !== handle) return;
+                if (
+                    this.session === activeSession &&
+                    !activeSession.userMovedPin
+                ) {
+                    this.applyGpsRefinement(loc, isRefining);
                 }
+            },
+        });
+        this.acquisitionHandle = handle;
+        void handle.promise.then((finalLoc) => {
+            if (this.acquisitionHandle !== handle) return;
+            this.acquisitionHandle = null;
+            if (this.session === activeSession) {
+                activeSession.isRefining = false;
+                if (!activeSession.persisted && finalLoc) {
+                    this.persistNewSession(activeSession);
+                }
+                this.renderActivePinSheet();
             }
             if (finalLoc) {
                 new Notice(
@@ -800,7 +893,19 @@ export class PinDropController {
         });
     }
 
-    public closeAll() {
+    private flushPendingDraft() {
+        if (this.session && this.sheetInstance) {
+            this.sheetInstance.flushDraft();
+        }
+    }
+
+    public closeAll(flushDraft = true) {
+        if (flushDraft) {
+            this.flushPendingDraft();
+            if (this.session && !this.session.persisted) {
+                this.persistNewSession(this.session);
+            }
+        }
         this.stopAcquisition();
         this.isCrosshairActive = false;
         this.session = null;
@@ -946,6 +1051,7 @@ export class PinDropController {
     }
 
     private countPinsInFile(file: TFile): number {
+        if (!this.plugin.layerCache) return 0;
         let count = 0;
         for (const layer of this.plugin.layerCache.layers) {
             if (layer instanceof FileMarker && layer.file?.path === file.path) {

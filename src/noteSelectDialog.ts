@@ -1,6 +1,6 @@
 import { App, SuggestModal, TFile } from 'obsidian';
 
-import MapViewPlugin from 'src/main';
+import type MapViewPlugin from 'src/main';
 import { type PluginSettings } from 'src/settings';
 
 interface SuggestModalWithChooser<T> {

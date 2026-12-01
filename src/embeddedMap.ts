@@ -9,6 +9,7 @@ import MapViewPlugin from 'src/main';
 import { MapContainer, type ViewSettings } from 'src/mapContainer';
 import { getCodeBlock, type MapState } from 'src/mapState';
 import { findOpenMapView } from 'src/pluginHelpers';
+import * as regex from 'src/regex';
 import { type PluginSettings } from 'src/settings';
 import { getEditor } from 'src/utils';
 
@@ -132,10 +133,10 @@ export class EmbeddedMap {
             }
         }
         if (state.query) {
-            const headingMatch = state.query.match(
-                /heading:"((?:[^"]|\\")+?)"/,
-            );
-            if (headingMatch) {
+            const headingMatch = Array.from(
+                state.query.matchAll(regex.HEADING_QUERY_WITH_HEADER),
+            )[0];
+            if (headingMatch?.[1]) {
                 this.mapContainer.sourceHeading = headingMatch[1].replace(
                     /\\([\\"])/g,
                     '$1',
@@ -178,8 +179,12 @@ export class EmbeddedMap {
             this.mapContainer.display.map.invalidateSize();
             const mapSize = this.mapContainer.display.map.getSize();
             if (mapSize.x > 0 && mapSize.y > 0) {
-                // On a size invalidation, if the state requires us to auto-fit, we must run it again
-                if (this.mapContainer.getState().autoFit)
+                // On a size invalidation, if the state requires us to auto-fit, we must run it again,
+                // unless the user is actively dropping/editing a pin (e.g. iOS soft keyboard opening).
+                if (
+                    this.mapContainer.getState().autoFit &&
+                    !this.mapContainer.pinDropController?.hasActiveSession()
+                )
                     void this.mapContainer.autoFitMapToMarkers();
             }
         }
