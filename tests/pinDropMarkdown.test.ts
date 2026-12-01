@@ -4,6 +4,7 @@ import { FileMarker } from 'src/fileMarker';
 import {
     appendPinToContent,
     buildEmbeddedListMapCodeBlock,
+    computeQuickDropInsertion,
     deletePinInContent,
     detectGeoListRange,
     formatCoordinatePair,
@@ -12,6 +13,7 @@ import {
     normalizePinTags,
     parseInlinePinTail,
     replacePinInContent,
+    updatePinCoordsInContent,
 } from 'src/pinListUtils';
 import { Query } from 'src/query';
 import { describe, expect, it } from 'vitest';
@@ -332,5 +334,164 @@ describe('pinListUtils — Markdown pin-list formatting & parsing', () => {
         b.tags = ['#vantage', '#plume', '#fieldwork'];
 
         expect(a.isSame(b)).toBe(false);
+    });
+
+    it('resolves pins on line 0 (hintLine undefined), last line after shrink, and co-located pins by label', () => {
+        const content = [
+            '- [Pin A](geo:-26.512345,29.187654) First',
+            '- [Pin B](geo:-26.512345,29.187654) Second',
+        ].join('\n');
+
+        // hintLine === undefined MUST still check line 0
+        const res0 = replacePinInContent(
+            content,
+            undefined,
+            new leaflet.LatLng(-26.512345, 29.187654),
+            {
+                lat: -26.512345,
+                lng: 29.187654,
+                label: 'Pin A',
+                note: 'Edited first',
+            },
+            'Pin A',
+        );
+        expect(res0?.lineIndex).toBe(0);
+        expect(res0?.updatedContent.split('\n')[0]).toContain('Edited first');
+
+        // Stale hintLine=0 targeting co-located Pin B must NOT overwrite Pin A!
+        const resB = replacePinInContent(
+            content,
+            0,
+            new leaflet.LatLng(-26.512345, 29.187654),
+            {
+                lat: -26.512345,
+                lng: 29.187654,
+                label: 'Pin B',
+                note: 'Edited second',
+            },
+            'Pin B',
+        );
+        expect(resB?.lineIndex).toBe(1);
+        expect(resB?.updatedContent.split('\n')[0]).toBe(
+            '- [Pin A](geo:-26.512345,29.187654) First',
+        );
+
+        // Stale hintLine beyond file length (after shrink) must still check last line
+        const resShrink = replacePinInContent(
+            content,
+            10,
+            new leaflet.LatLng(-26.512345, 29.187654),
+            {
+                lat: -26.512345,
+                lng: 29.187654,
+                label: 'Pin B',
+                note: 'Shrink safe',
+            },
+            'Pin B',
+        );
+        expect(resShrink?.lineIndex).toBe(1);
+    });
+
+    it('skips YAML frontmatter # comments in appendPinToContent and preserves indentation on multi-pin delete', () => {
+        const noteWithYamlComment = [
+            '---',
+            '# Stops',
+            'locations:',
+            '---',
+            '## Stops',
+            '- [17:14](geo:-26.51,29.18) One',
+        ].join('\n');
+        const appended = appendPinToContent(
+            noteWithYamlComment,
+            '- [17:20](geo:-26.52,29.19) Two',
+            'Stops',
+        );
+        expect(appended.insertedLine).toBe(6);
+        expect(appended.updatedContent.split('\n')[2]).toBe('locations:');
+
+        const indented =
+            '    - [A](geo:-26.5,29.1) [B](geo:-26.6,29.2) keep indent';
+        const del = deletePinInContent(
+            indented,
+            0,
+            new leaflet.LatLng(-26.5, 29.1),
+            'A',
+        );
+        expect(del?.updatedContent).toBe(
+            '    - [B](geo:-26.6,29.2) keep indent',
+        );
+    });
+
+    it('updates only coordinates on pure drag without rewriting tag:foo syntax', () => {
+        const line = '- [Old](geo:-26.51,29.18) tag:vantage keep prose';
+        const res = updatePinCoordsInContent(
+            line,
+            0,
+            new leaflet.LatLng(-26.51, 29.18),
+            new leaflet.LatLng(-26.52, 29.19),
+            'Old',
+        );
+        expect(res?.updatedContent).toBe(
+            '- [Old](geo:-26.52,29.19) tag:vantage keep prose',
+        );
+    });
+
+    it('handles heading:"..." containing tag:#foo and trailing backslashes without boon-js errors', () => {
+        const app = new App();
+        const file = new TFile();
+        file.path = 'Recon/Tags.md';
+        file.name = 'Tags.md';
+        file.basename = 'Tags';
+
+        const m = new FileMarker(file, new leaflet.LatLng(-26.51, 29.18));
+        m.fileHeading = {
+            heading: 'Stops tag:#fieldwork',
+            level: 2,
+            position: {
+                start: { line: 1, col: 0, offset: 0 },
+                end: { line: 1, col: 25, offset: 25 },
+            },
+        };
+        const q = new Query(
+            app,
+            'path:"Recon/Tags.md" AND heading:"Stops tag:#fieldwork"',
+        );
+        expect(q.testLayer(m)).toBe(true);
+
+        const trailingBlock = buildEmbeddedListMapCodeBlock({
+            heading: 'Route\\',
+        });
+        const match = trailingBlock.match(/```mapview\n([\s\S]*?)\n```/);
+        const parsed = JSON.parse(match![1]) as { query: string };
+        expect(
+            () => new Query(app, parsed.query.replace('$filename$', file.path)),
+        ).not.toThrow();
+    });
+
+    it('computes frontmatter-safe and heading-safe quick-drop insertions', () => {
+        // Frontmatter with NO trailing newline
+        const noNewlineFm = '---\nlocations: ""\n---';
+        const plan1 = computeQuickDropInsertion(
+            noNewlineFm,
+            { line: 0, ch: 0 },
+            true,
+            '[17:14 ⏳](geo:pending-1)',
+        );
+        expect(plan1.insertLine).toBe(2);
+        expect(plan1.insertCh).toBe(3);
+        expect(plan1.insertText).toBe('\n- [17:14 ⏳](geo:pending-1) ');
+
+        // Cursor in frontmatter above `# Heading` must NOT prepend inline onto `# Heading`
+        const withHeading = '---\nlocations: ""\n---\n# Heading\nBody';
+        const plan2 = computeQuickDropInsertion(
+            withHeading,
+            { line: 0, ch: 0 },
+            true,
+            '[17:14 ⏳](geo:pending-2)',
+        );
+        expect(plan2.insertLine).toBe(3);
+        expect(plan2.insertCh).toBe(0);
+        expect(plan2.insertText).toBe('- [17:14 ⏳](geo:pending-2) \n');
+        expect(plan2.cursorLine).toBe(3);
     });
 });

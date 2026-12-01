@@ -196,6 +196,7 @@ function findMatchingGeoLinkInLine(
     expectedLng: number,
     toleranceDeg: number,
     expectedLabel?: string,
+    requireLabel = false,
 ): RegExpMatchArray | null {
     const matches = Array.from(line.matchAll(regex.INLINE_LOCATION_WITH_TAGS));
     if (matches.length === 0) return null;
@@ -217,8 +218,7 @@ function findMatchingGeoLinkInLine(
                 sanitizePinLabel(m.groups?.name ?? '') === normalizedExpected,
         );
         if (exactLabelMatch) return exactLabelMatch;
-        // When checking loosely (e.g. shifted hintLine), require label match if one was supplied
-        if (toleranceDeg > 2e-5) return null;
+        if (requireLabel) return null;
     }
 
     return candidates[0];
@@ -231,32 +231,41 @@ function resolvePinLineIndex(
     expectedLng: number,
     expectedLabel?: string,
 ): { lineIndex: number; match: RegExpMatchArray } | null {
-    // Pass 1: tight tolerance (~1.1 m) with label preference; Pass 2: wider (~11 m) with label guard
-    const passes: Array<{ tol: number; label?: string }> = [
-        { tol: 1e-5, label: expectedLabel },
-        { tol: 1e-4, label: expectedLabel },
-    ];
-    for (const pass of passes) {
-        if (
-            hintLine !== undefined &&
-            hintLine >= 0 &&
-            hintLine < lines.length
-        ) {
-            const direct = findMatchingGeoLinkInLine(
-                lines[hintLine],
-                expectedLat,
-                expectedLng,
-                pass.tol,
-                pass.label,
-            );
-            if (direct) return { lineIndex: hintLine, match: direct };
-        }
+    if (lines.length === 0) return null;
 
-        // Search outward from hintLine if concurrent edits shifted line numbers
-        const start =
-            hintLine !== undefined
-                ? Math.max(0, Math.min(lines.length - 1, hintLine))
-                : 0;
+    // 3 explicit passes:
+    // 1) tight (~1.1 m) + exact label, 2) wider (~11 m) + exact label,
+    // 3) tight (~1.1 m) coordinate-only fallback if label was renamed externally.
+    const passes: Array<{ tol: number; requireLabel: boolean }> =
+        expectedLabel !== undefined
+            ? [
+                  { tol: 1e-5, requireLabel: true },
+                  { tol: 1e-4, requireLabel: true },
+                  { tol: 1e-5, requireLabel: false },
+              ]
+            : [
+                  { tol: 1e-5, requireLabel: false },
+                  { tol: 1e-4, requireLabel: false },
+              ];
+
+    const start =
+        hintLine !== undefined
+            ? Math.max(0, Math.min(lines.length - 1, hintLine))
+            : 0;
+
+    for (const pass of passes) {
+        // Always check `start` first (offset 0) so line 0 and post-shrink last line are never skipped
+        const direct = findMatchingGeoLinkInLine(
+            lines[start],
+            expectedLat,
+            expectedLng,
+            pass.tol,
+            expectedLabel,
+            pass.requireLabel,
+        );
+        if (direct) return { lineIndex: start, match: direct };
+
+        // Search outward from `start` if concurrent edits shifted line numbers
         for (let offset = 1; offset < lines.length; offset++) {
             for (const idx of [start - offset, start + offset]) {
                 if (idx < 0 || idx >= lines.length) continue;
@@ -265,7 +274,8 @@ function resolvePinLineIndex(
                     expectedLat,
                     expectedLng,
                     pass.tol,
-                    pass.label,
+                    expectedLabel,
+                    pass.requireLabel,
                 );
                 if (found) return { lineIndex: idx, match: found };
             }
@@ -359,15 +369,74 @@ export function deletePinInContent(
     } else {
         const before = line.slice(0, matchIndex);
         const after = line.slice(matchIndex + resolved.match[0].length);
-        lines[resolved.lineIndex] = `${before}${after}`
+        const combined = `${before}${after}`;
+        const indentMatch = combined.match(/^(\s*)/);
+        const leadingIndent = indentMatch ? indentMatch[1] : '';
+        const body = combined
+            .slice(leadingIndent.length)
             .replace(/\s{2,}/g, ' ')
             .trimEnd();
+        lines[resolved.lineIndex] = `${leadingIndent}${body}`;
     }
 
     return {
         updatedContent: lines.join('\n'),
         removedLineIndex: resolved.lineIndex,
     };
+}
+
+/**
+ * Updates only the `(geo:lat,lng)` coordinates of an existing inline pin without
+ * altering its label, `tag:...` / `#tag` syntax, or surrounding prose.
+ */
+export function updatePinCoordsInContent(
+    content: string,
+    hintLine: number | undefined,
+    oldLatLng: leaflet.LatLng,
+    newLatLng: leaflet.LatLng,
+    expectedLabel?: string,
+): { updatedContent: string; lineIndex: number } | null {
+    const lines = content.split('\n');
+    const resolved = resolvePinLineIndex(
+        lines,
+        hintLine,
+        oldLatLng.lat,
+        oldLatLng.lng,
+        expectedLabel,
+    );
+    if (!resolved) return null;
+
+    const line = lines[resolved.lineIndex];
+    const matchIndex = resolved.match.index ?? 0;
+    const linkText = resolved.match.groups?.link ?? resolved.match[0];
+    const geoStart = linkText.indexOf('(geo:');
+    if (geoStart < 0) return null;
+    const newCoords = formatCoordinatePair(newLatLng.lat, newLatLng.lng);
+    const updatedLink = `${linkText.slice(0, geoStart)}(geo:${newCoords})`;
+    lines[resolved.lineIndex] =
+        line.slice(0, matchIndex) +
+        updatedLink +
+        line.slice(matchIndex + linkText.length);
+    return {
+        updatedContent: lines.join('\n'),
+        lineIndex: resolved.lineIndex,
+    };
+}
+
+/**
+ * Returns the line index immediately AFTER YAML frontmatter (or 0 if none exists).
+ * If frontmatter exists and ends on the last line of the file (no trailing newline),
+ * returns `lines.length`.
+ */
+export function findYamlFrontmatterEndLine(lines: string[]): number {
+    if (lines.length < 2 || lines[0].trim() !== '---') return 0;
+    for (let i = 1; i < lines.length; i++) {
+        const trimmed = lines[i].trim();
+        if (trimmed === '---' || trimmed === '...') {
+            return i + 1;
+        }
+    }
+    return 0;
 }
 
 /**
@@ -412,12 +481,13 @@ export function appendPinToContent(
 ): { updatedContent: string; insertedLine: number } {
     const lines = content.length > 0 ? content.split('\n') : [];
     const fenced = computeFencedLineMask(lines);
+    const bodyStartLine = findYamlFrontmatterEndLine(lines);
 
     if (heading && heading.trim().length > 0) {
         const normalizedTarget = heading.trim().toLowerCase();
         let headingIdx = -1;
         let headingLevel = 0;
-        for (let i = 0; i < lines.length; i++) {
+        for (let i = bodyStartLine; i < lines.length; i++) {
             if (fenced[i]) continue;
             const hm = lines[i].match(/^(#{1,6})\s+(.+?)\s*#*\s*$/);
             if (hm && hm[2].trim().toLowerCase() === normalizedTarget) {
@@ -544,7 +614,153 @@ export function detectGeoListRange(
 }
 
 export function escapeQueryQuotes(value: string): string {
-    return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    // Strip trailing backslashes so boon-js never mistakes a trailing `\\"` for an escaped quote
+    return value
+        .replace(/\\+$/, '')
+        .replace(/\\/g, '\\\\')
+        .replace(/"/g, '\\"');
+}
+
+export type EditorInsertionPlan = {
+    insertLine: number;
+    insertCh: number;
+    insertText: string;
+    cursorLine: number;
+    cursorCh: number;
+    trackedLine: number;
+};
+
+/**
+ * Computes a YAML-frontmatter-safe, heading-safe insertion plan for one-tap
+ * quick GPS drops in the Markdown editor.
+ */
+export function computeQuickDropInsertion(
+    content: string,
+    rawCursor: { line: number; ch: number },
+    asBullet: boolean,
+    pendingLink: string,
+): EditorInsertionPlan {
+    const lines = content.split('\n');
+    const bodyStartLine = findYamlFrontmatterEndLine(lines);
+    const bulletPrefix = asBullet ? '- ' : '';
+
+    // Case 1: Frontmatter ends on the final line of the file (no trailing newline after `---`)
+    if (bodyStartLine >= lines.length && bodyStartLine > 0) {
+        const lastIdx = lines.length - 1;
+        const insertText = `\n${bulletPrefix}${pendingLink} `;
+        return {
+            insertLine: lastIdx,
+            insertCh: lines[lastIdx].length,
+            insertText,
+            cursorLine: lastIdx + 1,
+            cursorCh: `${bulletPrefix}${pendingLink} `.length,
+            trackedLine: lastIdx + 1,
+        };
+    }
+
+    // Case 2: Cursor is inside YAML frontmatter — relocate cleanly below frontmatter
+    if (rawCursor.line < bodyStartLine) {
+        const firstBodyText = lines[bodyStartLine] ?? '';
+        if (firstBodyText.trim().length === 0) {
+            const insertText = `${bulletPrefix}${pendingLink} `;
+            return {
+                insertLine: bodyStartLine,
+                insertCh: 0,
+                insertText,
+                cursorLine: bodyStartLine,
+                cursorCh: insertText.length,
+                trackedLine: bodyStartLine,
+            };
+        }
+        // First body line has content (e.g. `# Heading`) — insert a dedicated line ABOVE it
+        const lineText = `${bulletPrefix}${pendingLink} `;
+        return {
+            insertLine: bodyStartLine,
+            insertCh: 0,
+            insertText: `${lineText}\n`,
+            cursorLine: bodyStartLine,
+            cursorCh: lineText.length,
+            trackedLine: bodyStartLine,
+        };
+    }
+
+    // Case 3: Normal body cursor
+    const lineIdx = Math.max(0, Math.min(lines.length - 1, rawCursor.line));
+    const currentLine = lines[lineIdx] ?? '';
+    const isEmptyBulletLine = /^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?$/.test(
+        currentLine,
+    );
+
+    if (asBullet) {
+        if (isEmptyBulletLine) {
+            const insertText = `${pendingLink} `;
+            return {
+                insertLine: lineIdx,
+                insertCh: currentLine.length,
+                insertText,
+                cursorLine: lineIdx,
+                cursorCh: currentLine.length + insertText.length,
+                trackedLine: lineIdx,
+            };
+        }
+        if (currentLine.trim().length === 0) {
+            const insertText = `- ${pendingLink} `;
+            return {
+                insertLine: lineIdx,
+                insertCh: 0,
+                insertText,
+                cursorLine: lineIdx,
+                cursorCh: insertText.length,
+                trackedLine: lineIdx,
+            };
+        }
+        if (rawCursor.ch >= currentLine.length) {
+            const insertText = `\n- ${pendingLink} `;
+            return {
+                insertLine: lineIdx,
+                insertCh: currentLine.length,
+                insertText,
+                cursorLine: lineIdx + 1,
+                cursorCh: `- ${pendingLink} `.length,
+                trackedLine: lineIdx + 1,
+            };
+        }
+    }
+
+    const ch = Math.max(0, Math.min(currentLine.length, rawCursor.ch));
+    const insertText = `${pendingLink} `;
+    return {
+        insertLine: lineIdx,
+        insertCh: ch,
+        insertText,
+        cursorLine: lineIdx,
+        cursorCh: ch + insertText.length,
+        trackedLine: lineIdx,
+    };
+}
+
+export async function updatePinCoordsInNote(
+    app: App,
+    file: TFile,
+    hintLine: number | undefined,
+    oldLatLng: leaflet.LatLng,
+    newLatLng: leaflet.LatLng,
+    expectedLabel?: string,
+): Promise<{ lineIndex: number } | null> {
+    let resultLine: number | null = null;
+    await app.vault.process(file, (content) => {
+        const result = updatePinCoordsInContent(
+            content,
+            hintLine,
+            oldLatLng,
+            newLatLng,
+            expectedLabel,
+        );
+        if (!result) return content;
+        resultLine = result.lineIndex;
+        return result.updatedContent;
+    });
+    return resultLine !== null ? { lineIndex: resultLine } : null;
 }
 
 export function buildEmbeddedListMapCodeBlock(
