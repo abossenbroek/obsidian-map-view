@@ -426,10 +426,10 @@ export function createIconElement(
             typeof html === 'object' &&
             html !== null &&
             'nodeType' in html &&
-            (html as Node).nodeType === Node.ELEMENT_NODE
+            html.nodeType === Node.ELEMENT_NODE
         ) {
             const inertDoc = doc.implementation.createHTMLDocument('');
-            const cloned = inertDoc.importNode(html as Node, true);
+            const cloned = inertDoc.importNode(html, true);
             const sanitized = sanitizeImportedNode(cloned);
             if (sanitized) {
                 element.appendChild(doc.importNode(sanitized, true));
