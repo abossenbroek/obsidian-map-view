@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { checkSourceText } from '../scripts/check-docs.mjs';
+import { checkSourceText, type DocLintIssue } from '../scripts/check-docs.mjs';
+
+function rulesOf(issues: DocLintIssue[]): string[] {
+    return issues.map((i) => i.rule);
+}
 
 describe('check-docs AST ESDoc/JSDoc linter', () => {
-    it('passes on cleanly documented module, exports, public methods, destructured params, and async void', () => {
+    it('passes on cleanly documented module, exports, public methods, destructured params, async void, #private, never, generators, and overloads', () => {
         const src = `/**
  * @module sample
  * Sample module for testing.
@@ -23,12 +27,54 @@ export function add(a: number, b: number): number {
 
 /**
  * Run async task with options.
+ * @param label Human-readable task label.
  * @param options Configuration object.
  * @param options.timeout Timeout in milliseconds.
  * @returns Promise that resolves when done.
  */
-export async function run({ timeout }: SampleOptions): Promise<void> {
-    await Promise.resolve(timeout);
+export async function run(
+    label: string,
+    { timeout }: SampleOptions,
+): Promise<void> {
+    await Promise.resolve(label + String(timeout));
+}
+
+/**
+ * Parse a string or number into a number.
+ * @param input Raw value.
+ * @returns Parsed numeric result.
+ */
+export function parse(input: string): number;
+export function parse(input: number): number;
+export function parse(input: string | number): number {
+    return Number(input);
+}
+
+/**
+ * Throw unconditionally.
+ * @param reason Failure reason.
+ * @throws Always throws an error with the provided reason.
+ */
+export function fail(reason: string): never {
+    throw new Error(reason);
+}
+
+/**
+ * Yield sequential numbers.
+ * @param max Upper bound.
+ * @returns Generator yielding numbers from 0 to \`max\`.
+ */
+export function* countUp(max: number) {
+    for (let i = 0; i < max; i++) yield i;
+}
+
+/**
+ * Sum variadic numbers.
+ * @param ...nums Values to sum.
+ * @returns Total sum.
+ */
+export function sumAll(...nums: number[]): number {
+    return nums.reduce((a, b) => a + b, 0);
 }
 
 /** Sample service class. */
@@ -39,26 +85,96 @@ export class Service {
      */
     constructor(private name: string) {}
 
-    /**
-     * Return service identifier.
-     * @returns Current name.
-     */
+    /** @returns Current name. */
     public getName(): string {
         return this.name;
     }
 
-    private internalHelper(x: number): number {
+    /**
+     * Overloaded lookup method.
+     * @param key Lookup key.
+     * @returns Matching string.
+     */
+    public find(key: string): string;
+    public find(key: number): string;
+    public find(key: string | number): string {
+        return String(key);
+    }
+
+    #privateEs2022Helper(x: number): number {
         return x * 2;
+    }
+
+    private internalHelper(x: number): number {
+        return this.#privateEs2022Helper(x);
     }
 }
 `;
         expect(checkSourceText('src/sample.ts', src)).toEqual([]);
     });
 
-    it('catches missing @module header and missing export/method JSDoc', () => {
-        const src = `export function noDoc(x: number): number {
+    it('handles CRLF line endings cleanly without false positives', () => {
+        const src = [
+            '/**',
+            ' * @module crlf',
+            ' * CRLF file.',
+            ' */',
+            '',
+            '/**',
+            ' * Double a number.',
+            ' * @param n Input value.',
+            ' * @returns Twice `n`.',
+            ' */',
+            'export function dbl(n: number): number {',
+            '    return n * 2;',
+            '}',
+        ].join('\r\n');
+        expect(checkSourceText('src/crlf.ts', src)).toEqual([]);
+    });
+
+    it('ignores fenced code blocks, inline backticks, and hyphenated @throws prose', () => {
+        const src = `/** @module examples */
+
+/**
+ * Demonstrate prose referencing \`@param {string}\`, \`@throws Error\`, and \`{@link }\`.
+ *
+ * @example
+ * \`\`\`ts
+ * @Component()
+ * // @param fake Not a real tag
+ * // @throws Error Not a real throws tag
+ * \`\`\`
+ *
+ * @param x Input number.
+ * @returns Incremented number.
+ * @throws Error-prone inputs are rejected.
+ */
+export function demo(x: number): number {
+    return x + 1;
+}
+`;
+        expect(checkSourceText('src/examples.ts', src)).toEqual([]);
+    });
+
+    it('prevents @module header from masking an undocumented first export', () => {
+        const src = `/** @module bleed */
+export type UndocumentedType = { a: number };
+`;
+        expect(rulesOf(checkSourceText('src/bleed.ts', src))).toContain(
+            'missing-export-jsdoc',
+        );
+    });
+
+    it('catches missing @module header, empty JSDoc on non-function exports, and export { local } / export default', () => {
+        const src = `/** */
+export type EmptyDocType = string;
+
+function localFn(x: number): number {
     return x;
 }
+export { localFn };
+
+export default (y: number): number => y;
 
 export class UndocClass {
     public greet(name: string): string {
@@ -66,13 +182,14 @@ export class UndocClass {
     }
 }
 `;
-        const rules = checkSourceText('src/bad.ts', src).map((i) => i.rule);
+        const rules = rulesOf(checkSourceText('src/bad.ts', src));
         expect(rules).toContain('missing-module');
+        expect(rules).toContain('empty-jsdoc');
         expect(rules).toContain('missing-export-jsdoc');
         expect(rules).toContain('missing-method-jsdoc');
     });
 
-    it('catches stale/unknown, missing, duplicate, out-of-order, and empty @param tags', () => {
+    it('catches stale/unknown, missing, duplicate, out-of-order, empty, and excess @param tags including alongside destructured params', () => {
         const src = `/** @module params */
 
 /**
@@ -86,8 +203,23 @@ export class UndocClass {
 export function broken(first: string, second: number, third: boolean): string {
     return first + String(second) + String(third);
 }
+
+/**
+ * Destructured param must NOT disable checking named params or excess params.
+ * @param bogus Wrong name for realFirst.
+ * @param opts Options object.
+ * @param opts.a
+ * @param extra Stale extra param.
+ */
+export function withDestructured(
+    realFirst: string,
+    { a }: { a: number },
+): void {
+    void realFirst;
+    void a;
+}
 `;
-        const rules = checkSourceText('src/params.ts', src).map((i) => i.rule);
+        const rules = rulesOf(checkSourceText('src/params.ts', src));
         expect(rules).toContain('param-order');
         expect(rules).toContain('empty-param-desc');
         expect(rules).toContain('duplicate-param');
@@ -115,7 +247,7 @@ export function syncVoid(x: number): void {
     void x;
 }
 `;
-        const rules = checkSourceText('src/returns.ts', src).map((i) => i.rule);
+        const rules = rulesOf(checkSourceText('src/returns.ts', src));
         expect(rules).toContain('missing-returns');
         expect(rules).toContain('sync-void-returns');
     });
@@ -134,7 +266,7 @@ export function badTags(name: string): string {
     return name;
 }
 `;
-        const rules = checkSourceText('src/hygiene.ts', src).map((i) => i.rule);
+        const rules = rulesOf(checkSourceText('src/hygiene.ts', src));
         expect(rules).toContain('redundant-jsdoc-type');
         expect(rules).toContain('bare-throws');
         expect(rules).toContain('empty-link');

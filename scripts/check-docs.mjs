@@ -12,13 +12,17 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
-const MODULE_TAG_RE = /@module\s+\S+/;
-const REDUNDANT_TYPE_RE = /@(?:param|returns?)\s+\{[^}]+\}/;
-const BARE_THROWS_ERROR_RE = /@throws\s+Error\b/;
+const MODULE_TAG_RE = /(?:^|\s)@module\s+\S+/;
+// CommonMark fenced code block opener: backtick fences cannot contain backticks in the info string
+// (so inline quadruple-backtick code spans like ```` ```mapview ```` at line start are NOT fences).
+const FENCE_RE = /^(?:(`{3,})[^`]*$|(~{3,}).*$)/;
+const REDUNDANT_TYPE_RE = /^@(?:param|returns?)\s+\{[^}]+\}/;
+const BARE_THROWS_ERROR_RE = /^@throws\s+Error(?:\s|$)/;
 const EMPTY_LINK_RE = /\{@link\s*\}/;
+const INLINE_CODE_SPAN_RE = /`[^`]*`/g;
 
 /**
- * Recursively collect all `.ts` files under `dir`, excluding `.d.ts` only if requested.
+ * Recursively collect all `.ts` files under `dir`.
  * @param dir Directory path to walk.
  * @returns Sorted list of TypeScript file paths.
  */
@@ -37,22 +41,23 @@ export function collectTsFiles(dir) {
 }
 
 /**
- * Extract the last `/** ... * /` leading JSDoc comment immediately preceding `node`.
+ * Extract the closest leading `/** ... * /` JSDoc comment attached to `node`,
+ * ignoring top-of-file `@module` header blocks so they cannot mask an undocumented first export.
  * @param node AST node to inspect.
  * @param sourceFile Containing TypeScript source file.
- * @returns Raw comment text and starting line (1-based), or `null` if none.
+ * @returns Raw comment text and 1-based starting line, or `null` if none.
  */
 function getLeadingJsDoc(node, sourceFile) {
     const fullText = sourceFile.getFullText();
     const ranges = ts.getLeadingCommentRanges(fullText, node.getFullStart());
     if (!ranges || ranges.length === 0) return null;
 
-    // Walk backward to find the closest JSDoc block attached to this declaration
     for (let i = ranges.length - 1; i >= 0; i--) {
         const range = ranges[i];
         if (range.kind !== ts.SyntaxKind.MultiLineCommentTrivia) continue;
         const text = fullText.slice(range.pos, range.end);
         if (!text.startsWith('/**') || text.startsWith('/***')) continue;
+        if (MODULE_TAG_RE.test(text)) continue;
         const { line } = sourceFile.getLineAndCharacterOfPosition(range.pos);
         return { text, line: line + 1, pos: range.pos, end: range.end };
     }
@@ -60,28 +65,76 @@ function getLeadingJsDoc(node, sourceFile) {
 }
 
 /**
- * Parse JSDoc summary text and tag entries from a raw `/** ... * /` comment block.
- * @param rawComment Raw JSDoc comment text including delimiters.
- * @returns Parsed summary and structured tags.
+ * Split a raw JSDoc block into cleaned content lines (handling LF and CRLF).
+ * @param rawComment Raw `/** ... * /` comment text.
+ * @returns Array of line strings stripped of leading `*` prefixes.
  */
-function parseJsDocComment(rawComment) {
-    const inner = rawComment
+function splitJsDocLines(rawComment) {
+    return rawComment
         .replace(/^\/\*\*/, '')
         .replace(/\*\/$/, '')
-        .split('\n')
+        .split(/\r?\n/)
         .map((line) => line.replace(/^\s*\*\s?/, ''));
+}
 
+/**
+ * Parse JSDoc summary text and tag entries from a raw `/** ... * /` comment block,
+ * ignoring Markdown fenced code blocks (` ``` ` / `~~~`) so code examples are never misread as tags.
+ * @param rawComment Raw JSDoc comment text including delimiters.
+ * @returns Parsed summary text and structured tag list.
+ */
+function parseJsDocComment(rawComment) {
+    const inner = splitJsDocLines(rawComment);
     const summaryLines = [];
     const tags = [];
     let currentTag = null;
+    let activeFenceChar = null;
+    let activeFenceLen = 0;
 
     for (const line of inner) {
-        const tagMatch = line.match(/^@([a-zA-Z]+)(?:\s+(.*))?$/);
+        const trimmedStart = line.trimStart();
+        const fenceMatch = trimmedStart.match(FENCE_RE);
+        if (fenceMatch) {
+            const fence = fenceMatch[1] ?? fenceMatch[2];
+            const char = fence[0];
+            if (activeFenceChar === null) {
+                activeFenceChar = char;
+                activeFenceLen = fence.length;
+            } else if (
+                char === activeFenceChar &&
+                fence.length >= activeFenceLen &&
+                trimmedStart.slice(fence.length).trim().length === 0
+            ) {
+                activeFenceChar = null;
+                activeFenceLen = 0;
+            }
+            if (currentTag) {
+                currentTag.rest = currentTag.rest
+                    ? `${currentTag.rest}\n${line}`
+                    : line;
+            } else {
+                summaryLines.push(line);
+            }
+            continue;
+        }
+
+        if (activeFenceChar !== null) {
+            if (currentTag) {
+                currentTag.rest = currentTag.rest
+                    ? `${currentTag.rest}\n${line}`
+                    : line;
+            } else {
+                summaryLines.push(line);
+            }
+            continue;
+        }
+
+        const tagMatch = trimmedStart.match(/^@([a-zA-Z]+)(?:\s+(.*))?$/);
         if (tagMatch) {
             if (currentTag) tags.push(currentTag);
             currentTag = {
                 name: tagMatch[1],
-                raw: line,
+                raw: trimmedStart,
                 rest: (tagMatch[2] ?? '').trim(),
             };
         } else if (currentTag) {
@@ -111,7 +164,7 @@ function parseJsDocComment(rawComment) {
  */
 function bodyHasValueReturn(body) {
     if (!body) return false;
-    if (!ts.isBlock(body)) return true; // concise arrow expression body always returns a value
+    if (!ts.isBlock(body)) return true;
 
     let found = false;
     function visit(node) {
@@ -140,7 +193,7 @@ function bodyHasValueReturn(body) {
 /**
  * Classify a function-like node's return expectation for `@returns` linting.
  * @param node Function, method, getter, or arrow function node.
- * @returns `'void'` for explicit sync void, `'value'` when a return value is expected, or `'unknown'`.
+ * @returns `'none'`, `'void'`, `'promise-void'`, `'value'`, or `'unknown'`.
  */
 function classifyReturnExpectation(node) {
     if (
@@ -152,6 +205,9 @@ function classifyReturnExpectation(node) {
     if (ts.isGetAccessorDeclaration(node)) {
         return 'value';
     }
+    if ('asteriskToken' in node && node.asteriskToken) {
+        return 'value';
+    }
 
     const isAsync = Boolean(
         ts.canHaveModifiers(node) &&
@@ -161,6 +217,9 @@ function classifyReturnExpectation(node) {
     );
 
     if (node.type) {
+        if (node.type.kind === ts.SyntaxKind.NeverKeyword) {
+            return 'none';
+        }
         if (node.type.kind === ts.SyntaxKind.VoidKeyword) {
             return isAsync ? 'unknown' : 'void';
         }
@@ -197,11 +256,18 @@ function isExported(node) {
 }
 
 /**
- * Check whether a class member is `private` or `protected`.
+ * Check whether a class member is `private`, `protected`, or an ES2022 `#private` identifier.
  * @param member Class element node.
  * @returns `true` if non-public.
  */
 function isNonPublicMember(member) {
+    if (
+        'name' in member &&
+        member.name &&
+        ts.isPrivateIdentifier(member.name)
+    ) {
+        return true;
+    }
     if (!ts.canHaveModifiers(member)) return false;
     const mods = ts.getModifiers(member);
     if (!mods) return false;
@@ -213,18 +279,44 @@ function isNonPublicMember(member) {
 }
 
 /**
- * Validate raw JSDoc tag syntax (redundant `{Type}`, bare `@throws Error`, empty `{@link}`).
+ * Validate raw JSDoc tag syntax (redundant `{Type}`, bare `@throws Error`, empty `{@link}`),
+ * skipping fenced code blocks and inline backtick spans so prose examples do not false-positive.
  * @param rawComment Raw JSDoc block text.
  * @param filePath File path for diagnostics.
  * @param startLine 1-based starting line of the comment.
  * @param issues Mutable list to append diagnostics to.
  */
 function checkCommentTagHygiene(rawComment, filePath, startLine, issues) {
-    const lines = rawComment.split('\n');
+    const lines = splitJsDocLines(rawComment);
+    let activeFenceChar = null;
+    let activeFenceLen = 0;
+
     for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
+        const trimmedStart = lines[i].trimStart();
         const lineNum = startLine + i;
-        if (REDUNDANT_TYPE_RE.test(line)) {
+
+        const fenceMatch = trimmedStart.match(FENCE_RE);
+        if (fenceMatch) {
+            const fence = fenceMatch[1] ?? fenceMatch[2];
+            const char = fence[0];
+            if (activeFenceChar === null) {
+                activeFenceChar = char;
+                activeFenceLen = fence.length;
+            } else if (
+                char === activeFenceChar &&
+                fence.length >= activeFenceLen &&
+                trimmedStart.slice(fence.length).trim().length === 0
+            ) {
+                activeFenceChar = null;
+                activeFenceLen = 0;
+            }
+            continue;
+        }
+        if (activeFenceChar !== null) continue;
+
+        const withoutInlineCode = trimmedStart.replace(INLINE_CODE_SPAN_RE, '');
+
+        if (REDUNDANT_TYPE_RE.test(withoutInlineCode)) {
             issues.push({
                 file: filePath,
                 line: lineNum,
@@ -233,7 +325,7 @@ function checkCommentTagHygiene(rawComment, filePath, startLine, issues) {
                     'Do not duplicate TypeScript types in @param/@returns `{Type}` braces.',
             });
         }
-        if (BARE_THROWS_ERROR_RE.test(line)) {
+        if (BARE_THROWS_ERROR_RE.test(withoutInlineCode)) {
             issues.push({
                 file: filePath,
                 line: lineNum,
@@ -242,7 +334,7 @@ function checkCommentTagHygiene(rawComment, filePath, startLine, issues) {
                     'Use `@throws When/If ...` or `@throws {Error} ...` instead of bare `@throws Error`.',
             });
         }
-        if (EMPTY_LINK_RE.test(line)) {
+        if (EMPTY_LINK_RE.test(withoutInlineCode)) {
             issues.push({
                 file: filePath,
                 line: lineNum,
@@ -254,7 +346,27 @@ function checkCommentTagHygiene(rawComment, filePath, startLine, issues) {
 }
 
 /**
+ * Verify that a non-function JSDoc block actually contains a summary or tags.
+ * @param symbolName Human-readable declaration name.
+ * @param jsdoc Leading JSDoc descriptor.
+ * @param filePath File path for diagnostics.
+ * @param issues Mutable list to append diagnostics to.
+ */
+function checkNonEmptyJsDoc(symbolName, jsdoc, filePath, issues) {
+    const parsed = parseJsDocComment(jsdoc.text);
+    if (!parsed.summary && parsed.tags.length === 0) {
+        issues.push({
+            file: filePath,
+            line: jsdoc.line,
+            rule: 'empty-jsdoc',
+            message: `JSDoc on '${symbolName}' has no description.`,
+        });
+    }
+}
+
+/**
  * Validate `@param` and `@returns` tags on a documented function-like AST node.
+ * Validates all named parameters by exact name/order even when other parameters are destructured.
  * @param fnNode Function, method, constructor, getter, setter, or arrow function.
  * @param symbolName Human-readable symbol name for error messages.
  * @param jsdoc Parsed JSDoc object (`{ text, line }`).
@@ -290,20 +402,24 @@ function checkFunctionJsDoc(
         }));
 
     const sigNameToIndex = new Map();
+    const destructuredIndices = [];
     for (const p of sigParams) {
         if (p.name !== null) {
             sigNameToIndex.set(p.name, p.index);
+        } else {
+            destructuredIndices.push(p.index);
         }
     }
-    const hasDestructuredParam = sigParams.some((p) => p.name === null);
 
-    // Collect top-level @param tags (ignore nested property docs like `@param opts.foo`)
+    // Collect top-level @param tags and dotted sub-property @param tags
     const docParams = [];
     const seenDocParams = new Set();
+    const subPropertyTags = [];
+
     for (const tag of parsed.tags) {
         if (tag.name !== 'param') continue;
         const m = tag.rest.match(
-            /^(\[)?([A-Za-z0-9_$.]+)(?:=[^\]]*)?\]?(?:\s+-\s+|\s+)?(.*)$/,
+            /^(\[)?(\.\.\.)?([A-Za-z0-9_$.]+)(?:=[^\]]*)?\]?(?:\s+-\s+|\s+)?(.*)$/,
         );
         if (!m) {
             issues.push({
@@ -314,17 +430,17 @@ function checkFunctionJsDoc(
             });
             continue;
         }
-        const rawName = m[2];
-        const desc = (m[3] ?? '').trim();
+        const rawName = m[3];
+        const desc = (m[4] ?? '').trim();
+
         if (rawName.includes('.')) {
-            // Sub-property documentation (e.g. `@param options.timeout`)
-            const rootName = rawName.split('.')[0];
-            if (!hasDestructuredParam && !sigNameToIndex.has(rootName)) {
+            subPropertyTags.push({ rawName, desc });
+            if (!desc) {
                 issues.push({
                     file: filePath,
                     line: jsdoc.line,
-                    rule: 'unknown-param',
-                    message: `@param '${rawName}' on '${symbolName}' does not match any parameter.`,
+                    rule: 'empty-param-desc',
+                    message: `@param '${rawName}' on '${symbolName}' is missing a description.`,
                 });
             }
             continue;
@@ -349,51 +465,83 @@ function checkFunctionJsDoc(
                 message: `@param '${rawName}' on '${symbolName}' is missing a description.`,
             });
         }
+    }
 
-        if (!hasDestructuredParam && !sigNameToIndex.has(rawName)) {
+    // Validate sub-property root names against named params or documented destructured aliases
+    const destructuredDocNames = new Set();
+    let destructuredCursor = 0;
+    for (const dp of docParams) {
+        if (!sigNameToIndex.has(dp.name)) {
+            if (destructuredCursor < destructuredIndices.length) {
+                destructuredDocNames.add(dp.name);
+                destructuredCursor++;
+            } else {
+                issues.push({
+                    file: filePath,
+                    line: jsdoc.line,
+                    rule: 'unknown-param',
+                    message: `@param '${dp.name}' on '${symbolName}' does not match any parameter in signature.`,
+                });
+            }
+        }
+    }
+
+    for (const sub of subPropertyTags) {
+        const rootName = sub.rawName.split('.')[0];
+        if (
+            !sigNameToIndex.has(rootName) &&
+            !destructuredDocNames.has(rootName)
+        ) {
             issues.push({
                 file: filePath,
                 line: jsdoc.line,
                 rule: 'unknown-param',
-                message: `@param '${rawName}' on '${symbolName}' does not match any parameter in signature.`,
+                message: `@param '${sub.rawName}' on '${symbolName}' does not match any parameter.`,
             });
         }
     }
 
-    // Check missing params and parameter order
-    if (!hasDestructuredParam) {
-        for (const p of sigParams) {
-            if (p.name !== null && !seenDocParams.has(p.name)) {
-                issues.push({
-                    file: filePath,
-                    line: jsdoc.line,
-                    rule: 'missing-param',
-                    message: `Missing @param '${p.name}' on '${symbolName}'.`,
-                });
-            }
+    // Every named parameter must be documented
+    for (const p of sigParams) {
+        if (p.name !== null && !seenDocParams.has(p.name)) {
+            issues.push({
+                file: filePath,
+                line: jsdoc.line,
+                rule: 'missing-param',
+                message: `Missing @param '${p.name}' on '${symbolName}'.`,
+            });
         }
-        let prevIndex = -1;
-        for (const dp of docParams) {
-            const idx = sigNameToIndex.get(dp.name);
-            if (idx !== undefined) {
-                if (idx < prevIndex) {
-                    issues.push({
-                        file: filePath,
-                        line: jsdoc.line,
-                        rule: 'param-order',
-                        message: `@param '${dp.name}' on '${symbolName}' is out of signature order.`,
-                    });
-                }
-                prevIndex = idx;
-            }
-        }
-    } else if (docParams.length < sigParams.length) {
+    }
+
+    // If destructured parameters exist, total top-level @param count must cover them
+    if (destructuredIndices.length > 0 && docParams.length < sigParams.length) {
         issues.push({
             file: filePath,
             line: jsdoc.line,
             rule: 'missing-param',
             message: `'${symbolName}' documents ${docParams.length} parameter(s), expected ${sigParams.length}.`,
         });
+    }
+
+    // Check parameter order for all named parameters (and destructured placeholders in slot order)
+    let prevIndex = -1;
+    let slotCursor = 0;
+    for (const dp of docParams) {
+        let idx = sigNameToIndex.get(dp.name);
+        if (idx === undefined && destructuredDocNames.has(dp.name)) {
+            idx = destructuredIndices[slotCursor++];
+        }
+        if (idx !== undefined) {
+            if (idx < prevIndex) {
+                issues.push({
+                    file: filePath,
+                    line: jsdoc.line,
+                    rule: 'param-order',
+                    message: `@param '${dp.name}' on '${symbolName}' is out of signature order.`,
+                });
+            }
+            prevIndex = idx;
+        }
     }
 
     // Check @returns / @return
@@ -511,20 +659,49 @@ export function checkSourceText(filePath, sourceText) {
     }
     scanAllComments(sourceFile);
 
-    // 3. Check top-level declarations and exported class members
+    // Collect local identifiers exported via `export { localName }` (without `from`)
+    const locallyReExportedNames = new Set();
     for (const stmt of sourceFile.statements) {
-        const exported = isExported(stmt);
+        if (
+            ts.isExportDeclaration(stmt) &&
+            !stmt.moduleSpecifier &&
+            stmt.exportClause &&
+            ts.isNamedExports(stmt.exportClause)
+        ) {
+            for (const elem of stmt.exportClause.elements) {
+                locallyReExportedNames.add(
+                    elem.propertyName?.text ?? elem.name.text,
+                );
+            }
+        }
+    }
+
+    // 3. Check top-level declarations and exported class members
+    const documentedFunctionOverloads = new Set();
+
+    for (const stmt of sourceFile.statements) {
         const { line: stmtLine0 } = sourceFile.getLineAndCharacterOfPosition(
             stmt.getStart(sourceFile),
         );
         const stmtLine = stmtLine0 + 1;
 
         if (ts.isFunctionDeclaration(stmt)) {
-            // Skip overload implementation if an overload signature precedes it without own doc,
-            // or check every declaration with a body or exported signature.
-            const name = stmt.name?.text ?? '<anonymous>';
+            const name = stmt.name?.text ?? '<default>';
+            const exported =
+                isExported(stmt) ||
+                Boolean(
+                    stmt.name && locallyReExportedNames.has(stmt.name.text),
+                );
             const jsdoc = getLeadingJsDoc(stmt, sourceFile);
-            if (exported && !jsdoc) {
+            const hasPriorDocumentedOverload =
+                Boolean(stmt.name) &&
+                documentedFunctionOverloads.has(stmt.name.text);
+
+            if (jsdoc && stmt.name && !stmt.body) {
+                documentedFunctionOverloads.add(stmt.name.text);
+            }
+
+            if (exported && !jsdoc && !hasPriorDocumentedOverload) {
                 issues.push({
                     file: filePath,
                     line: stmtLine,
@@ -545,7 +722,12 @@ export function checkSourceText(filePath, sourceText) {
         }
 
         if (ts.isClassDeclaration(stmt)) {
-            const className = stmt.name?.text ?? '<anonymous class>';
+            const className = stmt.name?.text ?? '<default class>';
+            const exported =
+                isExported(stmt) ||
+                Boolean(
+                    stmt.name && locallyReExportedNames.has(stmt.name.text),
+                );
             const classJsDoc = getLeadingJsDoc(stmt, sourceFile);
             if (exported && !classJsDoc) {
                 issues.push({
@@ -554,8 +736,11 @@ export function checkSourceText(filePath, sourceText) {
                     rule: 'missing-export-jsdoc',
                     message: `Exported class '${className}' is missing JSDoc.`,
                 });
+            } else if (classJsDoc) {
+                checkNonEmptyJsDoc(className, classJsDoc, filePath, issues);
             }
 
+            const documentedMethodOverloads = new Set();
             for (const member of stmt.members) {
                 const isFnMember =
                     ts.isMethodDeclaration(member) ||
@@ -565,16 +750,32 @@ export function checkSourceText(filePath, sourceText) {
                 if (!isFnMember) continue;
 
                 const nonPublic = isNonPublicMember(member);
-                const memberName = ts.isConstructorDeclaration(member)
-                    ? `${className}.constructor`
-                    : `${className}.${member.name?.getText(sourceFile) ?? '<member>'}`;
+                const rawMemberKey = ts.isConstructorDeclaration(member)
+                    ? 'constructor'
+                    : (member.name?.getText(sourceFile) ?? '<member>');
+                const memberName = `${className}.${rawMemberKey}`;
                 const memberJsDoc = getLeadingJsDoc(member, sourceFile);
                 const { line: mLine0 } =
                     sourceFile.getLineAndCharacterOfPosition(
                         member.getStart(sourceFile),
                     );
+                const isOverloadSig =
+                    (ts.isMethodDeclaration(member) ||
+                        ts.isConstructorDeclaration(member)) &&
+                    !member.body;
+                const hasPriorOverload =
+                    documentedMethodOverloads.has(rawMemberKey);
 
-                if (exported && !nonPublic && !memberJsDoc) {
+                if (memberJsDoc && isOverloadSig) {
+                    documentedMethodOverloads.add(rawMemberKey);
+                }
+
+                if (
+                    exported &&
+                    !nonPublic &&
+                    !memberJsDoc &&
+                    !hasPriorOverload
+                ) {
                     issues.push({
                         file: filePath,
                         line: mLine0 + 1,
@@ -600,6 +801,8 @@ export function checkSourceText(filePath, sourceText) {
             ts.isTypeAliasDeclaration(stmt) ||
             ts.isEnumDeclaration(stmt)
         ) {
+            const exported =
+                isExported(stmt) || locallyReExportedNames.has(stmt.name.text);
             if (exported) {
                 const jsdoc = getLeadingJsDoc(stmt, sourceFile);
                 if (!jsdoc) {
@@ -609,6 +812,33 @@ export function checkSourceText(filePath, sourceText) {
                         rule: 'missing-export-jsdoc',
                         message: `Exported declaration '${stmt.name.text}' is missing JSDoc.`,
                     });
+                } else {
+                    checkNonEmptyJsDoc(stmt.name.text, jsdoc, filePath, issues);
+                }
+            }
+            continue;
+        }
+
+        if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
+            const expr = stmt.expression;
+            if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) {
+                const jsdoc = getLeadingJsDoc(stmt, sourceFile);
+                if (!jsdoc) {
+                    issues.push({
+                        file: filePath,
+                        line: stmtLine,
+                        rule: 'missing-export-jsdoc',
+                        message: 'Default exported function is missing JSDoc.',
+                    });
+                } else {
+                    checkFunctionJsDoc(
+                        expr,
+                        'default',
+                        jsdoc,
+                        filePath,
+                        true,
+                        issues,
+                    );
                 }
             }
             continue;
@@ -621,6 +851,13 @@ export function checkSourceText(filePath, sourceText) {
                 decls[0] && ts.isIdentifier(decls[0].name)
                     ? decls[0].name.text
                     : '<variable>';
+            const exported =
+                isExported(stmt) ||
+                decls.some(
+                    (d) =>
+                        ts.isIdentifier(d.name) &&
+                        locallyReExportedNames.has(d.name.text),
+                );
             if (exported && !jsdoc) {
                 issues.push({
                     file: filePath,
@@ -628,21 +865,24 @@ export function checkSourceText(filePath, sourceText) {
                     rule: 'missing-export-jsdoc',
                     message: `Exported symbol '${firstName}' is missing JSDoc.`,
                 });
-            } else if (
-                jsdoc &&
-                decls.length === 1 &&
-                decls[0].initializer &&
-                (ts.isArrowFunction(decls[0].initializer) ||
-                    ts.isFunctionExpression(decls[0].initializer))
-            ) {
-                checkFunctionJsDoc(
-                    decls[0].initializer,
-                    firstName,
-                    jsdoc,
-                    filePath,
-                    exported,
-                    issues,
-                );
+            } else if (jsdoc) {
+                if (
+                    decls.length === 1 &&
+                    decls[0].initializer &&
+                    (ts.isArrowFunction(decls[0].initializer) ||
+                        ts.isFunctionExpression(decls[0].initializer))
+                ) {
+                    checkFunctionJsDoc(
+                        decls[0].initializer,
+                        firstName,
+                        jsdoc,
+                        filePath,
+                        exported,
+                        issues,
+                    );
+                } else if (exported) {
+                    checkNonEmptyJsDoc(firstName, jsdoc, filePath, issues);
+                }
             }
         }
     }
@@ -666,14 +906,55 @@ export function checkFiles(filePaths, rootDir = process.cwd()) {
     return allIssues;
 }
 
+/**
+ * Expand CLI file/directory arguments into concrete `.ts` file paths.
+ * @param cliArgs Raw CLI path arguments.
+ * @param repoRoot Repository root directory.
+ * @returns Resolved list of `.ts` file paths.
+ */
+function resolveCliTargets(cliArgs, repoRoot) {
+    if (cliArgs.length === 0) {
+        return collectTsFiles(path.join(repoRoot, 'src'));
+    }
+    const targets = [];
+    for (const arg of cliArgs) {
+        const abs = path.resolve(process.cwd(), arg);
+        let stat;
+        try {
+            stat = fs.statSync(abs);
+        } catch {
+            console.error(`Doc lint error: path not found: ${arg}`);
+            process.exit(2);
+        }
+        if (stat.isDirectory()) {
+            targets.push(...collectTsFiles(abs));
+        } else if (stat.isFile()) {
+            targets.push(abs);
+        } else {
+            console.error(`Doc lint error: unsupported path: ${arg}`);
+            process.exit(2);
+        }
+    }
+    return targets;
+}
+
 function main() {
+    const cliArgs = process.argv.slice(2);
+    if (cliArgs.includes('-h') || cliArgs.includes('--help')) {
+        console.log(
+            'Usage: node scripts/check-docs.mjs [file-or-dir ...]\n\nLints TypeScript files for @module headers and accurate JSDoc/ESDoc tags. Defaults to `src/`.',
+        );
+        process.exit(0);
+    }
+    const unknownFlag = cliArgs.find((a) => a.startsWith('-'));
+    if (unknownFlag) {
+        console.error(`Doc lint error: unknown option '${unknownFlag}'.`);
+        process.exit(2);
+    }
+
     const scriptDir = path.dirname(fileURLToPath(import.meta.url));
     const repoRoot = path.resolve(scriptDir, '..');
-    const cliArgs = process.argv.slice(2);
-    const targets =
-        cliArgs.length > 0
-            ? cliArgs.map((p) => path.resolve(process.cwd(), p))
-            : collectTsFiles(path.join(repoRoot, 'src'));
+    const targets = resolveCliTargets(cliArgs, repoRoot);
 
     const issues = checkFiles(targets, repoRoot);
     if (issues.length > 0) {
@@ -692,9 +973,25 @@ function main() {
     );
 }
 
-const isDirectRun =
-    process.argv[1] &&
-    path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isDirectRun) {
+/**
+ * Determine whether this module was invoked directly as a CLI script,
+ * resolving symlinks and handling Windows drive-letter casing.
+ * @returns `true` if executed directly via `node scripts/check-docs.mjs`.
+ */
+function isInvokedDirectly() {
+    if (!process.argv[1]) return false;
+    try {
+        const invoked = fs.realpathSync(path.resolve(process.argv[1]));
+        const selfPath = fs.realpathSync(fileURLToPath(import.meta.url));
+        if (process.platform === 'win32') {
+            return invoked.toLowerCase() === selfPath.toLowerCase();
+        }
+        return invoked === selfPath;
+    } catch {
+        return false;
+    }
+}
+
+if (isInvokedDirectly()) {
     main();
 }
