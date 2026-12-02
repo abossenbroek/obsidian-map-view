@@ -25,7 +25,7 @@ Alternatively, use the Obsidian command **"Map View: add an embedded map"** (ass
 To turn a note—or a specific Markdown list of locations under a heading—directly into an interactive embedded map without writing JSON:
 
 1. Place your cursor on a Markdown list containing inline geolocations (or select the lines you want).
-2. Right-click (or open the mobile note menu) and choose **"View list on interactive map (N pins)"**, or run the command **"Insert interactive list map for this note"**.
+2. Right-click (or open the mobile note menu) and choose **"View list on interactive map (N pin(s))"** (shows `(1 pin)` or `(N pins)`), or run the command **"Insert interactive list map for this note"**.
 
 Map View inserts a `mapview` code block right above the detected list while keeping your Markdown list intact, and ensures `locations:` front matter exists. If the list sits under a Markdown heading, Map View automatically scopes the embed to that heading with [`heading:"..."`](queries.md#notes-on-heading). If no location list is detected at the cursor, the command inserts an interactive list map scoped to the entire note (`path:"$filename$"`).
 
@@ -41,7 +41,7 @@ Adding `"listMode": true` to an embedded `mapview` code block turns it into a Go
 
 When `"listMode": true` is enabled on an embedded map:
 
-- **Pin-drop and GPS controls are enabled automatically**: The right-hand toolbar shows the **Locate** button, the **Drop GPS pin into note** button (when **Enable GPS support** is on), and the **Drop pin on map (pan & aim)** crosshair button.
+- **Pin-drop and GPS controls are enabled automatically**: The right-hand toolbar always shows the **Drop pin on map (pan & aim)** crosshair button, and when **Enable GPS support** is on it also shows the **Go to current location** (locate) and **Drop GPS pin into note** buttons.
 - **Interactive by default**: The embed stays unlocked unless you explicitly set `"lock": true`.
 - **Tap or click any existing inline pin**: Opens that pin in the [Pin Drop Bottom Sheet](adding-locations.md#pin-drop-bottom-sheet) so you can drag it to adjust coordinates, edit its label/note/tags, jump to its line in the note, or delete it.
 - **Long-press to drop**: Long-press (~0.5 s) on empty map space (or right-click → **"Drop pin here into note"**) to append a new pin directly to the note.
@@ -49,7 +49,7 @@ When `"listMode": true` is enabled on an embedded map:
 
 ### Connecting Pins in Document Order (`connectOrder`)
 
-Add `"connectOrder": true` to draw a dashed polyline connecting inline pins from the same note in document order (sorted by line and character offset whenever a note has 2 or more visible inline markers). The line uses `linkColor` from the map state (or `#2563eb` if unset). The **"Insert interactive list map for this note"** command enables `connectOrder: true` by default and uses your default embedded height (default `300`, falling back to `320` if unset).
+Add `"connectOrder": true` to draw a dashed polyline connecting inline pins from the same note in document order (sorted by line and character offset whenever a note has 2 or more visible inline markers). The line uses `linkColor` from the merged map state (inheriting your default state's `linkColor`, which is `red` by default, unless overridden in the code block; `#2563eb` is used only as a fallback if `linkColor` is empty). The **"Insert interactive list map for this note"** command enables `connectOrder: true` by default and uses your default embedded height (default `300`, falling back to `320` if unset).
 
 ### Pairing `listMode` with `heading:"..."`
 

@@ -38,7 +38,7 @@ Map View displays a live accuracy badge on the Pin Drop Sheet and (when **Show a
 
 When placing a pin manually—via **Pan & Aim Crosshair**, **long-press**, **right-click**, or by **dragging** an existing/GPS pin—Map View calculates the ground radius of an **18 px** touch footprint at the current zoom level (minimum `1 m`) and draws a **blue dashed** circle around the pin.
 
-The badge shows `±<N> m at z<zoom>` (in crosshair mode) or `±<N> m · z<zoom>` (in the pin sheet) and rescales dynamically as you zoom in or out, giving an honest view of placement precision.
+The badge shows `±<N> m at z<zoom>` (in crosshair mode) or `±<N> m · z<zoom>` (in the pin sheet)—switching to `±<N.N> km` when zoomed out to `1000 m` or more—and rescales dynamically as you zoom in or out, giving an honest view of placement precision.
 
 ## GPS vs. Thumb-Pan Pin Dropping
 

@@ -88,7 +88,7 @@ Add places using one of the methods above. Notice the [inline tags](location-for
 
 ### Step 2: Map Them!
 
-- **Inline interactive list map (recommended)**: Place your cursor inside a list of locations, right-click (or open the mobile note menu), and choose **"View list on interactive map"** — or run **"Insert interactive list map for this note"**. Map View inserts a live [`listMode` embedded map](embedding-maps.md#interactive-list-maps-listmode) directly above the list (automatically scoped to the section's [`heading:"..."`](queries.md#notes-on-heading) with ordered dashed connectors) where you can drop, drag, and edit pins in place.
+- **Inline interactive list map (recommended)**: Place your cursor inside a list of locations, right-click (or open the mobile note menu), and choose **"View list on interactive map (N pin(s))"** — or run **"Insert interactive list map for this note"**. Map View inserts a live [`listMode` embedded map](embedding-maps.md#interactive-list-maps-listmode) directly above the list (automatically scoped to the section's [`heading:"..."`](queries.md#notes-on-heading) with ordered dashed connectors) where you can drop, drag, and edit pins in place.
 - **Full Map View**: Click the note's menu (3 dots) and choose **"focus (note name) in Map View"** to open all of the note's locations in a full map tab. Configure [display rules](display-rules.md) to get different shapes and colors for your various tags.
 
 ### Step 3: Save This Map
