@@ -12,11 +12,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
-const MODULE_TAG_RE = /(?:^|\s)@module\s+\S+/;
 // CommonMark fenced code block opener: backtick fences cannot contain backticks in the info string
 // (so inline quadruple-backtick code spans like ```` ```mapview ```` at line start are NOT fences).
 const FENCE_RE = /^(?:(`{3,})[^`]*$|(~{3,}).*$)/;
-const REDUNDANT_TYPE_RE = /^@(?:param|returns?)\s+\{[^}]+\}/;
+const REDUNDANT_TYPE_RE = /^@(?:param|returns?)\s+\{(?!@)[^}]+\}/;
 const BARE_THROWS_ERROR_RE = /^@throws\s+Error(?:\s|$)/;
 const EMPTY_LINK_RE = /\{@link\s*\}/;
 const INLINE_CODE_SPAN_RE = /`[^`]*`/g;
@@ -57,7 +56,7 @@ function getLeadingJsDoc(node, sourceFile) {
         if (range.kind !== ts.SyntaxKind.MultiLineCommentTrivia) continue;
         const text = fullText.slice(range.pos, range.end);
         if (!text.startsWith('/**') || text.startsWith('/***')) continue;
-        if (MODULE_TAG_RE.test(text)) continue;
+        if (hasModuleTag(text)) continue;
         const { line } = sourceFile.getLineAndCharacterOfPosition(range.pos);
         return { text, line: line + 1, pos: range.pos, end: range.end };
     }
@@ -154,6 +153,18 @@ function parseJsDocComment(rawComment) {
         summary: summaryLines.join('\n').trim(),
         tags,
     };
+}
+
+/**
+ * Check whether a raw JSDoc comment contains an actual `@module <name>` tag
+ * (ignoring mid-sentence prose mentions of `@module` and fenced code blocks).
+ * @param rawComment Raw `/** ... * /` comment text.
+ * @returns `true` if a non-empty `@module` tag is present.
+ */
+function hasModuleTag(rawComment) {
+    return parseJsDocComment(rawComment).tags.some(
+        (tag) => tag.name === 'module' && /^@module\s+\S+/.test(tag.raw),
+    );
 }
 
 /**
@@ -314,7 +325,10 @@ function checkCommentTagHygiene(rawComment, filePath, startLine, issues) {
         }
         if (activeFenceChar !== null) continue;
 
-        const withoutInlineCode = trimmedStart.replace(INLINE_CODE_SPAN_RE, '');
+        const withoutInlineCode = trimmedStart.replace(
+            INLINE_CODE_SPAN_RE,
+            '_',
+        );
 
         if (REDUNDANT_TYPE_RE.test(withoutInlineCode)) {
             issues.push({
@@ -618,7 +632,7 @@ export function checkSourceText(filePath, sourceText) {
             firstJsDocRange.pos,
             firstJsDocRange.end,
         );
-        if (!MODULE_TAG_RE.test(headerText)) {
+        if (!hasModuleTag(headerText)) {
             issues.push({
                 file: filePath,
                 line: 1,
@@ -750,24 +764,33 @@ export function checkSourceText(filePath, sourceText) {
                 if (!isFnMember) continue;
 
                 const nonPublic = isNonPublicMember(member);
+                const isStatic = Boolean(
+                    ts
+                        .getModifiers(member)
+                        ?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword),
+                );
                 const rawMemberKey = ts.isConstructorDeclaration(member)
                     ? 'constructor'
                     : (member.name?.getText(sourceFile) ?? '<member>');
+                const overloadKey = isStatic
+                    ? `static:${rawMemberKey}`
+                    : rawMemberKey;
                 const memberName = `${className}.${rawMemberKey}`;
                 const memberJsDoc = getLeadingJsDoc(member, sourceFile);
                 const { line: mLine0 } =
                     sourceFile.getLineAndCharacterOfPosition(
                         member.getStart(sourceFile),
                     );
-                const isOverloadSig =
-                    (ts.isMethodDeclaration(member) ||
-                        ts.isConstructorDeclaration(member)) &&
-                    !member.body;
+                const isOverloadableMember =
+                    ts.isMethodDeclaration(member) ||
+                    ts.isConstructorDeclaration(member);
+                const isOverloadSig = isOverloadableMember && !member.body;
                 const hasPriorOverload =
-                    documentedMethodOverloads.has(rawMemberKey);
+                    isOverloadableMember &&
+                    documentedMethodOverloads.has(overloadKey);
 
                 if (memberJsDoc && isOverloadSig) {
-                    documentedMethodOverloads.add(rawMemberKey);
+                    documentedMethodOverloads.add(overloadKey);
                 }
 
                 if (

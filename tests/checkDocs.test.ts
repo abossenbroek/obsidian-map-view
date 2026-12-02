@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { checkSourceText, type DocLintIssue } from '../scripts/check-docs.mjs';
+import type { DocLintIssue } from '../scripts/check-docs.d.ts';
+import { checkSourceText } from '../scripts/check-docs.mjs';
 
 function rulesOf(issues: DocLintIssue[]): string[] {
     return issues.map((i) => i.rule);
@@ -132,11 +133,12 @@ export class Service {
         expect(checkSourceText('src/crlf.ts', src)).toEqual([]);
     });
 
-    it('ignores fenced code blocks, inline backticks, and hyphenated @throws prose', () => {
+    it('ignores fenced code blocks, inline backticks, inline {@link} after @returns, mid-sentence @module prose, and hyphenated @throws prose', () => {
         const src = `/** @module examples */
 
 /**
  * Demonstrate prose referencing \`@param {string}\`, \`@throws Error\`, and \`{@link }\`.
+ * Checks whether a file has an @module tag in its header without discarding this JSDoc.
  *
  * @example
  * \`\`\`ts
@@ -146,11 +148,20 @@ export class Service {
  * \`\`\`
  *
  * @param x Input number.
- * @returns Incremented number.
+ * @returns {@link Number} incremented value.
  * @throws Error-prone inputs are rejected.
  */
 export function demo(x: number): number {
     return x + 1;
+}
+
+/**
+ * Return \`null\` or a linkable descriptor without triggering redundant type warnings.
+ * @param flag Toggle return value.
+ * @returns \`null\` {@link String} or literal {bar} placeholder.
+ */
+export function maybeLink(flag: boolean): string | null {
+    return flag ? 'ok' : null;
 }
 `;
         expect(checkSourceText('src/examples.ts', src)).toEqual([]);
@@ -189,7 +200,7 @@ export class UndocClass {
         expect(rules).toContain('missing-method-jsdoc');
     });
 
-    it('catches stale/unknown, missing, duplicate, out-of-order, empty, and excess @param tags including alongside destructured params', () => {
+    it('catches stale/unknown, missing, duplicate, out-of-order, and empty @param tags', () => {
         const src = `/** @module params */
 
 /**
@@ -203,9 +214,20 @@ export class UndocClass {
 export function broken(first: string, second: number, third: boolean): string {
     return first + String(second) + String(third);
 }
+`;
+        const rules = rulesOf(checkSourceText('src/params.ts', src));
+        expect(rules).toContain('param-order');
+        expect(rules).toContain('empty-param-desc');
+        expect(rules).toContain('duplicate-param');
+        expect(rules).toContain('unknown-param');
+        expect(rules).toContain('missing-param');
+    });
+
+    it('independently catches named, excess, and sub-property @param issues alongside destructured params', () => {
+        const src = `/** @module destructured */
 
 /**
- * Destructured param must NOT disable checking named params or excess params.
+ * Destructured param must NOT disable checking named params, sub-properties, or excess params.
  * @param bogus Wrong name for realFirst.
  * @param opts Options object.
  * @param opts.a
@@ -219,12 +241,40 @@ export function withDestructured(
     void a;
 }
 `;
-        const rules = rulesOf(checkSourceText('src/params.ts', src));
-        expect(rules).toContain('param-order');
-        expect(rules).toContain('empty-param-desc');
-        expect(rules).toContain('duplicate-param');
+        const issues = checkSourceText('src/destructured.ts', src);
+        const rules = rulesOf(issues);
         expect(rules).toContain('unknown-param');
         expect(rules).toContain('missing-param');
+        expect(rules).toContain('empty-param-desc');
+        expect(
+            issues.some(
+                (i) =>
+                    i.rule === 'unknown-param' && i.message.includes('extra'),
+            ),
+        ).toBe(true);
+    });
+
+    it('does not let a documented static method overload suppress missing-method-jsdoc on an instance method', () => {
+        const src = `/** @module overloads */
+
+/** Class with colliding static and instance method names. */
+export class Service {
+    /**
+     * Static overload.
+     * @param x Input string.
+     */
+    public static foo(x: string): void;
+    public static foo(x: string | number): void {
+        void x;
+    }
+
+    public foo(x: number): void {
+        void x;
+    }
+}
+`;
+        const issues = checkSourceText('src/overloads.ts', src);
+        expect(rulesOf(issues)).toEqual(['missing-method-jsdoc']);
     });
 
     it('catches missing @returns on non-void and extraneous @returns on sync void', () => {
