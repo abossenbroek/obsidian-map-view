@@ -54,13 +54,13 @@ Here are a few ways to log a favorite location.
 - Place markers or other shapes on the map using the tools that appeared below the pencil icon.
 - In Edit Mode you can also move or edit existing markers and paths.
 
-### Option 4: From Your Current Location
+### Option 4: From Your Current Location (or by Dropping a Pin on the Map)
 
-When using Obsidian Mobile, use the GPS-enabled commands such as **"GPS: new geolocation note"** to create a new note at your current location.
+- **One-tap note quick-drop**: Enable **"Enable GPS support"** in **Settings → Map View → GPS**, then tap the pin icon in the top-right header of any note (or run **"Drop GPS pin at cursor"** — great to pin to the Obsidian Mobile keyboard toolbar). Map View inserts a bullet immediately so you can type or dictate right away while GPS refines in the background.
+- **Drop GPS or thumb pins on the map**: On Map View (or an embedded `listMode` map), use the top-right **Drop GPS pin into note** or **Drop pin on map (pan & aim)** buttons to place a draggable pin with a live zoom-scale accuracy ring and edit its label, note, and `#tags` in the bottom sheet.
+- You can also use commands such as **"GPS: new geolocation note"** to create a standalone note at your current location.
 
-Customize the mobile toolbar to add Map View commands, e.g. **"Map View: GPS: add geolocation at current position"**.
-
-There are [many other ways to log geolocations](adding-locations.md).
+There are [many other ways to log geolocations](adding-locations.md), and see [GPS Support](gps-support.md) for iOS accuracy lock details.
 
 ---
 
@@ -72,29 +72,24 @@ Here's one flow for trip planning.
 
 For most trips, use a single note with sections:
 
-```
+```markdown
 ## To Visit
 
-- [Place 1](geo:...) tag:activity
-  - Some information about this place
-- [Place 2](geo:...) tag:activity
-  - Information about this place
+- [Place 1](geo:...) tag:activity Open until 18:00
+- [Place 2](geo:...) tag:activity Good sunset spot
 
 ## To Eat
 
-- [Restaurant1](geo:...) tag:food
-  - Opening hours, other data...
-- [Restaurant2](geo:...) tag:food
-  - Opening hours, other data...
+- [Restaurant1](geo:...) tag:food Book ahead
+- [Restaurant2](geo:...) tag:food Cash only
 ```
 
-Add places using one of the methods above. Notice the [inline tags](location-formats.md#inline-tags) — these can be used for custom filters and creating different icons for different types of places.
+Add places using one of the methods above. Notice the [inline tags](location-formats.md#inline-tags) — these can be used for custom filters and creating different icons for different types of places — and plain-text notes written right after each link, which appear in marker popups.
 
 ### Step 2: Map Them!
 
-For a single note, click the note's menu (3 dots) and choose **"focus (note name) in Map View"**.
-
-You should immediately see a map of all your locations. Configure [display rules](display-rules.md) to get different shapes and colors for your various tags.
+- **Inline interactive list map (recommended)**: Place your cursor inside a list of locations, right-click (or open the mobile note menu), and choose **"View list on interactive map (N pin(s))"** — or run **"Insert interactive list map for this note"**. Map View inserts a live [`listMode` embedded map](embedding-maps.md#interactive-list-maps-listmode) directly above the list (automatically scoped to the section's [`heading:"..."`](queries.md#notes-on-heading) with ordered dashed connectors) where you can drop, drag, and edit pins in place.
+- **Full Map View**: Click the note's menu (3 dots) and choose **"focus (note name) in Map View"** to open all of the note's locations in a full map tab. Configure [display rules](display-rules.md) to get different shapes and colors for your various tags.
 
 ### Step 3: Save This Map
 

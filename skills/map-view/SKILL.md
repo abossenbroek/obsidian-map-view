@@ -15,16 +15,19 @@ If the [obsidian-skills](https://github.com/kepano/obsidian-skills) plugin is no
 Geolocations: When the content to be added contains named real-world places (restaurants, venues, hotels, attractions, etc.), format each as a Map View inline geolink -- [Place Name](geo:lat,lng) -- rather than plain text.
 If coordinates are not already known, use this skill to look them up before appending.
 
-### Tagging geolinks (default: tag every place)
+### Tagging geolinks and adjacent notes (default: tag every place)
 
-Map View inline tags go **after** the geolink, separated by a space, as `tag:name` -- bare word, **no `#`**. This is different from the `tag:#name` syntax used inside `mv-query` queries (the inline marker `tag:food` is matched by the query `tag:#food`). Multiple tags are space-separated.
+Map View inline tags go **after** the geolink, separated by a space, as `tag:name` -- bare word, **no `#`**. This attaches the tag strictly to that single marker without tagging the entire note. Inside `mv-query` queries, tags are written with `#` (the inline marker `tag:food` is matched by the query `tag:#food`). Multiple tags are space-separated.
+
+You can also write **adjacent plain-text notes** (and standard Obsidian `#tags`) directly after `[Place Name](geo:lat,lng)` on the same line. Map View displays the adjacent plain text directly in the marker popup (trimming a single leading separator like `-`, `—`, `–`, or `:`), and captures same-line `#tags` as that pin's editable tag chips in the Pin Drop Sheet (note: standard `#tags` are also indexed by Obsidian at the note level, so prefer `tag:name` when you want per-marker tag isolation inside a multi-place note; if combining both on the same line, `tag:name` tokens must come immediately after `[Place Name](geo:lat,lng)` before any `#tag` or plain-text note).
 
 Examples:
 
-```
-- [Nono](geo:32.14,34.89) tag:food
+```markdown
+- [Nono](geo:32.14,34.89) tag:food Great sourdough pizza, book ahead
 - [The Rally Hotel](geo:39.75,-104.99) tag:sleep
-- [Some Trail](geo:32.7,35.1) tag:hike tag:hike/water
+- [Some Trail](geo:32.7,35.1) tag:hike tag:hike/water — Trailhead parking fills up early
+- [Overlook](geo:36.2704,-121.8081) #vantage #stop Clear view of the coast
 ```
 
 **Default to tagging.** Before writing geolinks, figure out the right tag:
@@ -70,7 +73,13 @@ Consider actively asking the user if he wants to see the results after adding ge
 obsidian mv-query query="<query>"
 ```
 
-Returns all map markers that match a Map View query. The `query` parameter is optional — omitting it returns every marker in the vault. Supports the full Map View query language: `tag:`, `path:`, `name:`, `linkedto:`, `linkedfrom:`, `AND`, `OR`, `NOT`, and more. Each result line contains: display name, coordinates, and source note path.
+Returns all map markers that match a Map View query. The `query` parameter is optional — omitting it returns every marker in the vault. Supports the full Map View query language: `tag:`, `path:`, `heading:"..."`, `name:`, `linkedto:`, `linkedfrom:`, `lines:`, `distancefrom:`, front-matter property filters (`["key":"val"]`), `AND`, `OR`, `NOT`, and parentheses. Each result line contains: display name, coordinates, and source note path.
+
+Use `heading:"..."` to scope a query to inline markers directly under a specific Markdown heading (case-insensitive trimmed exact match without leading `#` characters; inline markers only; wrap in double quotes for headings with spaces, special characters, or embedded `listMode` pin targeting; escape quotes as `\"` and internal backslashes as `\\`, avoiding trailing backslashes before the closing quote):
+
+```bash
+obsidian mv-query query='path:"Paris Trip" AND heading:"To Eat"'
+```
 
 Example output:
 
@@ -210,6 +219,21 @@ obsidian append file="Paris Trip" content="- $(obsidian mv-geosearch-as-inline n
 ```
 
 4. Repeat for each place. When done, the note will contain a list of geolinks that Map View renders as pins on an interactive map.
+
+### Embedding an interactive `listMode` map in a note
+
+When creating or updating a trip or fieldwork note with a list of geolinks, you can embed a Google Maps–style interactive list map right above the list (or at the top of a heading section) using a `mapview` code block with `"listMode": true`:
+
+````markdown
+```mapview
+{"query":"path:\"$filename$\" AND heading:\"Day 1\"","autoFit":true,"lock":false,"listMode":true,"connectOrder":true,"embeddedHeight":320}
+```
+````
+
+- Omit ` AND heading:"..."` (using just `"query":"path:\"$filename$\""`) to include all locations in the note.
+- `"listMode": true` enables pin-drop controls (GPS, pan-and-aim crosshair, and long-press) and tap-to-edit on existing pins directly in the embedded map; newly dropped pins are appended to the note (or to the end of the matched `heading:"..."` section).
+- `"connectOrder": true` draws a dashed polyline connecting inline pins in document order.
+- Users can also generate this block directly in Obsidian via the command **"Insert interactive list map for this note"** or the editor context menu **"View list on interactive map (N pin(s))"**.
 
 ## Adding location to a note's front matter
 
