@@ -20,6 +20,66 @@ Alternatively, use the Obsidian command **"Map View: add an embedded map"** (ass
 
 ![](/img/quick-embed.gif)
 
+### Method 3: Interactive List Map from a Note or Heading
+
+To turn a note—or a specific Markdown list of locations under a heading—directly into an interactive embedded map without writing JSON:
+
+1. Place your cursor on a Markdown list containing inline geolocations (or select the lines you want).
+2. Right-click (or open the mobile note menu) and choose **"View list on interactive map (N pins)"**, or run the command **"Insert interactive list map for this note"**.
+
+Map View inserts a `mapview` code block right above the detected list while keeping your Markdown list intact, and ensures `locations:` front matter exists. If the list sits under a Markdown heading, Map View automatically scopes the embed to that heading with [`heading:"..."`](queries.md#notes-on-heading). If no location list is detected at the cursor, the command inserts an interactive list map scoped to the entire note (`path:"$filename$"`).
+
+## Interactive List Maps (`listMode`)
+
+Adding `"listMode": true` to an embedded `mapview` code block turns it into a Google Maps–style interactive saved list bound directly to its containing note:
+
+````markdown
+```mapview
+{"query":"path:\"$filename$\"","autoFit":true,"lock":false,"listMode":true,"connectOrder":true,"embeddedHeight":320}
+```
+````
+
+When `"listMode": true` is enabled on an embedded map:
+
+- **Pin-drop and GPS controls are enabled automatically**: The right-hand toolbar shows the **Locate** button, the **Drop GPS pin into note** button (when **Enable GPS support** is on), and the **Drop pin on map (pan & aim)** crosshair button.
+- **Interactive by default**: The embed stays unlocked unless you explicitly set `"lock": true`.
+- **Tap or click any existing inline pin**: Opens that pin in the [Pin Drop Bottom Sheet](adding-locations.md#pin-drop-bottom-sheet) so you can drag it to adjust coordinates, edit its label/note/tags, jump to its line in the note, or delete it.
+- **Long-press to drop**: Long-press (~0.5 s) on empty map space (or right-click → **"Drop pin here into note"**) to append a new pin directly to the note.
+- **Keyboard-safe auto-fit**: Auto-fitting on container resize pauses while a pin-drop or crosshair session is active so opening a mobile soft keyboard does not jump the map.
+
+### Connecting Pins in Document Order (`connectOrder`)
+
+Add `"connectOrder": true` to draw a dashed polyline connecting inline pins from the same note in document order (sorted by line and character offset whenever a note has 2 or more visible inline markers). The line uses `linkColor` from the map state (or `#2563eb` if unset). The **"Insert interactive list map for this note"** command enables `connectOrder: true` by default and uses your default embedded height (default `300`, falling back to `320` if unset).
+
+### Pairing `listMode` with `heading:"..."`
+
+You can embed multiple independent interactive list maps inside a single note by pairing `"listMode": true` with `path:"$filename$"` and [`heading:"..."`](queries.md#notes-on-heading):
+
+````markdown
+---
+locations:
+---
+
+## Day 1 — Coast
+
+```mapview
+{"query":"path:\"$filename$\" AND heading:\"Day 1 — Coast\"","autoFit":true,"lock":false,"listMode":true,"connectOrder":true,"embeddedHeight":300}
+```
+
+- [Lookout](geo:36.2704,-121.8081) #vantage Morning fog clearing
+- [Cove](geo:36.2468,-121.7845) #stop Good lunch spot
+
+## Day 2 — Ridge
+
+```mapview
+{"query":"path:\"$filename$\" AND heading:\"Day 2 — Ridge\"","autoFit":true,"lock":false,"listMode":true,"connectOrder":true,"embeddedHeight":300}
+```
+
+- [Pass](geo:36.1912,-121.6710) #vantage Wind picking up
+````
+
+Each map shows only the inline pins directly under its heading, and any new pin dropped from that map is appended to the end of that heading's section rather than the bottom of the file.
+
 ## Updating an Embedded Map
 
 Embedded maps support light adjustments directly (zoom, pan, height). Click the **'Save'** button that appears to persist those changes.

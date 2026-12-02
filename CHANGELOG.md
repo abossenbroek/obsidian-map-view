@@ -4,17 +4,35 @@ All notable changes to Map View are documented here.
 
 ---
 
-## Unreleased
+## 6.2.0
 
 ### Added
 
+- **Google Maps–style GPS & thumb pin dropping** ([#2](https://github.com/abossenbroek/obsidian-map-view/issues/2), [#3](https://github.com/abossenbroek/obsidian-map-view/pull/3)):
+    - Top-right **Drop GPS pin into note** and **Drop pin on map (pan & aim)** crosshair controls on Main Map View, Mini Map View, and unlocked `listMode` embeds, plus **"Drop pin here into note"** in the map context menu and long-press under your thumb on `listMode` embeds / crosshair mode.
+    - Non-modal **Pin Drop Bottom Sheet** with inline label, note/dictation input, quick `#tag` chips, live accuracy badge with **Lock** / **Retry GPS lock**, altitude display, drag-to-refine coordinates, Jump to Note, and Delete.
+    - **One-tap zero-modal GPS quick-drop** in notes via the top-right note header pin button (**"Drop GPS pin in note"**), the **"Drop GPS pin at cursor"** command (ready for the Obsidian Mobile toolbar), and the **"Drop GPS pin here"** editor context menu item.
+- **Interactive `listMode` & `connectOrder` embedded maps**:
+    - `"listMode": true` binds an embedded map to its containing note (and optional `heading:"..."` section) with pin-drop controls, tap-to-edit markers, and long-press pin dropping.
+    - `"connectOrder": true` draws a dashed polyline connecting inline pins from the same note in document order.
+    - **"Insert interactive list map for this note"** command and **"View list on interactive map"** editor context menu item to convert a note or heading's location list into an embedded `listMode` map in one tap.
+- **`heading:"..."` query operator**: filter inline markers by their immediate enclosing Markdown heading (case-insensitive exact match with escaped-quote support).
+- **Adjacent notes and inline `#tags` parsing**: plain-text notes written after `[label](geo:lat,lng)` on the same line are displayed in marker popups, and adjacent `#tags` are captured on the pin line alongside existing `tag:name` syntax.
+- **Zoom-scale accuracy circles**: color-coded geodesic circles for GPS accuracy tiers (`<= 15 m` green, `<= 60 m` yellow, `< 1000 m` red dashed, `>= 1000 m` purple dashed) and an 18 px blue dashed touch-precision circle for thumb/crosshair pins.
+- **New GPS & Pin-Drop settings**: **Show GPS pin-drop button in note header**, **Quick pin label format** (`Timestamp (HH:mm)`, `Sequential (Pin 1, Pin 2...)`, `Blank`), **Insert quick GPS pins as Markdown bullets**, and **Show accuracy circle on map**.
 - A new `distancefrom` query operator.
 - New CLI commands for running queries and calculating routes, especially for usage in conjunction with an LLM.
-- Geosearch CLI can return Google Places field to give agents access to ratings, opening hours etc.
+- Geosearch CLI can return Google Places fields to give agents access to ratings, opening hours, etc.
+
+### Improved
+
+- **iOS progressive high-accuracy GPS acquisition**: replaced one-shot `getCurrentPosition` with progressive `watchPosition({ enableHighAccuracy: true, maximumAge: 0 })` to converge past coarse cell/Wi-Fi fixes (`<= 12 m` early lock, 7 s refinement window, 3 s warm-cache fast-path, `>= 3 m/s` driving auto-lock, stale/invalid reading filtering, and iOS Approximate Location `>= 1 km` warning).
 
 ### Fixed
 
 - Fixed issues with saving a new default preset and a few other UI quirks.
+
+---
 
 ## 6.1.4
 

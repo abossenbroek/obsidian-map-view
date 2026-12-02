@@ -11,6 +11,7 @@ Map View supports powerful queries to filter what is shown on the map.
 | `tag:#...`                    | Notes or markers tagged with a specific tag. Works on both note tags (`#hiking`) and inline tags (`tag:hiking`). Supports wildcards: `tag:#sleep*` matches `#sleep` and `#sleep/camping`.                                                                                                  |
 | `name:...`                    | Markers whose name contains the given string. For front-matter geolocations this matches the file name. For inline geolocations this matches the link name and **ignores** the file name.                                                                                                  |
 | `path:...`                    | Notes whose path matches the query. Includes all markers in matching notes.                                                                                                                                                                                                                |
+| `heading:"..."`               | Inline markers located directly under a Markdown heading whose text matches the quoted string (case-insensitive, trimmed exact match, without leading `#` characters). Double quotes are required; escape literal quotes as `\"` and backslashes as `\\`.                                  |
 | `linkedto:...`                | Notes that contain a link to the specified note. E.g. `linkedto:"Cave Hikes"` includes all notes that link to `[[Cave Hikes]]`.                                                                                                                                                            |
 | `linkedfrom:...`              | Notes that are linked from the specified note (plus the origin note itself). E.g. `linkedfrom:"Trip to Italy"` includes all notes linked from `[[Trip to Italy]]`.                                                                                                                         |
 | `["property":"value"]`        | Notes with the property `property` set to `value`.                                                                                                                                                                                                                                         |
@@ -18,6 +19,14 @@ Map View supports powerful queries to filter what is shown on the map.
 | `distancefrom:lat,lng<radius` | Only markers within a given aerial (straight-line) distance from the given coordinates. Radius can be in `km`, `m`, `mi`, or `ft`. E.g. `distancefrom:32.08,34.78<5km`, `distancefrom:40.71,-74.00<0.5mi`, `distancefrom:40.71,-74.00<500m`. Brackets around the coordinates are optional. |
 
 All operators are **case insensitive**.
+
+### Notes on `heading`
+
+- **Double quotes are required**: Always write `heading:"To Eat"`. Unquoted values such as `heading:To` are not matched.
+- **Exact, case-insensitive match**: Matches the marker's immediate enclosing Markdown heading (`#` through `######`), ignoring leading `#` characters and surrounding whitespace. Subheadings are matched separately from their parent headings.
+- **Inline markers only**: Front-matter geolocations do not belong to a Markdown heading and do not match `heading:"..."`.
+- **Escaping and special text**: Escape literal double quotes as `\"` and backslashes as `\\` inside the heading string (e.g. `heading:"\"Old Town\" Walk"`). Headings that contain words like `tag:#foo` are protected during query parsing and will not be rewritten as tag filters.
+- **Interactive section maps**: Pair `path:"$filename$" AND heading:"..."` with `"listMode": true` in an [embedded map](embedding-maps.md#pairing-listmode-with-heading) so pins dropped on that map are appended directly into the matching heading section.
 
 ### Notes on `linkedfrom`
 
@@ -75,6 +84,18 @@ tag:#cafe AND (distancefrom:40.71,-74.00<1mi OR distancefrom:40.75,-73.99<1mi)
 ```
 
 Cafés within 1 mile of either of two reference points.
+
+```
+path:"Trips/Italy.md" AND heading:"To Eat"
+```
+
+Inline locations under the `To Eat` heading in `Trips/Italy.md`.
+
+```
+path:"$filename$" AND heading:"\"Old Town\" Walk" AND tag:#photo
+```
+
+Inline `#photo` markers under a heading titled `"Old Town" Walk` in the current embedded map's note.
 
 **Tip:** `distancefrom` works best in conjunction with an LLM that utilizes the [CLI](cli.md) and [Skill](https://github.com/esm7/obsidian-map-view/tree/master/skills/map-view).
 
