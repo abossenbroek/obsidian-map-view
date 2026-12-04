@@ -1,3 +1,9 @@
+/**
+ * @module urlConvertor
+ * Extracts geographic coordinates from pasted URLs and coordinate text using user-configured
+ * {@link UrlParsingRule} regular expressions, with client-side SSRF validation for `'fetch'`
+ * rules and editor insertion helpers.
+ */
 import * as leaflet from 'leaflet';
 import { App, Editor, requestUrl, TFile } from 'obsidian';
 import { type PluginSettings, type UrlParsingRule } from 'src/settings';
@@ -65,16 +71,21 @@ function parseIpv6Groups(address: string): number[] | null {
 }
 
 /**
- * Best-effort client-side guard for user-configured `fetch` URL parsing rules.
- * Enforces HTTPS without embedded credentials and rejects localhost/internal
- * hostnames as well as private, loopback, link-local, site-local, NAT64, 6to4,
- * Teredo, documentation, discard, multicast, and IPv4-embedded reserved IP
- * literals.
+ * Best-effort client-side SSRF guard for user-configured `fetch` URL parsing rules.
+ * Enforces HTTPS without embedded credentials and rejects single-label hostnames,
+ * `localhost` / internal / reserved TLDs (`.local`, `.internal`, `.lan`, `.home.arpa`,
+ * `.corp`, `.intranet`, `.svc`, `.home`, `.localdomain`, `.private`, `.test`, `.invalid`,
+ * `.example`, `.consul`, `.cluster`, `.onion`), private/reserved IPv4 ranges, and IPv6
+ * unspecified, loopback, unique-local, link-local, site-local, multicast, NAT64, 6to4,
+ * Teredo, documentation, discard, and IPv4-embedded reserved literals.
  *
  * Security note: Obsidian's `requestUrl` does not expose DNS resolution hooks
  * or a redirect-disable option, so DNS rebinding and server-side HTTP redirects
  * cannot be intercepted here. Users should only configure trusted HTTPS hosts
  * in custom `fetch` rules.
+ *
+ * @param url Candidate URL string captured by a `fetch` parsing rule.
+ * @returns The validated `URL` object if safe to fetch, or `null` if malformed or blocked.
  */
 export function parseAndValidateFetchUrl(url: string): URL | null {
     let parsed: URL;
@@ -192,28 +203,49 @@ export function parseAndValidateFetchUrl(url: string): URL | null {
     return parsed;
 }
 
+/**
+ * Result of matching a URL or coordinate string against a {@link UrlParsingRule}.
+ */
 export type ParsedLocation = {
+    /** Extracted geographic coordinate. */
     location: leaflet.LatLng;
+    /** Zero-based character offset of the match within the input line. */
     index: number;
+    /** Length in characters of the matched substring to replace. */
     matchLength: number;
+    /** Display name of the {@link UrlParsingRule} that matched. */
     ruleName: string;
+    /** Optional place name extracted alongside the coordinates. */
     placeName?: string;
 };
 
-/** A class to convert a string (usually a URL) into geolocation format */
+/**
+ * Converts URLs and raw coordinate strings into Leaflet geolocations using the user's
+ * configured {@link PluginSettings.urlParsingRules} and replaces matched text in the editor.
+ */
 export class UrlConvertor {
     private settings: PluginSettings;
     private app: App;
 
+    /**
+     * Creates a new URL convertor bound to the given Obsidian app and plugin settings.
+     *
+     * @param app Obsidian App instance used when inserting converted geolinks into notes.
+     * @param settings Current plugin settings containing `urlParsingRules`.
+     */
     constructor(app: App, settings: PluginSettings) {
         this.settings = settings;
         this.app = app;
     }
 
     /**
-     * Synchronously check whether the current editor line matches any user-defined URL parsing rule.
-     * Never triggers network fetches.
-     * @param editor The Obsidian Editor instance to use
+     * Synchronously checks whether the editor's current cursor line matches any user-defined
+     * URL parsing rule. Never triggers network fetches; for `'fetch'` rules, validates the
+     * captured URL with {@link parseAndValidateFetchUrl}, and for coordinate rules verifies
+     * that both parsed numbers are non-`NaN`. Invalid rule regexes are ignored.
+     *
+     * @param editor The Obsidian `Editor` instance whose cursor line will be inspected.
+     * @returns `true` if at least one rule produces a valid match on the cursor line; otherwise `false`.
      */
     hasMatchInLine(editor: Editor): boolean {
         const cursor = editor.getCursor();
@@ -250,11 +282,13 @@ export class UrlConvertor {
     }
 
     /**
-     * Get geolocation from an encoded string (a URL, a lat,lng string or a URL to parse).
-     * Will try each url parsing rule until one succeeds.
-     * The returned value can either be a parsed & ready geolocation, or it can be a promise that still needs
-     * to be resolved in the background (in the case of parsing a URL).
-     * @param line The string to decode
+     * Extracts a geolocation from an encoded string (a URL, a `lat,lng` / `lng,lat` string,
+     * or a URL requiring an HTTP fetch) by trying each configured rule in order until one matches.
+     * Returns immediately for synchronous regex rules, returns a `Promise` for `'fetch'` rules,
+     * and skips rules with invalid regular expressions.
+     *
+     * @param line Input line or string to decode.
+     * @returns A {@link ParsedLocation}, a `Promise<ParsedLocation>` for fetch-based rules, or `null` if no rule matches.
      */
     parseLocationFromUrl(
         line: string,
@@ -298,6 +332,18 @@ export class UrlConvertor {
         return null;
     }
 
+    /**
+     * Validates `url` through {@link parseAndValidateFetchUrl}, fetches its body via Obsidian's
+     * `requestUrl`, and extracts coordinates using `rule.contentParsingRegExp`.
+     * Unsafe, non-HTTPS, private-IP, or internal-TLD URLs are blocked and logged as warnings
+     * without issuing a network request.
+     *
+     * @param url Candidate URL string matched from user text.
+     * @param rule Matching `'fetch'` {@link UrlParsingRule} specifying `contentParsingRegExp` and `contentType`.
+     * @param userTextMatchIndex Zero-based start offset of the matched URL in the original text line.
+     * @param userTextMatchLength Character length of the matched URL in the original text line.
+     * @returns Promise resolving to the extracted {@link ParsedLocation}, or `null` if blocked or unparseable.
+     */
     async parseGeolocationWithFetch(
         url: string,
         rule: UrlParsingRule,
@@ -347,8 +393,13 @@ export class UrlConvertor {
     }
 
     /**
-     * Replace the text at the cursor location with a geo link
-     * @param editor The Obsidian Editor instance
+     * Parses a URL or coordinate string on the editor's current cursor line and replaces
+     * the matched span in-place with an inline `geo:` Markdown link, ensuring front matter
+     * marker registration for inline geolocations.
+     *
+     * @param editor The Obsidian `Editor` instance whose cursor line will be converted.
+     * @param file The `TFile` backing the editor, used to verify or add inline-location front matter.
+     * @returns Promise resolving once the replacement (if any) has been applied.
      */
     async convertUrlAtCursorToGeolocation(editor: Editor, file: TFile) {
         const cursor = editor.getCursor();

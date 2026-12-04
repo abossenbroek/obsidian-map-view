@@ -1,3 +1,11 @@
+/**
+ * @module locationSearchDialog
+ *
+ * Modal geocoding and marker-search dialog built on Obsidian's `SuggestModal`.
+ * Combines synchronous local results (such as existing map markers) with
+ * debounced asynchronous geocoding lookups, supporting note creation,
+ * front-matter insertion, and custom map-search callbacks.
+ */
 import * as leaflet from 'leaflet';
 import { App, Editor, type Instruction, SuggestModal, TFile } from 'obsidian';
 import * as consts from 'src/consts';
@@ -20,12 +28,24 @@ interface SuggestModalInternal<T> {
     updateSuggestions?: () => void;
 }
 
+/**
+ * Suggestion item extending `GeoSearchResult` with optional marker icon styling
+ * rendered alongside results when `hasIcons` is enabled.
+ */
 export class SuggestInfo extends GeoSearchResult {
+    /** Optional Leaflet ExtraMarkers/icon options used to render a marker badge next to the suggestion. */
     icon?: IconOptions;
 }
 
 type DialogAction = 'newNote' | 'addToNote' | 'custom';
 
+/**
+ * Obsidian `SuggestModal` for searching places via `GeoSearcher` and/or
+ * filtering pre-supplied existing markers.
+ * Synchronous `includeResults` are always listed ahead of asynchronous
+ * geocoding results so fast keyboard selections are not displaced when remote
+ * lookups return.
+ */
 export class LocationSearchDialog extends SuggestModal<SuggestInfo> {
     private plugin: MapViewPlugin;
     private settings: PluginSettings;
@@ -39,15 +59,30 @@ export class LocationSearchDialog extends SuggestModal<SuggestInfo> {
     private file: TFile = null;
     private debouncedSearch: (query: string) => Promise<void>;
 
-    // If dialogAction is 'custom', this will launch upon selection
+    /** Callback invoked upon selection when `dialogAction` is `'custom'`. */
     public customOnSelect: (
         selection: SuggestInfo,
         evt: MouseEvent | KeyboardEvent,
     ) => void;
-    // If specified, this rectangle is used as a parameter for the various geocoding providers, so they can
-    // prioritize results that are closer to the current view
+    /** Optional map viewport bounds forwarded to geocoding providers to bias results near the current view. */
     public searchArea: leaflet.LatLngBounds | null = null;
 
+    /**
+     * Creates a location search modal configured for the specified action mode.
+     * Registers a `keypress` listener on `inputEl` so Shift+Enter dispatches
+     * `customOnSelect` via Obsidian's internal `chooser` and closes the modal.
+     *
+     * @param app Obsidian application instance.
+     * @param plugin Active Map View plugin instance.
+     * @param settings Plugin settings supplying geocoding configuration and debounce delay.
+     * @param dialogAction Behavior on selection: `'newNote'` creates a front-matter note, `'addToNote'` writes coordinates to `file`, and `'custom'` invokes `customOnSelect`.
+     * @param title Prefix displayed in the search input placeholder.
+     * @param _editor Active editor instance (unused; retained for caller compatibility).
+     * @param file Target note updated when `dialogAction` is `'addToNote'`.
+     * @param includeResults Optional synchronous suggestions (e.g. existing map markers) matched and displayed ahead of remote geocoding results.
+     * @param hasIcons When `true`, renders marker icons next to each suggestion row.
+     * @param moreInstructions Optional keyboard instruction hints appended after the default Enter hint.
+     */
     constructor(
         app: App,
         plugin: MapViewPlugin,
@@ -106,6 +141,15 @@ export class LocationSearchDialog extends SuggestModal<SuggestInfo> {
         });
     }
 
+    /**
+     * Produces synchronous matches from `includeResults` (capped at
+     * `MAX_MARKER_SUGGESTIONS`), appends cached asynchronous geocoding results
+     * if `query === lastSearch`, and schedules a debounced `doSearch` whenever
+     * `query.length > 3` and the query changed.
+     *
+     * @param query Current text entered in the modal input.
+     * @returns Combined list of synchronous local suggestions followed by any matching cached geocoding results.
+     */
     getSuggestions(query: string) {
         let result: SuggestInfo[] = [];
         // Get results from the "to include" list, e.g. existing markers
@@ -133,6 +177,13 @@ export class LocationSearchDialog extends SuggestModal<SuggestInfo> {
         return result;
     }
 
+    /**
+     * Renders a suggestion row with an optional compiled marker icon (falling
+     * back to `SEARCH_RESULT_MARKER` when `hasIcons` is enabled) and the place name.
+     *
+     * @param value Suggestion item to display.
+     * @param el Container element for the suggestion row.
+     */
     renderSuggestion(value: SuggestInfo, el: HTMLElement) {
         el.addClass('map-search-suggestion');
         if (this.hasIcons) {
@@ -155,6 +206,13 @@ export class LocationSearchDialog extends SuggestModal<SuggestInfo> {
         } else el.appendText(value.name);
     }
 
+    /**
+     * Executes the configured `dialogAction` (`'newNote'`, `'addToNote'`, or
+     * `'custom'`) for the chosen suggestion.
+     *
+     * @param value Selected suggestion item.
+     * @param evt Mouse or keyboard event that triggered selection (including Shift+Enter in `'custom'` mode).
+     */
     onChooseSuggestion(value: SuggestInfo, evt: MouseEvent | KeyboardEvent) {
         if (this.dialogAction == 'newNote')
             void this.plugin.newFrontMatterNote(
@@ -169,6 +227,14 @@ export class LocationSearchDialog extends SuggestModal<SuggestInfo> {
             this.customOnSelect(value, evt);
     }
 
+    /**
+     * Writes `location` as `"lat,lng"` into the configured front-matter
+     * location property of `this.file`.
+     *
+     * @param location Selected geographic coordinates.
+     * @param _ev Originating mouse or keyboard event (unused).
+     * @param _query Selected place name (unused).
+     */
     async addToNote(
         location: leaflet.LatLng,
         _ev: MouseEvent | KeyboardEvent,
@@ -184,7 +250,14 @@ export class LocationSearchDialog extends SuggestModal<SuggestInfo> {
         );
     }
 
-    // Do not call directly! We use the debounced version of this method (see usage)
+    /**
+     * Executes a geocoding query against `GeoSearcher`, caches the results in
+     * `lastSearchResults`, and refreshes the modal suggestion list via
+     * Obsidian's internal `updateSuggestions` hook. Callers should trigger this
+     * via `debouncedSearch` rather than directly.
+     *
+     * @param query Search string to geocode.
+     */
     async doSearch(query: string) {
         this.lastSearch = query;
         this.lastSearchResults = await this.searcher.search(

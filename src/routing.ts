@@ -1,3 +1,14 @@
+/**
+ * @module routing
+ * Turn-by-turn and trail routing integration backed by the GraphHopper Routing API
+ * (`POST https://graphhopper.com/api/1/route`).
+ *
+ * Security invariants:
+ * - Strips prototype-pollution keys (`__proto__`, `constructor`, `prototype`) from user-supplied
+ *   `routingGraphHopperExtra` request parameters before merging into the POST body.
+ * - Redacts the GraphHopper API key (raw, URL-encoded, and `key=`/`api_key=` query parameters)
+ *   from thrown `Error` messages, stack traces, and console logs before surfacing any failure.
+ */
 import { type GeoJSON } from 'geojson';
 import * as leaflet from 'leaflet';
 import { Notice, request } from 'obsidian';
@@ -20,16 +31,29 @@ interface GraphHopperResponse {
     message?: unknown;
 }
 
+/**
+ * Provider-agnostic parameters controlling a routing request.
+ */
 export type RoutingParams = {
+    /** Routing mode/profile identifier (e.g. `'foot'`, `'bike'`, `'car'`, `'hike'`, `'mtb'`). */
     profile: string;
 };
 
+/**
+ * Normalized route summary and geometry returned by {@link calcRoute}.
+ */
 export type RoutingResult = {
+    /** Routing profile that produced this route. */
     profileUsed: string;
+    /** Total routed path distance in meters. */
     distanceMeters: number;
+    /** Estimated travel duration in minutes. */
     timeMinutes: number;
+    /** Cumulative elevation gain along the route in meters. */
     totalAscentMeters: number;
+    /** Cumulative elevation loss along the route in meters. */
     totalDescentMeters: number;
+    /** Decoded GeoJSON geometry of the routed path (`points_encoded: false`). */
     path: GeoJSON;
 };
 
@@ -68,6 +92,23 @@ function redactApiKey(value: unknown, apiKey?: string): string {
     return text;
 }
 
+/**
+ * Calculates a routed path between two coordinates using the GraphHopper Routing API.
+ *
+ * Merges sanitized `settings.routingGraphHopperExtra` fields beneath core routing fields
+ * (`profile`, `points` in `[lng, lat]` GeoJSON order, `instructions: false`,
+ * `points_encoded: false`, `elevation: true`) so user extras cannot override required fields
+ * or pollute prototypes. Any error raised by the HTTP layer has `routingGraphHopperApiKey`
+ * redacted from both `message` and `stack` before rethrowing.
+ *
+ * @param from Starting geographic coordinate.
+ * @param to Destination geographic coordinate.
+ * @param _provider Routing provider identifier (currently always `'graphhopper'`).
+ * @param params Routing options specifying the travel `profile`.
+ * @param settings Current plugin settings providing `routingGraphHopperApiKey` and optional `routingGraphHopperExtra`.
+ * @returns Promise resolving to the normalized {@link RoutingResult} with distance, time in minutes, elevation gain/loss, and GeoJSON path.
+ * @throws When no GraphHopper API key is configured, when the HTTP request fails (with API key redacted), when JSON parsing fails, or when the provider returns an empty/invalid `paths` array.
+ */
 export async function calcRoute(
     from: leaflet.LatLng,
     to: leaflet.LatLng,
@@ -147,6 +188,19 @@ export async function calcRoute(
     };
 }
 
+/**
+ * Computes a route via {@link calcRoute} and renders it as a floating route overlay on `map`.
+ * Surfaces missing API keys or routing failures via Obsidian `Notice` popups and logs only
+ * API-key-redacted error details to the console.
+ *
+ * @param from Starting geographic coordinate.
+ * @param to Destination geographic coordinate.
+ * @param provider Routing provider identifier passed through to {@link calcRoute}.
+ * @param params Routing options specifying the travel `profile`.
+ * @param map Target {@link MapContainer} where the resulting floating route will be displayed.
+ * @param settings Current plugin settings providing the GraphHopper API key and extra options.
+ * @returns Promise resolving once the route is added to the map or the error has been reported.
+ */
 export async function doRouting(
     from: leaflet.LatLng,
     to: leaflet.LatLng,

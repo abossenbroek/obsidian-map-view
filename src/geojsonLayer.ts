@@ -1,3 +1,10 @@
+/**
+ * @module geojsonLayer
+ * Vector track and shape layer model (`GeoJsonLayer`) supporting standalone `.geojson`,
+ * `.gpx`, `.kml`, and `.tcx` vault files as well as inline fenced ```` ```geojson ````
+ * blocks inside Markdown notes, plus XML-to-GeoJSON conversion and persistence helpers.
+ */
+
 import * as leaflet from 'leaflet';
 import { type PathOptions } from 'leaflet';
 import 'leaflet-extra-markers';
@@ -19,27 +26,32 @@ import {
     verifyOrAddFrontMatterForInline,
 } from 'src/utils';
 
-// File extensions supported for paths
+/** Standalone vault file extensions parsed as geographic vector/track files. */
 export const GEOJSON_FILE_FILTER = ['gpx', 'geojson', 'kml', 'tcx'];
-// All file extensions that can have path: adding 'md' because of inline paths
+/** All vault file extensions capable of containing GeoJSON layers (standalone formats plus Markdown notes with inline blocks). */
 export const GEOJSON_EVERYTHING = GEOJSON_FILE_FILTER.concat(['md']);
 
-/*
- * An object that represents a GeoJSON layer, e.g. a path or a shape.
- * The GeoJSON may contain internal markers, which will be treated as "floating" markers.
+/**
+ * Geographic vector layer representing a GeoJSON path, polygon, or feature collection.
+ * Embedded point features within the GeoJSON are surfaced separately at render time as {@link FloatingMarker} instances.
  */
 export class GeoJsonLayer extends BaseGeoLayer {
+    /** Per-`MapContainer` Leaflet GeoJSON layers keyed by container numeric ID. */
     public geoLayers: Map<number, leaflet.Layer> = new Map();
+    /** Optional representative coordinate for the layer. */
     public location: leaflet.LatLng;
+    /** Parsed GeoJSON payload rendered by Leaflet. */
     public geojson: GeoJSON;
+    /** Leaflet vector styling options produced by {@link runDisplayRules}. */
     public pathOptions: PathOptions = {};
+    /** Optional feature description extracted from GeoJSON `properties.desc`. */
     public text: string = '';
+    /** Underlying source format class (`'geojson'` for editable JSON/inline blocks, `'gpx'` for XML track formats). */
     public sourceType: 'geojson' | 'gpx';
 
     /**
-     * Construct a new GeoJsonLayer object
-     * @param file The file the pin comes from
-     * @param location The geolocation
+     * Construct a new `GeoJsonLayer` backed by a vault file and compute its initial ID.
+     * @param file The vault file containing this GeoJSON/track layer.
      */
     constructor(file: TFile) {
         super(file);
@@ -47,6 +59,9 @@ export class GeoJsonLayer extends BaseGeoLayer {
         this.generateId();
     }
 
+    /**
+     * Recompute and assign this layer's deterministic {@link id} from its file name and inline offset/line.
+     */
     generateId() {
         this.id = generateLayerId(
             this.file.name,
@@ -55,6 +70,10 @@ export class GeoJsonLayer extends BaseGeoLayer {
         );
     }
 
+    /**
+     * Extract the southwest and northeast corners from the first bounded Leaflet layer in {@link geoLayers}.
+     * @returns A two-element `[southWest, northEast]` coordinate array when valid bounds exist, or an empty array otherwise.
+     */
     getBounds(): leaflet.LatLng[] {
         if (this.geoLayers && this.geoLayers.size > 0) {
             for (const firstLayer of this.geoLayers.values()) {
@@ -76,6 +95,11 @@ export class GeoJsonLayer extends BaseGeoLayer {
         return [];
     }
 
+    /**
+     * Compare this layer to another layer by type, source file name, inline position, and tag array identity.
+     * @param other Candidate geographic layer to compare against.
+     * @returns `true` if `other` is a `GeoJsonLayer` matching file name, offset, line, and `tags` reference; otherwise `false`.
+     */
     isSame(other: BaseGeoLayer): boolean {
         return (
             other instanceof GeoJsonLayer &&
@@ -86,11 +110,19 @@ export class GeoJsonLayer extends BaseGeoLayer {
         );
     }
 
+    /**
+     * Evaluate plugin display rules against this layer and store the resolved Leaflet {@link pathOptions}.
+     * @param plugin Active `MapViewPlugin` providing `displayRulesCache`.
+     */
     runDisplayRules(plugin: MapViewPlugin) {
         const [_, pathOptions] = plugin.displayRulesCache.runOn(this);
         this.pathOptions = pathOptions;
     }
 
+    /**
+     * Extract human-readable `extraName` (`properties.name`) and `text` (`properties.desc`)
+     * from a top-level GeoJSON `Feature` or the first feature of a `FeatureCollection`.
+     */
     populateMetadata() {
         if (!this.geojson) return;
         let properties: Record<string, unknown> | null | undefined;
@@ -111,11 +143,21 @@ export class GeoJsonLayer extends BaseGeoLayer {
     }
 }
 
+/** Grouping of a vault file with the `GeoJsonLayer` instances extracted from it. */
 export type FileWithGeoJsons = {
+    /** Source vault file. */
     file: TFile;
+    /** Parsed GeoJSON layers belonging to `file`. */
     layers: GeoJsonLayer[];
 };
 
+/**
+ * Compute a deterministic identifier for a `GeoJsonLayer` from its filename and optional inline location.
+ * @param fileName File name (`TFile.name`) hashed via `djb2Hash`.
+ * @param fileLocation Optional 0-based character offset of an inline GeoJSON block.
+ * @param fileLine Optional 0-based line index fallback when `fileLocation` is absent.
+ * @returns Deterministic layer ID string.
+ */
 function generateLayerId(
     fileName: string,
     fileLocation?: number,
@@ -132,8 +174,15 @@ function generateLayerId(
     );
 }
 
-/*
- * Conver the content of a path file in one of the supported formats into a GeoJSON object
+/**
+ * Convert raw text content of a supported track/vector format (`geojson`, `gpx`, `kml`, `tcx`)
+ * into a GeoJSON object.
+ *
+ * XML formats are parsed via `DOMParser` and converted using `@tmcw/togeojson`; malformed XML
+ * (`<parsererror>`) or JSON parse exceptions return `null` instead of throwing.
+ * @param content Raw UTF-8 text of the track or GeoJSON file.
+ * @param extension Lowercase file extension (`'geojson'`, `'gpx'`, `'kml'`, or `'tcx'`).
+ * @returns Parsed `GeoJSON` object, or `null` if the extension is unsupported or parsing fails.
  */
 export function convertToGeoJson(content: string, extension: string): GeoJSON {
     let geojson: GeoJSON = null;
@@ -165,6 +214,15 @@ export function convertToGeoJson(content: string, extension: string): GeoJSON {
     return geojson;
 }
 
+/**
+ * Parse standalone GeoJSON/GPX/KML/TCX files and inline ```` ```geojson ```` blocks inside
+ * opted-in Markdown notes into styled `GeoJsonLayer` instances.
+ * @param files Vault files to inspect (unsupported extensions are skipped).
+ * @param settings Plugin settings controlling inline-location opt-in and debug timing logs.
+ * @param app Obsidian `App` instance used for metadata lookups and vault reads.
+ * @param plugin Active `MapViewPlugin` used to run display rules on all constructed layers.
+ * @returns Promise resolving to all parsed and styled `GeoJsonLayer` instances.
+ */
 export async function buildGeoJsonLayers(
     files: TFile[],
     settings: PluginSettings,
@@ -265,6 +323,13 @@ export async function buildGeoJsonLayers(
     return layers;
 }
 
+/**
+ * Serialize a GeoJSON payload into a Markdown fenced ```` ```geojson ```` code block
+ * followed optionally by a line of inline `tag:` tokens.
+ * @param geojson GeoJSON payload to stringify.
+ * @param tags Inline tags to format beneath the fenced block when non-empty.
+ * @returns Formatted Markdown snippet ending with a trailing newline.
+ */
 function geoJsonString(geojson: GeoJSON, tags: string[]) {
     let geoJsonString = `\`\`\`geojson
 ${JSON.stringify(geojson)}
@@ -275,6 +340,17 @@ ${JSON.stringify(geojson)}
     return geoJsonString;
 }
 
+/**
+ * Append a new inline ```` ```geojson ```` fenced block to a Markdown note (under an optional
+ * heading) and ensure the note has inline-location frontmatter enabled.
+ * @param geojson GeoJSON object to persist.
+ * @param file Target Markdown note.
+ * @param heading Optional heading under which to insert the block, or `null` to append at EOF.
+ * @param tags Inline tags to attach below the fenced GeoJSON block.
+ * @param app Obsidian `App` instance for vault modifications.
+ * @param settings Plugin settings used by `verifyOrAddFrontMatterForInline`.
+ * @returns Promise resolving once the block and frontmatter have been written.
+ */
 export async function createGeoJsonInFile(
     geojson: GeoJSON,
     file: TFile,
@@ -292,6 +368,19 @@ export async function createGeoJsonInFile(
     await verifyOrAddFrontMatterForInline(app, null, file, settings);
 }
 
+/**
+ * Persist edits to an existing `GeoJsonLayer` back to its backing vault file.
+ *
+ * Only layers with `sourceType === 'geojson'` are editable; attempting to edit a GPX/KML/TCX
+ * layer displays a user `Notice` and exits without modifying disk. Inline Markdown blocks are
+ * replaced at `layer.fileLocation` while preserving `layer.tags`; standalone `.geojson` files
+ * are overwritten with serialized JSON.
+ * @param layer The existing `GeoJsonLayer` whose backing file should be updated.
+ * @param geojson Updated GeoJSON payload to write.
+ * @param _settings Plugin settings (reserved parameter, unused).
+ * @param app Obsidian `App` instance used to read and modify the vault file.
+ * @returns Promise resolving once the edit completes or aborts.
+ */
 export async function editGeoJson(
     layer: GeoJsonLayer,
     geojson: GeoJSON,

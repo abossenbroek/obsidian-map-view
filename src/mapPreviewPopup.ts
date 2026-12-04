@@ -1,3 +1,10 @@
+/**
+ * @module mapPreviewPopup
+ * Ephemeral hover-preview popover for inline `geo:` links, rendering a minimal
+ * non-animated `EmbeddedMap` anchored via Popper.js with automatic teardown
+ * when the hovered link leaves the DOM or becomes hidden.
+ */
+
 import { createPopper, type Instance as PopperInstance } from '@popperjs/core';
 import * as leaflet from 'leaflet';
 import { App } from 'obsidian';
@@ -6,13 +13,12 @@ import { type MapState, mergeStates } from 'src/mapState';
 import { type PluginSettings } from 'src/settings';
 import MapViewPlugin from './main';
 
-/***
- * Ideally I would have loved to have a single MapPreviewPopup object and recycle it throughout the app's
- * lifetime. But I was unable to get this to work smoothly due to annoying flashes of the old map when moving
- * between links. Everything I tried, e.g. showing the popup only when the map's 'moveend' event was fired,
- * led to more problems.
- * So the way it works for now, is that a MapPreviewPopup shows a single map, and the map is recreated
- * every time the user hovers a link, requiring loading all the markers etc.
+/**
+ * Single-use hover preview popover for a geolocation link.
+ *
+ * Each hover creates a fresh `MapPreviewPopup` and embedded Leaflet instance
+ * (rather than recycling one) to avoid visual flashes of the previous location
+ * when moving quickly between links.
  */
 export class MapPreviewPopup {
     private popupDiv: HTMLDivElement = null;
@@ -25,6 +31,14 @@ export class MapPreviewPopup {
     private app: App;
     private popperInstance: PopperInstance;
 
+    /**
+     * Allocates the popover container on `activeDocument.body` and creates a
+     * stripped-down, animation-free `EmbeddedMap` inside it.
+     *
+     * @param settings Global plugin settings.
+     * @param plugin Owning `MapViewPlugin` instance.
+     * @param app Obsidian `App` instance.
+     */
     constructor(settings: PluginSettings, plugin: MapViewPlugin, app: App) {
         this.settings = settings;
         this.plugin = plugin;
@@ -50,6 +64,19 @@ export class MapPreviewPopup {
         );
     }
 
+    /**
+     * Positions and opens the preview popover anchored to the hovered link,
+     * observes the target's owning document (popout-safe) for detachment or
+     * hiding, opens the embedded map centered on `(lat, lng)` at
+     * `zoomOnGeolinkPreview`, and highlights `markerId` if found.
+     *
+     * @param event Pointer/mouse hover event whose `targetNode` anchors Popper placement.
+     * @param _documentLocation Character offset of the link in the document (unused).
+     * @param markerId Optional marker ID to highlight once layers finish loading.
+     * @param lat Latitude string parsed with `parseFloat`.
+     * @param lng Longitude string parsed with `parseFloat`.
+     * @returns Promise resolving after the map opens and optional highlight is applied.
+     */
     async open(
         event: PointerEvent,
         _documentLocation: number,
@@ -101,6 +128,13 @@ export class MapPreviewPopup {
         if (marker) this.map.mapContainer.setHighlight(marker);
     }
 
+    /**
+     * Hides the popover, disconnects the `MutationObserver`, destroys the Popper
+     * instance, closes the embedded map, and removes the popover element from the
+     * DOM after a 1-second delay to allow CSS fadeout animations to complete.
+     *
+     * @param _event Triggering pointer event or `null` when closed programmatically.
+     */
     close(_event: PointerEvent) {
         this.popupDiv?.removeClass('show');
         this.popupObserver?.disconnect();
@@ -114,6 +148,13 @@ export class MapPreviewPopup {
         }, 1000);
     }
 
+    /**
+     * Checks whether a DOM element is missing or visually hidden via computed CSS
+     * (`display: none`, `visibility: hidden`, or `opacity: 0`).
+     *
+     * @param el Element to inspect.
+     * @returns `true` if `el` is nullish or hidden; `false` otherwise.
+     */
     isElementHidden(el: HTMLElement) {
         if (!el) {
             return true;

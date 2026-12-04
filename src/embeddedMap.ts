@@ -1,3 +1,11 @@
+/**
+ * @module embeddedMap
+ * Manages inline maps embedded in Markdown notes (`mapview` and `geojson` code
+ * blocks), standalone spatial file embeds, and geolink hover previews. Handles
+ * `MarkdownRenderChild` teardown, `ResizeObserver` size invalidation, `listMode`
+ * interactive pin-drop wiring, and writing modified map state back to source code blocks.
+ */
+
 import {
     App,
     type MarkdownPostProcessorContext,
@@ -13,7 +21,15 @@ import * as regex from 'src/regex';
 import { type PluginSettings } from 'src/settings';
 import { getEditor } from 'src/utils';
 
+/**
+ * Wrapper around `MapContainer` for non-leaf embedded map surfaces.
+ *
+ * When constructed with a `MarkdownPostProcessorContext`, automatically attaches
+ * a `MarkdownRenderChild` so `close()` runs as soon as Obsidian unmounts the
+ * rendered block.
+ */
 export class EmbeddedMap {
+    /** Underlying map container hosting Leaflet, layers, and controls. */
     public mapContainer: MapContainer;
     private resizeObserver: ResizeObserver;
     private settings: PluginSettings;
@@ -22,6 +38,17 @@ export class EmbeddedMap {
     private parentEl: HTMLElement;
     private customViewSettings: Partial<ViewSettings>;
 
+    /**
+     * Creates an embedded map container and wires code-block persistence and
+     * unload cleanup hooks.
+     *
+     * @param parentEl DOM container into which the map is mounted.
+     * @param ctx Markdown post-processor context for code-block embeds, or `null` for standalone/preview embeds.
+     * @param app Obsidian `App` instance.
+     * @param settings Global plugin settings.
+     * @param plugin Owning `MapViewPlugin` instance.
+     * @param customViewSettings Optional `ViewSettings` overrides merged onto embedded defaults.
+     */
     constructor(
         parentEl: HTMLElement,
         ctx: MarkdownPostProcessorContext,
@@ -93,6 +120,14 @@ export class EmbeddedMap {
         };
     }
 
+    /**
+     * Rewrites the originating fenced `mapview` code block in the active editor
+     * with the serialized `state` (preserving `customViewSettings`) and places
+     * the cursor on an adjacent line to prevent Obsidian from scrolling away.
+     *
+     * @param state Map state to serialize into the Markdown code block.
+     * @returns Promise resolving to `true` if the block was updated, or `false` if section info or an editor could not be resolved.
+     */
     async updateCodeBlockWithState(state: MapState) {
         const sectionInfo = this.markdownContext.getSectionInfo(this.parentEl);
         if (!sectionInfo) {
@@ -123,6 +158,15 @@ export class EmbeddedMap {
         }
     }
 
+    /**
+     * Initializes the embedded `MapContainer`, binds containing-note metadata
+     * (`sourceFile`, `sourceHeading`) and `listMode` interactive controls (unlocking
+     * unless `state.lock` was explicitly set), attaches a `ResizeObserver`, applies
+     * `embeddedHeight`, and renders `state`.
+     *
+     * @param state Initial merged `MapState` to open.
+     * @returns Promise resolving once the map has opened and rendered its initial state.
+     */
     async open(state: MapState) {
         if (this.markdownContext?.sourcePath) {
             const abstractFile = this.app.vault.getAbstractFileByPath(
@@ -164,16 +208,34 @@ export class EmbeddedMap {
         this.onResize();
     }
 
+    /**
+     * Disconnects the `ResizeObserver` and invokes `MapContainer.onClose()` to
+     * clean up listeners, intervals, pin-drop overlays, and GPS subscriptions.
+     */
     close() {
         this.resizeObserver?.disconnect();
         this.resizeObserver = null;
         this.mapContainer?.onClose();
     }
 
+    /**
+     * Applies a partial state update to the underlying `MapContainer`.
+     *
+     * @param state Partial `MapState` fields to merge.
+     * @returns Promise resolving to the updated `MapState`, or `null`/`undefined` if no update occurred.
+     */
     async setState(state: Partial<MapState>): Promise<MapState> {
         return this.mapContainer.highLevelSetViewState(state);
     }
 
+    /**
+     * Invalidates Leaflet's cached container size and re-runs `autoFitMapToMarkers`
+     * when `autoFit` is active and the container has non-zero dimensions.
+     *
+     * Intentionally skips auto-fitting while `pinDropController.hasActiveSession()`
+     * is true so soft-keyboard resize events (e.g. on iOS) do not yank the viewport
+     * away during pin placement or editing.
+     */
     onResize() {
         if (this.mapContainer.display.mapDiv) {
             this.mapContainer.display.map.invalidateSize();

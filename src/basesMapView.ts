@@ -1,3 +1,10 @@
+/**
+ * @module basesMapView
+ * Obsidian Bases view integration (`BasesView` type `'map-view-plugin'`).
+ * Connects Bases query results and `.base` view options to `MapContainer` while
+ * enforcing security invariants against unsolicited GPS tracking on load.
+ */
+
 import * as leaflet from 'leaflet';
 import { type BasesAllOptions, BasesView, QueryController } from 'obsidian';
 import MapViewPlugin from 'src/main';
@@ -6,17 +13,32 @@ import { MapContainer, type ViewSettings } from 'src/mapContainer';
 import { type MapState, mergeStates } from 'src/mapState';
 import { type PluginSettings } from 'src/settings';
 
-/*
- * A view for Obsidian Bases.
+/**
+ * Custom Obsidian `BasesView` that plots files returned by a Bases query on an
+ * interactive `MapContainer`.
+ *
+ * Persists user-driven pan/zoom changes back into the Bases view config and
+ * intentionally omits/overrides `followMyLocation` when reading `.base` config
+ * so shared or synced `.base` files cannot auto-enable live GPS tracking.
  */
 export class BasesMapView extends BasesView {
+    /** Registered Bases view type identifier. */
     type = 'map-view-plugin';
 
+    /** Underlying map container rendering the filtered Bases entries. */
     public mapContainer: MapContainer;
     // private resizeObserver: ResizeObserver;
     private settings: PluginSettings;
     private parentEl: HTMLElement;
 
+    /**
+     * Constructs a `BasesMapView` and its backing `MapContainer`.
+     *
+     * @param controller Obsidian Bases `QueryController` supplying query results and config.
+     * @param parentEl Host DOM element provided by Bases.
+     * @param settings Global Map View plugin settings.
+     * @param plugin Owning `MapViewPlugin` instance.
+     */
     constructor(
         controller: QueryController,
         parentEl: HTMLElement,
@@ -56,6 +78,11 @@ export class BasesMapView extends BasesView {
         );
     }
 
+    /**
+     * Opens the `MapContainer`, applies embedded height when rendered inside a
+     * note embed, and registers a callback to persist user pan/zoom changes back
+     * into `this.config`.
+     */
     onload(): void {
         void this.mapContainer.onOpen();
         this.setHeight(this.mapContainer.state.embeddedHeight);
@@ -70,10 +97,19 @@ export class BasesMapView extends BasesView {
         };
     }
 
+    /**
+     * Tears down the underlying `MapContainer` when the Bases view is unloaded.
+     */
     onunload() {
         this.mapContainer?.onClose();
     }
 
+    /**
+     * Applies an explicit pixel height to the map container when this Bases view
+     * is embedded inside a Markdown note (`isEmbedded()` is `true`).
+     *
+     * @param height Desired height in pixels; ignored when non-positive or unchanged.
+     */
     setHeight(height: number) {
         if (this.isEmbedded()) {
             const currentHeight = parseInt(
@@ -89,6 +125,13 @@ export class BasesMapView extends BasesView {
         }
     }
 
+    /**
+     * Walks up the DOM ancestor chain to detect whether this Bases view is
+     * embedded inside a note (`.bases-embed` or `.block-language-base`) rather
+     * than rendered as a full workspace leaf.
+     *
+     * @returns `true` if hosted inside an embedded Bases block; `false` otherwise.
+     */
     isEmbedded(): boolean {
         let element = this.parentEl;
         while (element) {
@@ -103,6 +146,10 @@ export class BasesMapView extends BasesView {
         return false;
     }
 
+    /**
+     * Invalidates Leaflet's cached size on container resize and re-runs
+     * `autoFitMapToMarkers` when `autoFit` is active.
+     */
     onResize(): void {
         if (this.mapContainer.display.mapDiv) {
             this.mapContainer.display.map.invalidateSize();
@@ -115,6 +162,11 @@ export class BasesMapView extends BasesView {
         }
     }
 
+    /**
+     * Obsidian Bases lifecycle hook invoked whenever the query result set or
+     * `.base` view options change. Re-parses config, injects `this.data` into
+     * `MapContainer.basesQueryResult`, and forces a map refresh.
+     */
     public onDataUpdated(): void {
         const [partialState, partialViewSettings] =
             this.viewConfigToMapStructures();
@@ -125,10 +177,26 @@ export class BasesMapView extends BasesView {
         this.setHeight(fullState.embeddedHeight);
     }
 
+    /**
+     * Applies a partial `MapState` update to the underlying `MapContainer`.
+     *
+     * @param state Partial map state overrides.
+     * @returns Promise resolving to the updated `MapState`, or `null`/`undefined` if no update occurred.
+     */
     async setState(state: Partial<MapState>): Promise<MapState> {
         return this.mapContainer.highLevelSetViewState(state);
     }
 
+    /**
+     * Reads and type-coerces declared Bases view options from `this.config` into
+     * a `[Partial<MapState>, Partial<ViewSettings>]` tuple.
+     *
+     * Security invariant: unconditionally sets `mapState.followMyLocation = false`
+     * so shared/synced `.base` files cannot auto-enable live GPS tracking and
+     * leak user coordinates via tile requests.
+     *
+     * @returns Tuple of `[mapState, viewSettings]` extracted from the current Bases config.
+     */
     private viewConfigToMapStructures(): [
         Partial<MapState>,
         Partial<ViewSettings>,
@@ -218,6 +286,14 @@ export class BasesMapView extends BasesView {
         return [mapState, viewSettings];
     }
 
+    /**
+     * Builds the Obsidian Bases view configuration schema (filters, tile source,
+     * height, labels, links, center, and zoom). Intentionally excludes
+     * `followMyLocation` as a security safeguard.
+     *
+     * @param settings Plugin settings providing default values and configured tile sources.
+     * @returns Array of Obsidian Bases option descriptors.
+     */
     static getViewOptions(settings: PluginSettings): BasesAllOptions[] {
         const mapCenter = settings.defaultState.mapCenter;
         return [

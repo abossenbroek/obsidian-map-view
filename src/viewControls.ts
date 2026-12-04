@@ -1,3 +1,11 @@
+/**
+ * @module viewControls
+ *
+ * Map View UI control panel host and Leaflet map toolbar controls.
+ * Mounts the Svelte `ViewControlsPanel` and defines custom `leaflet.Control`
+ * buttons for marker search, real-time GPS centering, map locking, edit mode,
+ * KML/GPX/GeoJSON import, routing, and GPS/thumb pin dropping.
+ */
 import * as leaflet from 'leaflet';
 import { App, getIcon, Menu, MenuItem, Notice, TFile } from 'obsidian';
 import { FileMarker } from 'src/fileMarker';
@@ -14,9 +22,16 @@ import { mount, unmount } from 'svelte';
 import ImportDialog from './components/ImportDialog.svelte';
 import ViewControlsPanel from './components/ViewControlsPanel.svelte';
 
+/**
+ * Shared mutable target state for Edit Mode, specifying which note, optional
+ * heading, and tags receive newly created markers or paths.
+ */
 export type EditModeTools = {
+    /** Destination Markdown note for markers and paths added in Edit Mode, or `null` if unselected. */
     noteToEdit: TFile;
+    /** Optional heading inside `noteToEdit` under which new items are inserted, or `null` for the end of the note. */
     noteHeading: string | null;
+    /** Inline tags automatically appended to newly inserted markers or paths. */
     tags: string[];
 };
 
@@ -25,6 +40,11 @@ type ViewControlsPanelInstance = {
     openEditSection: (file?: TFile) => void;
 };
 
+/**
+ * Lifecycle wrapper around the Svelte `ViewControlsPanel` component rendered
+ * inside a `MapContainer`. Holds shared `editModeTools` state and bridges
+ * imperative calls from Leaflet/TypeScript code into the Svelte component.
+ */
 export class ViewControls {
     private parentElement: HTMLElement;
     private settings: PluginSettings;
@@ -35,12 +55,24 @@ export class ViewControls {
 
     private controlPanel: ViewControlsPanelInstance | null = null;
 
+    /** Active Edit Mode target note, heading, and tag list shared with map actions and menus. */
     public editModeTools: EditModeTools = {
         noteToEdit: null,
         noteHeading: null,
         tags: [],
     };
 
+    /**
+     * Creates a controls host bound to `parentElement` and `view`.
+     * Call `createControls()` to mount the Svelte panel.
+     *
+     * @param parentElement Container element into which `ViewControlsPanel` will be mounted.
+     * @param settings Plugin settings passed to the Svelte controls panel.
+     * @param viewSettings Per-view UI visibility flags (e.g. embedded vs. full map view).
+     * @param app Obsidian application instance.
+     * @param view Owning `MapContainer` controlled by this panel.
+     * @param plugin Active Map View plugin instance.
+     */
     constructor(
         parentElement: HTMLElement,
         settings: PluginSettings,
@@ -57,6 +89,9 @@ export class ViewControls {
         this.plugin = plugin;
     }
 
+    /**
+     * Unmounts any existing `ViewControlsPanel` instance and mounts a fresh one.
+     */
     public reload() {
         if (this.controlPanel) {
             void unmount(this.controlPanel);
@@ -64,6 +99,9 @@ export class ViewControls {
         this.createControls();
     }
 
+    /**
+     * Mounts the Svelte `ViewControlsPanel` into `parentElement`.
+     */
     createControls() {
         this.controlPanel = mount(ViewControlsPanel, {
             target: this.parentElement,
@@ -78,19 +116,37 @@ export class ViewControls {
         }) as ViewControlsPanelInstance;
     }
 
+    /**
+     * Shallow-merges updated `ViewSettings` fields into `this.viewSettings`.
+     *
+     * @param newSettings Partial view settings overrides to apply.
+     */
     setViewSettings(newSettings: Partial<ViewSettings>) {
         Object.assign(this.viewSettings, newSettings);
     }
 
+    /**
+     * Synchronizes the mounted Svelte control panel with the latest `MapContainer` state.
+     */
     public updateControlsToState() {
         if (this.controlPanel) this.controlPanel.updateControlsToState();
     }
 
+    /**
+     * Expands the Edit Mode section in the control panel and optionally
+     * pre-selects `file` as the target note.
+     *
+     * @param file Optional note to set as the active Edit Mode destination.
+     */
     public openEditSection(file?: TFile) {
         if (this.controlPanel) this.controlPanel.openEditSection(file);
     }
 }
 
+/**
+ * Leaflet toolbar control providing a place/marker search trigger and a button
+ * to clear the temporary search-result marker from the map.
+ */
 export class SearchControl extends leaflet.Control {
     view: MapContainer;
     app: App;
@@ -99,6 +155,15 @@ export class SearchControl extends leaflet.Control {
     searchButton: HTMLAnchorElement;
     clearButton: HTMLAnchorElement;
 
+    /**
+     * Creates a search toolbar control.
+     *
+     * @param options Leaflet control positioning and configuration options.
+     * @param view Owning `MapContainer`.
+     * @param app Obsidian application instance.
+     * @param plugin Active Map View plugin instance.
+     * @param settings Plugin settings forwarded to `LocationSearchDialog`.
+     */
     constructor(
         options: leaflet.ControlOptions,
         view: MapContainer,
@@ -113,6 +178,12 @@ export class SearchControl extends leaflet.Control {
         this.settings = settings;
     }
 
+    /**
+     * Builds the Leaflet control bar containing the Search and Clear buttons.
+     *
+     * @param _map Leaflet map instance to which this control is being added (unused).
+     * @returns Control container element mounted by Leaflet.
+     */
     onAdd(_map: leaflet.Map) {
         const div = leaflet.DomUtil.create(
             'div',
@@ -137,6 +208,14 @@ export class SearchControl extends leaflet.Control {
         return div;
     }
 
+    /**
+     * Opens a `LocationSearchDialog` pre-populated with existing `FileMarker`
+     * layers sorted closest-first to the current map center, biased to the
+     * visible map bounds, and supporting Shift+Enter to navigate without
+     * changing zoom/pan.
+     *
+     * @param existingLayers Layer cache supplying existing map markers to include alongside remote geocoding results.
+     */
     openSearch(existingLayers: LayerCache) {
         const markerSearchResults: SuggestInfo[] = [];
         for (const marker of existingLayers.layers) {
@@ -196,12 +275,24 @@ export class SearchControl extends leaflet.Control {
     }
 }
 
+/**
+ * Leaflet toolbar control that centers the map on the user's real-time GPS
+ * position and toggles its icon/tooltip to reflect location availability.
+ */
 export class RealTimeControl extends leaflet.Control {
     view: MapContainer;
     app: App;
     settings: PluginSettings;
     locateButton: HTMLAnchorElement;
 
+    /**
+     * Creates a real-time geolocation centering control.
+     *
+     * @param options Leaflet control positioning and configuration options.
+     * @param view Owning `MapContainer`.
+     * @param app Obsidian application instance.
+     * @param settings Plugin settings.
+     */
     constructor(
         options: leaflet.ControlOptions,
         view: MapContainer,
@@ -214,6 +305,12 @@ export class RealTimeControl extends leaflet.Control {
         this.settings = settings;
     }
 
+    /**
+     * Builds the locate button (initially in the disabled/unavailable state).
+     *
+     * @param _map Leaflet map instance to which this control is being added (unused).
+     * @returns Control container element mounted by Leaflet.
+     */
     onAdd(_map: leaflet.Map) {
         const div = leaflet.DomUtil.create(
             'div',
@@ -229,12 +326,18 @@ export class RealTimeControl extends leaflet.Control {
         return div;
     }
 
+    /**
+     * Switches the button icon and tooltip to indicate an active GPS fix.
+     */
     enable() {
         this.locateButton.empty();
         this.locateButton.appendChild(getIcon('locate'));
         this.locateButton.title = 'Go to current location';
     }
 
+    /**
+     * Switches the button icon and tooltip to indicate that GPS location is unavailable.
+     */
     disable() {
         this.locateButton.empty();
         this.locateButton.appendChild(getIcon('locate-off'));
@@ -242,6 +345,9 @@ export class RealTimeControl extends leaflet.Control {
     }
 }
 
+/**
+ * Leaflet toolbar control that toggles map pan/zoom locking (`view.setLock`).
+ */
 export class LockControl extends leaflet.Control {
     view: MapContainer;
     app: App;
@@ -249,6 +355,14 @@ export class LockControl extends leaflet.Control {
     lockButton: HTMLAnchorElement;
     locked: boolean = false;
 
+    /**
+     * Creates a map lock toggle control.
+     *
+     * @param options Leaflet control positioning and configuration options.
+     * @param view Owning `MapContainer`.
+     * @param app Obsidian application instance.
+     * @param settings Plugin settings.
+     */
     constructor(
         options: leaflet.ControlOptions,
         view: MapContainer,
@@ -261,6 +375,12 @@ export class LockControl extends leaflet.Control {
         this.settings = settings;
     }
 
+    /**
+     * Builds the lock toggle button and wires click events to `view.setLock`.
+     *
+     * @param _map Leaflet map instance to which this control is being added (unused).
+     * @returns Control container element mounted by Leaflet.
+     */
     onAdd(_map: leaflet.Map) {
         const div = leaflet.DomUtil.create(
             'div',
@@ -278,23 +398,43 @@ export class LockControl extends leaflet.Control {
         return div;
     }
 
+    /**
+     * Synchronizes internal lock state and button styling from the map state.
+     *
+     * @param locked Whether the map is currently locked.
+     */
     updateFromState(locked: boolean) {
         this.locked = locked;
         this.updateIcon();
     }
 
+    /**
+     * Toggles the `'on'` CSS class on `lockButton` to reflect `this.locked`.
+     */
     updateIcon() {
         if (this.locked) this.lockButton.addClass('on');
         else this.lockButton.removeClass('on');
     }
 }
 
+/**
+ * Leaflet toolbar control that toggles Edit Mode on the map and expands the
+ * control panel's Edit section when activated.
+ */
 export class EditControl extends leaflet.Control {
     view: MapContainer;
     app: App;
     settings: PluginSettings;
     editButton: HTMLAnchorElement;
 
+    /**
+     * Creates an Edit Mode toggle control.
+     *
+     * @param options Leaflet control positioning and configuration options.
+     * @param view Owning `MapContainer`.
+     * @param app Obsidian application instance.
+     * @param settings Plugin settings.
+     */
     constructor(
         options: leaflet.ControlOptions,
         view: MapContainer,
@@ -307,6 +447,13 @@ export class EditControl extends leaflet.Control {
         this.settings = settings;
     }
 
+    /**
+     * Builds the Edit Mode button that toggles `view.state.editMode` and opens
+     * the Edit controls section when entering Edit Mode.
+     *
+     * @param _map Leaflet map instance to which this control is being added (unused).
+     * @returns Control container element mounted by Leaflet.
+     */
     onAdd(_map: leaflet.Map) {
         const div = leaflet.DomUtil.create(
             'div',
@@ -328,16 +475,31 @@ export class EditControl extends leaflet.Control {
         return div;
     }
 
+    /**
+     * Synchronizes button styling from the map's current `editMode` flag.
+     *
+     * @param editMode Whether Edit Mode is currently active.
+     */
     updateFromState(editMode: boolean) {
         this.updateIcon(editMode);
     }
 
+    /**
+     * Toggles the `'on'` CSS class on `editButton` according to `editMode`.
+     *
+     * @param editMode Whether Edit Mode is currently active.
+     */
     updateIcon(editMode: boolean) {
         if (editMode) this.editButton.addClass('on');
         else this.editButton.removeClass('on');
     }
 }
 
+/**
+ * Leaflet toolbar control shown during Edit Mode that opens a menu to import
+ * geolocations from KML or import GPX/KML/GeoJSON paths either inline into the
+ * active Edit Mode note or as a vault attachment.
+ */
 export class AddFileControl extends leaflet.Control {
     view: MapContainer;
     app: App;
@@ -345,6 +507,15 @@ export class AddFileControl extends leaflet.Control {
     settings: PluginSettings;
     addFileButton: HTMLAnchorElement;
 
+    /**
+     * Creates an Edit Mode file-import toolbar control.
+     *
+     * @param options Leaflet control positioning and configuration options.
+     * @param view Owning `MapContainer`.
+     * @param app Obsidian application instance.
+     * @param plugin Active Map View plugin instance.
+     * @param settings Plugin settings.
+     */
     constructor(
         options: leaflet.ControlOptions,
         view: MapContainer,
@@ -359,6 +530,12 @@ export class AddFileControl extends leaflet.Control {
         this.settings = settings;
     }
 
+    /**
+     * Checks that an Edit Mode target note is currently selected, displaying a
+     * `Notice` if none is chosen.
+     *
+     * @returns `true` if `editModeTools.noteToEdit` is set; `false` otherwise.
+     */
     verifyNoteSelected() {
         if (!this.view.display.controls.editModeTools.noteToEdit) {
             new Notice('You must first select a note.');
@@ -367,6 +544,13 @@ export class AddFileControl extends leaflet.Control {
         return true;
     }
 
+    /**
+     * Builds the import button and attaches the popup menu for KML marker
+     * import, inline GeoJSON path import, and vault attachment import.
+     *
+     * @param _map Leaflet map instance to which this control is being added (unused).
+     * @returns Control container element mounted by Leaflet.
+     */
     onAdd(_map: leaflet.Map) {
         const div = leaflet.DomUtil.create(
             'div',
@@ -515,6 +699,10 @@ export class AddFileControl extends leaflet.Control {
     }
 }
 
+/**
+ * Leaflet toolbar control for selecting a routing source marker, picking a
+ * routing destination marker, and clearing active routing overlays.
+ */
 export class RoutingControl extends leaflet.Control {
     view: MapContainer;
     app: App;
@@ -524,6 +712,15 @@ export class RoutingControl extends leaflet.Control {
     clearButton: HTMLAnchorElement;
     destinationButton: HTMLAnchorElement;
 
+    /**
+     * Creates a routing toolbar control.
+     *
+     * @param options Leaflet control positioning and configuration options.
+     * @param view Owning `MapContainer`.
+     * @param app Obsidian application instance.
+     * @param plugin Active Map View plugin instance.
+     * @param settings Plugin settings supplying external routing and GraphHopper profiles.
+     */
     constructor(
         options: leaflet.ControlOptions,
         view: MapContainer,
@@ -538,6 +735,14 @@ export class RoutingControl extends leaflet.Control {
         this.settings = settings;
     }
 
+    /**
+     * Builds the routing source, destination, and clear buttons.
+     * Selecting a source marker pans/zooms to it unless Shift+Enter is used;
+     * destination and clear buttons remain hidden until a routing source is set.
+     *
+     * @param _map Leaflet map instance to which this control is being added (unused).
+     * @returns Control container element mounted by Leaflet.
+     */
     onAdd(_map: leaflet.Map) {
         const div = leaflet.DomUtil.create(
             'div',
@@ -629,6 +834,10 @@ export class RoutingControl extends leaflet.Control {
         return div;
     }
 
+    /**
+     * Shows or hides the destination and clear buttons based on whether
+     * `view.display.routingSource` is currently set.
+     */
     public updateControlsToState() {
         if (!this.view.display.routingSource) {
             this.destinationButton.addClass('mv-hidden');
@@ -640,15 +849,33 @@ export class RoutingControl extends leaflet.Control {
     }
 }
 
+/**
+ * Leaflet toolbar control for dropping a quick pin at the device's current GPS
+ * coordinates directly into the active note.
+ */
 export class GpsPinDropControl extends leaflet.Control {
     view: MapContainer;
     button: HTMLAnchorElement;
 
+    /**
+     * Creates a GPS pin-drop control.
+     *
+     * @param options Leaflet control positioning and configuration options.
+     * @param view Owning `MapContainer` that handles `dropPinAtGps()`.
+     */
     constructor(options: leaflet.ControlOptions, view: MapContainer) {
         super(options);
         this.view = view;
     }
 
+    /**
+     * Builds the GPS pin-drop button. Calls `leaflet.DomEvent.disableClickPropagation`
+     * on the control container and stops event propagation on click so tapping
+     * the button never leaks through to Leaflet map click or drag handlers.
+     *
+     * @param _map Leaflet map instance to which this control is being added (unused).
+     * @returns Control container element mounted by Leaflet.
+     */
     onAdd(_map: leaflet.Map) {
         const div = leaflet.DomUtil.create(
             'div',
@@ -667,6 +894,11 @@ export class GpsPinDropControl extends leaflet.Control {
         return div;
     }
 
+    /**
+     * Toggles the `'mv-busy'` visual state while a GPS fix is being acquired.
+     *
+     * @param busy `true` to show the busy indicator; `false` to clear it.
+     */
     setBusy(busy: boolean) {
         if (!this.button) return;
         if (busy) this.button.addClass('mv-busy');
@@ -674,15 +906,34 @@ export class GpsPinDropControl extends leaflet.Control {
     }
 }
 
+/**
+ * Leaflet toolbar control for toggling the pan-and-aim crosshair pin-drop mode
+ * on the map.
+ */
 export class ThumbPinDropControl extends leaflet.Control {
     view: MapContainer;
     button: HTMLAnchorElement;
 
+    /**
+     * Creates a crosshair (thumb) pin-drop toggle control.
+     *
+     * @param options Leaflet control positioning and configuration options.
+     * @param view Owning `MapContainer` that handles `toggleCrosshairPinDrop()`.
+     */
     constructor(options: leaflet.ControlOptions, view: MapContainer) {
         super(options);
         this.view = view;
     }
 
+    /**
+     * Builds the crosshair pin-drop toggle button. Calls
+     * `leaflet.DomEvent.disableClickPropagation` on the control container and
+     * prevents/stops click events so toggling the mode does not trigger map
+     * clicks underneath the button.
+     *
+     * @param _map Leaflet map instance to which this control is being added (unused).
+     * @returns Control container element mounted by Leaflet.
+     */
     onAdd(_map: leaflet.Map) {
         const div = leaflet.DomUtil.create(
             'div',
@@ -701,6 +952,12 @@ export class ThumbPinDropControl extends leaflet.Control {
         return div;
     }
 
+    /**
+     * Toggles the `'on'` CSS class on `button` to reflect whether crosshair
+     * pin-drop mode is active.
+     *
+     * @param active `true` when crosshair pin-drop mode is active; `false` otherwise.
+     */
     updateIcon(active: boolean) {
         if (!this.button) return;
         if (active) this.button.addClass('on');

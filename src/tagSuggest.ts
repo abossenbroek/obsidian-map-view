@@ -1,3 +1,10 @@
+/**
+ * @module tagSuggest
+ *
+ * Editor autocomplete provider for inline-location `tag:` annotations.
+ * Activates exclusively on Markdown lines that already contain an inline
+ * geolocation link so typing `tag:` in regular prose never pops up suggestions.
+ */
 import {
     App,
     Editor,
@@ -18,14 +25,35 @@ class SuggestInfo {
     context: EditorSuggestContext;
 }
 
+/**
+ * Obsidian `EditorSuggest` that completes `tag:<name>` tokens next to inline
+ * geolocations using the vault's known tag vocabulary.
+ */
 export class TagSuggest extends EditorSuggest<SuggestInfo> {
     private plugin: MapViewPlugin;
 
+    /**
+     * Creates an inline-location tag suggester.
+     *
+     * @param app Obsidian application instance.
+     * @param plugin Active Map View plugin instance used to gather known vault tags.
+     */
     constructor(app: App, plugin: MapViewPlugin) {
         super(app);
         this.plugin = plugin;
     }
 
+    /**
+     * Checks whether the cursor sits inside a `tag:` token on a line that
+     * contains an inline location (`matchInlineLocation`).
+     * Short-circuits and returns `null` if the line has no inline location,
+     * preventing spurious completions in normal note text.
+     *
+     * @param cursor Current editor cursor position.
+     * @param editor Active Obsidian editor instance.
+     * @param _file Active Markdown file (unused).
+     * @returns Trigger span and partial tag query, or `null` when not applicable.
+     */
     onTrigger(
         cursor: EditorPosition,
         editor: Editor,
@@ -50,6 +78,13 @@ export class TagSuggest extends EditorSuggest<SuggestInfo> {
         return null;
     }
 
+    /**
+     * Returns all known vault tags (with any leading `#` stripped) matching
+     * `context.query` via case-insensitive substring comparison.
+     *
+     * @param context Active editor suggestion context holding the partial tag query.
+     * @returns Matching tag suggestions paired with `context`.
+     */
     getSuggestions(context: EditorSuggestContext): SuggestInfo[] {
         const noPound = (tagName: string) => {
             return tagName.startsWith('#') ? tagName.substring(1) : tagName;
@@ -69,10 +104,22 @@ export class TagSuggest extends EditorSuggest<SuggestInfo> {
         });
     }
 
+    /**
+     * Renders a tag suggestion row displaying the normalized tag name (without `#`).
+     *
+     * @param value Tag suggestion item to render.
+     * @param el Container element for the suggestion row.
+     */
     renderSuggestion(value: SuggestInfo, el: HTMLElement) {
         el.setText(value.tagName);
     }
 
+    /**
+     * Replaces the triggered `tag:` range in the editor with `tag:<tagName> `.
+     *
+     * @param value Selected tag suggestion and editor context.
+     * @param _evt Originating mouse or keyboard event (unused).
+     */
     selectSuggestion(value: SuggestInfo, _evt: MouseEvent | KeyboardEvent) {
         const linkResult = `tag:${value.tagName} `;
         value.context.editor.replaceRange(

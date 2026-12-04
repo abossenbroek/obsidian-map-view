@@ -1,3 +1,9 @@
+/**
+ * @module cli
+ * Registers Obsidian CLI handlers (`mv-*`) exposing Map View geosearch, straight-line
+ * distance, GraphHopper routing, marker querying, and note-focus workflows to command-line
+ * automation while scrubbing configured API keys from all returned error strings.
+ */
 import * as leaflet from 'leaflet';
 import { App, type CliData, Plugin, TFile } from 'obsidian';
 import { FileMarker } from 'src/fileMarker';
@@ -14,8 +20,26 @@ type MapViewPlugin = Plugin & {
     layerCache: LayerCache | null;
 };
 
+/** Re-exported API-key redaction utility used by CLI error formatting and tests. */
 export { scrubApiKeys };
 
+/**
+ * Registers all Map View Obsidian CLI commands on `plugin`:
+ * - `mv-geosearch`: Searches for a place and formats up to 10 results (with optional `--extra-data`).
+ * - `mv-geosearch-as-front-matter`: Formats the top search result as a YAML front matter property.
+ * - `mv-geosearch-as-inline`: Formats the top search result as an inline `[name](geo:lat,lng)` link.
+ * - `mv-calc-distance`: Computes straight-line (aerial) distance between two coordinates.
+ * - `mv-calc-route`: Computes routed distance, travel time, and elevation gain/loss via GraphHopper.
+ * - `mv-query`: Awaits plugin initialization and returns all matching vault `FileMarker` entries.
+ * - `mv-focus-note`: Resolves a note like a wikilink and focuses Map View on its locations.
+ *
+ * All error messages returned by async handlers are passed through {@link scrubApiKeys}
+ * against `settings.routingGraphHopperApiKey` and `settings.geocodingApiKey`.
+ *
+ * @param plugin Map View plugin instance exposing `registerCliHandler`, `focusNoteInMap`, `waitForInitialization`, and `layerCache`.
+ * @param app Obsidian App instance used for metadata resolution, queries, and geosearch.
+ * @param settings Current plugin settings supplying geocoding/routing providers, keys, and front matter key name.
+ */
 export function registerCliHandlers(
     plugin: MapViewPlugin,
     app: App,

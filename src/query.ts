@@ -1,3 +1,11 @@
+/**
+ * @module query
+ * Boolean filter query compiler and evaluator (`boon-js` RPN) used for both map view filtering
+ * and display-rule matching. Supports `tag:`, `name:`, `path:`, `heading:`, `linkedto:`,
+ * `linkedfrom:`, `distancefrom:`, `lines:`, and `[property:value]` frontmatter predicates
+ * combined with `AND`, `OR`, and `NOT` operators.
+ */
+
 import * as parser from 'boon-js';
 import * as leaflet from 'leaflet';
 import { App } from 'obsidian';
@@ -6,19 +14,40 @@ import { isLayerLinkedFrom } from 'src/fileMarker';
 import { checkTagPatternMatch } from 'src/markerIcons';
 import * as regex from 'src/regex';
 
+/**
+ * Legacy AST node structure representing a boolean query tree.
+ */
 export class QueryNode {
+    /** Node role in the boolean expression tree. */
     public nodeType: 'leaf' | 'and' | 'or' | 'not';
+    /** Predicate operator when `nodeType === 'leaf'`. */
     public leafOperator: 'tag' | 'path';
+    /** Raw operand value when `nodeType === 'leaf'`. */
     public leafContent: string;
+    /** Left operand subtree for unary (`not`) or binary (`and`/`or`) nodes. */
     public leftChild: QueryNode;
+    /** Right operand subtree for binary (`and`/`or`) nodes. */
     public rightChild: QueryNode;
 }
 
+/**
+ * Compiled boolean query evaluated against `BaseGeoLayer` instances.
+ *
+ * Preprocesses Map View clause syntax into quoted `boon-js` identifiers and stores the resulting
+ * postfix (RPN) token stream for repeated, allocation-light evaluation via {@link testLayer}.
+ */
 export class Query {
     private queryRpn: parser.PostfixExpression = null;
     private queryEmpty = false;
     private app: App;
 
+    /**
+     * Compile a Map View query string into a postfix (RPN) boolean expression.
+     * An empty or falsy `queryString` produces a match-all query.
+     * @param app Obsidian `App` instance used during evaluation for metadata and link lookups.
+     * @param queryString Raw Map View query expression (e.g. `tag:#trip AND path:"Europe"`).
+     * @throws When `boon-js` rejects malformed boolean syntax or unbalanced parentheses/quotes.
+     */
     constructor(app: App, queryString: string) {
         this.app = app;
         if (queryString?.length > 0) {
@@ -28,6 +57,17 @@ export class Query {
         } else this.queryEmpty = true;
     }
 
+    /**
+     * Normalize Map View query clauses into quoted `boon-js` identifiers prior to parsing.
+     *
+     * Single-pass quoted-clause protection invariant: quoted clauses (`heading:`, `path:`,
+     * `linkedto:`, `linkedfrom:`, `name:`) are stashed into `@@MVQ_CLAUSE_N@@` placeholders
+     * *before* running bare `tag:` / `distancefrom:` / property rewrites, then restored once at
+     * the end. This prevents inner substrings such as `heading:"Stops tag:#foo"` from being
+     * rewritten into broken nested quotes.
+     * @param queryString Raw user query string.
+     * @returns Rewritten boolean expression ready for `boon-js` `parser.parse`.
+     */
     private preprocessQueryString(queryString: string) {
         // Protect quoted query clauses first so e.g. `heading:"Stops tag:#foo"` is not
         // rewritten by the bare `tag:` replacement into nested quotes.
@@ -63,6 +103,13 @@ export class Query {
         );
     }
 
+    /**
+     * Evaluate the compiled RPN expression against a geographic layer.
+     * Empty queries unconditionally return `true`.
+     * @param layer Candidate `BaseGeoLayer` to test.
+     * @returns `true` if `layer` satisfies the query; otherwise `false`.
+     * @throws When the compiled RPN contains an unsupported operator/token type or an identifier clause with unsupported syntax.
+     */
     testLayer(layer: BaseGeoLayer): boolean {
         if (this.queryEmpty) return true;
         const toBool = (s: string) => {
@@ -101,6 +148,23 @@ export class Query {
         return toBool(booleanStack[0]);
     }
 
+    /**
+     * Evaluate a single atomic Map View predicate token against `layer`.
+     *
+     * Supported clauses:
+     * - `tag:#pattern` — wildcard match against `layer.tags`
+     * - `name:` — case-insensitive substring against `layer.extraName` (inline) or `layer.file.name` (frontmatter)
+     * - `path:` — case-insensitive substring against `layer.file.path`
+     * - `heading:` — exact case-insensitive match against `layer.fileHeading.heading` (unescaping `\"` and `\\`)
+     * - `linkedto:` / `linkedfrom:` — Obsidian metadata link traversal (`linkedfrom:` also includes the source file itself)
+     * - `distancefrom:[lat,lng]<radius(km|mi|ft|m)` — spherical distance check via Leaflet `distanceTo`
+     * - `lines:from-to` — inclusive 0-based `layer.fileLine` range check
+     * - `[prop:val]` — frontmatter property existence, substring, or exact (quoted) match
+     * @param layer Candidate `BaseGeoLayer` to inspect.
+     * @param value Unwrapped `boon-js` `IDENTIFIER` token value.
+     * @returns `true` if `layer` matches the atomic predicate; otherwise `false` (or `undefined` for non-matching branches coerced to `false`).
+     * @throws When `value` does not start with any recognized Map View clause prefix, or when frontmatter value coercion fails.
+     */
     private testIdentifier(layer: BaseGeoLayer, value: string): boolean {
         if (value.startsWith('tag:#')) {
             const queryTag = value.replace('tag:', '');
@@ -250,6 +314,13 @@ export class Query {
     }
 }
 
+/**
+ * Recursively flatten YAML frontmatter property values into lowercase strings for case-insensitive matching.
+ * Supports nested arrays, `null` (mapped to `'null'`), strings, booleans, and numbers.
+ * @param value Raw frontmatter property value or nested array element.
+ * @returns Flat array of lowercase string representations.
+ * @throws When `value` is an unsupported type (such as a plain object or `undefined`).
+ */
 export function normalizePropertyValues(value: unknown): string[] {
     if (Array.isArray(value)) return value.flatMap(normalizePropertyValues);
     if (value === null) return ['null'];
@@ -261,7 +332,13 @@ export function normalizePropertyValues(value: unknown): string[] {
     );
 }
 
-// Return whether the given string was quoted, and the unquoted value.
+/**
+ * Strip matching leading and trailing single or double quotes from a string and report whether
+ * balanced quotes were present.
+ * @param s Input string (e.g. a frontmatter property name or query value).
+ * @returns Tuple `[wasQuoted, unquotedValue]`.
+ * @throws If the balanced-quote regex unexpectedly fails to match `s`.
+ */
 export function unquote(s: string): [boolean, string] {
     // Match any string, but only capture the first group on balanced quotes.
     const match = s.match(/^(['"])?(.*)\1$/);

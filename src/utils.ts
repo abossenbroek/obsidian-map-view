@@ -1,3 +1,9 @@
+/**
+ * @module utils
+ * Shared utility functions for desktop- and mobile-safe vault path manipulation,
+ * template and safe JSON-path expansion, Markdown note/front matter/inline geolocation
+ * editing, workspace leaf lookup, tag/query helpers, and API-key log scrubbing.
+ */
 import dayjs from 'dayjs';
 
 import * as leaflet from 'leaflet';
@@ -22,7 +28,12 @@ import * as regex from './regex';
 import * as settings from './settings';
 
 /**
- * Pure TypeScript vault path join/normalizer (desktop & mobile safe, no Node.js `path`).
+ * Pure TypeScript vault path joiner and normalizer (desktop & mobile safe; avoids Node.js `path`).
+ * Converts backslashes to `/`, drops empty and `.` segments, and resolves `..` segments
+ * clamped at the vault root.
+ *
+ * @param parts Path segments or relative subpaths to join.
+ * @returns Normalized `/`-separated vault-relative path.
  */
 export function joinVaultPath(...parts: string[]): string {
     const segments: string[] = [];
@@ -41,11 +52,16 @@ export function joinVaultPath(...parts: string[]): string {
 }
 
 /**
- * An ordered stack (latest first) of the latest used leaves.
- * Maintained by the main plugin object.
+ * An ordered stack (most recently active first) of recently used workspace leaves,
+ * maintained by the main plugin object.
  */
 export const lastUsedLeaves: WorkspaceLeaf[] = [];
 
+/**
+ * Returns the most recently used attached, unpinned `MarkdownView` leaf from {@link lastUsedLeaves}.
+ *
+ * @returns The first valid unpinned Markdown leaf, or `null` if none exists.
+ */
 export function getLastUsedValidMarkdownLeaf() {
     for (const leaf of lastUsedLeaves) {
         if (
@@ -65,6 +81,16 @@ const FORBIDDEN_JSON_PATH_PARTS = new Set([
     'prototype',
 ]);
 
+/**
+ * Resolves a dot-delimited JSON path (optionally wrapped in curly braces, e.g. `"a.b.0"`)
+ * against an arbitrary JSON-like value using safe own-property lookups only.
+ * Blocks prototype-chain traversal (`__proto__`, `constructor`, `prototype`) to prevent
+ * prototype pollution or unintended property leakage.
+ *
+ * @param json Root object or array to traverse.
+ * @param path Dot-separated property/index path.
+ * @returns Stringified primitive value (`string`, `number`, or `boolean`) at `path`, or `undefined` if missing, blocked, or non-primitive.
+ */
 export function resolveJsonPath(
     json: unknown,
     path: string,
@@ -92,6 +118,9 @@ export function resolveJsonPath(
     return undefined;
 }
 
+/**
+ * Minimal typed shape for a place object returned by the Google Places API (New).
+ */
 export type GooglePlacesApiPlace = {
     location?: {
         latitude?: number;
@@ -104,6 +133,9 @@ export type GooglePlacesApiPlace = {
     [key: string]: unknown;
 };
 
+/**
+ * Optional provider-specific metadata attached to a search result for note template interpolation.
+ */
 export type ExtraLocationData = {
     googleMapsPlaceData?: google.maps.places.PlaceResult | GooglePlacesApiPlace;
 };
@@ -122,6 +154,17 @@ function replaceJsonPaths(content: string, json: ExtraLocationData) {
     return content;
 }
 
+/**
+ * Expands Map View template placeholders in `s`:
+ * - `{{date:<dayjs-format>}}` formatted with the current local time via `dayjs`
+ * - `{{query}}` replaced with `query`
+ * - `{{<key>.<jsonPath>}}` resolved safely against `extraLocationData` via {@link resolveJsonPath}
+ *
+ * @param s Template string to expand.
+ * @param query Replacement value for `{{query}}`. Defaults to `''`.
+ * @param extraLocationData Optional structured location metadata for JSON-path placeholders. Defaults to `{}`.
+ * @returns The expanded string.
+ */
 export function formatWithTemplates(
     s: string,
     query = '',
@@ -140,12 +183,25 @@ export function formatWithTemplates(
     return replaced;
 }
 
+/**
+ * Replaces `$filename$` placeholders inside embedded map query templates with `fileName`.
+ *
+ * @param s Template string containing optional `$filename$` tokens.
+ * @param fileName File name to substitute for `$filename$`.
+ * @returns The formatted string.
+ */
 export function formatEmbeddedWithTemplates(s: string, fileName: string) {
     const fileNamePattern = /\$filename\$/g;
     const replaced = s.replace(fileNamePattern, fileName);
     return replaced;
 }
 
+/**
+ * Escapes all double-quote (`"`) characters in `s` as `\"` for inclusion in quoted query clauses.
+ *
+ * @param s Raw string to escape.
+ * @returns String with double quotes backslash-escaped.
+ */
 export function escapeDoubleQuotes(s: string) {
     const escapePattern = /"/g;
     const replaced = s.replace(escapePattern, '\\$&');
@@ -163,6 +219,13 @@ function sanitizeFileName(s: string) {
     return s.replace(illegalChars, '-');
 }
 
+/**
+ * Sanitizes a place name for use as a standalone note filename by replacing filesystem-illegal
+ * characters (`?<>:*|"`) as well as forward slashes (`/`) with `-`.
+ *
+ * @param s Raw place name string.
+ * @returns Safe filename stem without directory separators or illegal characters.
+ */
 export function sanitizePlaceNameForNoteName(s: string) {
     const initiallySanitized = sanitizeFileName(s);
     // In addition to the sanitization used for file names, we do additional sanitization that is meant for
@@ -172,13 +235,20 @@ export function sanitizePlaceNameForNoteName(s: string) {
 }
 
 /**
- * Create a new markdown note and populate with the location
- * @param app The Obsidian App instance
- * @param newNoteType The location format to encode as
- * @param directory The directory path to put the file in
- * @param fileName The name of the file
- * @param location The geolocation
- * @param templatePath Optional path to a template to use for constructing the new file
+ * Creates a new Markdown note populated with either a front matter location property
+ * (`'singleLocation'`) or an empty `locations:` front matter entry plus an inline `geo:` link
+ * (`'multiLocation'`), merging optional template content and avoiding filename collisions.
+ *
+ * @param app Obsidian App instance.
+ * @param newNoteType Location format (`'singleLocation'` for front matter or `'multiLocation'` for inline geolink).
+ * @param directory Vault-relative target directory path (empty string for vault root).
+ * @param fileName Note name without `.md` extension (may include subdirectories).
+ * @param location Coordinate string formatted as `lat,lng`.
+ * @param frontMatterKey YAML property name used when `newNoteType` is `'singleLocation'`.
+ * @param templatePath Optional vault path to a Markdown template file whose front matter and body are merged.
+ * @param extraLocationData Optional provider metadata used for template placeholder expansion.
+ * @returns Promise resolving to `[createdFile, cursorOffset]` where `cursorOffset` is the character index for initial cursor placement.
+ * @throws When `app.vault.create` fails (wraps the underlying error on `error.cause`).
  */
 export async function newNote(
     app: App,
@@ -246,10 +316,13 @@ export async function newNote(
 }
 
 /**
- * Go to a character index in the note
- * @param editor The Obsidian Editor instance
- * @param fileLocation The character index in the file to go to
- * @param highlight If true will select the whole line
+ * Moves the editor cursor (or highlights the entire target line) to a character offset
+ * within the note and focuses the editor.
+ *
+ * @param editor Obsidian `Editor` instance to navigate.
+ * @param fileLocation Zero-based character offset in the document (`0` focuses without repositioning).
+ * @param highlight When `true`, selects the entire line containing `fileLocation`; otherwise places the cursor.
+ * @returns Promise resolving after cursor/selection update and focus.
  */
 export async function goToEditorLocation(
     editor: Editor,
@@ -272,8 +345,17 @@ export async function goToEditorLocation(
     editor.focus();
 }
 
-// Creates or modifies a front matter that has the field `fieldName: fieldValue`.
-// Returns true if a change to the note was made.
+/**
+ * Creates or updates a YAML front matter property (`fieldName: fieldValue`) on `file`
+ * using `app.fileManager.processFrontMatter`.
+ *
+ * @param app Obsidian App instance.
+ * @param file Target Markdown file to update.
+ * @param fieldName Front matter key name.
+ * @param fieldValue Value to assign to `fieldName`.
+ * @param skipIfExists When `true` (default), leaves an existing non-null property untouched.
+ * @returns Promise resolving to `true` if the front matter was modified, or `false` if skipped.
+ */
 export async function verifyOrAddFrontMatter(
     app: App,
     file: TFile,
@@ -300,6 +382,17 @@ export async function verifyOrAddFrontMatter(
     return locationAdded;
 }
 
+/**
+ * Ensures `file` will be scanned by Map View for inline geolocations, either because it
+ * already contains `settings.tagForGeolocationNotes` or by adding an empty `locations:`
+ * front matter property.
+ *
+ * @param app Obsidian App instance.
+ * @param editor Optional active `Editor` to inspect in-memory text; when `null`, reads `file` from the vault.
+ * @param file Target Markdown file.
+ * @param settings Current plugin settings supplying `tagForGeolocationNotes`.
+ * @returns Promise resolving to `true` if front matter was modified, or `false` if the note was already eligible.
+ */
 export async function verifyOrAddFrontMatterForInline(
     app: App,
     // If no editor, the content of the file is used instead
@@ -325,12 +418,16 @@ export async function verifyOrAddFrontMatterForInline(
 }
 
 /**
- * Update the inline geolocation
- * @param app The Obsidian Editor instance
- * @param file The TFile containing the location to update
- * @param geolocationMatch Regex match info related to the inline geolocation
- * @param newLocation - a new location to use
- * @param newName - a new name to use or null if unchanged
+ * Updates the coordinates and optional display label of an existing inline `[name](geo:lat,lng)`
+ * link in `file`, preserving any trailing inline `tag:...` annotations that followed the link.
+ *
+ * @param app Obsidian App instance.
+ * @param file The `TFile` containing the inline geolocation to update.
+ * @param fileLocation Zero-based character offset in `file` where the inline link begins.
+ * @param geolocationMatch Regex match result (with named capture groups `name`, `lat`, `lng`) for the inline geolocation.
+ * @param newLocation Replacement geographic coordinate.
+ * @param newName Replacement link label, or `null` to keep the existing matched `name`.
+ * @returns Promise resolving once the vault file has been modified (or no-oping if the match cannot be re-parsed).
  */
 export async function updateInlineGeolocation(
     app: App,
@@ -365,6 +462,13 @@ export async function updateInlineGeolocation(
     }
 }
 
+/**
+ * Substitutes `$PATH$` placeholders in `settings.queryForFollowActiveNote` with `file.path`.
+ *
+ * @param file Active note file whose vault path will be interpolated.
+ * @param settings Current plugin settings containing `queryForFollowActiveNote`.
+ * @returns Resolved Map View query string for follow-active-note mode.
+ */
 export function replaceFollowActiveNoteQuery(
     file: TFile,
     settings: settings.PluginSettings,
@@ -372,6 +476,14 @@ export function replaceFollowActiveNoteQuery(
     return settings.queryForFollowActiveNote.replace(/\$PATH\$/g, file.path);
 }
 
+/**
+ * Returns the `MarkdownView` for `leafToUse` if it holds one, falling back to the workspace's
+ * currently active `MarkdownView`.
+ *
+ * @param app Obsidian App instance.
+ * @param leafToUse Optional preferred workspace leaf.
+ * @returns The resolved `MarkdownView`, or `null` if no Markdown view is active.
+ */
 export function getView(app: App, leafToUse?: WorkspaceLeaf): MarkdownView {
     const view =
         leafToUse && leafToUse.view instanceof MarkdownView
@@ -380,12 +492,26 @@ export function getView(app: App, leafToUse?: WorkspaceLeaf): MarkdownView {
     return view;
 }
 
+/**
+ * Returns the `Editor` associated with `leafToUse` or the active `MarkdownView`.
+ *
+ * @param app Obsidian App instance.
+ * @param leafToUse Optional preferred workspace leaf.
+ * @returns The active `Editor`, or `null` when no Markdown view is found.
+ */
 export function getEditor(app: App, leafToUse?: WorkspaceLeaf): Editor {
     const view = getView(app, leafToUse);
     if (view) return view.editor;
     return null;
 }
 
+/**
+ * Returns the `TFile` open in `leafToUse` or the active `MarkdownView`.
+ *
+ * @param app Obsidian App instance.
+ * @param leafToUse Optional preferred workspace leaf.
+ * @returns The associated `TFile`, or `null` when no Markdown view is found.
+ */
 export function getFile(app: App, leafToUse?: WorkspaceLeaf): TFile {
     const view = getView(app, leafToUse);
     if (view) return view.file;
@@ -393,11 +519,19 @@ export function getFile(app: App, leafToUse?: WorkspaceLeaf): TFile {
 }
 
 /**
- * Insert a geo link into the editor at the cursor position
- * @param location The geolocation to convert to text and insert
- * @param editor The Obsidian Editor instance
- * @param replaceStart The EditorPosition to start the replacement at. If null will replace any text selected
- * @param replaceLength The EditorPosition to stop the replacement at. If null will replace any text selected
+ * Inserts an inline `[label](geo:lat,lng)` link into `editor` at the current selection or
+ * over an explicit single-line replacement span, places the cursor right inside `[`, and
+ * ensures `file` has inline-location front matter registration.
+ *
+ * @param app Obsidian App instance.
+ * @param location Geographic coordinate to format as `geo:lat,lng`.
+ * @param editor Target Obsidian `Editor` instance.
+ * @param file Backing `TFile` for front matter verification.
+ * @param settings Current plugin settings.
+ * @param replaceStart Optional start position of the range to replace; when omitted (or `replaceLength` is falsy), replaces the current selection.
+ * @param replaceLength Optional number of characters on `replaceStart.line` to replace starting at `replaceStart.ch`.
+ * @param label Optional initial text placed inside `[...]`. Defaults to `''`.
+ * @returns Promise resolving after insertion and front matter verification.
  */
 export async function insertLocationToEditor(
     app: App,
@@ -426,8 +560,13 @@ export async function insertLocationToEditor(
 }
 
 /**
- * Matches a string with a regex according to a position (typically of a cursor).
- * Will return a result only if a match exists and the given position is part of it.
+ * Matches string `s` against global regex `r` and returns the match spanning `position`
+ * (inclusive of both endpoints), typically used for cursor-aware autocomplete.
+ *
+ * @param s Input string (e.g. an editor line or query string).
+ * @param r Global regular expression (`g` flag required by `matchAll`).
+ * @param position Zero-based character offset to test for containment.
+ * @returns The matching `RegExpMatchArray` containing `position`, or `null` if none spans it.
  */
 export function matchByPosition(
     s: string,
@@ -445,10 +584,22 @@ export function matchByPosition(
     return null;
 }
 
+/**
+ * Returns whether Obsidian is currently running on a mobile platform (`Platform.isMobile`).
+ *
+ * @param _app Obsidian App instance (reserved for legacy callers).
+ * @returns `true` on iOS/Android mobile Obsidian, `false` on desktop.
+ */
 export function isMobile(_app: App): boolean {
     return Platform.isMobile;
 }
 
+/**
+ * Shortens `file.basename` with a middle ellipsis (`first6...last6`) when longer than 12 characters.
+ *
+ * @param file Target Obsidian file.
+ * @returns Original basename if `<= 12` characters, otherwise a 15-character middle-truncated string.
+ */
 export function trimmedFileName(file: TFile) {
     const MAX_LENGTH = 12;
     const name = file.basename;
@@ -461,6 +612,15 @@ export function trimmedFileName(file: TFile) {
     else return name;
 }
 
+/**
+ * Resolves the configured pane/tab opening behavior for a mouse interaction based on
+ * middle-click (`ev.button === 1`), Ctrl-click (`ev.ctrlKey`), or regular click.
+ *
+ * @param settings Current plugin settings containing click-behavior preferences.
+ * @param ev Triggering DOM `MouseEvent`.
+ * @param settingType Whether to resolve note-opening (`'openNote'`) or map-opening (`'openMap'`) behavior.
+ * @returns The configured open-behavior setting value.
+ */
 export function mouseEventToOpenMode(
     settings: settings.PluginSettings,
     ev: MouseEvent,
@@ -480,6 +640,12 @@ export function mouseEventToOpenMode(
     }
 }
 
+/**
+ * Computes a fast non-cryptographic DJB2 32-bit hash string for cache/marker ID generation.
+ *
+ * @param s Input string to hash.
+ * @returns Base-10 string representation of the signed 32-bit DJB2 hash.
+ */
 export function djb2Hash(s: string) {
     let hash = 5381;
     for (let i = 0; i < s.length; i++) {
@@ -488,6 +654,14 @@ export function djb2Hash(s: string) {
     return hash.toString();
 }
 
+/**
+ * Locates the nearest preceding heading and the enclosing block (if any) for a character
+ * offset inside a Markdown file's cached metadata.
+ *
+ * @param fileMetadata Obsidian `CachedMetadata` for the file.
+ * @param fileOffset Zero-based character offset within the file.
+ * @returns Tuple `[heading, block]` where either element may be `null` or `undefined` if not found.
+ */
 export function getHeadingAndBlockForFilePosition(
     fileMetadata: CachedMetadata,
     fileOffset: number,
@@ -520,7 +694,10 @@ export function getHeadingAndBlockForFilePosition(
 }
 
 /**
- * Momentarily receive the mouse position without the need to continuously track it.
+ * Momentarily captures the pointer coordinates on the next `mousemove` event without
+ * maintaining a persistent listener on `activeDocument`.
+ *
+ * @returns Promise resolving to `{ x, y }` client viewport coordinates on the next mouse movement.
  */
 export async function getMousePosition(): Promise<{ x: number; y: number }> {
     return new Promise((resolve) => {
@@ -535,8 +712,11 @@ export async function getMousePosition(): Promise<{ x: number; y: number }> {
 }
 
 /**
- * Returns a match object if the given cursor position has the beginning
- * of a `tag:...` expression
+ * Returns the regex match if `cursorPosition` lies within a `tag:...` expression on `line`.
+ *
+ * @param line Text line to inspect.
+ * @param cursorPosition Zero-based character offset of the cursor within `line`.
+ * @returns Matching `RegExpMatchArray` for {@link regex.TAG_NAME_WITH_HEADER}, or `null` if none spans `cursorPosition`.
  */
 export function getTagUnderCursor(
     line: string,
@@ -545,16 +725,30 @@ export function getTagUnderCursor(
     return matchByPosition(line, regex.TAG_NAME_WITH_HEADER, cursorPosition);
 }
 
-// This takes multiple iterables (that can be of different types, e.g. an iterator of a map and an iterator of an array)
-// and returns an iterator that will iterate over all the structures without copying them.
-// Note that like iterators in general, the result of this function can be used only once, and the iterator will need to be
-// re-created if another pass on the combined structure is needed.
+/**
+ * Lazily concatenates multiple iterables (potentially of different backing types such as
+ * `Map` values and `Array`s) into a single single-pass generator without copying.
+ * Because generators are single-use, callers requiring multiple passes must invoke this again.
+ *
+ * @param iterables Zero or more iterables to yield sequentially.
+ * @returns A single-pass `Iterable` yielding all elements from each input iterable in order.
+ */
 export function* combineIterables<T>(...iterables: Iterable<T>[]): Iterable<T> {
     for (const iterable of iterables) {
         yield* iterable;
     }
 }
 
+/**
+ * Determines whether a note opts in to inline-geolocation scanning, either by declaring a
+ * `locations` front matter key or by carrying a tag matching `settings.tagForGeolocationNotes`
+ * (supports wildcard matching).
+ *
+ * @param frontMatter Parsed YAML front matter cache for the note, if any.
+ * @param fileCache Full Obsidian `CachedMetadata` for the note.
+ * @param settings Current plugin settings supplying `tagForGeolocationNotes`.
+ * @returns `true` if the note should be parsed for inline geolocations; otherwise `false`.
+ */
 export function hasFrontMatterLocations(
     frontMatter: FrontMatterCache,
     fileCache: CachedMetadata,
@@ -572,6 +766,20 @@ export function hasFrontMatterLocations(
     );
 }
 
+/**
+ * Appends a formatted `[label](geo:lat,lng)` inline link (with optional `tag:...` suffixes)
+ * under a chosen heading or at the end of `file`, then ensures inline-location front matter
+ * registration via {@link verifyOrAddFrontMatterForInline}.
+ *
+ * @param file Target note file.
+ * @param heading Exact heading text under which to insert, or `null` to append to the end of the file.
+ * @param label Link display label.
+ * @param location Geographic coordinate to serialize.
+ * @param tags Inline tags (with or without leading `#`) appended via {@link makeInlineTagsList}.
+ * @param app Obsidian App instance.
+ * @param settings Current plugin settings.
+ * @returns Promise resolving after the note content and front matter have been updated.
+ */
 export async function appendGeolocationToNote(
     file: TFile,
     heading: string | null,
@@ -587,6 +795,18 @@ export async function appendGeolocationToNote(
     await verifyOrAddFrontMatterForInline(app, null, file, settings);
 }
 
+/**
+ * Appends `text` either immediately before the heading following `heading` (i.e. at the end
+ * of that section) or at the end of `file` when `heading` is `null` or is the last heading.
+ * Displays an Obsidian `Notice` and aborts without writing if a non-null `heading` is no
+ * longer present in the file's cached headings.
+ *
+ * @param file Target note file.
+ * @param heading Exact heading text to append under, or `null` to append at EOF.
+ * @param text Markdown text to insert.
+ * @param app Obsidian App instance.
+ * @returns Promise resolving once the append/modify completes or aborts.
+ */
 export async function appendToNoteAtHeadingOrEnd(
     file: TFile,
     heading: string | null, // When null, appending to the end of the file
@@ -624,8 +844,12 @@ export async function appendToNoteAtHeadingOrEnd(
     }
 }
 
-/*
- * Given a list of tags ['#abc', '#def'], returns a string `tag:abc tag:def` (without the '#' sign)
+/**
+ * Converts a list of Obsidian tags (e.g. `['#abc', '#def']`) into Map View's space-separated
+ * inline tag syntax (`'tag:abc tag:def'`), stripping the first `#` from each tag.
+ *
+ * @param tags Array of tag strings (with or without leading `#`).
+ * @returns Space-delimited inline `tag:...` string.
  */
 export function makeInlineTagsList(tags: string[]) {
     // Remove the '#' symbols
@@ -637,8 +861,11 @@ export function makeInlineTagsList(tags: string[]) {
         .join(' ');
 }
 
-/*
- * Output a string that is either in the form of "45 minutes" or "1:12 hours".
+/**
+ * Formats a duration in minutes as `"<m> minutes"` (when `< 60`) or `"<h>:<mm> hours"`.
+ *
+ * @param minutes Duration in minutes.
+ * @returns Human-readable duration string.
  */
 export function formatTime(minutes: number) {
     if (minutes < 60) {
@@ -650,6 +877,16 @@ export function formatTime(minutes: number) {
     }
 }
 
+/**
+ * Scrubs API keys from log or error text by:
+ * 1. Replacing values of `api_key=`, `apikey=`, and `key=` query parameters with `[REDACTED]`.
+ * 2. Replacing every literal occurrence of each provided secret (of length `>= 6` to avoid
+ *    mangling short unrelated substrings) with `[REDACTED]`.
+ *
+ * @param text Raw error message, URL, or log string to sanitize.
+ * @param secrets Optional list of configured secret strings to scrub verbatim. Defaults to `[]`.
+ * @returns Sanitized text with sensitive keys replaced by `[REDACTED]`.
+ */
 export function scrubApiKeys(
     text: string,
     secrets: Array<string | undefined> = [],
