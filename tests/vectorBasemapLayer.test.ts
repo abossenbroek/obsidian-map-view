@@ -59,6 +59,7 @@ function makeTestLeafletMap(zoomAnimation: boolean = true) {
 
 function makeMockGlFactory() {
     const idleListeners: (() => void)[] = [];
+    const errorListeners: ((ev: { error?: Error }) => void)[] = [];
     const jumpTo = vi.fn();
     const resize = vi.fn();
     const setStyle = vi.fn();
@@ -78,6 +79,11 @@ function makeMockGlFactory() {
                     idleListeners.push(listener);
                 }
             },
+            on(event: string, listener: (ev: { error?: Error }) => void) {
+                if (event === 'error') {
+                    errorListeners.push(listener);
+                }
+            },
         }),
     );
 
@@ -90,6 +96,11 @@ function makeMockGlFactory() {
         triggerIdle() {
             const cbs = idleListeners.splice(0);
             for (const cb of cbs) cb();
+        },
+        triggerError(error: Error) {
+            for (const cb of [...errorListeners]) {
+                cb({ error });
+            }
         },
     };
 }
@@ -482,12 +493,26 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
         pool.touch(embedLayer.getPoolId());
         expect(embedLayer.isWebGLActive()).toBe(true);
 
-        // Evict off-screen embed (visible: false) -> resize MUST NOT rehydrate an off-screen embed
+        // Evict off-screen embed (visible: false) -> neither resize nor setStyleSource rehydrates an off-screen embed
         pool.markOffscreen(embedLayer.getPoolId(), true);
         expect(embedLayer.isWebGLActive()).toBe(false);
         expect(pool.isVisible(embedLayer.getPoolId())).toBe(false);
+        const touchSpy = vi.spyOn(pool, 'touch');
         map.fire('resize');
         expect(embedLayer.isWebGLActive()).toBe(false);
+        embedLayer.setStyleSource(
+            {
+                name: 'Embedded Vector Dark',
+                type: 'pmtiles',
+                urlLight: 'opfs://embed.pmtiles',
+                vectorFlavor: 'dark',
+                offlineOnly: true,
+            },
+            true,
+        );
+        expect(touchSpy).not.toHaveBeenCalled();
+        expect(embedLayer.isWebGLActive()).toBe(false);
+        touchSpy.mockRestore();
 
         // Re-touch to make visible again, then evict by LRU cap while still visible -> resize & setStyleSource DO rehydrate
         pool.touch(embedLayer.getPoolId());
@@ -563,6 +588,80 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
         map.removeLayer(mainLayer);
         map.removeLayer(visibleEmbed);
         map.removeLayer(embedLayer);
+        map.remove();
+        container.remove();
+    });
+
+    it('surfaces MapLibre PMTiles error events once per styleGeneration via onStyleError or console.warn/Notice fallback', () => {
+        const { map, container } = makeTestLeafletMap(false);
+        const pool = new WebGLContextPool({ maxActiveContexts: 4 });
+        const app = new App();
+
+        // 1. With onStyleError callback: fires ONCE per styleGeneration
+        const { mapFactory: f1, triggerError: triggerError1 } =
+            makeMockGlFactory();
+        const onStyleError = vi.fn();
+        const layerWithCb = new VectorBasemapLayer({
+            source: {
+                name: 'Offline With Callback',
+                type: 'pmtiles',
+                urlLight: 'opfs://missing.pmtiles',
+                offlineOnly: true,
+            },
+            isDark: false,
+            app,
+            pool,
+            onStyleError,
+            mapFactory: f1,
+        });
+        map.addLayer(layerWithCb);
+
+        triggerError1(new Error('PMTiles archive ENOENT'));
+        triggerError1(new Error('PMTiles archive ENOENT (duplicate)'));
+        expect(onStyleError).toHaveBeenCalledTimes(1);
+
+        // Switching style bumps styleGeneration -> error can report once for the new style
+        layerWithCb.setStyleSource(
+            {
+                name: 'Offline With Callback v2',
+                type: 'pmtiles',
+                urlLight: 'opfs://missing2.pmtiles',
+                offlineOnly: true,
+            },
+            false,
+        );
+        triggerError1(new Error('NotFoundError: OPFS file missing'));
+        triggerError1(new Error('NotFoundError: OPFS file missing (dup)'));
+        expect(onStyleError).toHaveBeenCalledTimes(2);
+        map.removeLayer(layerWithCb);
+
+        // 2. Without onStyleError: falls back to console.warn + Notice ONCE per styleGeneration
+        const { mapFactory: f2, triggerError: triggerError2 } =
+            makeMockGlFactory();
+        const warnSpy = vi
+            .spyOn(console, 'warn')
+            .mockImplementation(() => undefined);
+        const layerFallback = new VectorBasemapLayer({
+            source: {
+                name: 'Offline Fallback Notice',
+                type: 'pmtiles',
+                urlLight: 'opfs://fallback.pmtiles',
+                offlineOnly: true,
+            },
+            isDark: false,
+            app,
+            pool,
+            mapFactory: f2,
+        });
+        map.addLayer(layerFallback);
+
+        triggerError2(new Error('PMTiles header read failed'));
+        triggerError2(new Error('PMTiles header read failed again'));
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        expect(warnSpy.mock.calls[0][1]).toMatch(/PMTiles header read failed/i);
+
+        warnSpy.mockRestore();
+        map.removeLayer(layerFallback);
         map.remove();
         container.remove();
     });

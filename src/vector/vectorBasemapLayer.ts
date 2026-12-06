@@ -547,7 +547,21 @@ export class VectorBasemapLayer extends leaflet.Layer {
                         /Offline Guard|PMTiles|ENOENT|NotFoundError/i.test(msg)
                     ) {
                         this.lastReportedErrorGen = this.styleGeneration;
-                        this.layerOptions.onStyleError?.(ev.error);
+                        const source = this.currentSource;
+                        if (this.layerOptions.onStyleError) {
+                            this.layerOptions.onStyleError(ev.error);
+                        } else {
+                            console.warn(
+                                `Map View: vector basemap "${source.name}" encountered a source error:`,
+                                msg,
+                            );
+                            if (!source.ignoreErrors) {
+                                new Notice(
+                                    `Map View: could not load vector basemap "${source.name}" (${msg}).`,
+                                    5000,
+                                );
+                            }
+                        }
                     }
                 });
             }

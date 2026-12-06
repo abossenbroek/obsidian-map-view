@@ -510,8 +510,9 @@ describe('VectorProtocolRegistry archive registration, overwrite refresh & unreg
         await registry.dispose();
     });
 
-    it('evicts failed desktop and vault-memory archives on async read error and recovers on re-registration', async () => {
-        // 1. Desktop archive: first open fails (ENOENT / unmounted drive), evicts rejected PMTiles header cache, then succeeds after re-registration
+    it('resets local PMTiles cache in-place on async read failure (desktop & vault-memory) and keeps remote online archives registered on transient errors', async () => {
+        // 1. Desktop archive: first open fails (ENOENT / unmounted drive), resets PMTiles wrapper in-place,
+        // and recovers automatically on the very next handlePMTilesRequest() WITHOUT calling registerArchive() again!
         let desktopShouldFail = true;
         const desktopClose = vi.fn().mockResolvedValue(undefined);
         const desktopFs: FsPromisesLike = {
@@ -549,31 +550,19 @@ describe('VectorProtocolRegistry archive registration, overwrite refresh & unreg
             ),
         ).rejects.toThrow(/ENOENT/i);
 
-        // Archive was evicted automatically after the non-abort failure
-        await expect(
-            desktopRegistry.handlePMTilesRequest(
-                { url: desktopUrl, type: 'json' },
-                new AbortController(),
-            ),
-        ).rejects.toThrow(/unregistered PMTiles archive key/i);
-
-        // Once the drive remounts and archive is re-registered, a fresh open() is attempted (not stuck on stale rejected promise!)
+        // Once the drive remounts, the VERY NEXT request recovers automatically
+        // (stays registered, clears pmtiles's rejected header promise, attempts fresh open())
         desktopShouldFail = false;
-        desktopRegistry.registerArchive(
-            '/Volumes/FieldDrive/highveld.pmtiles',
-            app,
-            true,
-        );
         await expect(
             desktopRegistry.handlePMTilesRequest(
                 { url: desktopUrl, type: 'json' },
                 new AbortController(),
             ),
-        ).rejects.not.toThrow(/ENOENT/i);
+        ).rejects.not.toThrow(/ENOENT|unregistered PMTiles archive key/i);
         expect(desktopFs.open).toHaveBeenCalledTimes(2);
         await desktopRegistry.dispose();
 
-        // 2. Vault-memory archive (mobile path): fails first, evicts, then recovers cleanly
+        // 2. Vault-memory archive (mobile path): fails first, resets in-place, recovers without re-registering
         const { Platform } = await import('obsidian');
         const origDesktop = Platform.isDesktopApp;
         (Platform as { isDesktopApp: boolean }).isDesktopApp = false;
@@ -608,30 +597,55 @@ describe('VectorProtocolRegistry archive registration, overwrite refresh & unreg
                 ),
             ).rejects.toThrow(/not found in vault/i);
 
-            // Evicted after failure -> unregistered until re-registered
-            await expect(
-                mobileRegistry.handlePMTilesRequest(
-                    { url: vaultUrl, type: 'json' },
-                    new AbortController(),
-                ),
-            ).rejects.toThrow(/unregistered PMTiles archive key/i);
-
+            // Recovers automatically on the very next request without registerArchive()
             vaultShouldFail = false;
-            mobileRegistry.registerArchive(
-                '_maps/site.pmtiles',
-                mobileApp,
-                true,
-            );
             await expect(
                 mobileRegistry.handlePMTilesRequest(
                     { url: vaultUrl, type: 'json' },
                     new AbortController(),
                 ),
-            ).rejects.not.toThrow(/not found in vault/i);
+            ).rejects.not.toThrow(
+                /not found in vault|unregistered PMTiles archive key/i,
+            );
             await mobileRegistry.dispose();
         } finally {
             (Platform as { isDesktopApp: boolean }).isDesktopApp = origDesktop;
         }
+
+        // 3. Remote online archive: a transient single-tile 503 NEVER unregisters the key
+        const remoteRegistry = new VectorProtocolRegistry();
+        const remoteUrl = remoteRegistry.registerArchive(
+            'https://build.protomaps.com/transient.pmtiles',
+            app,
+            false,
+        );
+        const tilev4Spy = vi
+            .spyOn(
+                (
+                    remoteRegistry as unknown as {
+                        protocol: { tilev4: (...args: unknown[]) => unknown };
+                    }
+                ).protocol,
+                'tilev4',
+            )
+            .mockRejectedValueOnce(new Error('HTTP 503 Service Unavailable'))
+            .mockResolvedValueOnce({ data: new Uint8Array([1, 2, 3]) });
+
+        await expect(
+            remoteRegistry.handlePMTilesRequest(
+                { url: `${remoteUrl}/10/512/341` },
+                new AbortController(),
+            ),
+        ).rejects.toThrow(/503/i);
+
+        // Next tile request stays registered and succeeds cleanly
+        const okResp = await remoteRegistry.handlePMTilesRequest(
+            { url: `${remoteUrl}/10/512/342` },
+            new AbortController(),
+        );
+        expect(okResp.data).toEqual(new Uint8Array([1, 2, 3]));
+        expect(tilev4Spy).toHaveBeenCalledTimes(2);
+        await remoteRegistry.dispose();
     });
 });
 

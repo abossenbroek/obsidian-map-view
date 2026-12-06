@@ -1420,7 +1420,10 @@ export class VectorProtocolRegistry {
     private desktopSources = new Map<string, ElectronFsPMTilesSource>();
     private opfsSources = new Map<string, OpfsPMTilesSource>();
     private vaultMemorySources = new Map<string, VaultMemoryPMTilesSource>();
-    private registeredArchives = new Map<string, PMTiles>();
+    private registeredArchives = new Map<
+        string,
+        { archive: PMTiles; source: Source }
+    >();
     private registeredRemoteOnlineKeys = new Set<string>();
     private glyphRoots = new Map<string, RegisteredGlyphRoot>();
     private glyphPathToRootId = new Map<string, string>();
@@ -1575,7 +1578,7 @@ export class VectorProtocolRegistry {
         if (!this.registeredArchives.has(archiveKey)) {
             const archive = new PMTiles(source);
             this.protocol?.add(archive);
-            this.registeredArchives.set(archiveKey, archive);
+            this.registeredArchives.set(archiveKey, { archive, source });
         }
         return `pmtiles://${archiveKey}`;
     }
@@ -1607,9 +1610,41 @@ export class VectorProtocolRegistry {
             const freshSource = new OpfsPMTilesSource(archiveKey, dirOverride);
             const freshArchive = new PMTiles(freshSource);
             this.opfsSources.set(archiveKey, freshSource);
-            this.registeredArchives.set(archiveKey, freshArchive);
+            this.registeredArchives.set(archiveKey, {
+                archive: freshArchive,
+                source: freshSource,
+            });
             this.protocol?.add(freshArchive);
         }
+    }
+
+    /**
+     * Replaces the cached `PMTiles` wrapper in-place for a registered local
+     * archive (`desktop-fs://`, `opfs://`, or `vault-mem://`) while keeping
+     * `archiveKey` registered and preserving active desktop file handles for
+     * other open maps.
+     *
+     * Clears `pmtiles`'s rejected header promise (and any cached OPFS `File`
+     * handle) so subsequent tile or TileJSON retries recover automatically
+     * without requiring `registerArchive()` to be called again.
+     *
+     * @param archiveKey Canonical local archive key.
+     */
+    resetLocalArchiveCacheInPlace(archiveKey: string): void {
+        const entry = this.registeredArchives.get(archiveKey);
+        if (!entry) {
+            return;
+        }
+        const opfs = this.opfsSources.get(archiveKey);
+        if (opfs) {
+            opfs.invalidateCache();
+        }
+        const freshArchive = new PMTiles(entry.source);
+        this.registeredArchives.set(archiveKey, {
+            archive: freshArchive,
+            source: entry.source,
+        });
+        this.protocol?.add(freshArchive);
     }
 
     /**
@@ -1655,10 +1690,12 @@ export class VectorProtocolRegistry {
      * unregistered archive key so `pmtiles.Protocol` can NEVER silently spawn a
      * network `FetchSource` for an unknown key.
      *
-     * On non-abort I/O or header errors (e.g. transiently unmounted desktop
-     * volume or unreadable vault archive), evicts the failed archive entry so
-     * `pmtiles`'s cached rejected header promise clears and subsequent retries
-     * recover cleanly.
+     * On non-abort I/O or header errors for local archives (`desktop-fs://`,
+     * `opfs://`, `vault-mem://`), replaces the `PMTiles` wrapper in-place via
+     * `resetLocalArchiveCacheInPlace()` while keeping the archive key
+     * registered so `pmtiles`'s cached rejected header promise clears and
+     * subsequent retries recover automatically. Remote online archives stay
+     * registered on transient tile errors.
      *
      * @param params MapLibre `RequestParameters` for a `pmtiles://` URL.
      * @param abortController Abort controller for the tile request.
@@ -1690,8 +1727,8 @@ export class VectorProtocolRegistry {
             const isAbort =
                 abortController.signal.aborted ||
                 (err instanceof Error && err.name === 'AbortError');
-            if (!isAbort) {
-                await this.evictArchive(archiveKey);
+            if (!isAbort && this.registeredArchives.has(archiveKey)) {
+                this.resetLocalArchiveCacheInPlace(archiveKey);
             }
             throw err;
         }
