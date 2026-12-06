@@ -18,7 +18,7 @@
     import { NewPresetDialog } from 'src/newPresetDialog';
     import * as utils from 'src/utils';
     import { getAllTagNames } from 'src/pluginHelpers';
-    import { NoteSelectDialog } from 'src/noteSelectDialog';
+    import { NoteSelectDialog, type SuggestInfo } from 'src/noteSelectDialog';
     import { type EditModeTools } from 'src/viewControls';
     import ChipsList from './ChipsList.svelte';
 
@@ -122,7 +122,7 @@
             app,
             plugin,
             settings,
-            (selection: any, evt: MouseEvent | KeyboardEvent) => {
+            (selection: SuggestInfo, _evt: MouseEvent | KeyboardEvent) => {
                 if (selection.file) {
                     noteToEdit = selection.file;
                     editModeTools.noteToEdit = noteToEdit;

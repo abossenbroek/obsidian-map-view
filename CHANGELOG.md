@@ -150,7 +150,7 @@ This is a major release with significant new features, fixes, and **breaking cha
 - **Google Places Templates:** Field names changed in the new Places API — re-add them in plugin settings.
 - **OpenStreetMap geocoding:** An email address is now required in the plugin configuration due to OSM usage restrictions.
 - **Configuration file is not backwards-compatible.** Back up `VAULT_DIR/.obsidian/plugins/obsidian-map-view/data.json` before upgrading if needed.
-  :::
+:::
 
 ### Added
 

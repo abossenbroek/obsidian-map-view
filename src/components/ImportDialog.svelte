@@ -184,7 +184,7 @@
                 </p>
             </div>
         </div>
-        <textarea rows="2" bind:value={templateText}> </textarea>
+        <textarea rows="2" bind:value={templateText}></textarea>
     </div>
 
     <div class="setting-item preview-container">

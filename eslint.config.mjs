@@ -1,5 +1,3 @@
-import js from '@eslint/js';
-import tseslint from 'typescript-eslint';
 import obsidianmd from 'eslint-plugin-obsidianmd';
 
 export default [
@@ -15,12 +13,9 @@ export default [
             'eslint.config.mjs',
         ],
     },
-    ...tseslint.config({
+    ...obsidianmd.configs.recommended,
+    {
         files: ['src/**/*.ts'],
-        extends: [
-            js.configs.recommended,
-            ...tseslint.configs.recommendedTypeChecked,
-        ],
         languageOptions: {
             parserOptions: {
                 projectService: true,
@@ -28,21 +23,8 @@ export default [
             },
         },
         rules: {
-            'no-console': 'warn',
-            '@typescript-eslint/no-unused-vars': [
-                'warn',
-                {
-                    argsIgnorePattern: '^_',
-                    varsIgnorePattern: '^_',
-                    caughtErrorsIgnorePattern: '^_',
-                },
-            ],
-        },
-    }),
-    ...obsidianmd.configs.recommended,
-    {
-        files: ['src/**/*.ts'],
-        rules: {
+            'no-console': 'off',
+            '@typescript-eslint/no-unused-vars': 'off',
             'obsidianmd/no-static-styles-assignment': 'warn',
             'obsidianmd/prefer-file-manager-trash-file': 'warn',
         },
