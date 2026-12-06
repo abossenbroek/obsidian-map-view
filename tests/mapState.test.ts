@@ -1,13 +1,16 @@
 import * as leaflet from 'leaflet';
 import {
     areStatesEqual,
+    cloneMapState,
     copyState,
     getCodeBlock,
     type MapState,
     mergeStates,
     stateFromParsedUrl,
     stateToRawObject,
+    stateToUrl,
 } from 'src/mapState';
+import { DEFAULT_SETTINGS } from 'src/settings';
 import { describe, expect, it } from 'vitest';
 
 function baseState(): MapState {
@@ -211,5 +214,74 @@ describe('getCodeBlock', () => {
         expect(areStatesEqual(s, { ...baseState(), listMode: false })).toBe(
             false,
         );
+    });
+
+    it('handles Svelte 5 Proxy-wrapped MapState without throwing DataCloneError', () => {
+        const proxiedHidden = new Proxy(['a.geojson', 'b.geojson::gas'], {});
+        const proxiedOpacities = new Proxy({ 'a.geojson': 0.5 }, {});
+        const proxiedCenter = new Proxy(new leaflet.LatLng(-26.51, 29.18), {});
+        const proxiedState = new Proxy(
+            {
+                ...baseState(),
+                mapCenter: proxiedCenter,
+                hiddenLayers: proxiedHidden,
+                layerOpacities: proxiedOpacities,
+                hideGeoJsonPoints: true,
+                showLegend: true,
+                showCameraFovs: true,
+            },
+            {},
+        );
+
+        const merged = mergeStates(proxiedState, { mapZoom: 12 });
+        expect(merged.mapZoom).toBe(12);
+        expect(merged.hiddenLayers).toEqual(['a.geojson', 'b.geojson::gas']);
+        expect(merged.layerOpacities).toEqual({ 'a.geojson': 0.5 });
+        expect(merged.mapCenter.lat).toBeCloseTo(-26.51);
+        expect(merged.mapCenter.lng).toBeCloseTo(29.18);
+
+        const cloned = cloneMapState(proxiedState);
+        expect(cloned.hiddenLayers).toEqual(['a.geojson', 'b.geojson::gas']);
+        expect(cloned.layerOpacities).toEqual({ 'a.geojson': 0.5 });
+    });
+
+    it('round-trips cartography state fields through raw JSON and URL params and resets cleanly via defaultState', () => {
+        const s: MapState = {
+            ...baseState(),
+            hiddenLayers: ['corridors.geojson::gas'],
+            layerOpacities: { 'corridors.geojson': 0.65 },
+            hideGeoJsonPoints: true,
+            showLegend: true,
+            showCameraFovs: true,
+        };
+        const raw = stateToRawObject(s);
+        const parsedFromObj = stateFromParsedUrl(
+            raw as Record<string, unknown>,
+        );
+        expect(parsedFromObj.hiddenLayers).toEqual(['corridors.geojson::gas']);
+        expect(parsedFromObj.layerOpacities).toEqual({
+            'corridors.geojson': 0.65,
+        });
+        expect(parsedFromObj.hideGeoJsonPoints).toBe(true);
+        expect(parsedFromObj.showLegend).toBe(true);
+        expect(parsedFromObj.showCameraFovs).toBe(true);
+
+        const urlParams = Object.fromEntries(
+            new URLSearchParams(stateToUrl(s)).entries(),
+        );
+        const parsedFromUrl = stateFromParsedUrl(urlParams);
+        expect(parsedFromUrl.hiddenLayers).toEqual(['corridors.geojson::gas']);
+        expect(parsedFromUrl.layerOpacities).toEqual({
+            'corridors.geojson': 0.65,
+        });
+        expect(parsedFromUrl.showLegend).toBe(true);
+
+        // Merging DEFAULT_SETTINGS.defaultState clears all cartographic toggles cleanly
+        const reset = mergeStates(s, DEFAULT_SETTINGS.defaultState);
+        expect(reset.hiddenLayers).toEqual([]);
+        expect(reset.layerOpacities).toEqual({});
+        expect(reset.hideGeoJsonPoints).toBe(false);
+        expect(reset.showLegend).toBe(false);
+        expect(reset.showCameraFovs).toBe(false);
     });
 });

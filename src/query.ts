@@ -7,10 +7,12 @@
  */
 
 import * as parser from 'boon-js';
+import type { Feature, Geometry } from 'geojson';
 import * as leaflet from 'leaflet';
 import { App } from 'obsidian';
 import { BaseGeoLayer } from 'src/baseGeoLayer';
 import { isLayerLinkedFrom } from 'src/fileMarker';
+import { GeoJsonFeatureHandle, GeoJsonLayer } from 'src/geojsonLayer';
 import { checkTagPatternMatch } from 'src/markerIcons';
 import * as regex from 'src/regex';
 
@@ -95,6 +97,7 @@ export class Query {
             )
             .replace(regex.TAG_NAME_WITH_HEADER_AND_WILDCARD, '"tag:$1"')
             .replace(regex.DISTANCEFROM_QUERY_WITH_HEADER, '"distancefrom:$1"')
+            .replace(/(^|[\s(])geom:([a-zA-Z0-9_-]+)/gi, '$1"geom:$2"')
             .replace(/^\[(")(.+?)\1:/, "['$2':")
             .replace(/:(")(.+)?\1\]/, ":'$2']");
         return protectedString.replace(
@@ -104,14 +107,43 @@ export class Query {
     }
 
     /**
-     * Evaluate the compiled RPN expression against a geographic layer.
+     * Evaluate the compiled RPN expression against a geographic layer (and optionally a specific GeoJSON feature).
      * Empty queries unconditionally return `true`.
+     *
+     * When `feature` is omitted and `layer` is a `GeoJsonLayer` holding a `FeatureCollection`,
+     * evaluates the compiled expression per feature (`features.some(...)`) so compound `AND`
+     * clauses only match when a single feature satisfies all predicates simultaneously.
      * @param layer Candidate `BaseGeoLayer` to test.
-     * @returns `true` if `layer` satisfies the query; otherwise `false`.
+     * @param feature Optional GeoJSON `Feature` evaluated when testing individual sub-features of a `GeoJsonLayer`.
+     * @returns `true` if `layer` (and optional `feature`) satisfies the query; otherwise `false`.
      * @throws When the compiled RPN contains an unsupported operator/token type or an identifier clause with unsupported syntax.
      */
-    testLayer(layer: BaseGeoLayer): boolean {
+    testLayer(layer: BaseGeoLayer, feature?: Feature<Geometry>): boolean {
         if (this.queryEmpty) return true;
+        if (
+            !feature &&
+            layer instanceof GeoJsonLayer &&
+            layer.geojson?.type === 'FeatureCollection' &&
+            Array.isArray(layer.geojson.features) &&
+            layer.geojson.features.length > 0
+        ) {
+            return layer.geojson.features.some((f) =>
+                this.evaluateRpn(layer, f),
+            );
+        }
+        return this.evaluateRpn(layer, feature);
+    }
+
+    /**
+     * Execute the compiled postfix RPN stack against `layer` and an optional specific GeoJSON `feature`.
+     * @param layer Candidate `BaseGeoLayer`.
+     * @param feature Optional GeoJSON `Feature`.
+     * @returns Boolean evaluation result.
+     */
+    private evaluateRpn(
+        layer: BaseGeoLayer,
+        feature?: Feature<Geometry>,
+    ): boolean {
         const toBool = (s: string) => {
             return s === 'true';
         };
@@ -122,7 +154,7 @@ export class Query {
         for (const token of this.queryRpn) {
             const tokenName: string = token.name;
             if (tokenName === 'IDENTIFIER') {
-                const result = this.testIdentifier(layer, token.value);
+                const result = this.testIdentifier(layer, token.value, feature);
                 booleanStack.push(boolToString(result));
             } else if (tokenName === 'OPERATOR') {
                 if (token.value === 'NOT') {
@@ -149,7 +181,72 @@ export class Query {
     }
 
     /**
-     * Evaluate a single atomic Map View predicate token against `layer`.
+     * Extract all candidate property dictionaries (frontmatter and/or GeoJSON feature properties)
+     * associated with `layer` and an optional specific GeoJSON `feature`.
+     * @param layer Candidate geographic layer.
+     * @param feature Optional specific GeoJSON feature being evaluated.
+     * @returns Array of property dictionaries to inspect for `[prop:val]` predicates.
+     */
+    private collectPropertyMaps(
+        layer: BaseGeoLayer,
+        feature?: Feature<Geometry>,
+    ): Array<Record<string, unknown>> {
+        const maps: Array<Record<string, unknown>> = [];
+        const fileCache = this.app.metadataCache.getFileCache(layer.file);
+        const frontmatter = fileCache?.frontmatter as
+            | Record<string, unknown>
+            | undefined;
+        if (frontmatter) maps.push(frontmatter);
+
+        if (feature?.properties && typeof feature.properties === 'object') {
+            maps.push(feature.properties);
+        } else if (
+            layer instanceof GeoJsonFeatureHandle &&
+            layer.feature?.properties &&
+            typeof layer.feature.properties === 'object'
+        ) {
+            maps.push(layer.feature.properties);
+        } else if (layer instanceof GeoJsonLayer && layer.geojson) {
+            if (
+                layer.geojson.type === 'Feature' &&
+                layer.geojson.properties &&
+                typeof layer.geojson.properties === 'object'
+            ) {
+                maps.push(layer.geojson.properties);
+            } else if (layer.geojson.type === 'FeatureCollection') {
+                for (const f of layer.geojson.features) {
+                    if (f?.properties && typeof f.properties === 'object') {
+                        maps.push(f.properties);
+                    }
+                }
+            }
+        }
+        return maps;
+    }
+
+    /**
+     * Check whether a GeoJSON geometry type matches a `geom:` query target (`polygon`, `line`, `point`,
+     * or an explicit GeoJSON geometry type name).
+     * @param geomType GeoJSON geometry type string (or `'Point'` for regular `FileMarker`s).
+     * @param target Lowercase query operand after `geom:`.
+     * @returns `true` if `geomType` satisfies `target`.
+     */
+    private matchesGeometryClass(geomType: string, target: string): boolean {
+        const g = geomType.toLowerCase();
+        if (target === 'polygon') {
+            return g === 'polygon' || g === 'multipolygon';
+        }
+        if (target === 'line' || target === 'linestring') {
+            return g === 'linestring' || g === 'multilinestring';
+        }
+        if (target === 'point') {
+            return g === 'point' || g === 'multipoint';
+        }
+        return g === target;
+    }
+
+    /**
+     * Evaluate a single atomic Map View predicate token against `layer` (and optional GeoJSON `feature`).
      *
      * Supported clauses:
      * - `tag:#pattern` — wildcard match against `layer.tags`
@@ -159,13 +256,19 @@ export class Query {
      * - `linkedto:` / `linkedfrom:` — Obsidian metadata link traversal (`linkedfrom:` also includes the source file itself)
      * - `distancefrom:[lat,lng]<radius(km|mi|ft|m)` — spherical distance check via Leaflet `distanceTo`
      * - `lines:from-to` — inclusive 0-based `layer.fileLine` range check
-     * - `[prop:val]` — frontmatter property existence, substring, or exact (quoted) match
+     * - `geom:polygon|line|point` — geometry class filter for GeoJSON features and point markers
+     * - `[prop:val]` — frontmatter or GeoJSON `feature.properties` existence, substring, or exact (quoted) match
      * @param layer Candidate `BaseGeoLayer` to inspect.
      * @param value Unwrapped `boon-js` `IDENTIFIER` token value.
+     * @param feature Optional specific GeoJSON `Feature` being evaluated.
      * @returns `true` if `layer` matches the atomic predicate; otherwise `false` (or `undefined` for non-matching branches coerced to `false`).
-     * @throws When `value` does not start with any recognized Map View clause prefix, or when frontmatter value coercion fails.
+     * @throws When `value` does not start with any recognized Map View clause prefix, or when property value coercion fails.
      */
-    private testIdentifier(layer: BaseGeoLayer, value: string): boolean {
+    private testIdentifier(
+        layer: BaseGeoLayer,
+        value: string,
+        feature?: Feature<Geometry>,
+    ): boolean {
         if (value.startsWith('tag:#')) {
             const queryTag = value.replace('tag:', '');
             if (queryTag.length === 0) return false;
@@ -274,6 +377,41 @@ export class Query {
                     layer.fileLine <= toLine
                 );
             }
+        } else if (value.startsWith('geom:')) {
+            const target = value.slice('geom:'.length).trim().toLowerCase();
+            if (!target) return false;
+            if (feature?.geometry?.type) {
+                return this.matchesGeometryClass(feature.geometry.type, target);
+            }
+            if (layer instanceof GeoJsonFeatureHandle) {
+                const t = layer.feature?.geometry?.type;
+                return t ? this.matchesGeometryClass(t, target) : false;
+            }
+            if (layer instanceof GeoJsonLayer && layer.geojson) {
+                if (layer.geojson.type === 'Feature') {
+                    const t = layer.geojson.geometry?.type;
+                    return t ? this.matchesGeometryClass(t, target) : false;
+                }
+                if (layer.geojson.type === 'FeatureCollection') {
+                    return layer.geojson.features.some(
+                        (f) =>
+                            f?.geometry?.type &&
+                            this.matchesGeometryClass(f.geometry.type, target),
+                    );
+                }
+                return this.matchesGeometryClass(layer.geojson.type, target);
+            }
+            // Non-GeoJSON markers (FileMarker / FloatingMarker) are point geometries
+            if (
+                layer.layerType === 'fileMarker' ||
+                layer.layerType === 'floatingMarker'
+            ) {
+                return this.matchesGeometryClass('Point', target);
+            }
+            if (layer.layerType === 'floatingPath') {
+                return this.matchesGeometryClass('LineString', target);
+            }
+            return false;
         } else if (value.startsWith('[')) {
             const propertyQueryMatch = value.match(/\[(.+?):(.*?)\]/);
             if (!propertyQueryMatch) return false;
@@ -283,26 +421,36 @@ export class Query {
             const [isExactName, propertyName] = unquote(propertyNameRaw);
             const [isExactQuery, propertyQuery] = unquote(propertyQueryRaw);
 
-            const fileCache = this.app.metadataCache.getFileCache(layer.file);
-            const frontmatter = fileCache?.frontmatter as
-                | Record<string, unknown>
-                | undefined;
-            let propertyValues: unknown[] = [];
-            if (isExactName) {
-                const property: unknown = frontmatter?.[propertyName];
-                if (typeof property !== 'undefined')
-                    propertyValues = [property];
-            } else if (frontmatter) {
-                propertyValues = Object.keys(frontmatter)
-                    .filter((k) => k.includes(propertyName))
-                    .map((k) => frontmatter[k]);
+            const propertyMaps = this.collectPropertyMaps(layer, feature);
+            const propertyValues: unknown[] = [];
+            for (const propMap of propertyMaps) {
+                if (isExactName) {
+                    const property: unknown = propMap[propertyName];
+                    if (typeof property !== 'undefined') {
+                        propertyValues.push(property);
+                    }
+                } else {
+                    for (const k of Object.keys(propMap)) {
+                        if (k.includes(propertyName)) {
+                            propertyValues.push(propMap[k]);
+                        }
+                    }
+                }
             }
 
             // Allow searching for the existence of a property via a blank value.
             if (propertyQuery.length === 0) return propertyValues.length > 0;
 
             const propertyQueryLower = propertyQuery.toLowerCase();
-            return normalizePropertyValues(propertyValues).some((p) =>
+            const coercibleValues = propertyValues.filter(
+                (v) =>
+                    v === null ||
+                    typeof v === 'string' ||
+                    typeof v === 'number' ||
+                    typeof v === 'boolean' ||
+                    Array.isArray(v),
+            );
+            return normalizePropertyValues(coercibleValues).some((p) =>
                 isExactQuery
                     ? p === propertyQueryLower
                     : p.includes(propertyQueryLower),
@@ -322,7 +470,18 @@ export class Query {
  * @throws When `value` is an unsupported type (such as a plain object or `undefined`).
  */
 export function normalizePropertyValues(value: unknown): string[] {
-    if (Array.isArray(value)) return value.flatMap(normalizePropertyValues);
+    if (Array.isArray(value)) {
+        return value.flatMap((item) => {
+            if (
+                item !== null &&
+                typeof item === 'object' &&
+                !Array.isArray(item)
+            ) {
+                return [];
+            }
+            return normalizePropertyValues(item);
+        });
+    }
     if (value === null) return ['null'];
     if (typeof value === 'string') return [value.toLowerCase()];
     if (typeof value === 'boolean' || typeof value === 'number')

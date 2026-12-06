@@ -26,7 +26,7 @@ import {
 import 'leaflet-fullscreen';
 import '@geoman-io/leaflet-geoman-free';
 import '@geoman-io/leaflet-geoman-free/dist/leaflet-geoman.css';
-import type { Feature, Geometry, Point } from 'geojson';
+import type { Feature, Geometry, Point, Polygon } from 'geojson';
 
 import 'leaflet/dist/leaflet.css';
 import 'leaflet-geosearch/dist/geosearch.css';
@@ -44,20 +44,54 @@ import {
     tileLayerOffline,
 } from 'leaflet.offline';
 import { BaseGeoLayer } from 'src/baseGeoLayer';
+import {
+    createEdgeLabelMarker,
+    createFlowArrowDecorator,
+    type FlowArrowDecoratorHandle,
+} from 'src/cartography/arrowDecorators';
+import {
+    buildFovWedgeGeoJsonFeature,
+    buildRangeRingPoints,
+    computeHorizontalFovDeg,
+    createFovOverlayGroup,
+    extractFovSpecFromProperties,
+    geodesicDistanceAndBearing,
+} from 'src/cartography/fovGeometry';
+import {
+    CARTOGRAPHY_PANE_ZINDEX,
+    CARTOGRAPHY_PANES,
+    clampNumber,
+    createGeoJsonPointLayer,
+    extractFeatureGroup,
+    type ResolvedFeatureStyle,
+    resolveFeatureStyle,
+} from 'src/cartography/geojsonStyleResolver';
+import {
+    buildCartographicLegendEntries,
+    buildLayerFileSummaries,
+    extractLayerFeatures,
+    isFeatureHiddenByState,
+    type LayerFileSummary,
+} from 'src/cartography/layerSummary';
+import { createSemanticClusterIcon } from 'src/cartography/semanticClusters';
+import { SvgPatternRegistry } from 'src/cartography/svgPatterns';
 import * as consts from 'src/consts';
 import { addEdgesToMarkers, FileMarker, moveFileMarker } from 'src/fileMarker';
-import { FloatingMarker } from 'src/floatingMarker';
 import { FloatingPath } from 'src/floatingPath';
 import {
+    appendFeatureToGeoJsonFile,
     createGeoJsonInFile,
     editGeoJson,
+    GeoJsonFeatureHandle,
     GeoJsonLayer,
+    reconstructEditedFeature,
 } from 'src/geojsonLayer';
 import { GeoSearchResult } from 'src/geosearch';
 import { LayerCache } from 'src/layerCache';
 import MapViewPlugin from 'src/main';
 import {
     areStatesEqual,
+    cloneMapState,
     getCodeBlock,
     type MapState,
     mergeStates,
@@ -90,6 +124,7 @@ import {
     AddFileControl,
     EditControl,
     GpsPinDropControl,
+    LegendControl,
     LockControl,
     RealTimeControl,
     RoutingControl,
@@ -198,6 +233,22 @@ export class MapContainer {
         tileLayer: TileLayerOffline;
         /** The cluster management class */
         clusterGroup: leaflet.MarkerClusterGroup;
+        /** Dedicated non-clustered overlay group for GeoJSON polygons, lines, and trajectory points */
+        geojsonOverlayGroup: leaflet.LayerGroup = null;
+        /** Dedicated overlay group for camera sightlines and FOV wedges */
+        fovOverlayGroup: leaflet.LayerGroup = null;
+        /** Shared per-container SVG `<defs><pattern>` hatch/stipple registry */
+        patternRegistry: SvgPatternRegistry = null;
+        /** Active zoom-aware flow arrow decorator handles keyed by `GeoJsonLayer.id` */
+        flowDecorators: Map<string, FlowArrowDecoratorHandle[]> = new Map();
+        /** GeoJSON point markers explicitly opted into `marker-cluster: 'always'`, keyed by `GeoJsonLayer.id` */
+        clusteredGeoJsonMarkers: Map<string, leaflet.Layer[]> = new Map();
+        /** Floating collapsible cartographic legend control */
+        legendControl: LegendControl = null;
+        /** First-click tripod coordinate when drawing a 2-click Camera FOV Wedge in Edit Mode */
+        fovDrawOrigin: leaflet.LatLng = null;
+        /** Temporary origin preview marker while drawing a 2-click Camera FOV Wedge */
+        fovDrawPreview: leaflet.Layer = null;
         /** The layers currently on the map */
         layers: LayerCache = new LayerCache();
         /** The polylines currently on the map */
@@ -467,11 +518,13 @@ export class MapContainer {
         }
     }
 
+    private lastCartographyOverlayKey: string = '';
+
     /**
      * Tears down all container-owned resources: `css-change` workspace listener,
      * `parentEl.doc` touchmove listener, stale-popup polling interval, active
-     * Svelte marker popup, ordered polylines, `PinDropController`, and real-time
-     * GPS update registration.
+     * Svelte marker popup, ordered polylines, flow decorators, SVG pattern registry,
+     * cartographic legend control, `PinDropController`, and real-time GPS update registration.
      */
     onClose() {
         this.isOpen = false;
@@ -493,10 +546,38 @@ export class MapContainer {
         if (this.display.popupDiv) {
             this.closeMarkerPopup(true);
         }
+        this.clearAllCartographyResources();
         this.clearOrderPolylines();
         this.pinDropController?.destroy();
         this.pinDropController = null;
         unregisterLocationUpdates(this);
+    }
+
+    /**
+     * Tears down cartographic overlay groups, flow arrow zoom listeners, SVG pattern
+     * definitions, temporary FOV draw previews, and the legend control.
+     */
+    private clearAllCartographyResources() {
+        for (const handles of this.display.flowDecorators.values()) {
+            for (const handle of handles) {
+                handle.destroy();
+            }
+        }
+        this.display.flowDecorators.clear();
+        this.display.clusteredGeoJsonMarkers.clear();
+        this.display.patternRegistry?.destroy();
+        this.display.patternRegistry = null;
+        if (this.display.legendControl) {
+            this.display.legendControl.remove();
+            this.display.legendControl = null;
+        }
+        if (this.display.fovDrawPreview) {
+            this.display.fovDrawPreview.remove();
+            this.display.fovDrawPreview = null;
+        }
+        this.display.fovDrawOrigin = null;
+        this.display.fovOverlayGroup?.clearLayers();
+        this.display.geojsonOverlayGroup?.clearLayers();
     }
 
     /**
@@ -542,8 +623,8 @@ export class MapContainer {
                 if (newState.editMode) {
                     this.display.map.pm.addControls({
                         position: 'topright',
-                        drawCircleMarker: false,
-                        drawCircle: false,
+                        drawCircleMarker: true,
+                        drawCircle: true,
                         drawText: false,
                         removalMode: false,
                     });
@@ -561,6 +642,13 @@ export class MapContainer {
                     }
                 } else {
                     this.display.map.pm.removeControls();
+                    this.cancelFovDraw();
+                    if (this.display.controls?.editModeTools) {
+                        this.display.controls.editModeTools.fovDrawMode = false;
+                        this.display.controls.editModeTools.onFovDrawModeChange?.(
+                            false,
+                        );
+                    }
                     if (this.display.addFileControl) {
                         this.display.addFileControl.remove();
                         this.display.addFileControl = null;
@@ -789,6 +877,7 @@ export class MapContainer {
      * @returns Promise resolving after the recreated map finishes rendering markers.
      */
     async refreshMap() {
+        this.clearAllCartographyResources();
         this.display?.tileLayer?.remove();
         this.display.tileLayer = null;
         this.display?.map?.off();
@@ -831,6 +920,26 @@ export class MapContainer {
 
         this.addZoomButtons();
         this.updateTileLayerByState(this.state);
+
+        // Create z-ordered cartography panes so polygons never cover lines or points
+        for (const [paneName, zIndex] of Object.entries(
+            CARTOGRAPHY_PANE_ZINDEX,
+        )) {
+            const pane = this.display.map.createPane(paneName);
+            pane.style.setProperty('z-index', String(zIndex));
+        }
+
+        this.display.patternRegistry = new SvgPatternRegistry(
+            this.mapContainerId,
+        );
+        this.display.patternRegistry.attachToMap(this.display.map);
+        this.display.geojsonOverlayGroup = leaflet
+            .layerGroup()
+            .addTo(this.display.map);
+        this.display.fovOverlayGroup = leaflet
+            .layerGroup()
+            .addTo(this.display.map);
+
         this.display.clusterGroup = new leaflet.MarkerClusterGroup({
             maxClusterRadius:
                 this.settings.maxClusterRadiusPixels ??
@@ -838,6 +947,7 @@ export class MapContainer {
             animate: false,
             chunkedLoading: true,
             pmIgnore: true,
+            iconCreateFunction: createSemanticClusterIcon,
             polygonOptions: {
                 pmIgnore: true,
             },
@@ -911,35 +1021,153 @@ export class MapContainer {
                 shape: leaflet.PM.SUPPORTED_SHAPES;
                 layer: leaflet.Layer;
             }) => {
-                const file = this.display.controls.editModeTools.noteToEdit;
-                const heading = this.display.controls.editModeTools.noteHeading;
-                const tags = this.display.controls.editModeTools.tags;
+                const tools = this.display.controls.editModeTools;
+                const file = tools.noteToEdit;
+                const heading = tools.noteHeading;
+                const tags = tools.tags;
+                const isStandaloneGeoJson = file?.extension === 'geojson';
+
+                const applyDrawnStyleProps = (
+                    feature: {
+                        type: 'Feature';
+                        geometry: Geometry;
+                        properties?: unknown;
+                    },
+                    isPolygon: boolean,
+                    isPoint: boolean,
+                ): Feature<Geometry> => {
+                    const existingProps =
+                        feature.properties &&
+                        typeof feature.properties === 'object'
+                            ? (feature.properties as Record<string, unknown>)
+                            : {};
+                    const props: Record<string, unknown> = {
+                        ...existingProps,
+                    };
+                    if (isPoint) {
+                        props['marker-color'] = tools.strokeColor;
+                        props['marker-shape'] = tools.markerShape;
+                    } else {
+                        props.stroke = tools.strokeColor;
+                        if (tools.strokeDash && tools.strokeDash !== 'solid') {
+                            props['stroke-dasharray'] = tools.strokeDash;
+                        }
+                        if (isPolygon) {
+                            props.fill = tools.strokeColor;
+                            props['fill-opacity'] = 0.14;
+                            if (
+                                tools.fillPattern &&
+                                tools.fillPattern !== 'none'
+                            ) {
+                                props['fill-pattern'] = tools.fillPattern;
+                            }
+                        }
+                    }
+                    return {
+                        type: 'Feature',
+                        geometry: feature.geometry,
+                        properties: props,
+                    };
+                };
+
+                const persistFeature = (feature: Feature<Geometry>) => {
+                    const savePromise = isStandaloneGeoJson
+                        ? appendFeatureToGeoJsonFile(feature, file, this.app)
+                        : createGeoJsonInFile(
+                              feature,
+                              file,
+                              heading,
+                              tags,
+                              this.app,
+                              this.settings,
+                          );
+                    void savePromise.catch((err: unknown) => {
+                        const msg =
+                            err instanceof Error
+                                ? err.message
+                                : typeof err === 'string'
+                                  ? err
+                                  : 'Unknown error';
+                        console.error('Failed to save drawn annotation:', err);
+                        new Notice(`Could not save annotation: ${msg}`);
+                    });
+                };
+
                 if (
                     e.shape === 'Line' ||
                     e.shape === 'Rectangle' ||
                     e.shape === 'Polygon'
                 ) {
-                    void createGeoJsonInFile(
+                    const isPoly =
+                        e.shape === 'Rectangle' || e.shape === 'Polygon';
+                    const feature = applyDrawnStyleProps(
                         (e.layer as leaflet.Polyline).toGeoJSON(),
-                        file,
-                        heading,
-                        tags,
-                        this.app,
-                        this.settings,
+                        isPoly,
+                        false,
                     );
+                    persistFeature(feature);
+                } else if (
+                    e.shape === 'Circle' &&
+                    e.layer instanceof leaflet.Circle
+                ) {
+                    const center = e.layer.getLatLng();
+                    const radiusKm = e.layer.getRadius() / 1000;
+                    const ring = buildRangeRingPoints(
+                        center.lat,
+                        center.lng,
+                        radiusKm,
+                        72,
+                    );
+                    const polygonFeature: Feature<Polygon> = {
+                        type: 'Feature',
+                        geometry: {
+                            type: 'Polygon',
+                            coordinates: [
+                                ring.map((pt) => [
+                                    Number(pt.lng.toFixed(6)),
+                                    Number(pt.lat.toFixed(6)),
+                                ]),
+                            ],
+                        },
+                        properties: {
+                            radius_km: Number(radiusKm.toFixed(3)),
+                        },
+                    };
+                    persistFeature(
+                        applyDrawnStyleProps(polygonFeature, true, false),
+                    );
+                } else if (
+                    e.shape === 'CircleMarker' &&
+                    e.layer instanceof leaflet.CircleMarker
+                ) {
+                    const ptFeature = applyDrawnStyleProps(
+                        e.layer.toGeoJSON(),
+                        false,
+                        true,
+                    );
+                    persistFeature(ptFeature);
                 } else if (
                     e.shape === 'Marker' &&
                     e.layer instanceof leaflet.Marker
                 ) {
-                    void createMarkerInFile(
-                        e.layer.getLatLng(),
-                        file,
-                        heading,
-                        tags,
-                        this.app,
-                        this.settings,
-                        this.plugin,
-                    );
+                    if (isStandaloneGeoJson) {
+                        const ptFeature = applyDrawnStyleProps(
+                            e.layer.toGeoJSON(),
+                            false,
+                            true,
+                        );
+                        persistFeature(ptFeature);
+                    } else {
+                        void createMarkerInFile(
+                            e.layer.getLatLng(),
+                            file,
+                            heading,
+                            tags,
+                            this.app,
+                            this.settings,
+                            this.plugin,
+                        );
+                    }
                 } else {
                     console.warn('Unsupported shape:', e);
                 }
@@ -1053,7 +1281,12 @@ export class MapContainer {
             });
         }
 
-        this.display.map.on('click', (_event: leaflet.LeafletMouseEvent) => {
+        this.display.map.on('click', (event: leaflet.LeafletMouseEvent) => {
+            const tools = this.display.controls?.editModeTools;
+            if (this.state.editMode && tools?.fovDrawMode) {
+                this.handleFovDrawClick(event.latlng);
+                return;
+            }
             this.setHighlight(null);
             this.closeMarkerPopup(false);
         });
@@ -1157,7 +1390,7 @@ export class MapContainer {
             state,
         );
         const forceRecreate = state.markerLabels != this.state.markerLabels;
-        this.state = structuredClone(state);
+        this.state = cloneMapState(state);
 
         // forceRecreate means we want to reset the layers before calling the real updateMapLayers
         if (forceRecreate) this.updateMapLayers([]);
@@ -1252,23 +1485,46 @@ export class MapContainer {
     }
 
     /**
-     * Incrementally reconciles the Leaflet `clusterGroup` and `this.display.layers`
-     * against `newLayers`: keeps unchanged layers in place, instantiates Leaflet
-     * markers/GeoJSON for new layers, removes disappeared layers and their link
-     * edges, and rebuilds link and ordered-route polylines.
+     * Incrementally reconciles the Leaflet `clusterGroup`, `geojsonOverlayGroup`,
+     * and `this.display.layers` against `newLayers`: keeps unchanged layers in place,
+     * instantiates Leaflet markers/GeoJSON for new layers, removes disappeared layers
+     * and their link edges/decorators, rebuilds link and ordered-route polylines,
+     * and refreshes FOV overlays, Cartographic Legend, and Layer Manager summaries.
      *
      * @param newLayers Complete iterable of logical layers that should be displayed.
      */
     updateMapLayers(newLayers: Iterable<BaseGeoLayer>) {
+        const cartoKey = JSON.stringify({
+            hidden: this.state?.hiddenLayers ?? [],
+            opacities: this.state?.layerOpacities ?? {},
+            hidePts: Boolean(this.state?.hideGeoJsonPoints),
+            query: this.state?.query ?? '',
+        });
+        const cartoStyleChanged = cartoKey !== this.lastCartographyOverlayKey;
+        this.lastCartographyOverlayKey = cartoKey;
+
+        if (cartoStyleChanged) {
+            this.display.patternRegistry?.clear();
+        }
+
         for (const layer of this.display.layers.layers) layer.touched = false;
         const layersToAdd: BaseGeoLayer[] = [];
         let totalLayers = 0;
         for (const layer of newLayers) {
             const existingLayer = this.display.layers.get(layer.id);
-            if (existingLayer?.isSame(layer)) {
-                // This layer exists, so just keep it
+            const reuseExisting =
+                existingLayer?.isSame(layer) &&
+                !(cartoStyleChanged && layer instanceof GeoJsonLayer);
+            if (reuseExisting) {
+                // This layer exists and its cartographic visibility/opacity is unchanged
                 existingLayer.touched = true;
             } else {
+                // If recreating an existing GeoJsonLayer due to opacity/visibility change,
+                // dispose its old overlay instance first
+                if (existingLayer && existingLayer instanceof GeoJsonLayer) {
+                    this.removeGeoJsonFromMap(existingLayer);
+                    this.display.layers.delete(existingLayer.id);
+                }
                 // New layer - create it
                 if (layer instanceof FileMarker)
                     layer.geoLayers.set(
@@ -1284,25 +1540,51 @@ export class MapContainer {
             }
             totalLayers++;
         }
-        const layersToRemove: BaseGeoLayer[] = [];
+        const markersToRemove: leaflet.Layer[] = [];
         for (const layer of this.display.layers.layers) {
             if (!layer.touched) {
-                layersToRemove.push(layer);
                 this.display.layers.delete(layer.id);
-                // Remove the edges that connect the layers we are removing, together with their polylines
-                if (layer instanceof FileMarker)
+                if (layer instanceof FileMarker) {
                     layer.removeEdges(this.display.polylines);
+                    const geo = this.getGeoLayer(layer);
+                    if (geo) markersToRemove.push(geo);
+                } else if (layer instanceof GeoJsonLayer) {
+                    this.removeGeoJsonFromMap(layer);
+                } else {
+                    const geo = this.getGeoLayer(layer);
+                    if (geo) markersToRemove.push(geo);
+                }
             }
         }
-        this.display.clusterGroup.removeLayers(
-            layersToRemove.map((layer) => this.getGeoLayer(layer)),
-        );
-        for (const layer of layersToAdd) this.display.layers.add(layer);
-        // Now add the actual layers & paths on the map
-        this.display.clusterGroup.addLayers(
-            layersToAdd.map((layer) => this.getGeoLayer(layer)),
-        );
+        if (markersToRemove.length > 0) {
+            this.display.clusterGroup.removeLayers(markersToRemove);
+        }
+        const markersToAdd: leaflet.Layer[] = [];
+        for (const layer of layersToAdd) {
+            this.display.layers.add(layer);
+            if (layer instanceof GeoJsonLayer) {
+                const geo = this.getGeoLayer(layer);
+                if (geo && this.display.geojsonOverlayGroup) {
+                    this.display.geojsonOverlayGroup.addLayer(geo);
+                }
+                const clusteredPts = this.display.clusteredGeoJsonMarkers.get(
+                    layer.id,
+                );
+                if (clusteredPts && clusteredPts.length > 0) {
+                    markersToAdd.push(...clusteredPts);
+                }
+            } else {
+                const geo = this.getGeoLayer(layer);
+                if (geo) markersToAdd.push(geo);
+            }
+        }
+        if (markersToAdd.length > 0) {
+            this.display.clusterGroup.addLayers(markersToAdd);
+        }
         this.buildPolylines();
+        this.syncFovOverlays();
+        this.syncLegendControl();
+        this.display.controls?.refreshLayerSummaries();
         // Just a cheap sanity check
         if (totalLayers != this.display.layers.size)
             console.error(
@@ -1311,6 +1593,285 @@ export class MapContainer {
                 'items instead of',
                 totalLayers,
             );
+    }
+
+    /**
+     * Removes a rendered `GeoJsonLayer` from `geojsonOverlayGroup`, removes any
+     * `marker-cluster: 'always'` points it contributed to `clusterGroup`, and
+     * destroys any zoom-attached flow arrow decorators.
+     *
+     * @param layer Logical `GeoJsonLayer` being removed or refreshed.
+     */
+    private removeGeoJsonFromMap(layer: GeoJsonLayer) {
+        const geo = this.getGeoLayer(layer);
+        if (geo && this.display.geojsonOverlayGroup) {
+            this.display.geojsonOverlayGroup.removeLayer(geo);
+        }
+        const clusteredPts = this.display.clusteredGeoJsonMarkers.get(layer.id);
+        if (clusteredPts && clusteredPts.length > 0) {
+            this.display.clusterGroup?.removeLayers(clusteredPts);
+        }
+        this.display.clusteredGeoJsonMarkers.delete(layer.id);
+        const decorators = this.display.flowDecorators.get(layer.id);
+        if (decorators) {
+            for (const handle of decorators) {
+                handle.destroy();
+            }
+            this.display.flowDecorators.delete(layer.id);
+        }
+    }
+
+    /**
+     * Collect all currently loaded `GeoJsonLayer` instances in this container.
+     *
+     * @returns Array of active `GeoJsonLayer` objects.
+     */
+    private getActiveGeoJsonLayers(): GeoJsonLayer[] {
+        const list: GeoJsonLayer[] = [];
+        for (const layer of this.display.layers.layers) {
+            if (layer instanceof GeoJsonLayer) list.push(layer);
+        }
+        return list;
+    }
+
+    /**
+     * Returns structured Layer Manager summaries for all GeoJSON layers currently loaded in this view.
+     *
+     * @returns Sorted array of {@link LayerFileSummary} descriptors.
+     */
+    public getLayerFileSummaries(): LayerFileSummary[] {
+        return buildLayerFileSummaries(this.getActiveGeoJsonLayers());
+    }
+
+    /**
+     * Zooms and pans the map to fit the geographic bounds of the specified loaded `GeoJsonLayer`.
+     *
+     * @param layerId Deterministic `GeoJsonLayer.id` to fit.
+     */
+    public fitToGeoJsonLayer(layerId: string) {
+        const target = this.display.layers.get(layerId);
+        if (!target || !(target instanceof GeoJsonLayer)) return;
+        const pts = target.getBounds(this.mapContainerId);
+        if (pts.length >= 2) {
+            const bounds = leaflet.latLngBounds(pts[0], pts[1]);
+            if (bounds.isValid()) {
+                this.display.map.fitBounds(bounds, {
+                    padding: [24, 24],
+                });
+            }
+        }
+    }
+
+    /**
+     * Cancels any in-progress two-click Camera FOV Wedge placement and removes its temporary origin marker.
+     */
+    public cancelFovDraw() {
+        this.display.fovDrawOrigin = null;
+        if (this.display.fovDrawPreview) {
+            this.display.fovDrawPreview.remove();
+            this.display.fovDrawPreview = null;
+        }
+    }
+
+    /**
+     * Rebuilds camera sightline / FOV wedge overlays inside `fovOverlayGroup` when
+     * `state.showCameraFovs` is enabled, automatically reading optical properties from
+     * visible GeoJSON point features and Markdown note frontmatter (deduplicated per note).
+     */
+    public syncFovOverlays() {
+        if (!this.display.fovOverlayGroup) return;
+        this.display.fovOverlayGroup.clearLayers();
+        if (!this.state?.showCameraFovs) return;
+
+        const hiddenSet = new Set(this.state.hiddenLayers ?? []);
+        const hideGeoJsonPoints = Boolean(this.state.hideGeoJsonPoints);
+        const seenNoteFovs = new Set<string>();
+
+        for (const layer of this.display.layers.layers) {
+            if (
+                layer instanceof FileMarker &&
+                layer.location &&
+                layer.fileLocation === undefined
+            ) {
+                const noteKey = layer.file?.path;
+                if (!noteKey || seenNoteFovs.has(noteKey)) continue;
+                const fm = this.app.metadataCache.getFileCache(layer.file)
+                    ?.frontmatter as Record<string, unknown> | undefined;
+                const spec = extractFovSpecFromProperties(fm);
+                if (spec) {
+                    seenNoteFovs.add(noteKey);
+                    this.display.fovOverlayGroup.addLayer(
+                        createFovOverlayGroup(layer.location, spec),
+                    );
+                }
+            } else if (layer instanceof GeoJsonLayer) {
+                const filePath = layer.file?.path ?? layer.id;
+                if (hiddenSet.has(filePath)) continue;
+                for (const feature of extractLayerFeatures(layer)) {
+                    if (feature.geometry?.type !== 'Point') continue;
+                    const groupKey = extractFeatureGroup(feature);
+                    if (
+                        isFeatureHiddenByState(
+                            filePath,
+                            groupKey,
+                            feature.geometry.type,
+                            hiddenSet,
+                            hideGeoJsonPoints,
+                        )
+                    ) {
+                        continue;
+                    }
+                    const coords = feature.geometry.coordinates;
+                    if (!Array.isArray(coords) || coords.length < 2) continue;
+                    const props = (feature.properties ?? {}) as Record<
+                        string,
+                        unknown
+                    >;
+                    const spec = extractFovSpecFromProperties(props);
+                    if (spec) {
+                        const origin = leaflet.latLng(coords[1], coords[0]);
+                        this.display.fovOverlayGroup.addLayer(
+                            createFovOverlayGroup(origin, spec),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Mounts, updates, or removes the floating bottom-left Cartographic Legend control
+     * based on `state.showLegend` and currently visible styled GeoJSON features.
+     */
+    public syncLegendControl() {
+        if (!this.display.map) return;
+        const shouldShow = Boolean(this.state?.showLegend);
+        if (!shouldShow) {
+            if (this.display.legendControl) {
+                this.display.legendControl.remove();
+                this.display.legendControl = null;
+            }
+            return;
+        }
+        const entries = buildCartographicLegendEntries(
+            this.getActiveGeoJsonLayers(),
+            this.state.hiddenLayers ?? [],
+            Boolean(this.state.hideGeoJsonPoints),
+        );
+        if (!this.display.legendControl) {
+            this.display.legendControl = new LegendControl(
+                { position: 'bottomleft' },
+                entries,
+                () => {
+                    this.highLevelSetViewState({ showLegend: false });
+                },
+            );
+            this.display.map.addControl(this.display.legendControl);
+        } else {
+            this.display.legendControl.updateEntries(entries);
+        }
+    }
+
+    /**
+     * Handles the two-click interactive Camera FOV Wedge drawing flow in Edit Mode:
+     * first click records the tripod origin; second click computes bearing & range,
+     * builds an RFC 7946 FOV wedge feature, and persists it into the selected note or `.geojson` file.
+     *
+     * @param latlng Clicked map coordinate.
+     */
+    private handleFovDrawClick(latlng: leaflet.LatLng) {
+        const tools = this.display.controls?.editModeTools;
+        if (!tools?.noteToEdit) {
+            new Notice('You must first select a note or GeoJSON file.');
+            this.display.controls?.openEditSection();
+            return;
+        }
+        if (!this.display.fovDrawOrigin) {
+            this.display.fovDrawOrigin = latlng;
+            if (this.display.fovDrawPreview) {
+                this.display.fovDrawPreview.remove();
+            }
+            this.display.fovDrawPreview = leaflet
+                .circleMarker(latlng, {
+                    radius: 6,
+                    color: tools.strokeColor,
+                    fillColor: tools.strokeColor,
+                    fillOpacity: 0.7,
+                    pane: CARTOGRAPHY_PANES.FOV,
+                })
+                .addTo(this.display.map);
+            new Notice(
+                'FOV tripod origin set. Click target point to place camera sightline wedge.',
+            );
+            return;
+        }
+
+        const origin = this.display.fovDrawOrigin;
+        this.cancelFovDraw();
+
+        const { distanceKm, bearingDeg } = geodesicDistanceAndBearing(
+            origin.lat,
+            origin.lng,
+            latlng.lat,
+            latlng.lng,
+        );
+        const safeFocalMm = clampNumber(tools.fovFocalLengthMm, 10, 2000, 150);
+        const fovAngleDeg = computeHorizontalFovDeg(
+            tools.fovCameraFormat,
+            safeFocalMm,
+        );
+        const feature = buildFovWedgeGeoJsonFeature(
+            origin.lat,
+            origin.lng,
+            {
+                bearingDeg,
+                fovAngleDeg,
+                rangeKm: Math.max(0.2, distanceKm),
+                cameraFormat: tools.fovCameraFormat,
+                focalLengthMm: safeFocalMm,
+                color: tools.strokeColor,
+            },
+            {
+                name: `FOV ${tools.fovCameraFormat} ${safeFocalMm}mm (${Math.round(bearingDeg)}° · ${distanceKm.toFixed(1)} km)`,
+                ...(tools.fillPattern && tools.fillPattern !== 'none'
+                    ? { 'fill-pattern': tools.fillPattern }
+                    : {}),
+            },
+        );
+        tools.fovDrawMode = false;
+        tools.onFovDrawModeChange?.(false);
+
+        const savePromise =
+            tools.noteToEdit.extension === 'geojson'
+                ? appendFeatureToGeoJsonFile(
+                      feature,
+                      tools.noteToEdit,
+                      this.app,
+                  )
+                : createGeoJsonInFile(
+                      feature,
+                      tools.noteToEdit,
+                      tools.noteHeading,
+                      tools.tags,
+                      this.app,
+                      this.settings,
+                  );
+        void savePromise
+            .then(() => {
+                new Notice(
+                    `Saved ${tools.fovCameraFormat} ${safeFocalMm}mm FOV wedge (${Math.round(bearingDeg)}°, ${distanceKm.toFixed(1)} km).`,
+                );
+            })
+            .catch((err: unknown) => {
+                const msg =
+                    err instanceof Error
+                        ? err.message
+                        : typeof err === 'string'
+                          ? err
+                          : 'Unknown error';
+                console.error('Failed to save FOV wedge:', err);
+                new Notice(`Could not save FOV wedge: ${msg}`);
+            });
     }
 
     /**
@@ -1467,6 +2028,11 @@ export class MapContainer {
             autoPan: true,
             opacity: marker.opacity,
         });
+        const iconColor = (icon.options as IconOptions)?.markerColor;
+        if (typeof iconColor === 'string' && iconColor.length > 0) {
+            (newMarker as leaflet.Marker & { _mvColor?: string })._mvColor =
+                iconColor;
+        }
 
         if (this.state.markerLabels && this.state.markerLabels != 'off') {
             const labelEl = this.parentEl.doc.win.createSpan({
@@ -1805,14 +2371,22 @@ export class MapContainer {
         if (this.display.layers.size > 0) {
             const locations: leaflet.LatLng[] = [];
             for (const marker of this.display.layers.layers) {
-                locations.push(...marker.getBounds());
+                if (marker instanceof GeoJsonLayer) {
+                    locations.push(...marker.getBounds(this.mapContainerId));
+                } else {
+                    locations.push(...marker.getBounds());
+                }
             }
-            this.display.map.fitBounds(leaflet.latLngBounds(locations), {
-                maxZoom: Math.min(
-                    this.settings.zoomOnGoFromNote,
-                    this.getMapSource().maxZoom ?? consts.DEFAULT_MAX_TILE_ZOOM,
-                ),
-            });
+            const bounds = leaflet.latLngBounds(locations);
+            if (bounds.isValid()) {
+                this.display.map.fitBounds(bounds, {
+                    maxZoom: Math.min(
+                        this.settings.zoomOnGoFromNote,
+                        this.getMapSource().maxZoom ??
+                            consts.DEFAULT_MAX_TILE_ZOOM,
+                    ),
+                });
+            }
         } else if (this.viewSettings.emptyFitRevertsToDefault) {
             this.display.map.setView(
                 this.defaultState.mapCenter,
@@ -2604,34 +3178,318 @@ export class MapContainer {
     }
 
     /**
-     * Instantiates a `leaflet.GeoJSON` layer for `marker` with styled paths,
-     * point-to-marker conversion (`FloatingMarker`), popup and context-menu
-     * handlers, and Leaflet-Geoman `pm:edit` write-back via `editGeoJson`.
+     * Instantiates a styled `leaflet.LayerGroup` wrapping a `leaflet.GeoJSON` layer
+     * plus optional SVG flow arrowheads and arc edge labels for `marker`.
+     *
+     * Features receive per-feature Simplestyle v1.1.0 + Extended Cartographic styling,
+     * z-ordered pane placement (`mv-polygons`, `mv-lines`, `mv-geojson-points`),
+     * per-feature `GeoJsonFeatureHandle` popups, and index-preserving `pm:edit` write-back.
      *
      * @param marker Logical `GeoJsonLayer` to convert.
-     * @returns Configured `leaflet.GeoJSON` layer.
+     * @returns Configured `leaflet.LayerGroup` ready for `geojsonOverlayGroup`.
      */
-    private newLeafletGeoJson(marker: GeoJsonLayer): leaflet.GeoJSON {
+    private newLeafletGeoJson(marker: GeoJsonLayer): leaflet.LayerGroup {
+        const filePath = marker.file?.path ?? marker.id;
+        const hiddenSet = new Set(this.state?.hiddenLayers ?? []);
+        const hideGeoJsonPoints = Boolean(this.state?.hideGeoJsonPoints);
+        const opacityMultiplier = this.state?.layerOpacities?.[filePath] ?? 1;
+
+        let activeQuery: Query | null = null;
+        if (this.state?.query && this.state.query.trim().length > 0) {
+            try {
+                activeQuery = new Query(this.app, this.state.query);
+            } catch {
+                activeQuery = null;
+            }
+        }
+
+        // Map feature object references back to their exact index in marker.geojson.features
+        // so filtering hidden features never shifts pm:edit splice indices!
+        const featureIndexMap = new Map<Feature<Geometry>, number>();
+        if (
+            marker.geojson?.type === 'FeatureCollection' &&
+            Array.isArray(marker.geojson.features)
+        ) {
+            marker.geojson.features.forEach((feat, idx) => {
+                if (feat) featureIndexMap.set(feat, idx);
+            });
+        } else if (marker.geojson?.type === 'Feature') {
+            featureIndexMap.set(marker.geojson, 0);
+        }
+
+        const registerPatternUrl = (
+            cfg: Parameters<SvgPatternRegistry['registerPattern']>[0],
+        ) => this.display.patternRegistry?.registerPattern(cfg) ?? null;
+
+        // Memoize resolved feature styles per Feature so we resolve once per visible feature
+        const resolvedStyleCache = new Map<
+            Feature<Geometry>,
+            ResolvedFeatureStyle
+        >();
+        const resolveStyle = (feature: Feature<Geometry> | undefined) => {
+            if (feature) {
+                const cached = resolvedStyleCache.get(feature);
+                if (cached) return cached;
+            }
+            const resolved = resolveFeatureStyle(feature, {
+                fallbackPathOptions: marker.pathOptions,
+                opacityMultiplier,
+                registerPatternUrl,
+            });
+            if (feature) resolvedStyleCache.set(feature, resolved);
+            return resolved;
+        };
+
+        const wrapperGroup = leaflet.layerGroup();
+        const decoratorHandles: FlowArrowDecoratorHandle[] = [];
+        const clusteredPoints: leaflet.Layer[] = [];
+
+        const flattenLatLngLines = (
+            raw: leaflet.LatLng[] | leaflet.LatLng[][] | leaflet.LatLng[][][],
+        ): leaflet.LatLng[][] => {
+            if (!Array.isArray(raw) || raw.length === 0) return [];
+            const first = raw[0];
+            if (first instanceof leaflet.LatLng) {
+                return [raw as leaflet.LatLng[]];
+            }
+            const out: leaflet.LatLng[][] = [];
+            for (const item of raw as Array<
+                leaflet.LatLng[] | leaflet.LatLng[][]
+            >) {
+                out.push(...flattenLatLngLines(item));
+            }
+            return out;
+        };
+
+        const bindEditHandler = (
+            targetLayer: leaflet.Layer,
+            feature: Feature<Geometry>,
+            featureIndex: number,
+            parentFeatureGroup?: leaflet.LayerGroup,
+        ) => {
+            const tagged = targetLayer as leaflet.Layer & {
+                _mvFeatureIndex?: number;
+                _mvParentFeatureGroup?: leaflet.LayerGroup;
+                _mvEditBound?: boolean;
+            };
+            tagged._mvFeatureIndex = featureIndex;
+            if (parentFeatureGroup) {
+                tagged._mvParentFeatureGroup = parentFeatureGroup;
+            }
+            if (tagged._mvEditBound) return;
+            tagged._mvEditBound = true;
+
+            targetLayer.on(
+                'pm:edit',
+                (e: {
+                    shape?: leaflet.PM.SUPPORTED_SHAPES;
+                    layer: leaflet.Layer;
+                }) => {
+                    const editedLayer = e.layer as leaflet.Layer & {
+                        _mvFeatureIndex?: number;
+                        _mvParentFeatureGroup?: leaflet.LayerGroup;
+                    };
+                    const idx = editedLayer._mvFeatureIndex;
+                    if (typeof idx !== 'number') {
+                        new Notice(
+                            'Cannot safely determine feature index for edit; changes were not saved.',
+                        );
+                        return;
+                    }
+                    const reconstructed = reconstructEditedFeature(
+                        editedLayer,
+                        feature,
+                        editedLayer._mvParentFeatureGroup,
+                    );
+                    if (!reconstructed) {
+                        new Notice(
+                            'Cannot safely edit this complex GeoJSON geometry.',
+                        );
+                        return;
+                    }
+                    void editGeoJson(
+                        marker,
+                        reconstructed,
+                        this.settings,
+                        this.app,
+                        idx,
+                    );
+                },
+            );
+        };
+
         const geoJsonLayer = leaflet.geoJSON(marker.geojson, {
-            style: {
-                ...marker.pathOptions,
-                bubblingMouseEvents: false, // This lets stuff like the 'contextmenu' event work
+            filter: (feature: Feature<Geometry>) => {
+                // Use lightweight extractFeatureGroup() here so hidden features never register SVG patterns
+                const groupKey = extractFeatureGroup(feature);
+                if (
+                    isFeatureHiddenByState(
+                        filePath,
+                        groupKey,
+                        feature?.geometry?.type,
+                        hiddenSet,
+                        hideGeoJsonPoints,
+                    )
+                ) {
+                    return false;
+                }
+                if (activeQuery && !activeQuery.testLayer(marker, feature)) {
+                    return false;
+                }
+                return true;
+            },
+            style: (feature: Feature<Geometry>) => {
+                // Never return path styles for Point/MultiPoint: Leaflet's L.GeoJSON calls
+                // setStyle() on pointToLayer CircleMarkers, which would otherwise clobber
+                // `dot` fillOpacity and make `none` markers visible/interactive!
+                const gType = feature?.geometry?.type;
+                if (gType === 'Point' || gType === 'MultiPoint') {
+                    return {};
+                }
+                return resolveStyle(feature).pathOptions;
             },
             onEachFeature: (
                 feature: Feature<Geometry>,
                 layer: leaflet.Layer,
             ) => {
-                // Features of type 'Point' are handled below
-                if (feature?.geometry?.type !== 'Point') {
-                    this.addPopupHandlingEvents(layer, marker, 'mouse');
-                    layer.on(
+                const featureIndex = featureIndexMap.get(feature);
+                if (featureIndex === undefined) return;
+                const resolved = resolveStyle(feature);
+                const gType = feature?.geometry?.type;
+
+                // Propagate _mvFeatureIndex & edit handler to MultiPoint / GeometryCollection children
+                if (
+                    (gType === 'MultiPoint' ||
+                        gType === 'GeometryCollection') &&
+                    layer instanceof leaflet.LayerGroup
+                ) {
+                    const bindChildren = (group: leaflet.LayerGroup) => {
+                        group.eachLayer((child) => {
+                            if (child instanceof leaflet.LayerGroup) {
+                                bindChildren(child);
+                            } else {
+                                bindEditHandler(
+                                    child,
+                                    feature,
+                                    featureIndex,
+                                    layer,
+                                );
+                            }
+                        });
+                    };
+                    bindChildren(layer);
+                }
+
+                // Point and MultiPoint features bind popups inside pointToLayer below
+                if (gType !== 'Point' && gType !== 'MultiPoint') {
+                    let anchor: leaflet.LatLng | null = null;
+                    if (
+                        'getBounds' in layer &&
+                        typeof (layer as leaflet.Polygon).getBounds ===
+                            'function'
+                    ) {
+                        const b = (layer as leaflet.Polygon).getBounds();
+                        if (b?.isValid()) anchor = b.getCenter();
+                    }
+                    const handle = new GeoJsonFeatureHandle(
+                        marker,
+                        feature,
+                        featureIndex,
+                        anchor,
+                        resolved,
+                    );
+                    if (resolved.interactive) {
+                        this.addPopupHandlingEvents(layer, handle, 'mouse');
+                        layer.on(
+                            'contextmenu',
+                            (event: leaflet.LeafletMouseEvent) => {
+                                const menu = new Menu();
+                                menus.addPathContextMenuItems(
+                                    menu,
+                                    marker,
+                                    layer,
+                                    event.originalEvent,
+                                    this,
+                                    this.settings,
+                                    this.app,
+                                    this.plugin,
+                                );
+                                menu.showAtPosition(event.originalEvent);
+                            },
+                        );
+                    }
+                    if (gType !== 'GeometryCollection') {
+                        bindEditHandler(layer, feature, featureIndex);
+                    }
+
+                    if (layer instanceof leaflet.Polyline) {
+                        const lines = flattenLatLngLines(layer.getLatLngs());
+                        if (resolved.flow && lines.length > 0) {
+                            const dec = createFlowArrowDecorator(
+                                this.display.map,
+                                lines,
+                                resolved.flow,
+                            );
+                            decoratorHandles.push(dec);
+                            wrapperGroup.addLayer(dec.layerGroup);
+                        }
+                        if (resolved.edgeLabel && lines.length > 0) {
+                            const labelMarker = createEdgeLabelMarker(
+                                lines[0],
+                                resolved.edgeLabel,
+                                resolved.edgeLabelPosition,
+                                resolved.strokeColor,
+                            );
+                            if (labelMarker) {
+                                wrapperGroup.addLayer(labelMarker);
+                            }
+                        }
+                    }
+                }
+            },
+            pointToLayer: (
+                feature: Feature<Point, Record<string, unknown>>,
+                latlng: leaflet.LatLng,
+            ) => {
+                const featureIndex = featureIndexMap.get(feature);
+                const resolved = resolveStyle(feature);
+                const pointLayer = createGeoJsonPointLayer(
+                    latlng,
+                    resolved,
+                    this.plugin.iconFactory,
+                );
+                if (featureIndex !== undefined) {
+                    (
+                        pointLayer as leaflet.Layer & {
+                            _mvFeatureIndex?: number;
+                        }
+                    )._mvFeatureIndex = featureIndex;
+                }
+
+                const handle = new GeoJsonFeatureHandle(
+                    marker,
+                    feature,
+                    featureIndex ?? 0,
+                    latlng,
+                    resolved,
+                );
+
+                if (resolved.markerShape !== 'none' && resolved.interactive) {
+                    this.addPopupHandlingEvents(
+                        pointLayer,
+                        handle,
+                        pointLayer instanceof leaflet.Marker
+                            ? 'element'
+                            : 'mouse',
+                    );
+                    pointLayer.on(
                         'contextmenu',
                         (event: leaflet.LeafletMouseEvent) => {
                             const menu = new Menu();
                             menus.addPathContextMenuItems(
                                 menu,
                                 marker,
-                                layer,
+                                pointLayer,
                                 event.originalEvent,
                                 this,
                                 this.settings,
@@ -2642,76 +3500,82 @@ export class MapContainer {
                         },
                     );
                 }
-            },
-            pointToLayer: (
-                feature: Feature<Point, { name?: unknown; desc?: unknown }>,
-                latlng: leaflet.LatLng,
-            ) => {
-                const leafletMarker = leaflet.marker(latlng, {
-                    icon: getIconFromOptions(
-                        consts.GEOJSON_MARKER,
-                        [],
-                        this.plugin.iconFactory,
-                    ),
-                });
-                const floatingMarker = new FloatingMarker(
-                    marker.file,
-                    leafletMarker,
-                );
-                const propName = feature?.properties?.name;
-                const propDesc = feature?.properties?.desc;
-                floatingMarker.header =
-                    typeof propName === 'string' ? propName : marker.file.name;
-                floatingMarker.description =
-                    typeof propDesc === 'string' ? propDesc : '';
-                floatingMarker.extraName = `Stored in '${marker.file.name}'`;
-                this.addPopupHandlingEvents(
-                    leafletMarker,
-                    floatingMarker,
-                    'element',
-                );
-                leafletMarker.on(
-                    'contextmenu',
-                    (event: leaflet.LeafletMouseEvent) => {
-                        const menu = new Menu();
-                        menus.addPathContextMenuItems(
-                            menu,
-                            marker,
-                            leafletMarker,
-                            event.originalEvent,
-                            this,
-                            this.settings,
-                            this.app,
-                            this.plugin,
-                        );
-                        menu.showAtPosition(event.originalEvent);
-                    },
-                );
-                return leafletMarker;
+
+                if (
+                    resolved.markerLabel &&
+                    (resolved.labelAlways ||
+                        (this.state.markerLabels &&
+                            this.state.markerLabels !== 'off'))
+                ) {
+                    const labelEl = this.parentEl.doc.win.createSpan({
+                        text: resolved.markerLabel,
+                    });
+                    pointLayer.bindTooltip(labelEl, {
+                        permanent: true,
+                        direction:
+                            this.state.markerLabels &&
+                            this.state.markerLabels !== 'off'
+                                ? this.state.markerLabels
+                                : 'right',
+                        className: 'mv-marker-label',
+                    });
+                }
+
+                // Bind direct point edit only for standalone Point (MultiPoint binds in onEachFeature with parent group)
+                if (
+                    featureIndex !== undefined &&
+                    feature?.geometry?.type === 'Point'
+                ) {
+                    bindEditHandler(pointLayer, feature, featureIndex);
+                }
+
+                if (
+                    resolved.markerCluster === 'always' &&
+                    resolved.markerShape !== 'none'
+                ) {
+                    clusteredPoints.push(pointLayer);
+                    // Return an empty non-rendering placeholder to geoJsonLayer so
+                    // this point only renders inside clusterGroup.
+                    return leaflet.layerGroup();
+                }
+                return pointLayer;
             },
         });
 
-        geoJsonLayer.on(
-            'pm:edit',
-            (e: {
-                shape: leaflet.PM.SUPPORTED_SHAPES;
-                layer: leaflet.Layer;
-            }) => {
-                if (e.layer instanceof leaflet.Polyline) {
-                    void editGeoJson(
-                        marker,
-                        (e.layer as leaflet.Polyline).toGeoJSON(),
-                        this.settings,
-                        this.app,
-                    );
-                } else {
-                    new Notice('Cannot edit this path.');
-                    console.error('Cannot edit unknown object:', e);
+        wrapperGroup.addLayer(geoJsonLayer);
+        // Preserve getBounds() compatibility on the returned wrapper (including clusteredPoints!)
+        (
+            wrapperGroup as leaflet.LayerGroup & {
+                getBounds?: () => leaflet.LatLngBounds;
+            }
+        ).getBounds = () => {
+            const bounds = geoJsonLayer.getBounds();
+            for (const pt of clusteredPoints) {
+                if (
+                    'getLatLng' in pt &&
+                    typeof (pt as leaflet.Marker).getLatLng === 'function'
+                ) {
+                    bounds.extend((pt as leaflet.Marker).getLatLng());
                 }
-            },
-        );
+            }
+            return bounds;
+        };
 
-        return geoJsonLayer;
+        if (decoratorHandles.length > 0) {
+            this.display.flowDecorators.set(marker.id, decoratorHandles);
+        } else {
+            this.display.flowDecorators.delete(marker.id);
+        }
+        if (clusteredPoints.length > 0) {
+            this.display.clusteredGeoJsonMarkers.set(
+                marker.id,
+                clusteredPoints,
+            );
+        } else {
+            this.display.clusteredGeoJsonMarkers.delete(marker.id);
+        }
+
+        return wrapperGroup;
     }
 
     /**

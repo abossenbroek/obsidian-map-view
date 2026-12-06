@@ -20,7 +20,15 @@
     import { getAllTagNames } from 'src/pluginHelpers';
     import { NoteSelectDialog, type SuggestInfo } from 'src/noteSelectDialog';
     import { type EditModeTools } from 'src/viewControls';
+    import { type LayerFileSummary } from 'src/cartography/layerSummary';
+    import { type CameraFormat } from 'src/cartography/fovGeometry';
+    import {
+        type FillPatternType,
+        type MarkerShapeType,
+        type StrokeDashPreset,
+    } from 'src/cartography/geojsonStyleResolver';
     import ChipsList from './ChipsList.svelte';
+    import LayerManager from './LayerManager.svelte';
 
     let {
         plugin,
@@ -55,6 +63,28 @@
     let noteToEdit: TFile = $state(null);
     let noteHeading: string | null = $state(null);
     let editTags: string[] = $state([]);
+    let editStrokeColor: string = $state(
+        untrack(() => editModeTools.strokeColor || '#d9480f'),
+    );
+    let editStrokeDash: StrokeDashPreset = $state(
+        untrack(() => editModeTools.strokeDash || 'solid'),
+    );
+    let editFillPattern: FillPatternType = $state(
+        untrack(() => editModeTools.fillPattern || 'none'),
+    );
+    let editMarkerShape: MarkerShapeType = $state(
+        untrack(() => editModeTools.markerShape || 'pin'),
+    );
+    let editFovDrawMode: boolean = $state(
+        untrack(() => Boolean(editModeTools.fovDrawMode)),
+    );
+    let editFovFormat: CameraFormat = $state(
+        untrack(() => editModeTools.fovCameraFormat || '4x5'),
+    );
+    let editFovFocalMm: number = $state(
+        untrack(() => editModeTools.fovFocalLengthMm || 150),
+    );
+    let layerSummaries: LayerFileSummary[] = $state([]);
 
     let allNoteHeadings: string[] = $state([]);
     let allTags: string[] = $state(untrack(() => getAllTagNames(app, plugin)));
@@ -71,12 +101,13 @@
     }
 
     $effect(() => {
+        const snapshot = $state.snapshot(mapState);
         const considerAutoFit = statesDifferOnlyInQuery(
-            mapState,
+            snapshot,
             previousState,
         );
-        if (!areStatesEqual(mapState, view.getState(), view.display?.map)) {
-            view.internalSetViewState(mapState, false, considerAutoFit);
+        if (!areStatesEqual(snapshot, view.getState(), view.display?.map)) {
+            view.internalSetViewState(snapshot, false, considerAutoFit);
         }
         // If the new state matches an existing preset, select that preset.
         const preset = findPresetIndexForCurrentState().toString();
@@ -85,12 +116,38 @@
         const untrackedSelectedPreset = untrack(() => selectedPreset);
         if (preset !== untrackedSelectedPreset)
             selectedPreset = preset.toString();
-        previousState = copyState(mapState);
+        previousState = copyState(snapshot);
     });
 
     $effect(() => {
         editModeTools.noteHeading = noteHeading;
         editModeTools.tags = editTags;
+        editModeTools.strokeColor = editStrokeColor;
+        editModeTools.strokeDash = editStrokeDash;
+        editModeTools.fillPattern = editFillPattern;
+        editModeTools.markerShape = editMarkerShape;
+        editModeTools.fovDrawMode = editFovDrawMode;
+        editModeTools.fovCameraFormat = editFovFormat;
+        editModeTools.fovFocalLengthMm = Math.min(
+            2000,
+            Math.max(10, Number(editFovFocalMm) || 150),
+        );
+        editModeTools.onFovDrawModeChange = (active: boolean) => {
+            editFovDrawMode = active;
+        };
+        if (!editFovDrawMode || !mapState?.editMode) {
+            view?.cancelFovDraw?.();
+        }
+        if (view?.display?.map?.pm) {
+            view.display.map.pm.setGlobalOptions({
+                pathOptions: {
+                    color: editStrokeColor,
+                    fillColor: editStrokeColor,
+                    fillOpacity: 0.14,
+                    weight: 2.5,
+                },
+            });
+        }
     });
 
     $effect(() => {
@@ -105,6 +162,40 @@
 
     export function updateControlsToState() {
         mapState = view.getState();
+        layerSummaries = view.getLayerFileSummaries();
+    }
+
+    export function refreshLayerSummaries() {
+        layerSummaries = view.getLayerFileSummaries();
+    }
+
+    function toggleLayerVisibility(key: string) {
+        const current = mapState.hiddenLayers ?? [];
+        const exists = current.includes(key);
+        mapState.hiddenLayers = exists
+            ? current.filter((k) => k !== key)
+            : [...current, key];
+    }
+
+    function setLayerOpacity(filePath: string, opacity: number) {
+        const next = { ...(mapState.layerOpacities ?? {}) };
+        if (opacity >= 0.99) {
+            delete next[filePath];
+        } else {
+            next[filePath] = Number(opacity.toFixed(2));
+        }
+        mapState.layerOpacities = next;
+    }
+
+    function selectGeoJsonTarget(filePath: string) {
+        if (!filePath) return;
+        const abstract = app.vault.getAbstractFileByPath(filePath);
+        if (abstract instanceof TFile) {
+            noteToEdit = abstract;
+            editModeTools.noteToEdit = abstract;
+            noteHeading = null;
+            mapState.editMode = true;
+        }
     }
 
     export function openEditSection(file?: TFile) {
@@ -197,7 +288,10 @@
         const presetIndex = parseInt(selectedPreset);
         if (presetIndex > -1) {
             const chosenPreset: MapState = presets[presetIndex];
-            const mergedState = mergeStates(mapState, chosenPreset);
+            const mergedState = mergeStates(
+                $state.snapshot(mapState),
+                chosenPreset,
+            );
             mapState = { ...mergedState };
         }
     }
@@ -205,7 +299,7 @@
     async function presetSaveAs() {
         const dialog = new NewPresetDialog(
             app,
-            mapState,
+            $state.snapshot(mapState),
             plugin,
             settings,
             (index: string) => {
@@ -228,7 +322,7 @@
     }
 
     async function saveAsDefault() {
-        const newDefault = { ...mapState, name: 'Default' };
+        const newDefault = { ...$state.snapshot(mapState), name: 'Default' };
         settings.defaultState = newDefault;
         view.defaultState = newDefault;
         presets = [view.defaultState, ...(settings.savedStates || [])];
@@ -245,7 +339,7 @@
     }
 
     async function openButtonClick(ev: MouseEvent) {
-        const state = mapState;
+        const state = $state.snapshot(mapState);
         state.followActiveNote = false;
         state.autoFit = false;
         plugin.openMapWithState(
@@ -257,7 +351,7 @@
 
     async function saveButton() {
         view.updateCodeBlockCallback();
-        lastSavedState = mapState;
+        lastSavedState = copyState($state.snapshot(mapState));
     }
 
     // Return true if the two states are identical except their query field
@@ -420,6 +514,34 @@
                             <option value="right">Right labels</option>
                         </select>
                     {/if}
+                </ViewCollapsibleSection>
+            {/if}
+            {#if viewSettings.showView}
+                <ViewCollapsibleSection
+                    headerText="Layers"
+                    expanded={Boolean(
+                        settings.mapControlsSections.layersDisplayed,
+                    )}
+                    afterToggle={(expanded) =>
+                        setMapControl('layersDisplayed', expanded)}
+                >
+                    <LayerManager
+                        summaries={layerSummaries}
+                        {mapState}
+                        onToggleVisibility={toggleLayerVisibility}
+                        onOpacityChange={setLayerOpacity}
+                        onToggleHidePoints={(hidden) => {
+                            mapState.hideGeoJsonPoints = hidden;
+                        }}
+                        onToggleLegend={(show) => {
+                            mapState.showLegend = show;
+                        }}
+                        onToggleCameraFovs={(show) => {
+                            mapState.showCameraFovs = show;
+                        }}
+                        onFitLayer={(layerId) =>
+                            view.fitToGeoJsonLayer(layerId)}
+                    />
                 </ViewCollapsibleSection>
             {/if}
             {#if viewSettings.showLinks}
@@ -597,6 +719,134 @@
                                 bind:this={addTagInputElement}
                                 class="text-input-inline mv-tag-input"
                                 placeholder="#tag"
+                            />
+                        </div>
+
+                        {#if layerSummaries.length > 0}
+                            <select
+                                class="dropdown mv-map-control edit-section-dropdown"
+                                value={noteToEdit?.extension === 'geojson'
+                                    ? noteToEdit.path
+                                    : ''}
+                                title="Or append newly drawn features directly into a loaded .geojson file"
+                                onchange={(ev) =>
+                                    selectGeoJsonTarget(
+                                        (ev.currentTarget as HTMLSelectElement)
+                                            .value,
+                                    )}
+                            >
+                                <option value=""
+                                    >Or append to .geojson file...</option
+                                >
+                                {#each layerSummaries as layerFile (layerFile.layerId)}
+                                    {#if layerFile.filePath.endsWith('.geojson')}
+                                        <option value={layerFile.filePath}>
+                                            {layerFile.displayName}.geojson
+                                        </option>
+                                    {/if}
+                                {/each}
+                            </select>
+                        {/if}
+
+                        <div class="mv-edit-style-grid">
+                            <label class="mv-edit-style-field">
+                                <span>Color</span>
+                                <input
+                                    type="color"
+                                    bind:value={editStrokeColor}
+                                    aria-label="Annotation color"
+                                />
+                            </label>
+                            <label class="mv-edit-style-field">
+                                <span>Stroke</span>
+                                <select
+                                    class="dropdown"
+                                    bind:value={editStrokeDash}
+                                >
+                                    <option value="solid">Solid</option>
+                                    <option value="dashed">Dashed</option>
+                                    <option value="dotted">Dotted</option>
+                                    <option value="dash-dot">Dash-dot</option>
+                                    <option value="long-dash">Long dash</option>
+                                </select>
+                            </label>
+                            <label class="mv-edit-style-field">
+                                <span>Hatch</span>
+                                <select
+                                    class="dropdown"
+                                    bind:value={editFillPattern}
+                                >
+                                    <option value="none">Solid fill</option>
+                                    <option value="diagonal-ne"
+                                        >Hatch ///</option
+                                    >
+                                    <option value="diagonal-nw"
+                                        >Hatch \\\</option
+                                    >
+                                    <option value="crosshatch"
+                                        >Crosshatch</option
+                                    >
+                                    <option value="dots">Dots</option>
+                                    <option value="sparse-dots"
+                                        >Sparse dots</option
+                                    >
+                                </select>
+                            </label>
+                            <label class="mv-edit-style-field">
+                                <span>Point</span>
+                                <select
+                                    class="dropdown"
+                                    bind:value={editMarkerShape}
+                                >
+                                    <option value="pin">Pin</option>
+                                    <option value="dot">Dot</option>
+                                    <option value="circle">Circle</option>
+                                    <option value="diamond">Diamond</option>
+                                    <option value="triangle">Triangle</option>
+                                    <option value="square">Square</option>
+                                    <option value="ring">Ring</option>
+                                    <option value="crosshair">Crosshair</option>
+                                </select>
+                            </label>
+                        </div>
+
+                        <div class="mv-edit-fov-row">
+                            <button
+                                type="button"
+                                class="button mv-fov-draw-btn"
+                                class:mod-cta={editFovDrawMode}
+                                title="Click tripod origin then target point on map to place a geodesic Camera FOV wedge"
+                                onclick={() => {
+                                    editFovDrawMode = !editFovDrawMode;
+                                    if (editFovDrawMode) {
+                                        mapState.editMode = true;
+                                        view?.display?.map?.pm?.disableDraw();
+                                    }
+                                }}
+                            >
+                                {editFovDrawMode
+                                    ? 'Cancel FOV wedge'
+                                    : 'Draw FOV wedge'}
+                            </button>
+                            <select
+                                class="dropdown mv-fov-format-select"
+                                bind:value={editFovFormat}
+                                aria-label="Camera format"
+                            >
+                                <option value="4x5">4×5</option>
+                                <option value="6x7">6×7</option>
+                                <option value="iq3-100">IQ3 100</option>
+                                <option value="35mm">35mm</option>
+                            </select>
+                            <input
+                                type="number"
+                                class="mv-fov-lens-input"
+                                min="24"
+                                max="1200"
+                                step="10"
+                                bind:value={editFovFocalMm}
+                                title="Focal length in mm (75–1200)"
+                                aria-label="Focal length in mm"
                             />
                         </div>
                     </div>

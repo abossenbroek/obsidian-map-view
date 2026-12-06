@@ -8,6 +8,13 @@
  */
 import * as leaflet from 'leaflet';
 import { App, getIcon, Menu, MenuItem, Notice, TFile } from 'obsidian';
+import type { CameraFormat } from 'src/cartography/fovGeometry';
+import type {
+    FillPatternType,
+    MarkerShapeType,
+    StrokeDashPreset,
+} from 'src/cartography/geojsonStyleResolver';
+import type { LegendEntry } from 'src/cartography/layerSummary';
 import { FileMarker } from 'src/fileMarker';
 import { convertToGeoJson, createGeoJsonInFile } from 'src/geojsonLayer';
 import { LayerCache } from 'src/layerCache';
@@ -19,25 +26,44 @@ import * as menus from 'src/menus';
 import { type PluginSettings } from 'src/settings';
 import { SvelteModal } from 'src/svelte';
 import { mount, unmount } from 'svelte';
+import CartographicLegend from './components/CartographicLegend.svelte';
 import ImportDialog from './components/ImportDialog.svelte';
 import ViewControlsPanel from './components/ViewControlsPanel.svelte';
 
 /**
- * Shared mutable target state for Edit Mode, specifying which note, optional
- * heading, and tags receive newly created markers or paths.
+ * Shared mutable target state for Edit Mode, specifying which note or `.geojson` file,
+ * optional heading, tags, cartographic drawing styles, and camera FOV draw settings
+ * apply to newly created markers or vector annotations.
  */
 export type EditModeTools = {
-    /** Destination Markdown note for markers and paths added in Edit Mode, or `null` if unselected. */
+    /** Destination Markdown note or standalone `.geojson` file for newly drawn features, or `null` if unselected. */
     noteToEdit: TFile;
     /** Optional heading inside `noteToEdit` under which new items are inserted, or `null` for the end of the note. */
     noteHeading: string | null;
     /** Inline tags automatically appended to newly inserted markers or paths. */
     tags: string[];
+    /** Active stroke/fill hex color applied to newly drawn GeoJSON features. */
+    strokeColor: string;
+    /** Active stroke dash preset applied to newly drawn lines/polygons. */
+    strokeDash: StrokeDashPreset;
+    /** Active SVG hatch/stipple pattern applied to newly drawn polygons. */
+    fillPattern: FillPatternType;
+    /** Active geometric marker shape applied to newly drawn GeoJSON points. */
+    markerShape: MarkerShapeType;
+    /** When `true`, two map clicks place a geodesic Camera FOV Wedge instead of standard Geoman draw. */
+    fovDrawMode: boolean;
+    /** Camera format used by FOV wedge drawing mode. */
+    fovCameraFormat: CameraFormat;
+    /** Lens focal length in millimeters used by FOV wedge drawing mode. */
+    fovFocalLengthMm: number;
+    /** Optional callback invoked by `MapContainer` to keep Svelte UI synced when FOV draw completes or cancels. */
+    onFovDrawModeChange?: (active: boolean) => void;
 };
 
 type ViewControlsPanelInstance = {
     updateControlsToState: () => void;
     openEditSection: (file?: TFile) => void;
+    refreshLayerSummaries?: () => void;
 };
 
 /**
@@ -55,11 +81,18 @@ export class ViewControls {
 
     private controlPanel: ViewControlsPanelInstance | null = null;
 
-    /** Active Edit Mode target note, heading, and tag list shared with map actions and menus. */
+    /** Active Edit Mode target note, heading, tags, and cartographic drawing studio options. */
     public editModeTools: EditModeTools = {
         noteToEdit: null,
         noteHeading: null,
         tags: [],
+        strokeColor: '#d9480f',
+        strokeDash: 'solid',
+        fillPattern: 'none',
+        markerShape: 'pin',
+        fovDrawMode: false,
+        fovCameraFormat: '4x5',
+        fovFocalLengthMm: 150,
     };
 
     /**
@@ -140,6 +173,13 @@ export class ViewControls {
      */
     public openEditSection(file?: TFile) {
         if (this.controlPanel) this.controlPanel.openEditSection(file);
+    }
+
+    /**
+     * Refreshes the Layer Manager file/sub-group summary tree in the control panel.
+     */
+    public refreshLayerSummaries() {
+        this.controlPanel?.refreshLayerSummaries?.();
     }
 }
 
@@ -962,5 +1002,80 @@ export class ThumbPinDropControl extends leaflet.Control {
         if (!this.button) return;
         if (active) this.button.addClass('on');
         else this.button.removeClass('on');
+    }
+}
+
+type CartographicLegendInstance = {
+    updateEntries: (entries: LegendEntry[]) => void;
+};
+
+/**
+ * Floating collapsible Leaflet control mounting {@link CartographicLegend} in the
+ * bottom-left corner of the map to summarize active styled vector layers.
+ */
+export class LegendControl extends leaflet.Control {
+    private entries: LegendEntry[];
+    private onClose?: () => void;
+    private component: CartographicLegendInstance | null = null;
+    private hostDiv: HTMLDivElement | null = null;
+
+    /**
+     * Create a new cartographic legend control.
+     * @param options Leaflet control positioning options (defaults to `bottomleft`).
+     * @param initialEntries Initial deduplicated legend entries.
+     * @param onClose Optional callback invoked when the user clicks the legend close button.
+     */
+    constructor(
+        options: leaflet.ControlOptions,
+        initialEntries: LegendEntry[],
+        onClose?: () => void,
+    ) {
+        super(options);
+        this.entries = initialEntries;
+        this.onClose = onClose;
+    }
+
+    /**
+     * Mount the Svelte `CartographicLegend` component into a Leaflet control container.
+     * @param _map Leaflet map instance (unused).
+     * @returns Control container element mounted by Leaflet.
+     */
+    onAdd(_map: leaflet.Map): HTMLElement {
+        const div = leaflet.DomUtil.create(
+            'div',
+            'leaflet-control mv-legend-control-host',
+        );
+        leaflet.DomEvent.disableClickPropagation(div);
+        leaflet.DomEvent.disableScrollPropagation(div);
+        this.hostDiv = div;
+        this.component = mount(CartographicLegend, {
+            target: div,
+            props: {
+                initialEntries: this.entries,
+                onClose: this.onClose,
+            },
+        }) as CartographicLegendInstance;
+        return div;
+    }
+
+    /**
+     * Unmount the Svelte `CartographicLegend` component cleanly when removed from the map.
+     * @param _map Leaflet map instance (unused).
+     */
+    onRemove(_map: leaflet.Map) {
+        if (this.component) {
+            void unmount(this.component);
+            this.component = null;
+        }
+        this.hostDiv = null;
+    }
+
+    /**
+     * Push updated deduplicated legend entries into the mounted Svelte component.
+     * @param nextEntries Updated array of visible legend rows.
+     */
+    public updateEntries(nextEntries: LegendEntry[]) {
+        this.entries = nextEntries;
+        this.component?.updateEntries(nextEntries);
     }
 }

@@ -55,6 +55,16 @@ export type MapState = {
     listMode?: boolean;
     /** Draw an ordered dashed polyline connecting inline pins in document order. */
     connectOrder?: boolean;
+    /** Vault paths or `path::groupName` layer keys hidden via the Layer Manager. */
+    hiddenLayers?: string[];
+    /** Per-layer opacity multipliers (`0`–`1`) keyed by vault path or `path::groupName`. */
+    layerOpacities?: Record<string, number>;
+    /** When `true`, suppresses rendering of GeoJSON `Point` features across overlay files. */
+    hideGeoJsonPoints?: boolean;
+    /** Whether the auto-generated Cartographic Legend control is visible on the map. */
+    showLegend?: boolean;
+    /** Whether automatic camera sightline / FOV wedge overlays are shown for features with bearing metadata. */
+    showCameraFovs?: boolean;
 };
 
 /**
@@ -64,18 +74,53 @@ export type MapState = {
 export type LegacyMapState = MapState & { tags: string[] };
 
 /**
- * Creates a shallow copy of a `MapState` object.
+ * Creates a shallow copy of a `MapState` object while unwrapping any reactive
+ * proxies on `hiddenLayers` and `layerOpacities`.
  *
  * @param state Source map state to copy.
  * @returns Shallow clone of `state`.
  */
 export function copyState(state: MapState): MapState {
-    return Object.assign({}, state);
+    const copy = Object.assign({}, state);
+    if (Array.isArray(state.hiddenLayers)) {
+        copy.hiddenLayers = Array.from(state.hiddenLayers);
+    }
+    if (state.layerOpacities && typeof state.layerOpacities === 'object') {
+        copy.layerOpacities = Object.fromEntries(
+            Object.entries(state.layerOpacities),
+        );
+    }
+    return copy;
+}
+
+/**
+ * Proxy-safe deep clone of a `MapState` (safe for Svelte 5 `$state` proxies where
+ * `structuredClone()` would otherwise throw `DataCloneError`).
+ *
+ * @param state Source map state to clone.
+ * @returns Plain, detached deep clone of `state`.
+ */
+export function cloneMapState(state: MapState): MapState {
+    const cloned: MapState = {
+        ...state,
+        mapCenter: state.mapCenter
+            ? new leaflet.LatLng(state.mapCenter.lat, state.mapCenter.lng)
+            : state.mapCenter,
+    };
+    if (Array.isArray(state.hiddenLayers)) {
+        cloned.hiddenLayers = Array.from(state.hiddenLayers);
+    }
+    if (state.layerOpacities && typeof state.layerOpacities === 'object') {
+        cloned.layerOpacities = Object.fromEntries(
+            Object.entries(state.layerOpacities),
+        );
+    }
+    return cloned;
 }
 
 /**
  * Merges a partial state update onto a base `MapState`, ignoring any `null` or
- * `undefined` properties in `state2`, and returns a deep clone via `structuredClone`.
+ * `undefined` properties in `state2`, and returns a proxy-safe deep clone via {@link cloneMapState}.
  *
  * @param state1 Base state providing fallback values.
  * @param state2 Partial overrides whose non-nullish properties replace those in `state1`.
@@ -90,10 +135,50 @@ export function mergeStates(
     const clearedState = Object.fromEntries(
         Object.entries(state2).filter(([_, value]) => value != null),
     );
-    return structuredClone({ ...state1, ...clearedState });
+    return cloneMapState({ ...state1, ...clearedState });
 }
 
 const xor = (a: unknown, b: unknown): boolean => Boolean(a) !== Boolean(b);
+
+/**
+ * Compare two optional string arrays as sets/ordered sequences, treating `undefined` and `[]` as equal.
+ * @param a First optional string array.
+ * @param b Second optional string array.
+ * @returns `true` if both arrays contain identical elements in the same order.
+ */
+function areStringArraysEqual(
+    a: string[] | undefined,
+    b: string[] | undefined,
+): boolean {
+    const arrA = a ?? [];
+    const arrB = b ?? [];
+    if (arrA.length !== arrB.length) return false;
+    for (let i = 0; i < arrA.length; i++) {
+        if (arrA[i] !== arrB[i]) return false;
+    }
+    return true;
+}
+
+/**
+ * Compare two optional numeric dictionaries, treating `undefined` and `{}` as equal.
+ * @param a First optional opacity dictionary.
+ * @param b Second optional opacity dictionary.
+ * @returns `true` if both maps have identical keys and numeric values.
+ */
+function areNumberMapsEqual(
+    a: Record<string, number> | undefined,
+    b: Record<string, number> | undefined,
+): boolean {
+    const mapA = a ?? {};
+    const mapB = b ?? {};
+    const keysA = Object.keys(mapA);
+    const keysB = Object.keys(mapB);
+    if (keysA.length !== keysB.length) return false;
+    for (const k of keysA) {
+        if (mapA[k] !== mapB[k]) return false;
+    }
+    return true;
+}
 
 /**
  * Determines whether two `MapState` objects represent visually and logically
@@ -146,7 +231,13 @@ export function areStatesEqual(
         (state1.markerLabels || 'off') == (state2.markerLabels || 'off') &&
         state1.editMode == state2.editMode &&
         Boolean(state1.listMode) === Boolean(state2.listMode) &&
-        Boolean(state1.connectOrder) === Boolean(state2.connectOrder)
+        Boolean(state1.connectOrder) === Boolean(state2.connectOrder) &&
+        Boolean(state1.hideGeoJsonPoints) ===
+            Boolean(state2.hideGeoJsonPoints) &&
+        Boolean(state1.showLegend) === Boolean(state2.showLegend) &&
+        Boolean(state1.showCameraFovs) === Boolean(state2.showCameraFovs) &&
+        areStringArraysEqual(state1.hiddenLayers, state2.hiddenLayers) &&
+        areNumberMapsEqual(state1.layerOpacities, state2.layerOpacities)
     );
 }
 
@@ -177,6 +268,15 @@ export function stateToRawObject(state: MapState) {
         ...(state.embeddedHeight && { embeddedHeight: state.embeddedHeight }),
         ...(state.listMode ? { listMode: true } : {}),
         ...(state.connectOrder ? { connectOrder: true } : {}),
+        ...(state.hiddenLayers && state.hiddenLayers.length > 0
+            ? { hiddenLayers: [...state.hiddenLayers] }
+            : {}),
+        ...(state.layerOpacities && Object.keys(state.layerOpacities).length > 0
+            ? { layerOpacities: { ...state.layerOpacities } }
+            : {}),
+        ...(state.hideGeoJsonPoints ? { hideGeoJsonPoints: true } : {}),
+        ...(state.showLegend ? { showLegend: true } : {}),
+        ...(state.showCameraFovs ? { showCameraFovs: true } : {}),
     };
 }
 
@@ -193,7 +293,12 @@ export function stateToUrl(state: MapState) {
     for (const key of Object.keys(raw).sort()) {
         const value = raw[key as keyof typeof raw];
         if (value !== undefined && value !== null) {
-            params.set(key, String(value));
+            params.set(
+                key,
+                typeof value === 'object'
+                    ? JSON.stringify(value)
+                    : String(value),
+            );
         }
     }
     return params.toString();
@@ -244,6 +349,59 @@ function parseOptionalBoolean(value: unknown): boolean | undefined {
 }
 
 /**
+ * Parse an optional string array from either a parsed JSON array or a JSON-encoded URL parameter string.
+ * @param value Raw candidate value.
+ * @returns Non-empty string array, or `undefined` if absent or malformed.
+ */
+function parseOptionalStringArray(value: unknown): string[] | undefined {
+    let rawArr: unknown = value;
+    if (typeof value === 'string' && value.trim().startsWith('[')) {
+        try {
+            rawArr = JSON.parse(value);
+        } catch {
+            return undefined;
+        }
+    }
+    if (!Array.isArray(rawArr)) return undefined;
+    const filtered = rawArr.filter(
+        (item): item is string => typeof item === 'string' && item.length > 0,
+    );
+    return filtered.length > 0 ? filtered : undefined;
+}
+
+/**
+ * Parse an optional opacity dictionary (`Record<string, number>`) clamped to `[0, 1]`.
+ * @param value Raw candidate object or JSON-encoded string.
+ * @returns Sanitized numeric dictionary, or `undefined` if absent or empty.
+ */
+function parseOptionalOpacityMap(
+    value: unknown,
+): Record<string, number> | undefined {
+    let rawObj: unknown = value;
+    if (typeof value === 'string' && value.trim().startsWith('{')) {
+        try {
+            rawObj = JSON.parse(value);
+        } catch {
+            return undefined;
+        }
+    }
+    if (!rawObj || typeof rawObj !== 'object' || Array.isArray(rawObj)) {
+        return undefined;
+    }
+    const result: Record<string, number> = {};
+    for (const [k, v] of Object.entries(rawObj as Record<string, unknown>)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
+            continue;
+        }
+        const num = parseOptionalFloat(v);
+        if (num !== null && Number.isFinite(num)) {
+            result[k] = Math.min(1, Math.max(0, num));
+        }
+    }
+    return Object.keys(result).length > 0 ? result : undefined;
+}
+
+/**
  * Deserializes a `MapState` from a parsed `obsidian://mapview` parameter object
  * or a parsed `mapview` code-block JSON object.
  *
@@ -261,6 +419,11 @@ export function stateFromParsedUrl(obj: Record<string, unknown>): MapState {
     const embeddedHeight = parseOptionalInt(obj?.embeddedHeight);
     const listMode = parseOptionalBoolean(obj?.listMode);
     const connectOrder = parseOptionalBoolean(obj?.connectOrder);
+    const hiddenLayers = parseOptionalStringArray(obj?.hiddenLayers);
+    const layerOpacities = parseOptionalOpacityMap(obj?.layerOpacities);
+    const hideGeoJsonPoints = parseOptionalBoolean(obj?.hideGeoJsonPoints);
+    const showLegend = parseOptionalBoolean(obj?.showLegend);
+    const showCameraFovs = parseOptionalBoolean(obj?.showCameraFovs);
     const markerLabels =
         obj?.markerLabels === 'off' ||
         obj?.markerLabels === 'left' ||
@@ -294,6 +457,11 @@ export function stateFromParsedUrl(obj: Record<string, unknown>): MapState {
         ...(embeddedHeight ? { embeddedHeight } : {}),
         ...(listMode !== undefined ? { listMode } : {}),
         ...(connectOrder !== undefined ? { connectOrder } : {}),
+        ...(hiddenLayers !== undefined ? { hiddenLayers } : {}),
+        ...(layerOpacities !== undefined ? { layerOpacities } : {}),
+        ...(hideGeoJsonPoints !== undefined ? { hideGeoJsonPoints } : {}),
+        ...(showLegend !== undefined ? { showLegend } : {}),
+        ...(showCameraFovs !== undefined ? { showCameraFovs } : {}),
     } as MapState;
 }
 

@@ -1,14 +1,25 @@
 <script lang="ts">
     import { onMount } from 'svelte';
     import MapViewPlugin from '../main';
-    import { App, setIcon, Component, MarkdownRenderer } from 'obsidian';
+    import {
+        App,
+        Notice,
+        setIcon,
+        Component,
+        MarkdownRenderer,
+    } from 'obsidian';
     import { type PluginSettings } from '../settings';
     import { MapContainer } from '../mapContainer';
     import { BaseGeoLayer } from '../baseGeoLayer';
     import { FileMarker } from '../fileMarker';
-    import { GeoJsonLayer } from '../geojsonLayer';
+    import { GeoJsonFeatureHandle, GeoJsonLayer } from '../geojsonLayer';
     import { FloatingMarker } from '../floatingMarker';
     import { FloatingPath } from '../floatingPath';
+    import {
+        extractElevationProfile,
+        sanitizeGoogleMapsUrl,
+        type ElevationProfilePoint,
+    } from '../cartography/geojsonStyleResolver';
     import * as utils from '../utils';
     import * as consts from '../consts';
     import * as leaflet from 'leaflet';
@@ -39,13 +50,49 @@
         doClose: () => void;
     }>();
 
+    type MetadataChip = { label: string; value: string };
+
     let header = $state('');
     let subHeader = $state('');
     let inlineNote = $state('');
+    let swatchColor = $state('');
+    let evidenceTier = $state('');
+    let unmodeledResidue = $state('');
+    let metadataChips = $state<MetadataChip[]>([]);
+    let coords = $state<leaflet.LatLng | null>(null);
+    let googleMapsUrl = $state('');
 
     let showSubHeader: boolean = $state(false);
     let showPreview: boolean = $state(false);
     let showElevation: boolean = $state(false);
+    let elevationPoints: ElevationProfilePoint[] = $state([]);
+
+    const FIELDWORK_PROPERTY_LABELS: Array<[string, string]> = [
+        ['corridor_class', 'Class'],
+        ['role', 'Role'],
+        ['location', 'Placement'],
+        ['operator', 'Operator'],
+        ['substance', 'Substance'],
+        ['diameter_mm', 'Diameter (mm)'],
+        ['radius_km', 'Radius (km)'],
+        ['dist_to_secunda_km', 'Dist Secunda (km)'],
+        ['bearing_to_secunda_deg', 'Bearing (°)'],
+        ['dist_to_b2_km', 'Dist B2 (km)'],
+        ['bearing_to_b2_deg', 'Bearing B2 (°)'],
+        ['obs_elev_amsl_m', 'Elev (m AMSL)'],
+        ['visible_stack_m', 'Visible stack (m)'],
+        ['recommended_4x5_lens_mm', '4×5 lens (mm)'],
+        ['primary_lens_4x5_fov_deg', '4×5 FOV (°)'],
+        ['fov_bearing_deg', 'FOV bearing (°)'],
+        ['fov_angle_deg', 'FOV angle (°)'],
+        ['fov_range_km', 'FOV range (km)'],
+        ['camera_format', 'Camera'],
+        ['focal_length_mm', 'Lens (mm)'],
+        ['elapsed_hr', 'Elapsed (h)'],
+        ['z_m', 'Alt (m)'],
+        ['year', 'Year'],
+        ['tier_label', 'Tier'],
+    ];
 
     function lucideIcon(node: HTMLElement, name: string) {
         setIcon(node, name);
@@ -55,6 +102,59 @@
                 setIcon(node, next);
             },
         };
+    }
+
+    function formatChipValue(raw: unknown): string {
+        if (typeof raw === 'number' && Number.isFinite(raw)) {
+            return Number.isInteger(raw) ? String(raw) : raw.toFixed(2);
+        }
+        if (typeof raw === 'boolean') return raw ? 'yes' : 'no';
+        if (typeof raw === 'string') return raw.trim();
+        if (Array.isArray(raw)) {
+            return raw
+                .map((v) => formatChipValue(v))
+                .filter((s) => s.length > 0)
+                .join(', ');
+        }
+        return '';
+    }
+
+    function extractMetadataChips(
+        props: Record<string, unknown> | null | undefined,
+        extraKeys: string[] = [],
+    ): MetadataChip[] {
+        if (!props) return [];
+        const chips: MetadataChip[] = [];
+        const seen = new Set<string>();
+        for (const [key, label] of FIELDWORK_PROPERTY_LABELS) {
+            if (chips.length >= 8) break;
+            if (props[key] !== undefined && props[key] !== null) {
+                const formatted = formatChipValue(props[key]);
+                if (formatted) {
+                    seen.add(key);
+                    chips.push({ label, value: formatted });
+                }
+            }
+        }
+        for (const key of extraKeys) {
+            if (chips.length >= 8 || seen.has(key)) continue;
+            if (props[key] !== undefined && props[key] !== null) {
+                const formatted = formatChipValue(props[key]);
+                if (formatted) {
+                    seen.add(key);
+                    chips.push({ label: key, value: formatted });
+                }
+            }
+        }
+        return chips;
+    }
+
+    function evidenceTierClass(tier: string): string {
+        const up = tier.toUpperCase();
+        if (up.includes('EVIDENCE')) return 'mv-tier-evidence';
+        if (up.includes('GAP')) return 'mv-tier-gap';
+        if (up.includes('INFERENCE')) return 'mv-tier-inference';
+        return 'mv-tier-neutral';
     }
 
     init();
@@ -74,103 +174,134 @@
         showSubHeader =
             (showLinkSetting === 'always' ||
                 (showLinkSetting === 'mobileOnly' && utils.isMobile(app))) &&
-            layer.extraName &&
-            layer.extraName.length > 0;
+            Boolean(layer.extraName && layer.extraName.length > 0);
         if (showSubHeader) subHeader = layer.extraName;
         inlineNote = layer.inlineNote ?? '';
+
+        const distanceFn = (a: leaflet.LatLng, b: leaflet.LatLng) =>
+            view.display?.map
+                ? view.display.map.distance(a, b)
+                : a.distanceTo(b);
+
         if (layer instanceof FileMarker) {
             const fileName = layer.file.name;
             header = fileName.endsWith('.md')
                 ? fileName.substring(0, fileName.lastIndexOf('.md'))
                 : fileName;
+            coords = layer.location ?? null;
+            const fm = app.metadataCache.getFileCache(layer.file)
+                ?.frontmatter as Record<string, unknown> | undefined;
+            if (fm) {
+                if (typeof fm.evidence_tier === 'string') {
+                    evidenceTier = fm.evidence_tier.trim();
+                }
+                metadataChips = extractMetadataChips(
+                    fm,
+                    settings.popupFrontmatterKeys ?? [],
+                );
+            }
+        } else if (layer instanceof GeoJsonFeatureHandle) {
+            header = layer.header;
+            coords = layer.location ?? null;
+            evidenceTier = layer.evidenceTier;
+            unmodeledResidue = layer.unmodeledResidue;
+            googleMapsUrl = layer.googleMapsUrl;
+            if (layer.resolvedStyle) {
+                const geomType = layer.feature?.geometry?.type;
+                swatchColor =
+                    geomType === 'Point' || geomType === 'MultiPoint'
+                        ? layer.resolvedStyle.markerColor
+                        : layer.resolvedStyle.strokeColor;
+            }
+            const props = (layer.feature?.properties ?? {}) as Record<
+                string,
+                unknown
+            >;
+            metadataChips = extractMetadataChips(props);
+            elevationPoints = extractElevationProfile(
+                layer.feature,
+                distanceFn,
+            );
+            showElevation = elevationPoints.length >= 2;
+            showPreview = Boolean(layer.description) && showPreview;
         } else if (layer instanceof GeoJsonLayer) {
             const fileName = layer.file.name;
             header = fileName.endsWith('.md')
                 ? fileName.substring(0, fileName.lastIndexOf('.md'))
                 : fileName;
-            showElevation = true;
+            coords = layer.location ?? null;
+            elevationPoints = extractElevationProfile(
+                layer.geojson,
+                distanceFn,
+            );
+            showElevation = elevationPoints.length >= 2;
         } else if (layer instanceof FloatingMarker) {
             header = layer.header;
+            coords = layer.location ?? null;
         } else if (layer instanceof FloatingPath) {
             header = `Routing with ${layer.routingResult.profileUsed}`;
+            elevationPoints = extractElevationProfile(
+                layer.geojson,
+                distanceFn,
+            );
             showElevation = true;
             showPreview = false;
         }
     }
 
     async function createNotePreview(
-        layer: BaseGeoLayer,
+        targetLayer: BaseGeoLayer,
         element: HTMLDivElement,
-        settings: PluginSettings,
-        app: App,
+        _settings: PluginSettings,
+        targetApp: App,
     ) {
         if (previewComponent) {
             previewComponent.unload();
             previewComponent = null;
         }
         element.empty();
-        if (layer instanceof FileMarker) {
-            const content = await app.vault.read(layer.file);
+        if (targetLayer instanceof FileMarker) {
+            const content = await targetApp.vault.read(targetLayer.file);
             if (!isMounted || !element.isConnected) return;
-            const snippet = extractSnippet(content, 15, layer.fileLine);
+            const snippet = extractSnippet(content, 15, targetLayer.fileLine);
             if (snippet) {
                 previewComponent = new Component();
                 previewComponent.load();
                 await MarkdownRenderer.render(
-                    app,
+                    targetApp,
                     snippet,
                     element,
-                    layer.file.path,
+                    targetLayer.file.path,
                     previewComponent,
                 );
             }
-        } else if (layer instanceof FloatingMarker) {
-            if (layer.description) {
-                element.setText(layer.description);
+        } else if (targetLayer instanceof GeoJsonFeatureHandle) {
+            if (targetLayer.description) {
+                element.setText(targetLayer.description);
             }
-        } else if (layer instanceof GeoJsonLayer) {
-            if (layer.text) {
-                element.setText(layer.text);
+        } else if (targetLayer instanceof FloatingMarker) {
+            if (targetLayer.description) {
+                element.setText(targetLayer.description);
+            }
+        } else if (targetLayer instanceof GeoJsonLayer) {
+            if (targetLayer.text) {
+                element.setText(targetLayer.text);
             }
         }
     }
 
     async function createElevationGraph(element: HTMLCanvasElement) {
-        // Use the main layer coordinates, and if there is no such thing, use the first 'feature' in the collection
-        const coordinates =
-            layer.geojson.coordinates ??
-            (layer.geojson?.features?.length > 0
-                ? layer.geojson.features[0]?.geometry?.coordinates
-                : []);
-        // Check that all coordinates have elevation data
-        if (
-            !coordinates ||
-            !coordinates.every(
-                (coord: number[]) => coord.length > 2 && coord[2] !== undefined,
-            )
-        ) {
+        if (!element || elevationPoints.length < 2) {
             return;
-        }
-        let totalDistance = 0;
-        let points: { x: number; y: number }[] = [];
-        let prevCoord = null;
-        for (const coord of coordinates) {
-            const distanceFromLastPoint =
-                prevCoord !== null
-                    ? view.display.map.distance(prevCoord, coord) / 1000
-                    : 0;
-            totalDistance += distanceFromLastPoint;
-            points.push({ x: totalDistance, y: coord[2] });
-            prevCoord = coord;
         }
         const chartConfig: ChartConfiguration<'line'> = {
             type: 'line' as const,
             data: {
                 datasets: [
                     {
-                        data: points,
+                        data: elevationPoints,
                         pointRadius: 0,
-                        borderColor: 'black',
+                        borderColor: swatchColor || 'black',
                         borderJoinStyle: 'round',
                     },
                 ],
@@ -197,11 +328,11 @@
         if (elevationChart) {
             elevationChart.destroy();
         }
-        elevationChart = new Chart(elevationCanvas, chartConfig);
+        elevationChart = new Chart(element, chartConfig);
     }
 
     /**
-     * Also adds a highlight to the line
+     * Extract a line snippet around `fileLine` and wrap the matching line in `<mark>`.
      */
     function extractSnippet(
         content: string,
@@ -212,8 +343,8 @@
         if (fileLine) {
             const linesAbove = Math.floor((snippetLines - 1) / 2);
             const linesBelow = Math.ceil((snippetLines - 1) / 2);
-            let start = Math.max(fileLine - linesAbove, 0);
-            let end = Math.min(fileLine + linesBelow + 1, lines.length); // +1 because slice end is exclusive
+            const start = Math.max(fileLine - linesAbove, 0);
+            const end = Math.min(fileLine + linesBelow + 1, lines.length);
             lines[fileLine] =
                 `<mark class="mv-marked-line">${lines[fileLine]}</mark>`;
             return lines.slice(start, end).join('\n');
@@ -223,14 +354,13 @@
     }
 
     /**
-     * If the popup has a highlighted line, try to make this line visible and centered.
+     * Scroll the note preview container so the highlighted `<mark>` line is centered.
      */
     export function scrollPopupToHighlight(element: HTMLDivElement) {
         const markedLine = element?.querySelector(
             'mark.mv-marked-line',
         ) as HTMLElement;
         if (element && markedLine) {
-            // Get the top of the marked line in relation to the scrollable container (element).
             const containerRect = element.getBoundingClientRect();
             const markedLineRect = markedLine.getBoundingClientRect();
             const markTop = markedLineRect.top - containerRect.top;
@@ -238,7 +368,6 @@
             const containerHeight = element.offsetHeight;
             const scrollTopPosition =
                 markTop + markHeight / 2 - containerHeight / 2;
-            // Scroll the container to the calculated position
             element.scrollTop = scrollTopPosition;
         }
     }
@@ -271,7 +400,11 @@
     });
 
     function openMenu(ev: MouseEvent) {
-        const markerElement = leafletLayer.getElement();
+        const markerElement = (
+            leafletLayer as leaflet.Layer & {
+                getElement?: () => HTMLElement | undefined;
+            }
+        ).getElement?.();
         if (markerElement) {
             markerElement.dispatchEvent(
                 new MouseEvent('contextmenu', {
@@ -290,11 +423,35 @@
     }
 
     function openNote(ev: MouseEvent) {
+        const target =
+            layer instanceof GeoJsonFeatureHandle ? layer.parentLayer : layer;
         view.goToMarker(
-            layer,
+            target,
             utils.mouseEventToOpenMode(settings, ev, 'openNote'),
             true,
         );
+    }
+
+    async function copyCoords() {
+        if (!coords) return;
+        const text = `${coords.lat.toFixed(6)}, ${coords.lng.toFixed(6)}`;
+        try {
+            await navigator.clipboard.writeText(text);
+            new Notice(`Copied coordinates: ${text}`);
+        } catch {
+            new Notice(`Coordinates: ${text}`);
+        }
+    }
+
+    function openGoogleMaps() {
+        const safeUrl = sanitizeGoogleMapsUrl(googleMapsUrl);
+        if (safeUrl) {
+            window.open(safeUrl, '_blank', 'noopener,noreferrer');
+            return;
+        }
+        if (!coords) return;
+        const url = `https://www.google.com/maps/search/?api=1&query=${coords.lat.toFixed(6)},${coords.lng.toFixed(6)}`;
+        window.open(url, '_blank', 'noopener,noreferrer');
     }
 </script>
 
@@ -306,7 +463,20 @@
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
         <div class="headlines clickable" onclick={openNote}>
             <p class="map-view-marker-name">
+                {#if swatchColor}
+                    <span
+                        class="mv-popup-swatch"
+                        style={`background-color:${swatchColor}`}
+                    ></span>
+                {/if}
                 {header}
+                {#if evidenceTier}
+                    <span
+                        class={`mv-popup-tier-pill ${evidenceTierClass(evidenceTier)}`}
+                    >
+                        {evidenceTier}
+                    </span>
+                {/if}
             </p>
             {#if showSubHeader}
                 <p class="map-view-marker-sub-name">
@@ -320,26 +490,63 @@
             {/if}
         </div>
         <div class="top-right-controls">
+            {#if coords}
+                <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+                <div
+                    class="button clickable"
+                    title="Copy WGS84 coordinates"
+                    onclick={() => void copyCoords()}
+                    use:lucideIcon={'copy'}
+                ></div>
+                <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+                <div
+                    class="button clickable"
+                    title="Open in Google Maps"
+                    onclick={openGoogleMaps}
+                    use:lucideIcon={'map'}
+                ></div>
+            {/if}
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
             <div
                 class="button clickable"
+                title="Open source file"
                 onclick={openNote}
                 use:lucideIcon={'external-link'}
             ></div>
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
             <div
                 class="button clickable"
+                title="More actions"
                 onclick={openMenu}
                 use:lucideIcon={'ellipsis-vertical'}
             ></div>
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
             <div
                 class="button clickable"
+                title="Close"
                 onclick={doClose}
                 use:lucideIcon={'x'}
             ></div>
         </div>
     </div>
+
+    {#if metadataChips.length > 0}
+        <div class="mv-popup-chips">
+            {#each metadataChips as chip}
+                <span class="mv-popup-chip">
+                    <span class="mv-popup-chip-key">{chip.label}:</span>
+                    <span class="mv-popup-chip-val">{chip.value}</span>
+                </span>
+            {/each}
+        </div>
+    {/if}
+
+    {#if unmodeledResidue}
+        <div class="mv-popup-residue">
+            {unmodeledResidue}
+        </div>
+    {/if}
+
     {#if showPreview}
         <!-- Adding all these classes to get the preview as closest to Obsidian's preview as possible -->
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
@@ -369,10 +576,12 @@
                     {/if}
                 {/if}
             {/if}
-            <div class="elevation-graph-container">
-                <canvas class="elevationGraph" bind:this={elevationCanvas}>
-                </canvas>
-            </div>
+            {#if elevationPoints.length >= 2}
+                <div class="elevation-graph-container">
+                    <canvas class="elevationGraph" bind:this={elevationCanvas}>
+                    </canvas>
+                </div>
+            {/if}
         </div>
     {/if}
 </div>
@@ -433,6 +642,10 @@
         line-height: 1.3;
         max-height: calc(1.3em * 3);
         overflow: hidden;
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 5px;
     }
 
     .map-view-marker-sub-name {

@@ -97,6 +97,12 @@ path:"$filename$" AND heading:"\"Old Town\" Walk" AND tag:#photo
 
 Inline `#photo` markers under a heading titled `"Old Town" Walk` in the current embedded map's note.
 
+```
+[corridor_class:gas] AND [location:underground] AND geom:line
+```
+
+GeoJSON line features whose `Feature.properties` match `corridor_class` containing `gas` and `location` containing `underground`. `geom:` accepts `point`, `line` (or `linestring`), and `polygon`.
+
 **Tip:** `distancefrom` works best in conjunction with an LLM that utilizes the [CLI](cli.md) and [Skill](https://github.com/esm7/obsidian-map-view/tree/master/skills/map-view).
 
 ## Creative Uses
