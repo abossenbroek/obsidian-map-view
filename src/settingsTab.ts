@@ -1127,6 +1127,28 @@ export class SettingsTab extends PluginSettingTab {
                     });
             });
         new Setting(containerEl)
+            .setName('Pin-drop quick tags')
+            .setDesc(
+                'Comma-separated tags prioritized in the pin-drop sheet (for example: #vantage, #road, #plume). Leave empty to infer from current note pins and display rules.',
+            )
+            .addText((component) => {
+                component
+                    .setPlaceholder('#vantage, #road, #plume')
+                    .setValue(
+                        (this.plugin.settings.pinDropQuickTags ?? []).join(
+                            ', ',
+                        ),
+                    )
+                    .onChange(async (value: string) => {
+                        this.plugin.settings.pinDropQuickTags = value
+                            .split(/[,\s]+/)
+                            .map((t) => t.trim())
+                            .filter((t) => t.length > 0)
+                            .map((t) => (t.startsWith('#') ? t : `#${t}`));
+                        await this.plugin.saveSettings();
+                    });
+            });
+        new Setting(containerEl)
             .setName(
                 'Auto-add geolocation to an empty location proprty (mobile only)',
             )

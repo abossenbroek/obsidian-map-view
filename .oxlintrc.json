@@ -46,7 +46,12 @@
         "no-shadow-restricted-names": "error",
         "no-prototype-builtins": "error",
         "no-dupe-keys": "error",
-        "array-callback-return": "error",
+        "array-callback-return": [
+            "error",
+            {
+                "checkForEach": true
+            }
+        ],
         "no-console": [
             "error",
             {
@@ -56,6 +61,7 @@
         "no-unused-vars": [
             "error",
             {
+                "args": "all",
                 "argsIgnorePattern": "^_",
                 "varsIgnorePattern": "^_",
                 "caughtErrorsIgnorePattern": "^_"
@@ -82,7 +88,17 @@
         "oxc/no-accumulating-spread": "error",
         "jsdoc/check-access": "error",
         "jsdoc/check-property-names": "error",
-        "jsdoc/check-tag-names": "error",
+        "jsdoc/check-tag-names": [
+            "error",
+            {
+                "definedTags": [
+                    "remarks",
+                    "typeParam",
+                    "defaultValue",
+                    "internal"
+                ]
+            }
+        ],
         "jsdoc/empty-tags": "error",
         "jsdoc/implements-on-classes": "error",
         "jsdoc/no-blank-blocks": "error",
@@ -114,6 +130,12 @@
                 "jsdoc/require-throws-description": "off",
                 "jsdoc/require-yields": "off",
                 "jsdoc/require-yields-description": "off"
+            }
+        },
+        {
+            "files": ["src/**/*.svelte"],
+            "rules": {
+                "prefer-const": "off"
             }
         },
         {

@@ -10,10 +10,20 @@ import { type PathOptions } from 'leaflet';
 import 'leaflet-extra-markers';
 import 'leaflet-extra-markers/dist/css/leaflet.extra-markers.min.css';
 import * as toGeoJson from '@tmcw/togeojson';
-import { type GeoJSON } from 'geojson';
+import {
+    type Feature,
+    type FeatureCollection,
+    type GeoJSON,
+    type Geometry,
+} from 'geojson';
 import { App, Notice, TFile } from 'obsidian';
 
 import { addTagsToLayer, BaseGeoLayer } from 'src/baseGeoLayer';
+import {
+    extractFeatureDescription,
+    extractFeatureTitle,
+    type ResolvedFeatureStyle,
+} from 'src/cartography/geojsonStyleResolver';
 import type MapViewPlugin from 'src/main';
 import * as regex from 'src/regex';
 import { type PluginSettings } from 'src/settings';
@@ -150,6 +160,251 @@ export type FileWithGeoJsons = {
     /** Parsed GeoJSON layers belonging to `file`. */
     layers: GeoJsonLayer[];
 };
+
+/**
+ * Per-feature wrapper extending {@link BaseGeoLayer} that binds a single hovered or clicked
+ * GeoJSON `Feature` (and its index inside a `FeatureCollection`) to its parent {@link GeoJsonLayer}.
+ *
+ * Passing a `GeoJsonFeatureHandle` to `MarkerPopup.svelte` prevents multi-feature `.geojson`
+ * files from displaying feature `#0`'s metadata or elevation profile when inspecting sibling features.
+ */
+export class GeoJsonFeatureHandle extends BaseGeoLayer {
+    /** Unused per-container map (`null` because a feature handle references a single Leaflet sub-layer). */
+    public geoLayers: Map<number, leaflet.Layer> = null;
+    /** Parent `GeoJsonLayer` owning the containing file and full GeoJSON document. */
+    public parentLayer: GeoJsonLayer;
+    /** The specific GeoJSON `Feature` represented by this handle. */
+    public feature: Feature<Geometry>;
+    /** Zero-based index of {@link feature} inside `parentLayer.geojson.features` (or `0` for standalone `Feature`). */
+    public featureIndex: number;
+    /** Resolved display title for this feature (`name` → `title` → `feature_id` → filename). */
+    public header: string;
+    /** Resolved description text for this feature (`desc` → `description`). */
+    public description: string;
+    /** Representative WGS84 coordinate for copy-coords and Google Maps actions. */
+    public location: leaflet.LatLng | null;
+    /** Optional epistemic/evidence tier badge (e.g. `'[EVIDENCE]'`, `'[INFERENCE]'`, `'[GAP]'`). */
+    public evidenceTier: string;
+    /** Optional unmodeled metrology/fieldwork residue note (`properties.unmodeled_residue`). */
+    public unmodeledResidue: string;
+    /** Optional explicit external Google Maps URL (`properties.google_maps_url`). */
+    public googleMapsUrl: string;
+    /** Resolved cartographic style for swatch rendering and accent coloring. */
+    public resolvedStyle: ResolvedFeatureStyle | null;
+
+    /**
+     * Construct a per-feature popup/inspection handle for a GeoJSON sub-layer.
+     * @param parentLayer Owning `GeoJsonLayer`.
+     * @param feature Specific GeoJSON `Feature` bound to the sub-layer.
+     * @param featureIndex Zero-based index of `feature` within the parent collection.
+     * @param location Representative geographic anchor coordinate, or `null` if unavailable.
+     * @param resolvedStyle Optional resolved cartographic style for the feature.
+     */
+    constructor(
+        parentLayer: GeoJsonLayer,
+        feature: Feature<Geometry>,
+        featureIndex: number,
+        location: leaflet.LatLng | null = null,
+        resolvedStyle: ResolvedFeatureStyle | null = null,
+    ) {
+        super(parentLayer.file);
+        this.layerType = 'geojson';
+        this.parentLayer = parentLayer;
+        this.feature = feature;
+        this.featureIndex = featureIndex;
+        this.fileLocation = parentLayer.fileLocation;
+        this.fileLine = parentLayer.fileLine;
+        this.fileHeading = parentLayer.fileHeading;
+        this.fileBlock = parentLayer.fileBlock;
+        this.tags = parentLayer.tags;
+        this.location = location;
+        this.resolvedStyle = resolvedStyle;
+
+        const fallbackTitle =
+            parentLayer.file.basename || parentLayer.file.name;
+        this.header = extractFeatureTitle(feature, fallbackTitle);
+        this.description = extractFeatureDescription(feature);
+        this.extraName = `Stored in '${parentLayer.file.name}'`;
+
+        const props = (feature?.properties ?? {}) as Record<string, unknown>;
+        this.evidenceTier =
+            typeof props.evidence_tier === 'string'
+                ? props.evidence_tier.trim()
+                : '';
+        this.unmodeledResidue =
+            typeof props.unmodeled_residue === 'string'
+                ? props.unmodeled_residue.trim()
+                : '';
+        const rawGmaps = props.google_maps_url;
+        this.googleMapsUrl =
+            typeof rawGmaps === 'string' &&
+            /^https?:\/\//i.test(rawGmaps.trim())
+                ? rawGmaps.trim()
+                : '';
+        this.generateId();
+    }
+
+    /**
+     * Assign a deterministic ID combining the parent layer ID and {@link featureIndex}.
+     */
+    generateId() {
+        this.id = `${this.parentLayer?.id ?? 'geojson'}#f${this.featureIndex ?? 0}`;
+    }
+
+    /**
+     * Return this feature's representative coordinate when available.
+     * @returns Single-element `[location]` array, or `[]` when no representative coordinate exists.
+     */
+    getBounds(): leaflet.LatLng[] {
+        return this.location ? [this.location] : [];
+    }
+
+    /**
+     * Compare two layers by `GeoJsonFeatureHandle` identity (parent layer ID and feature index).
+     * @param other Candidate layer to compare against.
+     * @returns `true` if `other` refers to the same parent layer and feature index.
+     */
+    isSame(other: BaseGeoLayer): boolean {
+        return (
+            other instanceof GeoJsonFeatureHandle &&
+            other.parentLayer.id === this.parentLayer.id &&
+            other.featureIndex === this.featureIndex
+        );
+    }
+}
+
+/**
+ * Pure helper that splices an edited GeoJSON `Feature` back into its original `GeoJSON`
+ * document at `featureIndex` without overwriting sibling features, top-level metadata, or
+ * existing feature `properties`.
+ *
+ * Fixes the critical multi-feature `pm:edit` data-loss bug where editing one geometry in a
+ * `FeatureCollection` previously replaced the entire file with a single feature.
+ * @param originalGeoJson Existing parsed GeoJSON document (`FeatureCollection` or `Feature`).
+ * @param featureIndex Zero-based index of the edited feature inside `FeatureCollection.features`.
+ * @param updatedFeature GeoJSON `Feature` produced by Leaflet `layer.toGeoJSON()`.
+ * @returns New GeoJSON object with only the targeted feature's geometry/properties updated.
+ */
+export function spliceEditedFeature(
+    originalGeoJson: GeoJSON | null | undefined,
+    featureIndex: number,
+    updatedFeature: Feature<Geometry>,
+): GeoJSON {
+    if (!originalGeoJson) {
+        return updatedFeature;
+    }
+    if (originalGeoJson.type === 'FeatureCollection') {
+        const features = Array.isArray(originalGeoJson.features)
+            ? [...originalGeoJson.features]
+            : [];
+        if (featureIndex >= 0 && featureIndex < features.length) {
+            const existing = features[featureIndex];
+            const mergedProps = {
+                ...(existing?.properties ?? {}),
+                ...(updatedFeature.properties ?? {}),
+            };
+            features[featureIndex] = {
+                ...existing,
+                ...updatedFeature,
+                type: 'Feature',
+                geometry: updatedFeature.geometry,
+                properties: mergedProps,
+            };
+            return {
+                ...originalGeoJson,
+                type: 'FeatureCollection',
+                features,
+            };
+        }
+        return {
+            ...originalGeoJson,
+            type: 'FeatureCollection',
+            features: [...features, updatedFeature],
+        };
+    }
+    if (originalGeoJson.type === 'Feature') {
+        const mergedProps = {
+            ...(originalGeoJson.properties ?? {}),
+            ...(updatedFeature.properties ?? {}),
+        };
+        return {
+            ...originalGeoJson,
+            ...updatedFeature,
+            type: 'Feature',
+            geometry: updatedFeature.geometry,
+            properties: mergedProps,
+        };
+    }
+    return updatedFeature;
+}
+
+/**
+ * Pure helper that appends a newly drawn GeoJSON `Feature` onto an existing GeoJSON document,
+ * upgrading a standalone `Feature` or empty payload into a `FeatureCollection` while preserving
+ * all existing features and top-level metadata.
+ * @param originalGeoJson Existing parsed GeoJSON document, or `null` if starting fresh.
+ * @param newFeature Newly created GeoJSON `Feature` to append.
+ * @returns RFC 7946 `FeatureCollection` containing all prior features plus `newFeature`.
+ */
+export function appendFeatureToGeoJson(
+    originalGeoJson: GeoJSON | null | undefined,
+    newFeature: Feature<Geometry>,
+): FeatureCollection {
+    if (!originalGeoJson) {
+        return {
+            type: 'FeatureCollection',
+            features: [newFeature],
+        };
+    }
+    if (originalGeoJson.type === 'FeatureCollection') {
+        const existing = Array.isArray(originalGeoJson.features)
+            ? originalGeoJson.features
+            : [];
+        return {
+            ...originalGeoJson,
+            type: 'FeatureCollection',
+            features: [...existing, newFeature],
+        };
+    }
+    if (originalGeoJson.type === 'Feature') {
+        return {
+            type: 'FeatureCollection',
+            features: [originalGeoJson, newFeature],
+        };
+    }
+    return {
+        type: 'FeatureCollection',
+        features: [
+            {
+                type: 'Feature',
+                geometry: originalGeoJson,
+                properties: {},
+            },
+            newFeature,
+        ],
+    };
+}
+
+/**
+ * Append a newly drawn GeoJSON `Feature` cleanly to an existing standalone `.geojson` vault file
+ * without clobbering sibling features or metadata.
+ * @param newFeature Styled RFC 7946 `Feature` to append.
+ * @param file Target `.geojson` vault file.
+ * @param app Obsidian `App` instance used to read and modify the file.
+ * @returns Promise resolving to the updated `FeatureCollection`.
+ */
+export async function appendFeatureToGeoJsonFile(
+    newFeature: Feature<Geometry>,
+    file: TFile,
+    app: App,
+): Promise<FeatureCollection> {
+    const raw = await app.vault.read(file);
+    const parsed =
+        raw.trim().length > 0 ? convertToGeoJson(raw, 'geojson') : null;
+    const updated = appendFeatureToGeoJson(parsed, newFeature);
+    await app.vault.modify(file, JSON.stringify(updated, null, 2) + '\n');
+    return updated;
+}
 
 /**
  * Compute a deterministic identifier for a `GeoJsonLayer` from its filename and optional inline location.
@@ -372,13 +627,14 @@ export async function createGeoJsonInFile(
  * Persist edits to an existing `GeoJsonLayer` back to its backing vault file.
  *
  * Only layers with `sourceType === 'geojson'` are editable; attempting to edit a GPX/KML/TCX
- * layer displays a user `Notice` and exits without modifying disk. Inline Markdown blocks are
- * replaced at `layer.fileLocation` while preserving `layer.tags`; standalone `.geojson` files
- * are overwritten with serialized JSON.
+ * layer displays a user `Notice` and exits without modifying disk. When `featureIndex` is supplied
+ * and `geojson` is a single `Feature`, {@link spliceEditedFeature} replaces only that index inside
+ * `layer.geojson` so sibling features and existing properties are never lost.
  * @param layer The existing `GeoJsonLayer` whose backing file should be updated.
- * @param geojson Updated GeoJSON payload to write.
+ * @param geojson Updated GeoJSON payload (either full document or single edited `Feature` when `featureIndex` is passed).
  * @param _settings Plugin settings (reserved parameter, unused).
  * @param app Obsidian `App` instance used to read and modify the vault file.
+ * @param featureIndex Optional 0-based index of the edited feature inside a `FeatureCollection`.
  * @returns Promise resolving once the edit completes or aborts.
  */
 export async function editGeoJson(
@@ -386,13 +642,22 @@ export async function editGeoJson(
     geojson: GeoJSON,
     _settings: PluginSettings,
     app: App,
+    featureIndex?: number,
 ) {
     if (layer.sourceType !== 'geojson') {
         new Notice(
-            'The edit tool currently supports only inline GeoJSON paths. Your changes will not be saved.',
+            'The edit tool currently supports only GeoJSON paths. Your changes will not be saved.',
         );
         return;
     }
+
+    const payloadToWrite: GeoJSON =
+        typeof featureIndex === 'number' &&
+        geojson?.type === 'Feature' &&
+        layer.geojson
+            ? spliceEditedFeature(layer.geojson, featureIndex, geojson)
+            : geojson;
+
     if (layer.fileLocation) {
         // Step 1: delete the GeoJson from the file
         const fileContent = await app.vault.read(layer.file);
@@ -412,10 +677,16 @@ export async function editGeoJson(
         const matchEnd = match[0].length;
         const newContent =
             contentBeforeGeoJson +
-            geoJsonString(geojson, layer.tags) +
+            geoJsonString(payloadToWrite, layer.tags) +
             contentAfterGeoJson.substring(matchEnd);
+        layer.geojson = payloadToWrite;
         await app.vault.modify(layer.file, newContent);
     } else {
-        await app.vault.modify(layer.file, JSON.stringify(geojson));
+        layer.geojson = payloadToWrite;
+        const serialized =
+            typeof featureIndex === 'number'
+                ? JSON.stringify(payloadToWrite, null, 2) + '\n'
+                : JSON.stringify(payloadToWrite);
+        await app.vault.modify(layer.file, serialized);
     }
 }

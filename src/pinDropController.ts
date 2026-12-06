@@ -44,7 +44,7 @@ import {
     type RealTimeLocation,
     startLocationAcquisition,
 } from 'src/realTimeLocation';
-import type { PluginSettings } from 'src/settings';
+import type { DisplayRule, PluginSettings } from 'src/settings';
 import { mount, unmount } from 'svelte';
 import PinDropSheet from './components/PinDropSheet.svelte';
 
@@ -78,6 +78,99 @@ type PinDropSheetInstance = {
 };
 
 const DEFAULT_QUICK_TAGS = ['#vantage', '#road', '#plume', '#stop'];
+
+/**
+ * Input sources for computing prioritized pin-drop quick-tag suggestions.
+ */
+export interface SuggestedTagSources {
+    /** Tags already assigned to the currently edited pin (always included first). */
+    activeTags: string[];
+    /** User-configured quick tags from `PluginSettings.pinDropQuickTags`. */
+    configuredQuickTags?: string[];
+    /** Tags found on other pins in the current target note or active map view query. */
+    contextualPinTags?: string[];
+    /** Display rules whose `query` strings may reference `tag:#...` filters. */
+    displayRules?: DisplayRule[];
+    /** Maximum number of total suggested tags to return (defaults to `8`; active tags are never truncated). */
+    maxSuggestions?: number;
+}
+
+/**
+ * Extract concrete `#tag` names referenced in display-rule query strings, skipping wildcard patterns.
+ * @param displayRules Display rules from plugin settings.
+ * @returns Ordered list of `#tag` strings referenced across `displayRules`.
+ */
+export function extractTagsFromDisplayRules(
+    displayRules: DisplayRule[] | undefined,
+): string[] {
+    if (!displayRules || displayRules.length === 0) return [];
+    const extracted: string[] = [];
+    const ruleTagRe = /tag:(#?[^\s"')]+)/gi;
+    for (const rule of displayRules) {
+        if (!rule?.query) continue;
+        for (const match of rule.query.matchAll(ruleTagRe)) {
+            const raw = match[1]?.trim();
+            if (!raw || raw.includes('*')) continue;
+            const norm = raw.startsWith('#') ? raw : `#${raw}`;
+            if (norm.length > 1) extracted.push(norm);
+        }
+    }
+    return extracted;
+}
+
+/**
+ * Assemble case-insensitively deduplicated quick-tag suggestions strictly following the
+ * 5-tier priority cascade:
+ * 1. Active tags on the current pin,
+ * 2. User-configured `settings.pinDropQuickTags`,
+ * 3. Tags used on other pins in the current note or active map query,
+ * 4. Tags referenced in `settings.displayRules`,
+ * 5. Built-in `DEFAULT_QUICK_TAGS` fallback.
+ *
+ * Unrelated vault-wide tags from `plugin.allTags` are intentionally excluded so clippings
+ * or non-geographic note tags never pollute the pin-drop sheet.
+ * @param sources Prioritized candidate tag sources.
+ * @returns Deduplicated `#tag` list preserving priority order.
+ */
+export function buildSuggestedTags(sources: SuggestedTagSources): string[] {
+    const maxCount = Math.max(1, sources.maxSuggestions ?? 8);
+    const result: string[] = [];
+    const seen = new Set<string>();
+
+    const push = (raw: string, allowOverCap = false) => {
+        const trimmed = raw?.trim();
+        if (!trimmed) return;
+        const norm = trimmed.startsWith('#') ? trimmed : `#${trimmed}`;
+        if (norm.length <= 1 || norm.length > 48) return;
+        const key = norm.toLowerCase();
+        if (seen.has(key)) return;
+        if (!allowOverCap && result.length >= maxCount) return;
+        seen.add(key);
+        result.push(norm);
+    };
+
+    // 1. Active tags on the current pin (always kept even if > maxCount)
+    for (const tag of sources.activeTags ?? []) {
+        push(tag, true);
+    }
+    // 2. User-configured pinDropQuickTags
+    for (const tag of sources.configuredQuickTags ?? []) {
+        push(tag);
+    }
+    // 3. Tags used on other pins in the current note or active map query
+    for (const tag of sources.contextualPinTags ?? []) {
+        push(tag);
+    }
+    // 4. Tags referenced in settings.displayRules
+    for (const tag of extractTagsFromDisplayRules(sources.displayRules)) {
+        push(tag);
+    }
+    // 5. Fallback defaults
+    for (const tag of DEFAULT_QUICK_TAGS) {
+        push(tag);
+    }
+    return result;
+}
 const LONG_PRESS_DURATION_MS = 480;
 const LONG_PRESS_MOVE_TOLERANCE_PX = 12;
 const LONG_PRESS_CONTEXTMENU_SUPPRESS_MS = 450;
@@ -1360,28 +1453,58 @@ export class PinDropController {
     }
 
     /**
-     * Assemble up to 6 case-insensitively deduplicated quick-tag suggestions prioritized by:
-     * current session tags, short vault tags (`2`–`24` chars) from `plugin.allTags`, and `DEFAULT_QUICK_TAGS`.
-     * @returns Array of at most 6 `#tag` suggestion strings.
+     * Collect contextual tags from other pins in the active target note and the active map view query.
+     * Prefers inline pin tags on the current note before broader map-view marker tags.
+     * @returns Ordered candidate tag list (may contain duplicates; deduplicated by `buildSuggestedTags`).
+     */
+    private collectContextualPinTags(): string[] {
+        const contextual: string[] = [];
+        const targetPath = this.session?.file?.path;
+        if (targetPath && this.plugin.layerCache) {
+            for (const layer of this.plugin.layerCache.layers) {
+                if (
+                    layer instanceof FileMarker &&
+                    layer.file?.path === targetPath
+                ) {
+                    const sourceTags =
+                        layer.inlineTags && layer.inlineTags.length > 0
+                            ? layer.inlineTags
+                            : layer.tags;
+                    for (const t of sourceTags) contextual.push(t);
+                }
+            }
+        }
+        const activeLayers = this.mapContainer.display?.layers?.layers;
+        if (activeLayers) {
+            for (const layer of activeLayers) {
+                if (layer instanceof FileMarker) {
+                    const sourceTags =
+                        layer.inlineTags && layer.inlineTags.length > 0
+                            ? layer.inlineTags
+                            : layer.tags;
+                    for (const t of sourceTags) contextual.push(t);
+                }
+            }
+        }
+        return contextual;
+    }
+
+    /**
+     * Assemble prioritized quick-tag suggestions for the pin-drop sheet:
+     * 1. Active tags on the current pin,
+     * 2. User-configured `settings.pinDropQuickTags`,
+     * 3. Tags used on other pins in the current note or active map query,
+     * 4. Tags referenced in `settings.displayRules`,
+     * 5. `DEFAULT_QUICK_TAGS` fallback (never dumping unrelated vault-wide `plugin.allTags`).
+     * @returns Deduplicated array of `#tag` suggestion strings.
      */
     private getSuggestedTags(): string[] {
-        const result: string[] = [];
-        const seen = new Set<string>();
-        const push = (t: string) => {
-            const norm = t.startsWith('#') ? t : `#${t}`;
-            const key = norm.toLowerCase();
-            if (!seen.has(key) && result.length < 6) {
-                seen.add(key);
-                result.push(norm);
-            }
-        };
-        if (this.session) {
-            for (const t of this.session.tags) push(t);
-        }
-        for (const t of this.plugin.allTags) {
-            if (t.length > 1 && t.length <= 24) push(t);
-        }
-        for (const d of DEFAULT_QUICK_TAGS) push(d);
-        return result;
+        return buildSuggestedTags({
+            activeTags: this.session ? this.session.tags : [],
+            configuredQuickTags: this.settings.pinDropQuickTags,
+            contextualPinTags: this.collectContextualPinTags(),
+            displayRules: this.settings.displayRules,
+            maxSuggestions: 8,
+        });
     }
 }

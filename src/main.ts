@@ -162,13 +162,27 @@ export default class MapViewPlugin extends Plugin {
             return new MainMapView(leaf, this.settings, this);
         });
 
-        this?.registerBasesView('map-view-plugin', {
-            name: 'Map View',
-            icon: 'map-pin',
-            factory: (controller, containerEl) =>
-                new BasesMapView(controller, containerEl, this.settings, this),
-            options: () => BasesMapView.getViewOptions(this.settings),
-        });
+        if (typeof this.registerBasesView === 'function') {
+            try {
+                this.registerBasesView('map-view-plugin', {
+                    name: 'Map View',
+                    icon: 'map-pin',
+                    factory: (controller, containerEl) =>
+                        new BasesMapView(
+                            controller,
+                            containerEl,
+                            this.settings,
+                            this,
+                        ),
+                    options: () => BasesMapView.getViewOptions(this.settings),
+                });
+            } catch (err) {
+                console.warn(
+                    'Map View: failed to register Bases view (unsupported Obsidian version)',
+                    err,
+                );
+            }
+        }
 
         this.editorLinkReplacePlugin = getLinkReplaceEditorPlugin(this);
         this.registerEditorExtension([
@@ -631,8 +645,15 @@ export default class MapViewPlugin extends Plugin {
             },
         });
 
-        if ('registerCliHandler' in this) {
-            registerCliHandlers(this, this.app, this.settings);
+        if (typeof this.registerCliHandler === 'function') {
+            try {
+                registerCliHandlers(this, this.app, this.settings);
+            } catch (err) {
+                console.warn(
+                    'Map View: failed to register CLI handlers (unsupported platform)',
+                    err,
+                );
+            }
         }
 
         this.addSettingTab(new SettingsTab(this.app, this));

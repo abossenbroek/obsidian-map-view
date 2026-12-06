@@ -234,13 +234,27 @@
         {#if sheetState.suggestedTags.length > 0}
             <div class="mv-pin-tags-row">
                 {#each sheetState.suggestedTags as tag}
+                    {@const active = hasTag(tag)}
                     <button
                         type="button"
                         class="mv-pin-tag-chip"
-                        class:is-active={hasTag(tag)}
+                        class:is-active={active}
+                        class:is-suggestion={!active}
+                        aria-pressed={active}
+                        title={active ? `Remove ${tag}` : `Add ${tag}`}
                         onclick={() => toggleTag(tag)}
                     >
-                        {tag}
+                        {#if active}
+                            <span class="mv-pin-tag-label">{tag}</span>
+                            <span class="mv-pin-tag-affix" aria-hidden="true"
+                                >×</span
+                            >
+                        {:else}
+                            <span class="mv-pin-tag-affix" aria-hidden="true"
+                                >+</span
+                            >
+                            <span class="mv-pin-tag-label">{tag}</span>
+                        {/if}
                     </button>
                 {/each}
             </div>

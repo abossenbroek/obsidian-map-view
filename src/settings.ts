@@ -137,6 +137,10 @@ export type PluginSettings = {
     quickPinAsBullet?: boolean;
     /** Whether to render a map-scale GPS accuracy circle around dropped pins. */
     showGpsAccuracyCircle?: boolean;
+    /** User-configured quick-tag suggestions prioritized inside the pin-drop bottom sheet. */
+    pinDropQuickTags?: string[];
+    /** Optional frontmatter keys surfaced as compact metadata chips in marker hover popups. */
+    popupFrontmatterKeys?: string[];
 };
 
 /**
@@ -248,6 +252,7 @@ export type LegacyUrlParsingRule = UrlParsingRule & {
 export type MapControlsSections = {
     filtersDisplayed: boolean;
     viewDisplayed: boolean;
+    layersDisplayed?: boolean;
     linksDisplayed: boolean;
     presetsDisplayed: boolean;
     editDisplayed: boolean;
@@ -411,6 +416,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
     mapControlsSections: {
         filtersDisplayed: true,
         viewDisplayed: true,
+        layersDisplayed: false,
         linksDisplayed: false,
         presetsDisplayed: false,
         editDisplayed: false,
@@ -484,6 +490,8 @@ export const DEFAULT_SETTINGS: PluginSettings = {
     quickPinLabelFormat: 'time',
     quickPinAsBullet: true,
     showGpsAccuracyCircle: true,
+    pinDropQuickTags: [],
+    popupFrontmatterKeys: [],
 };
 
 /**

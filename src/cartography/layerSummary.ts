@@ -1,0 +1,292 @@
+/**
+ * @module layerSummary
+ *
+ * Pure data structures and aggregation helpers that turn loaded `GeoJsonLayer` instances
+ * into Layer Manager file/sub-group trees and deduplicated Cartographic Legend entries.
+ */
+
+import type { Feature, Geometry } from 'geojson';
+import {
+    type FlowDirection,
+    humanizeGroupLabel,
+    type MarkerShapeType,
+    type ResolvedFeatureStyle,
+    type ResolvedPatternConfig,
+    resolveFeatureStyle,
+} from 'src/cartography/geojsonStyleResolver';
+import type { GeoJsonLayer } from 'src/geojsonLayer';
+
+/** Summary of a single semantic sub-group inside a GeoJSON file. */
+export interface LayerSubGroupSummary {
+    /** Raw sub-group identifier (`layer-group` / `corridor_class` / `scenario_id` / `role`). */
+    groupKey: string;
+    /** Composite visibility key stored in `MapState.hiddenLayers` (`<filePath>::<groupKey>`). */
+    visibilityKey: string;
+    /** Human-readable sub-group display label. */
+    label: string;
+    /** Representative swatch CSS color. */
+    color: string;
+    /** Number of GeoJSON features belonging to this sub-group. */
+    featureCount: number;
+}
+
+/** Summary of a loaded GeoJSON/GPX/KML layer for the Layer Manager UI. */
+export interface LayerFileSummary {
+    /** Layer ID (`GeoJsonLayer.id`). */
+    layerId: string;
+    /** Vault file path used as the primary visibility/opacity key. */
+    filePath: string;
+    /** Human-readable display name (filename without `.geojson` extension). */
+    displayName: string;
+    /** Total feature count in this file. */
+    featureCount: number;
+    /** Count of `Point`/`MultiPoint` features in this file. */
+    pointCount: number;
+    /** Representative accent color for the file row. */
+    accentColor: string;
+    /** Distinct sub-groups discovered inside this file. */
+    subGroups: LayerSubGroupSummary[];
+}
+
+/** Deduplicated Cartographic Legend entry rendered as a live SVG swatch. */
+export interface LegendEntry {
+    /** Stable deduplication key. */
+    key: string;
+    /** Human-readable legend label. */
+    label: string;
+    /** Secondary source file badge when multiple files are visible. */
+    sourceName: string;
+    /** Visual geometry class for choosing swatch layout. */
+    kind: 'line' | 'polygon' | 'point';
+    /** Resolved stroke color. */
+    strokeColor: string;
+    /** Resolved stroke width in px. */
+    strokeWidth: number;
+    /** Resolved SVG dasharray string (`''` for solid). */
+    dashArray: string;
+    /** Resolved polygon fill color. */
+    fillColor: string;
+    /** Resolved polygon fill opacity `[0, 1]`. */
+    fillOpacity: number;
+    /** Optional SVG hatch/stipple pattern config for polygons. */
+    pattern: ResolvedPatternConfig | null;
+    /** Flow arrowhead direction (`'none'` when absent). */
+    flowDirection: FlowDirection;
+    /** Point marker shape (`'pin'`, `'dot'`, `'diamond'`, etc.). */
+    markerShape: MarkerShapeType;
+    /** Point marker color. */
+    markerColor: string;
+    /** Number of visible features collapsed into this legend row. */
+    count: number;
+}
+
+/**
+ * Extract all `Feature<Geometry>` objects from a `GeoJsonLayer`'s parsed GeoJSON payload.
+ * @param layer Source `GeoJsonLayer`.
+ * @returns Flat array of GeoJSON features.
+ */
+export function extractLayerFeatures(layer: GeoJsonLayer): Feature<Geometry>[] {
+    const gj = layer?.geojson;
+    if (!gj) return [];
+    if (gj.type === 'FeatureCollection' && Array.isArray(gj.features)) {
+        return gj.features.filter((f): f is Feature<Geometry> => Boolean(f));
+    }
+    if (gj.type === 'Feature') {
+        return [gj];
+    }
+    return [
+        {
+            type: 'Feature',
+            geometry: gj as Geometry,
+            properties: {},
+        },
+    ];
+}
+
+/**
+ * Determine whether a specific feature inside a `GeoJsonLayer` is currently hidden
+ * according to `hiddenLayers` and `hideGeoJsonPoints`.
+ * @param filePath Containing vault file path.
+ * @param groupKey Feature sub-group key (`ResolvedFeatureStyle.layerGroup`).
+ * @param geomType GeoJSON geometry type string.
+ * @param hiddenSet Set of hidden file paths and `path::groupKey` keys.
+ * @param hideGeoJsonPoints Global point suppression toggle.
+ * @returns `true` if the feature should be hidden; otherwise `false`.
+ */
+export function isFeatureHiddenByState(
+    filePath: string,
+    groupKey: string,
+    geomType: string | undefined,
+    hiddenSet: Set<string>,
+    hideGeoJsonPoints: boolean,
+): boolean {
+    if (hiddenSet.has(filePath)) return true;
+    if (hiddenSet.has(`${filePath}::${groupKey}`)) return true;
+    if (
+        hideGeoJsonPoints &&
+        (geomType === 'Point' || geomType === 'MultiPoint')
+    ) {
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Build structured Layer Manager file/sub-group summaries from all loaded `GeoJsonLayer` instances.
+ * @param geoJsonLayers Active `GeoJsonLayer` instances currently loaded in the map container.
+ * @returns Sorted array of {@link LayerFileSummary} entries.
+ */
+export function buildLayerFileSummaries(
+    geoJsonLayers: GeoJsonLayer[],
+): LayerFileSummary[] {
+    const summaries: LayerFileSummary[] = [];
+    for (const layer of geoJsonLayers) {
+        const features = extractLayerFeatures(layer);
+        const filePath = layer.file?.path ?? layer.id;
+        const baseName = layer.file?.basename ?? layer.file?.name ?? layer.id;
+        const groupMap = new Map<string, LayerSubGroupSummary>();
+        let pointCount = 0;
+        let firstColor = '#2563eb';
+
+        for (let i = 0; i < features.length; i++) {
+            const feature = features[i];
+            const style = resolveFeatureStyle(feature, {
+                fallbackPathOptions: layer.pathOptions,
+            });
+            const geomType = feature.geometry?.type;
+            const isPoint = geomType === 'Point' || geomType === 'MultiPoint';
+            if (isPoint) pointCount++;
+
+            const color = isPoint ? style.markerColor : style.strokeColor;
+            if (i === 0) firstColor = color;
+
+            const existing = groupMap.get(style.layerGroup);
+            if (existing) {
+                existing.featureCount++;
+            } else {
+                groupMap.set(style.layerGroup, {
+                    groupKey: style.layerGroup,
+                    visibilityKey: `${filePath}::${style.layerGroup}`,
+                    label: humanizeGroupLabel(style.layerGroup),
+                    color,
+                    featureCount: 1,
+                });
+            }
+        }
+
+        const subGroups = [...groupMap.values()].sort((a, b) =>
+            a.label.localeCompare(b.label),
+        );
+
+        summaries.push({
+            layerId: layer.id,
+            filePath,
+            displayName: baseName,
+            featureCount: features.length,
+            pointCount,
+            accentColor: firstColor,
+            subGroups,
+        });
+    }
+    return summaries.sort((a, b) => a.displayName.localeCompare(b.displayName));
+}
+
+/**
+ * Build deduplicated Cartographic Legend entries for all currently visible GeoJSON features.
+ * @param geoJsonLayers Active `GeoJsonLayer` instances on the map.
+ * @param hiddenLayers List of hidden file paths and `path::groupKey` keys.
+ * @param hideGeoJsonPoints Whether GeoJSON points are globally suppressed.
+ * @returns Deduplicated array of {@link LegendEntry} items.
+ */
+export function buildCartographicLegendEntries(
+    geoJsonLayers: GeoJsonLayer[],
+    hiddenLayers: string[] = [],
+    hideGeoJsonPoints = false,
+): LegendEntry[] {
+    const hiddenSet = new Set(hiddenLayers);
+    const entries = new Map<string, LegendEntry>();
+
+    for (const layer of geoJsonLayers) {
+        const filePath = layer.file?.path ?? layer.id;
+        const sourceName = layer.file?.basename ?? layer.file?.name ?? layer.id;
+        if (hiddenSet.has(filePath)) continue;
+
+        const features = extractLayerFeatures(layer);
+        for (const feature of features) {
+            const geomType = feature.geometry?.type;
+            if (!geomType) continue;
+            const style: ResolvedFeatureStyle = resolveFeatureStyle(feature, {
+                fallbackPathOptions: layer.pathOptions,
+            });
+            if (
+                isFeatureHiddenByState(
+                    filePath,
+                    style.layerGroup,
+                    geomType,
+                    hiddenSet,
+                    hideGeoJsonPoints,
+                )
+            ) {
+                continue;
+            }
+            if (
+                (geomType === 'Point' || geomType === 'MultiPoint') &&
+                style.markerShape === 'none'
+            ) {
+                continue;
+            }
+
+            const kind: LegendEntry['kind'] =
+                geomType === 'Polygon' || geomType === 'MultiPolygon'
+                    ? 'polygon'
+                    : geomType === 'Point' || geomType === 'MultiPoint'
+                      ? 'point'
+                      : 'line';
+
+            const label =
+                style.legendLabel && style.legendLabel !== 'Default'
+                    ? style.legendLabel
+                    : sourceName;
+            const patternKey = style.pattern
+                ? `${style.pattern.pattern}:${style.pattern.color}`
+                : 'none';
+            const flowDir: FlowDirection = style.flow
+                ? style.flow.direction
+                : 'none';
+            const dedupKey = [
+                kind,
+                label.toLowerCase(),
+                kind === 'point' ? style.markerColor : style.strokeColor,
+                kind === 'polygon' ? style.fillColor : '',
+                style.dashArray,
+                patternKey,
+                flowDir,
+                kind === 'point' ? style.markerShape : '',
+            ].join('|');
+
+            const existing = entries.get(dedupKey);
+            if (existing) {
+                existing.count++;
+            } else {
+                entries.set(dedupKey, {
+                    key: dedupKey,
+                    label,
+                    sourceName,
+                    kind,
+                    strokeColor: style.strokeColor,
+                    strokeWidth: style.pathOptions.weight ?? 2,
+                    dashArray: style.dashArray,
+                    fillColor: style.fillColor,
+                    fillOpacity: style.pathOptions.fillOpacity ?? 0.14,
+                    pattern: style.pattern,
+                    flowDirection: flowDir,
+                    markerShape: style.markerShape,
+                    markerColor: style.markerColor,
+                    count: 1,
+                });
+            }
+        }
+    }
+
+    return [...entries.values()];
+}

@@ -582,20 +582,41 @@ div.map-view-highlight.marker-cluster {
 }
 
 .mv-pin-tag-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
     font-size: 11px;
     padding: 2px 8px;
     height: auto;
     border-radius: 999px;
-    border: 1px solid var(--background-modifier-border);
-    background: var(--background-secondary);
+    border: 1px dashed var(--background-modifier-border);
+    background: transparent;
     color: var(--text-muted);
     cursor: pointer;
+    transition:
+        background-color 0.12s ease,
+        color 0.12s ease,
+        border-color 0.12s ease;
+}
+
+.mv-pin-tag-chip.is-suggestion:hover {
+    border-style: solid;
+    border-color: var(--interactive-accent);
+    color: var(--text-normal);
 }
 
 .mv-pin-tag-chip.is-active {
     background: var(--interactive-accent);
+    border-style: solid;
     border-color: var(--interactive-accent);
     color: var(--text-on-accent);
+    font-weight: 600;
+}
+
+.mv-pin-tag-affix {
+    font-size: 11px;
+    line-height: 1;
+    opacity: 0.85;
 }
 
 .mv-pin-footer-row {
@@ -677,4 +698,457 @@ div.map-view-highlight.marker-cluster {
 
 .mv-pin-icon-btn-danger:hover {
     color: var(--text-error);
+}
+
+/* ── Rich Cartography Panes, Patterns, Arrows, Clusters & FOV Badges ── */
+
+.mv-svg-pattern-host {
+    position: absolute;
+    width: 0;
+    height: 0;
+    overflow: hidden;
+    pointer-events: none;
+}
+
+.leaflet-mv-polygons-pane {
+    z-index: 410;
+}
+
+.leaflet-mv-fov-pane {
+    z-index: 420;
+}
+
+.leaflet-mv-lines-pane {
+    z-index: 430;
+}
+
+.leaflet-mv-geojson-points-pane {
+    z-index: 440;
+}
+
+.mv-geojson-shape-icon,
+.mv-flow-arrow-icon,
+.mv-semantic-cluster-icon,
+.mv-edge-label-icon {
+    background: transparent;
+    border: none;
+}
+
+.mv-semantic-cluster-svg {
+    display: block;
+    filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.25));
+}
+
+.mv-edge-label-pill,
+.mv-fov-badge {
+    display: inline-block;
+    transform: translate(-50%, -50%);
+    white-space: nowrap;
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-primary);
+    color: var(--text-normal);
+    font-family: var(--font-monospace);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.4;
+    box-shadow: var(--shadow-s);
+    pointer-events: none;
+}
+
+/* ── Layer Manager ── */
+
+.mv-layer-manager {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: var(--font-ui-smaller);
+}
+
+.mv-layer-global-toggles {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.mv-layer-toggle-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    color: var(--text-normal);
+}
+
+.mv-layer-empty {
+    color: var(--text-muted);
+    font-style: italic;
+    padding: 4px 0;
+}
+
+.mv-layer-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 220px;
+    overflow-y: auto;
+}
+
+.mv-layer-file-card {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 5px 6px;
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--radius-s);
+    background: var(--background-secondary);
+}
+
+.mv-layer-file-card.is-hidden {
+    opacity: 0.6;
+}
+
+.mv-layer-file-header {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+}
+
+.mv-layer-swatch-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    flex: 0 0 auto;
+    border: 1px solid rgba(255, 255, 255, 0.5);
+}
+
+.mv-layer-file-name,
+.mv-layer-subgroup-name {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-normal);
+}
+
+.mv-layer-count {
+    flex: 0 0 auto;
+    font-size: 10px;
+    color: var(--text-muted);
+    background: var(--background-primary);
+    padding: 0 5px;
+    border-radius: 999px;
+}
+
+.mv-layer-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    box-shadow: none;
+}
+
+.mv-layer-icon-btn:hover {
+    color: var(--text-normal);
+}
+
+.mv-layer-opacity-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 10px;
+    color: var(--text-muted);
+}
+
+.mv-layer-opacity-row input[type='range'] {
+    flex: 1 1 auto;
+    height: 4px;
+}
+
+.mv-layer-opacity-val {
+    width: 28px;
+    text-align: right;
+    font-family: var(--font-monospace);
+}
+
+.mv-layer-subgroups {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding-left: 14px;
+    padding-top: 3px;
+    border-top: 1px dashed var(--background-modifier-border);
+}
+
+.mv-layer-subgroup-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+}
+
+.mv-layer-subgroup-row.is-hidden {
+    opacity: 0.55;
+}
+
+/* ── Auto-Generated Cartographic Legend ── */
+
+.mv-cartographic-legend {
+    background: var(--background-primary);
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--radius-m);
+    box-shadow: var(--shadow-s);
+    padding: 6px 8px;
+    min-width: 150px;
+    max-width: 260px;
+    max-height: 240px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    color: var(--text-normal);
+    font-size: 11px;
+}
+
+.mv-legend-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+}
+
+.mv-legend-title-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    background: transparent;
+    border: none;
+    padding: 0;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-normal);
+    cursor: pointer;
+    box-shadow: none;
+}
+
+.mv-legend-chevron {
+    display: inline-flex;
+    width: 14px;
+    height: 14px;
+}
+
+.mv-legend-badge {
+    font-size: 10px;
+    color: var(--text-muted);
+    background: var(--background-secondary);
+    padding: 0 5px;
+    border-radius: 999px;
+}
+
+.mv-legend-close-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    box-shadow: none;
+}
+
+.mv-legend-close-btn:hover {
+    color: var(--text-normal);
+}
+
+.mv-legend-empty {
+    color: var(--text-muted);
+    font-style: italic;
+}
+
+.mv-legend-items {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    overflow-y: auto;
+}
+
+.mv-legend-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+.mv-legend-swatch {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    flex: 0 0 28px;
+}
+
+.mv-legend-label {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.mv-legend-count {
+    flex: 0 0 auto;
+    font-size: 10px;
+    color: var(--text-muted);
+}
+
+/* ── Rich Marker Popup Metadata Chips & Evidence Badges ── */
+
+.mv-popup-swatch {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    flex: 0 0 auto;
+    border: 1px solid rgba(255, 255, 255, 0.5);
+}
+
+.mv-popup-tier-pill {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    line-height: 1.3;
+}
+
+.mv-tier-evidence {
+    background: rgba(34, 197, 94, 0.18);
+    color: #15803d;
+}
+
+.theme-dark .mv-tier-evidence {
+    color: #4ade80;
+}
+
+.mv-tier-inference {
+    background: rgba(234, 179, 8, 0.2);
+    color: #a16207;
+}
+
+.theme-dark .mv-tier-inference {
+    color: #facc15;
+}
+
+.mv-tier-gap {
+    background: rgba(239, 68, 68, 0.18);
+    color: #b91c1c;
+}
+
+.theme-dark .mv-tier-gap {
+    color: #f87171;
+}
+
+.mv-tier-neutral {
+    background: var(--background-secondary);
+    color: var(--text-muted);
+}
+
+.mv-popup-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.mv-popup-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: var(--radius-s);
+    background: var(--background-secondary);
+    border: 1px solid var(--background-modifier-border);
+}
+
+.mv-popup-chip-key {
+    color: var(--text-muted);
+}
+
+.mv-popup-chip-val {
+    color: var(--text-normal);
+    font-family: var(--font-monospace);
+}
+
+.mv-popup-residue {
+    font-size: 11px;
+    font-style: italic;
+    color: var(--text-muted);
+    padding: 4px 6px;
+    border-left: 2px solid var(--interactive-accent);
+    background: var(--background-secondary);
+    border-radius: 0 var(--radius-s) var(--radius-s) 0;
+}
+
+/* ── Edit Mode Cartographic Drawing Studio Controls ── */
+
+.mv-edit-style-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    margin-top: 4px;
+}
+
+.mv-edit-style-field {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 10px;
+    color: var(--text-muted);
+}
+
+.mv-edit-style-field select,
+.mv-edit-style-field input {
+    width: 100%;
+    height: 24px;
+    font-size: 11px;
+    padding: 0 4px;
+}
+
+.mv-edit-fov-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-top: 4px;
+}
+
+.mv-fov-draw-btn {
+    flex: 1 1 auto;
+    font-size: 11px;
+    padding: 3px 6px;
+    height: 26px;
+}
+
+.mv-fov-format-select {
+    width: 64px;
+    height: 26px;
+    font-size: 11px;
+    padding: 0 4px;
+}
+
+.mv-fov-lens-input {
+    width: 54px;
+    height: 26px;
+    font-size: 11px;
+    padding: 0 4px;
 }

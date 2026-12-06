@@ -42,6 +42,10 @@ export default defineConfig({
                         text: 'Paths (GPX, KML, GeoJSON)',
                         link: '/paths',
                     },
+                    {
+                        text: 'Rich Cartography & GeoJSON',
+                        link: '/geojson-and-cartography',
+                    },
                     { text: 'Queries', link: '/queries' },
                     { text: 'Display Rules', link: '/display-rules' },
                     {
