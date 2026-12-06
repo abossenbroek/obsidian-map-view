@@ -3271,7 +3271,9 @@ export class MapContainer {
                             );
                     }
                 })
-                .catch((): void => undefined);
+                .catch((err: unknown): void => {
+                    console.debug('Offline tile cache check failed:', err);
+                });
             return element;
         };
         return tileLayer;
