@@ -14,7 +14,8 @@
     "ignorePatterns": [
         "dist/**",
         "node_modules/**",
-        "docs/.vitepress/**",
+        "docs/.vitepress/dist/**",
+        "docs/.vitepress/cache/**",
         "main.js",
         "*.d.ts",
         "rollup.config.js"
@@ -29,7 +30,19 @@
                 "destructuring": "all"
             }
         ],
-        "no-cond-assign": "error",
+        "prefer-arrow-callback": "error",
+        "no-cond-assign": ["error", "always"],
+        "no-return-assign": ["error", "always"],
+        "no-self-compare": "error",
+        "no-fallthrough": "error",
+        "no-redeclare": "error",
+        "no-restricted-globals": [
+            "error",
+            {
+                "name": "isNaN",
+                "message": "Use Number.isNaN() instead."
+            }
+        ],
         "no-shadow-restricted-names": "error",
         "no-prototype-builtins": "error",
         "no-dupe-keys": "error",
@@ -55,6 +68,7 @@
         "no-await-in-loop": "off",
         "oxc/no-map-spread": "off",
         "typescript/no-explicit-any": "error",
+        "typescript/no-empty-object-type": "error",
         "typescript/ban-ts-comment": [
             "error",
             {
