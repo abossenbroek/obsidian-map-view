@@ -1,10 +1,27 @@
+/**
+ * @module settings
+ *
+ * Persistent plugin settings schema, default configuration, tile URL helpers,
+ * and forward-migration routines for Map View.
+ * Covers tile source configuration (including hostname-exact CartoDB detection,
+ * index-preserving in-place CartoDB migration, and tile subdomain derivation),
+ * display rules, URL parsing rules, offline caching, routing, and quick GPS/thumb
+ * pin-drop preferences.
+ */
 import { LatLng, type PathOptions } from 'leaflet';
 import { Notice, type SplitDirection } from 'obsidian';
 import * as consts from 'src/consts';
 import type MapViewPlugin from 'src/main';
 import { type LegacyMapState, type MapState, mergeStates } from 'src/mapState';
 
+/**
+ * Deprecated pre-v3 pane-opening modes migrated by `convertLegacyOpenBehavior`.
+ */
 export type LegacyOpenBehavior = 'samePane' | 'secondPane' | 'alwaysNew';
+
+/**
+ * Strategy controlling which Obsidian pane or tab receives an opened note or Map View.
+ */
 export type OpenBehavior =
     | 'replaceCurrent'
     | 'dedicatedPane'
@@ -12,20 +29,37 @@ export type OpenBehavior =
     | 'dedicatedTab'
     | 'alwaysNewTab'
     | 'lastUsed';
+
+/**
+ * Policy controlling when an inline geolink's label is included in marker hover popups.
+ */
 export type LinkNamePopupBehavior = 'never' | 'always' | 'mobileOnly';
 
+/**
+ * Complete persisted configuration schema for the Map View plugin (`data.json`).
+ */
 export type PluginSettings = {
+    /** Baseline `MapState` applied when opening a map without an explicit state or preset. */
     defaultState: MapState;
     // Since the plugin evolves with time, we assume saved states to be partial, i.e. they may not include
     // all the fields of a full map state.
+    /** User-saved preset map states; completed against `DEFAULT_SETTINGS.defaultState` on load. */
     savedStates: Partial<MapState[]>;
+    /** Ordered list of marker/path/badge styling rules evaluated sequentially from the default rule. */
     displayRules: DisplayRule[];
+    /** Target zoom level when jumping from a note to the map, and upper zoom bound for `autoZoom`. */
     zoomOnGoFromNote: number;
+    /** Configured tile servers indexed by `MapState.chosenMapSource`. */
     mapSources: TileSource[];
+    /** YAML front-matter property name parsed as a note's primary geolocation (default `'location'`). */
     frontMatterKey: string;
+    /** Preferred tile theme mode (`'auto'`, `'light'`, or `'dark'`). */
     chosenMapMode?: MapLightDark;
+    /** Whether the map automatically zooms and pans to fit query or follow-active-note results. */
     autoZoom: boolean;
+    /** Whether expanding one control panel section collapses the others. */
     onlyOneExpanded: boolean;
+    /** Whether Leaflet may interpolate tiles beyond the active source's `maxZoom`. */
     letZoomBeyondMax: boolean;
     markerClickBehavior: OpenBehavior;
     markerCtrlClickBehavior: OpenBehavior;
@@ -34,6 +68,7 @@ export type PluginSettings = {
     openMapCtrlClickBehavior: OpenBehavior;
     openMapMiddleClickBehavior: OpenBehavior;
     newPaneSplitDirection: SplitDirection;
+    /** Filename template supporting `{{date:...}}` and `{{query}}` placeholders for notes created from the map. */
     newNoteNameFormat: string;
     newNotePath: string;
     newNoteTemplate: string;
@@ -43,45 +78,70 @@ export type PluginSettings = {
     showNotePreview: boolean;
     showClusterPreview: boolean;
     debug: boolean;
+    /** External map URL templates shown in "Open in ..." context menus. */
     openIn: OpenInSettings[];
+    /** Regex rules for extracting coordinates from pasted or inline map URLs. */
     urlParsingRules: UrlParsingRule[];
     mapControlsSections: MapControlsSections;
     mapControlsMinimized: boolean;
+    /** Maximum marker cluster radius in pixels (`0` disables clustering). */
     maxClusterRadiusPixels: number;
+    /** Active geocoding backend (`'osm'` Nominatim or `'google'`). */
     searchProvider: 'osm' | 'google';
+    /** Contact email required by OpenStreetMap Nominatim usage policy. */
     osmUser: string;
+    /** Debounce delay in milliseconds before firing geocoding queries while typing. */
     searchDelayMs: number;
     geocodingApiKey: string;
+    /** Whether Google searches use the Google Places API (New) instead of legacy Geocoding. */
     useGooglePlacesNew2025: boolean;
+    /** Comma-separated Google Places API field mask entries exposed to note templates. */
     googlePlacesDataFields: string;
     saveHistory: boolean;
+    /** Query template for Follow Active Note where `$PATH$` is replaced with the active file path. */
     queryForFollowActiveNote: string;
     supportRealTimeGeolocation: boolean;
     autoAddLocationIfEmptyProperty: boolean;
+    /** Path substring excluded from mobile empty-property location auto-fill (e.g. `'template'`). */
     autoAddLocationExclude: string;
     fixFrontMatterOnPaste: boolean;
+    /** Optional vault tag that marks notes containing inline geolocations without requiring `locations:` YAML. */
     tagForGeolocationNotes: string;
     handleGeolinksInNotes: boolean;
     handlePathEmbeds: boolean;
     showGeolinkPreview: boolean;
     zoomOnGeolinkPreview: number;
     handleGeolinkContextMenu: boolean;
+    /** External routing URL template using `{x0},{y0}` (origin) and `{x1},{y1}` (destination). */
     routingUrl: string;
     routingGraphHopperApiKey: string;
+    /** Comma-separated GraphHopper routing profile names (e.g. `'foot, bike, car'`). */
     routingGraphHopperProfiles: string;
+    /** Extra JSON parameters merged into GraphHopper routing POST payloads. */
     routingGraphHopperExtra: Record<string, unknown>;
+    /** Whether all viewed map tiles are automatically persisted into offline storage. */
     cacheAllTiles: boolean;
+    /** Maximum cached tile age in months before startup auto-purge (`0` disables age purging). */
     offlineMaxTileAgeMonths: number;
+    /** Maximum offline tile cache size in gigabytes before startup auto-purge (`0` disables size purging). */
     offlineMaxStorageGb: number;
     loadLayersAhead: boolean;
     handleGeoJsonCodeBlocks: boolean;
+    /** One-shot migration guard indicating legacy CartoDB tile sources have already been migrated. */
     migratedFromCarto?: boolean;
+    /** Whether to render a one-tap GPS pin-drop button in note view headers. */
     showNotePinDropButton?: boolean;
+    /** Default auto-generated label style for quick GPS/thumb pins (`'time'`, `'sequential'`, or `'empty'`). */
     quickPinLabelFormat?: 'time' | 'sequential' | 'empty';
+    /** Whether quick-dropped pins are formatted as Markdown list bullets. */
     quickPinAsBullet?: boolean;
+    /** Whether to render a map-scale GPS accuracy circle around dropped pins. */
     showGpsAccuracyCircle?: boolean;
 };
 
+/**
+ * Marker icon styling properties forwarded to Leaflet ExtraMarkers / Font Awesome.
+ */
 export type IconDetails = {
     prefix?: string;
     icon?: string;
@@ -96,6 +156,10 @@ export type IconDetails = {
     [key: string]: unknown;
 };
 
+/**
+ * Legacy settings properties retained solely for one-time startup migration
+ * from older Map View versions.
+ */
 export type DepracatedFields = {
     markerIcons?: Record<string, IconDetails>;
     markerIconRules?: MarkerIconRule[];
@@ -108,39 +172,79 @@ export type DepracatedFields = {
     useGooglePlaces?: boolean;
 };
 
+/**
+ * Tile rendering color scheme preference: follow Obsidian theme (`'auto'`),
+ * force light tiles (`'light'`), or force dark tiles/inversion (`'dark'`).
+ */
 export type MapLightDark = 'auto' | 'light' | 'dark';
 
+/**
+ * Configuration entry for a Leaflet XYZ/TMS tile layer source.
+ */
 export type TileSource = {
+    /** Display label shown in the map source switcher. */
     name: string;
+    /** Primary (light/default) tile URL template supporting `{z}`, `{x}`, `{y}`, and optional `{s}`. */
     urlLight: string;
+    /** Optional dark-mode tile URL template; if omitted in dark mode, `urlLight` is CSS-inverted. */
     urlDark?: string;
+    /** Per-source theme mode override. */
     currentMode?: MapLightDark;
+    /** When `true`, marks a built-in preset source that cannot be deleted in Settings. */
     preset?: boolean;
+    /** Suppresses tile loading error notifications when `true`. */
     ignoreErrors?: boolean;
+    /** Native maximum tile zoom level supported by the tile server. */
     maxZoom?: number;
 };
 
+/**
+ * Definition of a custom "Open in ..." external map action using `{x}`, `{y}`,
+ * and optional `{name}` placeholders.
+ */
 export type OpenInSettings = {
     name: string;
     urlPattern: string;
 };
 
+/**
+ * Extraction mode for a `UrlParsingRule`: direct `(lat, lng)` groups,
+ * reversed `(lng, lat)` groups, or HTTP `'fetch'` followed by secondary parsing.
+ */
 export type UrlParsingRuleType = 'latLng' | 'lngLat' | 'fetch';
+
+/**
+ * Format of the secondary capture group(s) extracted from fetched page content
+ * when a `UrlParsingRule` uses `ruleType: 'fetch'`.
+ */
 export type UrlParsingContentType = 'latLng' | 'lngLat' | 'googlePlace';
 
+/**
+ * Regex-based rule that converts a mapping service URL or coordinate string
+ * into geographic coordinates.
+ */
 export type UrlParsingRule = {
     name: string;
+    /** Primary regex source string (2 capture groups for `latLng`/`lngLat`, or 1 URL capture group for `fetch`). */
     regExp: string;
     ruleType: UrlParsingRuleType;
+    /** Secondary regex source applied to fetched response body when `ruleType === 'fetch'`. */
     contentParsingRegExp?: string;
     contentType?: UrlParsingContentType;
+    /** When `true`, marks a built-in rule that cannot be deleted in Settings. */
     preset: boolean;
 };
 
+/**
+ * Deprecated `UrlParsingRule` shape using `order` prior to migration by `convertUrlParsingRules1`.
+ */
 export type LegacyUrlParsingRule = UrlParsingRule & {
     order: 'latFirst' | 'lngFirst';
 };
 
+/**
+ * Expanded/collapsed visibility flags for each accordion section of the Map View control panel.
+ */
 export type MapControlsSections = {
     filtersDisplayed: boolean;
     viewDisplayed: boolean;
@@ -149,12 +253,18 @@ export type MapControlsSections = {
     editDisplayed: boolean;
 };
 
+/**
+ * Deprecated tag-only icon rule migrated into `DisplayRule` by `convertMarkerIconRulesToDisplayRules`.
+ */
 export type MarkerIconRule = {
     ruleName: string;
     preset: boolean;
     iconDetails: IconDetails;
 };
 
+/**
+ * Visual badge and CSS filter overlay options applied to matched markers.
+ */
 export type IconBadgeOptions = {
     badge?: string;
     textColor?: string;
@@ -163,14 +273,23 @@ export type IconBadgeOptions = {
     border?: string;
 };
 
+/**
+ * Query-driven styling rule overriding marker icons, GeoJSON/GPX path styles,
+ * and/or badge overlays for matching map items.
+ */
 export type DisplayRule = {
+    /** Map View filter query matched against markers and paths (empty string for the default preset rule). */
     query: string;
+    /** When `true`, denotes the base default rule applied before all custom rules. */
     preset: boolean;
     iconDetails?: IconDetails;
     pathOptions?: PathOptions;
     badgeOptions?: IconBadgeOptions;
 };
 
+/**
+ * Blank `DisplayRule` skeleton used when initializing new custom display rules in the UI.
+ */
 export const EMPTY_DISPLAY_RULE: Partial<DisplayRule> = {
     iconDetails: { icon: '', markerColor: '', shape: '', opacity: 1.0 },
     pathOptions: { color: '', weight: 0, opacity: 0 },
@@ -183,6 +302,9 @@ export const EMPTY_DISPLAY_RULE: Partial<DisplayRule> = {
     },
 };
 
+/**
+ * Factory default `PluginSettings` merged with persisted user configuration on startup.
+ */
 export const DEFAULT_SETTINGS: PluginSettings = {
     defaultState: {
         name: 'Default',
@@ -364,6 +486,13 @@ export const DEFAULT_SETTINGS: PluginSettings = {
     showGpsAccuracyCircle: true,
 };
 
+/**
+ * Migrates the deprecated `markerIcons` key-value map into `markerIconRules`
+ * (which is subsequently migrated to `displayRules`) and deletes `markerIcons`.
+ *
+ * @param settings Settings object potentially containing deprecated `markerIcons`.
+ * @returns `true` if `markerIcons` existed and was converted; `false` otherwise.
+ */
 export function convertLegacyMarkerIcons(
     settings: PluginSettings & DepracatedFields,
 ): boolean {
@@ -383,6 +512,13 @@ export function convertLegacyMarkerIcons(
     return false;
 }
 
+/**
+ * Migrates a deprecated single `tilesUrl` string into a one-element
+ * `mapSources` array and clears `tilesUrl`.
+ *
+ * @param settings Settings object potentially containing deprecated `tilesUrl`.
+ * @returns `true` if `tilesUrl` existed and was converted; `false` otherwise.
+ */
 export function convertLegacyTilesUrl(
     settings: PluginSettings & DepracatedFields,
 ): boolean {
@@ -400,6 +536,14 @@ export function convertLegacyTilesUrl(
     return false;
 }
 
+/**
+ * Migrates deprecated top-level default state fields (`defaultTags`,
+ * `defaultZoom`, `defaultMapCenter`, `chosenMapSource`) into
+ * `settings.defaultState` and nulls out the legacy fields.
+ *
+ * @param settings Settings object potentially containing top-level legacy state fields.
+ * @returns `true` if any legacy default state field was present and migrated; `false` otherwise.
+ */
 export function convertLegacyDefaultState(
     settings: PluginSettings & DepracatedFields,
 ): boolean {
@@ -433,13 +577,32 @@ export function convertLegacyDefaultState(
     return false;
 }
 
+/**
+ * Summary returned by `migrateLegacyCartoSources` describing any in-place
+ * tile source replacements, dark-URL cleanups, or empty-list backfills.
+ */
 export interface CartoMigrationReport {
+    /** `true` if any source was replaced, any dark URL was cleared, an empty list was populated, or any saved `chosenMapSource` index was clamped. */
     changed: boolean;
+    /** Number of `mapSources` entries replaced in-place with the default OpenStreetMap source. */
     replacedSources: number;
+    /** Number of non-Carto `mapSources` entries whose CartoDB `urlDark` was cleared. */
     clearedDarkUrls: number;
+    /** `true` if `mapSources` was empty and seeded with the default OpenStreetMap source. */
     populatedEmpty: boolean;
 }
 
+/**
+ * Checks whether `url` points to a CartoDB tile server using exact hostname
+ * label matching rather than naive substring checks.
+ * Sanitizes Leaflet template placeholders (`{s}` -> `a`, `{...}` -> `0`),
+ * normalizes protocol-relative `//` URLs, strips trailing DNS dots, and returns
+ * `true` only when the hostname's second-level and top-level labels are
+ * `<carto|cartocdn|cartodb>.com`.
+ *
+ * @param url Candidate tile URL template to inspect.
+ * @returns `true` if `url` parses to a Carto/CartoCDN/CartoDB `.com` host; `false` for empty, malformed, or non-Carto URLs.
+ */
 export function isCartoTileUrl(url?: string): boolean {
     if (!url?.trim()) {
         return false;
@@ -470,6 +633,15 @@ export function isCartoTileUrl(url?: string): boolean {
     }
 }
 
+/**
+ * Derives the Leaflet `{s}` subdomain list appropriate for `mapSourceUrl`:
+ * - Returns `['0', '1', '2', '3']` when the hostname contains `mt{s}` (e.g. `mt{s}.google.com`).
+ * - Returns `['mt0', 'mt1', 'mt2', 'mt3']` for `google.com` or `googleapis.com` hosts without the `mt` prefix baked into the template.
+ * - Falls back to `['a', 'b', 'c']` for standard tile servers and invalid/non-standard URLs.
+ *
+ * @param mapSourceUrl Tile URL template whose `{s}` placeholder subdomains are being determined.
+ * @returns Array of subdomain strings passed to Leaflet's `subdomains` tile-layer option.
+ */
 export function getTileSubdomains(mapSourceUrl: string): string[] {
     try {
         const sanitized = mapSourceUrl
@@ -493,6 +665,21 @@ export function getTileSubdomains(mapSourceUrl: string): string[] {
     return ['a', 'b', 'c'];
 }
 
+/**
+ * Migrates legacy CartoDB tile sources in-place without removing or reordering
+ * array entries, preserving `chosenMapSource` indices stored in `defaultState`
+ * and `savedStates`.
+ *
+ * Invariants:
+ * - Short-circuits immediately when `settings.migratedFromCarto === true` and `mapSources` is non-empty.
+ * - Replaces nullish entries, Carto `urlLight` entries, or legacy `'CartoDB'`-named entries (with empty/Carto `urlLight`) in-place with the default OpenStreetMap source while retaining any non-Carto `urlDark` and original `preset` flag.
+ * - Clears `urlDark` in-place when only the dark URL points to Carto.
+ * - Populates a default OpenStreetMap source if `mapSources` is empty.
+ * - Clamps any non-integer or out-of-bounds `chosenMapSource` in `defaultState` and `savedStates` to `0`, and sets `settings.migratedFromCarto = true`.
+ *
+ * @param settings Plugin settings mutated in-place.
+ * @returns `CartoMigrationReport` detailing whether changes occurred and counts of migrated entries.
+ */
 export function migrateLegacyCartoSources(
     settings: PluginSettings,
 ): CartoMigrationReport {
@@ -594,6 +781,13 @@ export function migrateLegacyCartoSources(
     };
 }
 
+/**
+ * Removes the deprecated built-in `'Google Maps'` URL parsing preset rule and
+ * delegates to `migrateLegacyCartoSources`.
+ *
+ * @param settings Settings object mutated in-place.
+ * @returns `true` if the legacy Google Maps preset rule was removed or Carto sources were migrated; `false` otherwise.
+ */
 export function removeLegacyPresets1(
     settings: PluginSettings & DepracatedFields,
 ): boolean {
@@ -615,6 +809,13 @@ export function removeLegacyPresets1(
     return changed;
 }
 
+/**
+ * Converts deprecated `tags: string[]` arrays on `defaultState` and each
+ * entry of `savedStates` into `OR`-joined `query` strings and deletes `tags`.
+ *
+ * @param settings Settings object mutated in-place.
+ * @returns `true` if any state had legacy `tags` converted; `false` otherwise.
+ */
 export function convertTagsToQueries(settings: PluginSettings): boolean {
     let changed = false;
     const defaultState = settings.defaultState as LegacyMapState;
@@ -634,6 +835,13 @@ export function convertTagsToQueries(settings: PluginSettings): boolean {
     return changed;
 }
 
+/**
+ * Migrates deprecated `UrlParsingRule.order` (`'latFirst' | 'lngFirst'`) into
+ * `ruleType` (`'latLng' | 'lngLat'`) and deletes `order`.
+ *
+ * @param settings Settings object mutated in-place.
+ * @returns `true` if any URL parsing rule was migrated; `false` otherwise.
+ */
 export function convertUrlParsingRules1(settings: PluginSettings): boolean {
     let changed = false;
     for (const rule of settings.urlParsingRules) {
@@ -648,6 +856,14 @@ export function convertUrlParsingRules1(settings: PluginSettings): boolean {
     return changed;
 }
 
+/**
+ * Migrates deprecated `LegacyOpenBehavior` values (`'samePane'`, `'secondPane'`,
+ * `'alwaysNew'`) on `markerClickBehavior` into the current `OpenBehavior`
+ * values for both click and Ctrl+click.
+ *
+ * @param settings Settings object mutated in-place.
+ * @returns `true` if a legacy open behavior was detected and converted; `false` otherwise.
+ */
 export function convertLegacyOpenBehavior(settings: PluginSettings): boolean {
     let changed = false;
     const legacyMarkerClick = settings.markerClickBehavior as
@@ -669,6 +885,14 @@ export function convertLegacyOpenBehavior(settings: PluginSettings): boolean {
     return changed;
 }
 
+/**
+ * Migrates the deprecated `useGooglePlaces` flag to `useGooglePlacesNew2025`
+ * and displays a persistent `Notice` alerting the user to update their API key
+ * for Google Places API (New).
+ *
+ * @param settings Settings object mutated in-place.
+ * @returns `true` if `useGooglePlaces` was truthy and migrated; `false` otherwise.
+ */
 export function convertLegacyGooglePlaces(settings: PluginSettings): boolean {
     let changed = false;
     if ((settings as DepracatedFields).useGooglePlaces) {
@@ -683,6 +907,14 @@ export function convertLegacyGooglePlaces(settings: PluginSettings): boolean {
     return changed;
 }
 
+/**
+ * Converts deprecated `markerIconRules` into `displayRules` (inheriting default
+ * `pathOptions` and `badgeOptions` for the preset rule), prunes invalid empty
+ * non-preset rules (`''`, `'tag:'`, `'tag:#'`), and deletes `markerIconRules`.
+ *
+ * @param settings Settings object mutated in-place.
+ * @returns `true` if any rule was converted or pruned; `false` otherwise.
+ */
 export function convertMarkerIconRulesToDisplayRules(
     settings: PluginSettings & DepracatedFields,
 ) {
@@ -749,6 +981,15 @@ function completePartialSavedStates(settings: PluginSettings) {
     settings.savedStates = newStates;
 }
 
+/**
+ * Runs all legacy settings migrations in sequence during plugin startup,
+ * surfaces user-facing `Notice`s for each applied migration, backfills missing
+ * fields on `savedStates` from `DEFAULT_SETTINGS.defaultState`, and persists
+ * settings via `plugin.saveSettings()` if any migration modified data.
+ *
+ * @param settings Loaded plugin settings object to upgrade in-place.
+ * @param plugin Active Map View plugin instance used to persist migrated settings.
+ */
 export async function convertLegacySettings(
     settings: PluginSettings,
     plugin: MapViewPlugin,

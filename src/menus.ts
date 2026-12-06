@@ -1,3 +1,13 @@
+/**
+ * @module menus
+ *
+ * Context menu builders for Map View across editor notes, map canvases,
+ * markers, and GeoJSON/GPX path layers.
+ * Enforces an explicit external URL protocol allowlist (`https:`, `http:`,
+ * `geo:`), validates finite coordinates before external launches, gates quick
+ * pin-drop actions by view settings and map lock state, and patches Obsidian
+ * `MenuItem` DOM nodes to support middle-click open modes.
+ */
 import { type GeoJSON } from 'geojson';
 
 import * as leaflet from 'leaflet';
@@ -30,6 +40,18 @@ import * as utils from 'src/utils';
 import ImportDialog from './components/ImportDialog.svelte';
 import TextBoxDialog from './components/TextBoxDialog.svelte';
 
+/**
+ * Adds a "Show on map" menu item (with left-, Ctrl-, and middle-click open-mode
+ * support) when `geolocation` is truthy.
+ *
+ * @param menu Target Obsidian context menu.
+ * @param geolocation Coordinates to focus on the map; no item is added if falsy.
+ * @param file Source note associated with the geolocation.
+ * @param editorLine Zero-based editor line number of the geolocation, if applicable.
+ * @param plugin Active Map View plugin instance.
+ * @param settings Plugin settings determining click/Ctrl/middle-click open behavior.
+ * @param markerIdToHighlight Optional marker ID to highlight once the map opens.
+ */
 export function addShowOnMap(
     menu: Menu,
     geolocation: leaflet.LatLng,
@@ -61,6 +83,16 @@ export function addShowOnMap(
 
 const ALLOWED_EXTERNAL_PROTOCOLS = new Set(['https:', 'http:', 'geo:']);
 
+/**
+ * Validates `rawUrl` against the strict external protocol allowlist
+ * (`https:`, `http:`, `geo:`) and opens it in a new window with
+ * `noopener,noreferrer`. Displays a `Notice` and blocks navigation for
+ * malformed URLs or disallowed schemes (such as `javascript:`, `file:`, or
+ * `obsidian:`).
+ *
+ * @param rawUrl Candidate external URL string to validate and open.
+ * @returns `true` if the URL passed validation and `window.open` was invoked; `false` if blocked.
+ */
 export function openSafeExternalUrl(rawUrl: string): boolean {
     let parsed: URL;
     try {
@@ -79,6 +111,15 @@ export function openSafeExternalUrl(rawUrl: string): boolean {
     return true;
 }
 
+/**
+ * Adds "Open with default app" (`geo:lat,lng`, guarded for finite coordinates)
+ * and all user-configured "Open in ..." items when `geolocation` is truthy.
+ *
+ * @param menu Target Obsidian context menu.
+ * @param geolocation Coordinates to open externally; no items are added if falsy.
+ * @param name Optional place or note name substituted into `{name}` URL templates.
+ * @param settings Plugin settings providing the `openIn` template list.
+ */
 export function addOpenWith(
     menu: Menu,
     geolocation: leaflet.LatLng,
@@ -109,10 +150,16 @@ export function addOpenWith(
 }
 
 /**
- * Populate a context menu from the user configurable URLs
- * @param menu The menu to attach
- * @param location The geolocation to use in the menu item
- * @param settings Plugin settings
+ * Populates `menu` with user-configured "Open in ..." items from
+ * `settings.openIn`, URL-encoding `{x}` (latitude), `{y}` (longitude), and
+ * `{name}` placeholders and opening each result via `openSafeExternalUrl`.
+ * Silently skips if either coordinate is non-finite or an entry lacks a name
+ * or URL pattern.
+ *
+ * @param menu Target Obsidian context menu.
+ * @param location Geolocation coordinates substituted into `{x}` and `{y}`.
+ * @param name Optional label substituted into `{name}` (defaults to empty string when falsy).
+ * @param settings Plugin settings providing `openIn` definitions.
  */
 export function populateOpenInItems(
     menu: Menu,
@@ -142,6 +189,18 @@ export function populateOpenInItems(
     }
 }
 
+/**
+ * Adds an "Add geolocation (front matter)" item that opens a
+ * `LocationSearchDialog` configured to write the chosen coordinates into
+ * `file`'s front matter.
+ *
+ * @param menu Target Obsidian context menu.
+ * @param app Obsidian application instance.
+ * @param plugin Active Map View plugin instance.
+ * @param editor Active Obsidian editor for `file`.
+ * @param file Target Markdown note whose front matter will be updated.
+ * @param settings Plugin settings.
+ */
 export function addGeolocationToNote(
     menu: Menu,
     app: App,
@@ -169,6 +228,15 @@ export function addGeolocationToNote(
     });
 }
 
+/**
+ * Adds a "Focus '<note>' in Map View" item that opens Map View filtered by the
+ * configured `queryForFollowActiveNote` template for `file`.
+ *
+ * @param menu Target Obsidian context menu.
+ * @param file Markdown note to focus in Map View.
+ * @param settings Plugin settings supplying the follow-active-note query template and open mode.
+ * @param plugin Active Map View plugin instance.
+ */
 export function addFocusNoteInMapView(
     menu: Menu,
     file: TFile,
@@ -193,6 +261,20 @@ export function addFocusNoteInMapView(
     });
 }
 
+/**
+ * Adds editor context menu actions for converting text or URLs into inline
+ * geolocations: geosearch of the active selection (when non-empty), URL
+ * conversion at the cursor (when matched by a parsing rule), and "Paste as
+ * geolocation" from the system clipboard.
+ *
+ * @param app Obsidian application instance.
+ * @param menu Target editor context menu.
+ * @param editor Active Obsidian editor instance.
+ * @param file Markdown file currently open in `editor`.
+ * @param suggestor `LocationSuggest` instance used to geocode selected text lines.
+ * @param urlConvertor `UrlConvertor` instance used to match and parse geolocation URLs.
+ * @param settings Plugin settings.
+ */
 export function addUrlConversionItems(
     app: App,
     menu: Menu,
@@ -250,6 +332,13 @@ export function addUrlConversionItems(
     });
 }
 
+/**
+ * Adds an "Embed a Map View" item that launches the quick-embed picker for `editor`.
+ *
+ * @param menu Target editor context menu.
+ * @param plugin Active Map View plugin instance.
+ * @param editor Active Obsidian editor receiving the embedded map block.
+ */
 export function addEmbed(menu: Menu, plugin: MapViewPlugin, editor: Editor) {
     menu.addItem((item: MenuItem) => {
         item.setTitle('Embed a Map View');
@@ -261,6 +350,17 @@ export function addEmbed(menu: Menu, plugin: MapViewPlugin, editor: Editor) {
     });
 }
 
+/**
+ * Adds "New note here (inline)" and "New note here (front matter)" items that
+ * create a new note at `geolocation` using the configured filename format,
+ * folder, and template, then open it at the returned cursor position.
+ *
+ * @param menu Target map context menu.
+ * @param geolocation Coordinates stored in the newly created note.
+ * @param mapContainer Map view container used to open the created note.
+ * @param settings Plugin settings providing note creation templates and open modes.
+ * @param app Obsidian application instance.
+ */
 export function addNewNoteItems(
     menu: Menu,
     geolocation: leaflet.LatLng,
@@ -325,6 +425,17 @@ export function addNewNoteItems(
     });
 }
 
+/**
+ * Adds clipboard copy items for `geolocation`: an inline Markdown geolink
+ * (prompting for a marker label via `TextBoxDialog`) and a YAML front-matter
+ * block.
+ *
+ * @param menu Target context menu.
+ * @param geolocation Coordinates to format and copy to the clipboard.
+ * @param app Obsidian application instance.
+ * @param plugin Active Map View plugin instance.
+ * @param settings Plugin settings forwarded to `SvelteModal`.
+ */
 export function addCopyGeolocationItems(
     menu: Menu,
     geolocation: leaflet.LatLng,
@@ -368,6 +479,18 @@ export function addCopyGeolocationItems(
     });
 }
 
+/**
+ * Adds a "Focus N geolocation(s) in Map View" item that opens Map View with a
+ * `path:"..." AND lines:from-to` query scoped to the selected line range.
+ *
+ * @param menu Target editor context menu.
+ * @param file Markdown note containing the selected lines.
+ * @param fromLine Starting line number of the selection.
+ * @param toLine Ending line number of the selection.
+ * @param numLocations Number of geolocations found in the selected range (used for singular/plural title).
+ * @param plugin Active Map View plugin instance.
+ * @param settings Plugin settings determining open mode.
+ */
 export function addFocusLinesInMapView(
     menu: Menu,
     file: TFile,
@@ -398,6 +521,17 @@ export function addFocusLinesInMapView(
     });
 }
 
+/**
+ * Adds an "Import geolocations from file..." item that opens `ImportDialog`
+ * targeting `editor` and `file`.
+ *
+ * @param menu Target editor context menu.
+ * @param editor Active Obsidian editor instance.
+ * @param file Markdown note into which imported geolocations will be written.
+ * @param app Obsidian application instance.
+ * @param plugin Active Map View plugin instance.
+ * @param settings Plugin settings forwarded to `SvelteModal`.
+ */
 export function addImport(
     menu: Menu,
     editor: Editor,
@@ -423,6 +557,15 @@ export function addImport(
     });
 }
 
+/**
+ * Adds an "Open note" item for a `FileMarker` supporting left-, Ctrl-, and
+ * middle-click open modes.
+ *
+ * @param mapContainer Map container used to navigate to the marker's note.
+ * @param fileMarker Target marker whose backing note will be opened.
+ * @param menu Target marker context menu.
+ * @param settings Plugin settings determining note open behavior.
+ */
 export function populateOpenNote(
     mapContainer: MapContainer,
     fileMarker: FileMarker,
@@ -450,6 +593,16 @@ export function populateOpenNote(
     });
 }
 
+/**
+ * Adds a "Rename..." item that launches `renameMarker` for `fileMarker`.
+ *
+ * @param _mapContainer Owning map container (unused; retained for uniform marker-menu helper signatures).
+ * @param fileMarker Marker to rename.
+ * @param menu Target marker context menu.
+ * @param settings Plugin settings.
+ * @param app Obsidian application instance.
+ * @param plugin Active Map View plugin instance.
+ */
 export function populateRename(
     _mapContainer: MapContainer,
     fileMarker: FileMarker,
@@ -468,6 +621,18 @@ export function populateRename(
     });
 }
 
+/**
+ * Adds a "Start Edit Mode" item for `fileMarker` when the marker has a backing
+ * file and `mapContainer.viewSettings.showEdit` is enabled. Clicking enters
+ * Edit Mode and opens the Edit section pre-targeted to `fileMarker.file`.
+ *
+ * @param mapContainer Owning map container.
+ * @param fileMarker Marker whose file will be selected as the Edit Mode note.
+ * @param menu Target marker context menu.
+ * @param _settings Plugin settings (unused).
+ * @param _app Obsidian application instance (unused).
+ * @param _plugin Active Map View plugin instance (unused).
+ */
 export function addStartEditMode(
     mapContainer: MapContainer,
     fileMarker: FileMarker,
@@ -506,6 +671,21 @@ function addPatchyMiddleClickHandler(
     }
 }
 
+/**
+ * Adds routing actions for `geolocation`: "Mark as routing source", a "Route to
+ * point" submenu whenever an explicit routing source or real-time GPS fix
+ * exists, and "Route from..." to pick a source marker when no explicit routing
+ * source is set yet.
+ *
+ * @param mapContainer Owning map container managing routing state.
+ * @param geolocation Target coordinates for the routing actions; no items are added if falsy.
+ * @param menu Target context menu.
+ * @param settings Plugin settings providing external routing URL and GraphHopper profiles.
+ * @param app Obsidian application instance.
+ * @param plugin Active Map View plugin instance.
+ * @param originalEvent Originating mouse event used to anchor the follow-up routing menu after picking a source marker.
+ * @param existingLayer Optional geo layer at `geolocation` whose `name` labels the routing source marker.
+ */
 export function populateRouting(
     mapContainer: MapContainer,
     geolocation: leaflet.LatLng,
@@ -582,6 +762,18 @@ export function populateRouting(
     }
 }
 
+/**
+ * Populates `menu` with an external routing URL item (validated for finite
+ * coordinates and opened via `openSafeExternalUrl`) plus one item per
+ * comma-delimited GraphHopper profile configured in `settings`.
+ * Prefers `mapContainer.display.routingSource` over `lastRealTimeLocation`.
+ *
+ * @param mapContainer Owning map container providing the routing origin.
+ * @param geolocation Destination coordinates.
+ * @param menu Target menu or submenu receiving routing items.
+ * @param settings Plugin settings providing `routingUrl` and `routingGraphHopperProfiles`.
+ * @throws If neither an explicit routing source nor a real-time GPS location is available.
+ */
 export function populateRouteToPoint(
     mapContainer: MapContainer,
     geolocation: leaflet.LatLng,
@@ -647,8 +839,18 @@ export function populateRouteToPoint(
     }
 }
 
-/*
- * The function's confusing name is because it adds an "add to edited note" menu item when Edit Mode, or "add to note" when not.
+/**
+ * Adds an "Add to Edit Mode note" item that inserts a new inline marker at
+ * `geolocation` into the active Edit Mode target note. The item is disabled
+ * unless Edit Mode is enabled and a target note (`editModeTools.noteToEdit`)
+ * has been selected.
+ *
+ * @param menu Target map context menu.
+ * @param geolocation Coordinates of the marker to append.
+ * @param mapContainer Owning map container supplying Edit Mode state and tools.
+ * @param settings Plugin settings.
+ * @param app Obsidian application instance.
+ * @param plugin Active Map View plugin instance.
  */
 export function addMarkerAddToNote(
     menu: Menu,
@@ -684,6 +886,19 @@ export function addMarkerAddToNote(
     });
 }
 
+/**
+ * Adds an "Add to Edit Mode note" item that writes `geojson` as an inline code
+ * block into the selected Edit Mode note, disabled unless Edit Mode is active
+ * with a target note selected.
+ *
+ * @param menu Target path context menu.
+ * @param geojson GeoJSON payload to serialize into the note.
+ * @param mapContainer Owning map container supplying Edit Mode state and tools.
+ * @param settings Plugin settings.
+ * @param app Obsidian application instance.
+ * @param _plugin Active Map View plugin instance (unused).
+ * @param doAfterAdd Optional callback invoked immediately after scheduling insertion.
+ */
 export function addPathAddToNote(
     menu: Menu,
     geojson: GeoJSON,
@@ -718,9 +933,20 @@ export function addPathAddToNote(
     });
 }
 
-/*
- * The context menu on an area of the map where there is no existing marker or a search result, showing mostly options to add
- * a new marker or open this geolocation elsewhere.
+/**
+ * Populates the context menu for an empty spot on the map canvas.
+ * Conditionally prepends "Drop pin here into note" only when
+ * `mapContainer.viewSettings.showPinDropControls` is enabled and the map is not
+ * locked (`!mapContainer.state?.lock`), followed by new-note creation,
+ * Edit Mode insertion, clipboard copy, routing, and external "Open with" items.
+ *
+ * @param mapPopup Target map context menu.
+ * @param geolocation Map coordinates where the context menu was invoked.
+ * @param mapContainer Owning map container.
+ * @param settings Plugin settings.
+ * @param app Obsidian application instance.
+ * @param plugin Active Map View plugin instance.
+ * @param originalEvent Originating mouse event forwarded to routing submenus.
  */
 export function addMapContextMenuItems(
     mapPopup: Menu,
@@ -766,6 +992,21 @@ export function addMapContextMenuItems(
     addOpenWith(mapPopup, geolocation, null, settings);
 }
 
+/**
+ * Populates the context menu for a `GeoJsonLayer` path: jumps to the inline
+ * GeoJSON block definition when embedded in a note (`fileLocation > 0`), lists
+ * vault notes linking/embedding a standalone path file (`!fileLocation`), and
+ * offers "Reveal in file explorer" for non-Markdown path attachments.
+ *
+ * @param menu Target path context menu.
+ * @param layer Clicked `GeoJsonLayer` instance.
+ * @param _leafletLayer Underlying Leaflet layer object (unused).
+ * @param mouseEvent Originating mouse event used to resolve click/Ctrl/middle open modes.
+ * @param mapContainer Owning map container.
+ * @param settings Plugin settings.
+ * @param app Obsidian application instance.
+ * @param _plugin Active Map View plugin instance (unused).
+ */
 export function addPathContextMenuItems(
     menu: Menu,
     layer: GeoJsonLayer,

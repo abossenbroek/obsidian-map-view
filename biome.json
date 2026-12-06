@@ -9,6 +9,7 @@
         "includes": [
             "src/**/*.ts",
             "tests/**/*.ts",
+            "scripts/**/*.mjs",
             "styles.css",
             "manifest.json"
         ],
@@ -86,6 +87,16 @@
                 "rules": {
                     "suspicious": {
                         "noExplicitAny": "off",
+                        "noConsole": "off"
+                    }
+                }
+            }
+        },
+        {
+            "includes": ["scripts/**/*.mjs"],
+            "linter": {
+                "rules": {
+                    "suspicious": {
                         "noConsole": "off"
                     }
                 }

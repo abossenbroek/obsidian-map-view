@@ -1,3 +1,14 @@
+/**
+ * @module geoLinkReplacers
+ * CodeMirror 6 editor extensions and Reading View Markdown post-processor that turn
+ * inline and front matter geolocations into interactive Map View chips.
+ *
+ * Security & architecture invariant:
+ * - Editor decorations emit inert `data-mv-*` HTML attributes on `<a class="geolink">`
+ *   marks and rely on a companion delegated `EditorView.domEventHandlers` extension
+ *   (and direct `addEventListener` bindings in Reading View), avoiding inline JavaScript
+ *   (`onclick`, `onmouseover`, etc.) attributes completely.
+ */
 import { type Extension, RangeSetBuilder } from '@codemirror/state';
 import {
     Decoration,
@@ -16,6 +27,9 @@ import { generateMarkerId, matchInlineLocation } from './fileMarker';
 import MapViewPlugin from './main';
 import * as regex from './regex';
 
+/**
+ * CodeMirror `PluginValue` contract implemented by the geolink editor decoration plugin.
+ */
 export type GeoLinkReplacePlugin = PluginValue;
 
 interface GeoLinkData {
@@ -72,9 +86,17 @@ function getGeoLinkData(target: EventTarget | null): GeoLinkData | null {
     };
 }
 
-/*
- * This is a CodeMirror editor View plugin that marks editor geolinks with data attributes so the companion
- * DOM event handler extension can handle Map View clicks, context menus, and map preview popups safely.
+/**
+ * Creates the CodeMirror 6 `ViewPlugin` that scans only the visible editor viewport for
+ * inline (`[name](geo:lat,lng)`) and front matter (`location:`) geolocations and marks them
+ * with `<a class="geolink">` decorations carrying `data-mv-*` metadata attributes.
+ *
+ * Must be paired with {@link getLinkReplaceDomEventHandlers} so interactions are handled
+ * via safe event delegation without inline JavaScript attributes. Produces an empty
+ * decoration set when `mapViewPlugin.settings.handleGeolinksInNotes` is disabled.
+ *
+ * @param mapViewPlugin Active Map View plugin instance supplying settings.
+ * @returns A CodeMirror `ViewPlugin` exposing the computed `DecorationSet`.
  */
 export function getLinkReplaceEditorPlugin(mapViewPlugin: MapViewPlugin) {
     return ViewPlugin.fromClass(
@@ -240,9 +262,18 @@ export function getLinkReplaceEditorPlugin(mapViewPlugin: MapViewPlugin) {
     );
 }
 
-/*
- * Companion CodeMirror DOM event handler extension for geolink decorations created by
- * getLinkReplaceEditorPlugin. Reads data-mv-* attributes directly instead of using inline JS handlers.
+/**
+ * Creates the companion CodeMirror 6 DOM event-delegation extension for geolink decorations
+ * emitted by {@link getLinkReplaceEditorPlugin}.
+ *
+ * Reads `data-mv-from`, `data-mv-marker-id`, `data-mv-lat`, `data-mv-lng`, and `data-mv-name`
+ * directly from the closest decorated ancestor instead of relying on inline JS handlers.
+ * Delegates `click`, middle-button `auxclick`, `contextmenu`, `pointerdown`, `pointerup`,
+ * `touchstart`, and hover preview `mouseover`/`mouseout` (guarded against child-node
+ * boundary crossings via `isNodeInside`).
+ *
+ * @param mapViewPlugin Active Map View plugin instance receiving delegated geolink events.
+ * @returns A CodeMirror `Extension` registering delegated DOM event handlers.
  */
 export function getLinkReplaceDomEventHandlers(
     mapViewPlugin: MapViewPlugin,
@@ -329,7 +360,19 @@ export function getLinkReplaceDomEventHandlers(
     });
 }
 
-// This returns a Markdown post-processor that attaches direct DOM event listeners to geolinks in Reading View.
+/**
+ * Builds an Obsidian Markdown post-processor for Reading View that locates rendered
+ * `<a href="geo:...">` links, stamps `data-mv-*` attributes, and binds direct DOM event
+ * listeners (`click`, middle-click `auxclick`, `touchstart`, `mouseenter`, `mouseleave`,
+ * and `contextmenu`) without inline JS handlers.
+ *
+ * Because Reading View DOM elements do not carry reliable source document offsets,
+ * delegated callbacks receive `null` for both `from` and `markerId`.
+ * No-ops when `mapViewPlugin.settings.handleGeolinksInNotes` is disabled.
+ *
+ * @param mapViewPlugin Active Map View plugin instance handling clicks, previews, and context menus.
+ * @returns A Markdown post-processor callback compatible with `Plugin.registerMarkdownPostProcessor`.
+ */
 export const replaceLinksPostProcessor = (mapViewPlugin: MapViewPlugin) => {
     return (el: HTMLElement, _ctx: MarkdownPostProcessorContext) => {
         if (!mapViewPlugin.settings.handleGeolinksInNotes) return;

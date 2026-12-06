@@ -52,6 +52,9 @@ jobs:
             - name: Lint
               run: npm run lint
 
+            - name: Doc lint
+              run: npm run doc-lint
+
             - name: Test
               run: npm test
 

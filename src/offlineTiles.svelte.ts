@@ -1,3 +1,9 @@
+/**
+ * @module offlineTiles
+ * Svelte 5 reactive download-job store (`$state`) and IndexedDB tile-caching utilities
+ * built on `leaflet.offline`. Handles rate-limited batch tile downloads, live-rendered
+ * tile capture via offscreen canvas, viewport tile enumeration, and age/size cache purging.
+ */
 import * as leaflet from 'leaflet';
 import {
     getStorageInfo,
@@ -27,6 +33,14 @@ interface Job {
 
 let jobs: Job[] = $state<Job[]>([]);
 
+/**
+ * Opens the Svelte-backed Offline Tile Manager modal bound to the active map container
+ * and its current offline-capable tile layer.
+ *
+ * @param plugin Active Map View plugin instance.
+ * @param settings Current plugin settings.
+ * @param mapContainer Map container providing viewport bounds and the active `tileLayer`.
+ */
 export function openManagerDialog(
     plugin: MapViewPlugin,
     settings: PluginSettings,
@@ -45,10 +59,21 @@ export function openManagerDialog(
     dialog.open();
 }
 
+/**
+ * Returns the reactive list of currently running offline tile download jobs.
+ *
+ * @returns Array of active download jobs tracked in Svelte `$state`.
+ */
 export function getJobs() {
     return jobs;
 }
 
+/**
+ * Signals cancellation for an in-flight download job via its `AbortController`.
+ * Does nothing if no active job matches `jobId`.
+ *
+ * @param jobId Numeric identifier of the job to cancel.
+ */
 export function cancelJob(jobId: number) {
     const job = jobs.find((job) => job.id === jobId);
     if (job) {
@@ -56,6 +81,16 @@ export function cancelJob(jobId: number) {
     }
 }
 
+/**
+ * Enqueues and immediately starts a rate-limited background download job for `tiles`,
+ * updating reactive progress percentages in {@link getJobs} and invoking `onFinish` upon
+ * completion, cancellation, or error. Query strings are redacted from error logs to avoid
+ * leaking tile-provider API keys.
+ *
+ * @param tiles Ordered list of `leaflet.offline` tile descriptors to fetch and persist.
+ * @param requestsPerSecond Maximum download throughput used to pace consecutive tile requests.
+ * @param onFinish Callback invoked once the job finishes or stops and is removed from the job list.
+ */
 export function startJob(
     tiles: TileInfo[],
     requestsPerSecond: number,
@@ -99,6 +134,9 @@ async function downloadSingleTile(tileInfo: TileInfo) {
  * The straight-forward solution is to download it again programatically with 'fetch', but that's very wasteful.
  * So instead, we take the hard path, of drawing it on a canvas then converting to a blob.
  * It seems annoying and inefficient, but it's considerably better than re-downloading.
+ * @param image Loaded tile `<img>` element to rasterize.
+ * @param helperCanvas Off-screen canvas reused for drawing and PNG encoding.
+ * @returns Promise resolving to the PNG-encoded tile `Blob`.
  */
 async function getBlobFromImageElement(
     image: HTMLImageElement,
@@ -121,6 +159,17 @@ async function getBlobFromImageElement(
     });
 }
 
+/**
+ * Captures an already-loaded tile `<img>` element into a PNG `Blob` via `helperCanvas`
+ * and stores it in `leaflet.offline`'s IndexedDB cache without issuing a duplicate network request.
+ *
+ * @param element Loaded tile image element from Leaflet's tile layer.
+ * @param layer Offline-capable tile layer used to derive the matching `TileInfo` key.
+ * @param point Tile grid coordinates `(x, y)` at `zoom`.
+ * @param zoom Tile zoom level.
+ * @param helperCanvas Reusable offscreen 2D canvas used to rasterize the tile into a PNG blob.
+ * @returns Promise resolving to `true` if the tile was persisted, or `false` if tile metadata was unavailable or rasterization failed (e.g. CORS restrictions).
+ */
 export async function saveDownloadedTile(
     element: HTMLImageElement,
     layer: TileLayerOffline,
@@ -198,6 +247,20 @@ async function doDownloadJob(job: Job) {
     job.onFinish();
 }
 
+/**
+ * Enumerates tile descriptors covering the map's current viewport across `[fromZoom, toZoom]`.
+ * Clamps `fromZoom` to a minimum of `5`, periodically yields to the event loop every 1000
+ * tiles to keep the UI responsive, stops early at `maxTiles`, and returns `[]` if `signal` aborts.
+ *
+ * @param map Active Leaflet map whose current geographic bounds define the download area.
+ * @param tileLayer Offline tile layer used to compute tile URLs and storage keys.
+ * @param fromZoom Lower inclusive zoom bound (clamped to at least `5`).
+ * @param toZoom Upper inclusive zoom bound.
+ * @param skipExisting When `true`, skips tiles already present in IndexedDB (`hasTile`).
+ * @param maxTiles Hard upper bound on the number of returned tiles.
+ * @param signal Optional `AbortSignal` allowing cancellation during long scans.
+ * @returns Promise resolving to the list of `TileInfo` entries to download, or `[]` if aborted.
+ */
 export async function calculateTilesToDownload(
     map: leaflet.Map,
     tileLayer: TileLayerOffline,
@@ -244,7 +307,14 @@ export async function calculateTilesToDownload(
     return newTiles;
 }
 
-// Returns the number of tiles that were purged
+/**
+ * Removes all cached tiles for `urlTemplate` whose age exceeds `maxMonths` (approximated
+ * as 30-day months from `Date.now()`).
+ *
+ * @param urlTemplate Tile source URL template identifying the `leaflet.offline` storage bucket.
+ * @param maxMonths Maximum permitted tile age in 30-day months.
+ * @returns Promise resolving to the number of purged tiles.
+ */
 export async function purgeOldTiles(urlTemplate: string, maxMonths: number) {
     const now = Date.now();
     const storageInfo = await getStorageInfo(urlTemplate);
@@ -260,7 +330,18 @@ export async function purgeOldTiles(urlTemplate: string, maxMonths: number) {
     return numPurged;
 }
 
-// Returns the number of tiles that were purged
+/**
+ * Enforces configured offline tile retention limits across all `settings.mapSources` (`urlLight`):
+ * 1. Deletes tiles older than `settings.offlineMaxTileAgeMonths` (anchored to local midnight so
+ *    age-based purging stabilizes to once per day).
+ * 2. If `settings.offlineMaxStorageGb` is positive, evicts remaining tiles oldest-first until
+ *    total stored blob size is within the configured gigabyte cap.
+ *
+ * Displays an Obsidian `Notice` if at least one tile is removed.
+ *
+ * @param settings Current plugin settings containing `mapSources`, `offlineMaxTileAgeMonths`, and `offlineMaxStorageGb`.
+ * @returns Promise resolving to `0` immediately when both retention limits are disabled, or `undefined` after completing the purge pass.
+ */
 export async function purgeTilesBySettings(settings: PluginSettings) {
     if (
         settings.offlineMaxTileAgeMonths === 0 &&

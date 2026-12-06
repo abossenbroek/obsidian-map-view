@@ -1,3 +1,18 @@
+/**
+ * @module pinListUtils
+ * Pure Markdown pin-list utilities and atomic Obsidian `vault.process` wrappers for quick
+ * GPS/thumb/crosshair pin dropping and editing.
+ *
+ * Key invariants:
+ * - **3-pass pin disambiguation** ({@link resolvePinLineIndex}): locates an inline pin reliably
+ *   even when concurrent edits shift line numbers or rename labels externally.
+ * - **YAML frontmatter & fenced-code-block safety**: {@link findYamlFrontmatterEndLine} and
+ *   {@link computeFencedLineMask} ensure headings, list detection, and quick-drop insertions never
+ *   corrupt YAML frontmatter or misinterpret `# comments` inside fenced code blocks as headings.
+ * - **Frontmatter-before-line-index ordering**: {@link appendPinToNote} ensures inline-location
+ *   frontmatter exists *before* inserting and computing the returned 0-based `lineIndex`.
+ */
+
 import * as leaflet from 'leaflet';
 import { App, TFile } from 'obsidian';
 import type { AccuracyQuality } from 'src/realTimeLocation';
@@ -5,46 +20,82 @@ import * as regex from 'src/regex';
 import type { PluginSettings } from 'src/settings';
 import { verifyOrAddFrontMatterForInline } from 'src/utils';
 
+/** Auto-generated default label style for newly dropped quick pins. */
 export type QuickPinLabelFormat = 'time' | 'sequential' | 'empty';
 
+/**
+ * Discriminated UI state rendered by `PinDropSheet.svelte` during either crosshair aiming
+ * (`mode: 'crosshair'`) or active pin placement/editing (`mode: 'pin'`).
+ */
 export type PinDropSheetState =
     | {
+          /** Crosshair aiming mode before a pin is committed. */
           mode: 'crosshair';
+          /** Current map center latitude in degrees. */
           lat: number;
+          /** Current map center longitude in degrees. */
           lng: number;
+          /** Current Leaflet zoom level. */
           zoom: number;
+          /** Estimated touch/crosshair placement uncertainty radius in meters at `zoom`. */
           precisionMeters: number;
+          /** Basename of the note that will receive the dropped pin. */
           targetNoteName: string;
       }
     | {
+          /** Active dropped or opened pin editing mode. */
           mode: 'pin';
+          /** Origin of the active pin session (`'gps'`, `'thumb'`, `'crosshair'`, or `'existing'`). */
           source: 'gps' | 'thumb' | 'crosshair' | 'existing';
+          /** Current pin latitude in degrees. */
           lat: number;
+          /** Current pin longitude in degrees. */
           lng: number;
+          /** Current Leaflet zoom level. */
           zoom: number;
+          /** Reported GPS accuracy or zoom-derived touch precision radius in meters. */
           accuracyMeters: number;
+          /** Qualitative accuracy tier derived from `accuracyMeters`. */
           accuracyQuality: AccuracyQuality;
+          /** `true` while GPS acquisition is still actively refining coordinates. */
           isRefining: boolean;
+          /** Optional GPS altitude in meters above WGS84 ellipsoid, or `null` when unavailable. */
           altitudeMeters: number | null;
+          /** Current pin display label. */
           label: string;
+          /** Current single-line inline note written after the pin link. */
           note: string;
+          /** Strictly inline normalized `#tags` attached to this pin. */
           tags: string[];
+          /** Quick-pick tag suggestions shown in the sheet. */
           suggestedTags: string[];
+          /** Basename of the backing note. */
           targetNoteName: string;
       };
 
+/** Structured data serialized into or updated on a single inline Markdown pin line. */
 export type PinLineData = {
+    /** Pin latitude in WGS84 degrees. */
     lat: number;
+    /** Pin longitude in WGS84 degrees. */
     lng: number;
+    /** Display label inside `[label](geo:...)` (sanitized before serialization). */
     label: string;
+    /** Optional plain-text note appended on the same line after any inline tags. */
     note?: string;
+    /** Optional inline tags (normalized to `#tag` format and deduplicated). */
     tags?: string[];
 };
 
+/** Contiguous range of Markdown lines containing inline geolocations detected around a cursor or selection. */
 export type DetectedGeoList = {
+    /** Inclusive 0-based first line index of the detected pin list/selection. */
     startLine: number;
+    /** Inclusive 0-based last line index of the detected pin list/selection. */
     endLine: number;
+    /** Total count of non-fenced inline `geo:` links inside `[startLine, endLine]`. */
     pinCount: number;
+    /** Text of the nearest preceding non-fenced Markdown heading above `startLine`, or `null` if none. */
     heading: string | null;
 };
 
@@ -55,18 +106,38 @@ const LIST_ITEM_PREFIX_REGEX = /^(\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?)/;
 const HEADING_LINE_REGEX = /^#{1,6}\s+(.+?)\s*#*\s*$/;
 const FENCE_LINE_REGEX = /^\s*(`{3,}|~{3,})/;
 
+/**
+ * Wrap longitude into `[-180, 180]` via Leaflet's `.wrap()` and clamp latitude to `[-90, 90]`,
+ * preserving optional altitude.
+ * @param latlng Raw Leaflet coordinate that may have wrapped across the antimeridian.
+ * @returns A normalized `leaflet.LatLng` guaranteed to satisfy `verifyLocation`.
+ */
 export function normalizeLatLng(latlng: leaflet.LatLng): leaflet.LatLng {
     const wrapped = latlng.wrap();
     const clampedLat = Math.max(-90, Math.min(90, wrapped.lat));
     return new leaflet.LatLng(clampedLat, wrapped.lng, wrapped.alt);
 }
 
+/**
+ * Format a latitude/longitude pair as `"lat,lng"` rounded to 6 decimal places (~0.11 m precision)
+ * without trailing zeroes.
+ * @param lat Latitude in WGS84 degrees.
+ * @param lng Longitude in WGS84 degrees.
+ * @returns Compact comma-separated coordinate pair suitable for `(geo:lat,lng)`.
+ */
 export function formatCoordinatePair(lat: number, lng: number): string {
     const roundedLat = Number(lat.toFixed(6));
     const roundedLng = Number(lng.toFixed(6));
     return `${roundedLat},${roundedLng}`;
 }
 
+/**
+ * Sanitize a pin label so it can safely appear inside Markdown `[label](geo:...)` link brackets.
+ * Collapses newlines to spaces, strips square brackets `[` / `]`, and removes trailing backslashes
+ * that would otherwise escape the closing `]`.
+ * @param label Raw user-entered pin label.
+ * @returns Single-line bracket-safe label string.
+ */
 export function sanitizePinLabel(label: string): string {
     return label
         .replace(/[\r\n]+/g, ' ')
@@ -76,10 +147,23 @@ export function sanitizePinLabel(label: string): string {
         .trim();
 }
 
+/**
+ * Collapse embedded newlines in a pin note into single spaces and trim surrounding whitespace
+ * so the note remains on the pin's single Markdown line.
+ * @param note Raw user-entered note text.
+ * @returns Single-line trimmed note string.
+ */
 export function sanitizePinNote(note: string): string {
     return note.replace(/[\r\n]+/g, ' ').trim();
 }
 
+/**
+ * Normalize a list of raw tag strings into unique `#tag` tokens.
+ * Strips optional leading `tag:` prefixes, redundant `#` signs, and internal whitespace, then
+ * deduplicates case-insensitively while preserving the first-seen casing.
+ * @param tags Raw tag array, or `undefined`.
+ * @returns Deduplicated array of normalized `#tag` strings.
+ */
 export function normalizePinTags(tags: string[] | undefined): string[] {
     if (!tags || tags.length === 0) return [];
     const seen = new Set<string>();
@@ -101,6 +185,13 @@ export function normalizePinTags(tags: string[] | undefined): string[] {
     return result;
 }
 
+/**
+ * Generate a default label for a newly dropped pin according to user settings.
+ * @param format Configured label style (`'time'` -> `HH:MM`, `'sequential'` -> `Pin N`, `'empty'` -> `''`).
+ * @param existingPinCount Number of existing pins in the target note (used for `'sequential'`).
+ * @param now Reference timestamp for `'time'` formatting (defaults to `new Date()`).
+ * @returns Generated default label string.
+ */
 export function formatDefaultPinLabel(
     format: QuickPinLabelFormat,
     existingPinCount: number,
@@ -119,6 +210,13 @@ export function formatDefaultPinLabel(
     }
 }
 
+/**
+ * Serialize a {@link PinLineData} record into a single Markdown line:
+ * `<prefix>[label](geo:lat,lng) #tag1 #tag2 note`.
+ * @param pin Pin coordinates, label, optional tags, and optional note.
+ * @param options Formatting controls: explicit `prefix` overrides `asBullet`; when omitted, `asBullet` defaults to `true` (`'- '`).
+ * @returns Formatted single-line Markdown string (without a trailing newline).
+ */
 export function formatPinLine(
     pin: PinLineData,
     options: { asBullet?: boolean; prefix?: string } = {},
@@ -145,9 +243,15 @@ export function formatPinLine(
 }
 
 /**
- * Given a single Markdown line and the character index immediately after a matched
- * inline geolocation (including any `tag:...` tokens), extracts standard `#tags`
- * and plain-text notes written adjacent to that pin on the same line.
+ * Extract standard `#tags` and plain-text notes written adjacent to an inline geolocation link
+ * on the same Markdown line.
+ *
+ * Scans only up to the start of any subsequent `[...](geo:` link on the same line so multi-pin
+ * lines do not bleed tags or notes across adjacent pins, and strips a single decorative leading
+ * separator (`-`, `–`, `—`, `:`) between the link and the note.
+ * @param lineText Full text of the Markdown line containing the matched geolocation.
+ * @param afterMatchIndex 0-based character index in `lineText` immediately following the matched geolocation (including any `tag:...` tokens).
+ * @returns Object `{ tags, note }` containing deduplicated `#tags` and the cleaned inline note.
  */
 export function parseInlinePinTail(
     lineText: string,
@@ -190,6 +294,17 @@ export function parseInlinePinTail(
     return { tags, note };
 }
 
+/**
+ * Find the best-matching inline `geo:` regex match within a single Markdown line given coordinate
+ * tolerance and optional label constraints.
+ * @param line Single Markdown line to search.
+ * @param expectedLat Target latitude in degrees.
+ * @param expectedLng Target longitude in degrees.
+ * @param toleranceDeg Maximum allowed absolute difference in both latitude and longitude (degrees).
+ * @param expectedLabel Optional expected pin label used to disambiguate co-located pins.
+ * @param requireLabel When `true`, returns `null` if no coordinate-matching link also matches `expectedLabel`.
+ * @returns The matched `RegExpMatchArray`, or `null` if no candidate satisfies the constraints.
+ */
 function findMatchingGeoLinkInLine(
     line: string,
     expectedLat: number,
@@ -224,6 +339,22 @@ function findMatchingGeoLinkInLine(
     return candidates[0];
 }
 
+/**
+ * Locate an existing inline pin across `lines` using a 3-pass disambiguation strategy expanding
+ * outward from `hintLine`:
+ * 1. Tight tolerance (`1e-5°`, ~1.1 m) + exact sanitized label (when `expectedLabel` is provided).
+ * 2. Wider tolerance (`1e-4°`, ~11 m) + exact sanitized label.
+ * 3. Tight tolerance (`1e-5°`, ~1.1 m) coordinate-only fallback in case the user renamed the label externally.
+ *
+ * Each pass checks `start` (offset 0) first before radiating outward `start ± offset`, so line 0
+ * and post-shrink final lines are never skipped when concurrent edits shift line numbers.
+ * @param lines Note lines split on `'\n'`.
+ * @param hintLine Optional 0-based line index hint (clamped into `[0, lines.length - 1]`).
+ * @param expectedLat Target latitude in degrees.
+ * @param expectedLng Target longitude in degrees.
+ * @param expectedLabel Optional previous pin label for disambiguation.
+ * @returns `{ lineIndex, match }` for the resolved pin, or `null` if not found.
+ */
 function resolvePinLineIndex(
     lines: string[],
     hintLine: number | undefined,
@@ -284,6 +415,20 @@ function resolvePinLineIndex(
     return null;
 }
 
+/**
+ * Pure string transformation that locates an existing inline pin via {@link resolvePinLineIndex}
+ * and rewrites it with `updatedPin`.
+ *
+ * When the pin is the sole item on a bullet/indented line, preserves its existing list/indentation
+ * prefix and rewrites the whole line. On prose or multi-pin lines, replaces only the matched link
+ * and its tail up to the next `geo:` link so surrounding prose and sibling pins remain intact.
+ * @param content Full Markdown note text.
+ * @param hintLine Optional 0-based line index hint.
+ * @param oldLatLng Previous pin coordinates used to locate the pin.
+ * @param updatedPin New coordinates, label, tags, and note to write.
+ * @param expectedLabel Optional previous label to disambiguate co-located pins.
+ * @returns `{ updatedContent, lineIndex }`, or `null` if no matching pin was found.
+ */
 export function replacePinInContent(
     content: string,
     hintLine: number | undefined,
@@ -337,6 +482,18 @@ export function replacePinInContent(
     };
 }
 
+/**
+ * Pure string transformation that removes a located inline pin from Markdown content.
+ *
+ * Deletes the entire line when the pin is the sole item on a bullet or standalone line; on
+ * prose or multi-pin lines, splices out only the matched link while preserving leading indentation
+ * and collapsing doubled spaces.
+ * @param content Full Markdown note text.
+ * @param hintLine Optional 0-based line index hint.
+ * @param oldLatLng Pin coordinates used to locate the pin.
+ * @param expectedLabel Optional pin label to disambiguate co-located pins.
+ * @returns `{ updatedContent, removedLineIndex }`, or `null` if no matching pin was found.
+ */
 export function deletePinInContent(
     content: string,
     hintLine: number | undefined,
@@ -386,8 +543,14 @@ export function deletePinInContent(
 }
 
 /**
- * Updates only the `(geo:lat,lng)` coordinates of an existing inline pin without
- * altering its label, `tag:...` / `#tag` syntax, or surrounding prose.
+ * Pure string transformation that updates only the `(geo:lat,lng)` coordinates of an existing
+ * inline pin without altering its label, `tag:...` / `#tag` syntax, or surrounding prose.
+ * @param content Full Markdown note text.
+ * @param hintLine Optional 0-based line index hint.
+ * @param oldLatLng Previous pin coordinates used to locate the pin.
+ * @param newLatLng Replacement coordinates to format into `(geo:lat,lng)`.
+ * @param expectedLabel Optional pin label to disambiguate co-located pins.
+ * @returns `{ updatedContent, lineIndex }`, or `null` if the pin could not be found or lacks a `(geo:` substring.
  */
 export function updatePinCoordsInContent(
     content: string,
@@ -424,9 +587,11 @@ export function updatePinCoordsInContent(
 }
 
 /**
- * Returns the line index immediately AFTER YAML frontmatter (or 0 if none exists).
- * If frontmatter exists and ends on the last line of the file (no trailing newline),
- * returns `lines.length`.
+ * Compute the 0-based line index immediately after YAML frontmatter (`---` ... `---` or `...`).
+ * Returns `0` when no valid closing frontmatter block exists, or `lines.length` when frontmatter
+ * ends on the very last line of the file with no trailing newline.
+ * @param lines Note lines split on `'\n'`.
+ * @returns First 0-based line index belonging to the Markdown body (or `lines.length` if EOF).
  */
 export function findYamlFrontmatterEndLine(lines: string[]): number {
     if (lines.length < 2 || lines[0].trim() !== '---') return 0;
@@ -440,8 +605,11 @@ export function findYamlFrontmatterEndLine(lines: string[]): number {
 }
 
 /**
- * Computes a boolean mask marking every line inside a fenced code block (``` or ~~~)
- * so `# comments` in code blocks are never misparsed as Markdown headings.
+ * Compute a boolean mask marking every line inside a fenced code block (```` ``` ```` or `~~~`,
+ * matching fence character and closing length `>=` opening length) so `# comments` inside code
+ * blocks are never misparsed as Markdown headings or pin lists.
+ * @param lines Note lines split on `'\n'`.
+ * @returns Boolean array parallel to `lines` where `true` marks fence delimiters and fenced body lines.
  */
 function computeFencedLineMask(lines: string[]): boolean[] {
     const insideFence: boolean[] = new Array<boolean>(lines.length).fill(false);
@@ -474,6 +642,16 @@ function computeFencedLineMask(lines: string[]): boolean[] {
     return insideFence;
 }
 
+/**
+ * Pure string transformation that appends a formatted pin line either at the end of a target
+ * Markdown heading section (skipping YAML frontmatter and fenced code blocks, and trimming
+ * trailing blank lines so list items stay contiguous) or at the end of the note if `heading`
+ * is omitted or not found.
+ * @param content Full Markdown note text.
+ * @param pinLine Pre-formatted single-line pin text (e.g. from {@link formatPinLine}).
+ * @param heading Optional case-insensitive heading text under which to insert `pinLine`.
+ * @returns `{ updatedContent, insertedLine }` with the 0-based line index where `pinLine` was inserted.
+ */
 export function appendPinToContent(
     content: string,
     pinLine: string,
@@ -534,17 +712,32 @@ export function appendPinToContent(
     };
 }
 
+/**
+ * Test whether a line starts with a Markdown unordered, ordered, or task list prefix.
+ * @param line Single Markdown line.
+ * @returns `true` if `line` begins with a list marker prefix.
+ */
 function isListLine(line: string): boolean {
     return LIST_ITEM_PREFIX_REGEX.test(line);
 }
 
+/**
+ * Count inline `geo:` links matched by `regex.INLINE_LOCATION_WITH_TAGS` on a single line.
+ * @param line Single Markdown line.
+ * @returns Number of inline geolocation matches on `line`.
+ */
 function countGeoLinksInLine(line: string): number {
     return Array.from(line.matchAll(regex.INLINE_LOCATION_WITH_TAGS)).length;
 }
 
 /**
- * Detects a contiguous list (or explicit selection) containing inline geolocations
- * around the cursor, along with the nearest preceding non-fenced heading if any.
+ * Detect a contiguous Markdown list (or explicit line selection) containing at least one
+ * non-fenced inline geolocation around `cursorLine`, along with the nearest preceding non-fenced
+ * Markdown heading above the list (never crossing into YAML frontmatter).
+ * @param lines Note lines split on `'\n'`.
+ * @param cursorLine 0-based cursor line index used when `selection` is omitted.
+ * @param selection Optional explicit inclusive line range (`fromLine`..`toLine`) overriding contiguous expansion.
+ * @returns A {@link DetectedGeoList} descriptor, or `null` if the cursor/selection contains no non-fenced inline pins.
  */
 export function detectGeoListRange(
     lines: string[],
@@ -613,6 +806,12 @@ export function detectGeoListRange(
     return { startLine, endLine, pinCount, heading };
 }
 
+/**
+ * Escape backslashes and double quotes for safe embedding inside a double-quoted Map View query clause.
+ * Strips trailing backslashes first so `boon-js` never mistakes a trailing `\\"` for an escaped closing quote.
+ * @param value Raw text value (such as a heading name).
+ * @returns Escaped string safe inside `"..."` in a Map View query.
+ */
 export function escapeQueryQuotes(value: string): string {
     // Strip trailing backslashes so boon-js never mistakes a trailing `\\"` for an escaped quote
     return value
@@ -621,18 +820,36 @@ export function escapeQueryQuotes(value: string): string {
         .replace(/"/g, '\\"');
 }
 
+/** Coordinates and text payload describing an atomic editor insertion for quick GPS pin drops. */
 export type EditorInsertionPlan = {
+    /** 0-based line index where `insertText` should be spliced in. */
     insertLine: number;
+    /** 0-based character column on `insertLine` where `insertText` starts. */
     insertCh: number;
+    /** Exact Markdown snippet (including any leading/trailing newlines or bullet prefix) to insert. */
     insertText: string;
+    /** 0-based line index where the editor cursor should be placed after insertion. */
     cursorLine: number;
+    /** 0-based character column where the editor cursor should be placed after insertion. */
     cursorCh: number;
+    /** 0-based line index of the newly inserted pin tracked for subsequent GPS coordinate refinement. */
     trackedLine: number;
 };
 
 /**
- * Computes a YAML-frontmatter-safe, heading-safe insertion plan for one-tap
- * quick GPS drops in the Markdown editor.
+ * Compute a YAML-frontmatter-safe, heading-safe {@link EditorInsertionPlan} for one-tap
+ * quick GPS drops in Obsidian's Markdown editor.
+ *
+ * Handles three structural cases:
+ * 1. Frontmatter ending on the final line of the file without a trailing newline (appends `\n`).
+ * 2. Cursor currently inside YAML frontmatter (relocates cleanly onto or above the first body line).
+ * 3. Normal body cursor (reuses empty bullet lines, fills blank lines, inserts above a heading when
+ *    at column 0, starts a new bullet line at EOL, or inserts inline mid-line).
+ * @param content Full current Markdown editor text.
+ * @param rawCursor Current 0-based `{ line, ch }` editor cursor position.
+ * @param asBullet Whether quick pins should be formatted as Markdown `- ` bullet items.
+ * @param pendingLink Placeholder or resolved Markdown `[label](geo:...)` link text to insert.
+ * @returns Pure {@link EditorInsertionPlan} describing insertion point, text, final cursor, and tracked line.
  */
 export function computeQuickDropInsertion(
     content: string,
@@ -750,6 +967,17 @@ export function computeQuickDropInsertion(
     };
 }
 
+/**
+ * Atomically update only the `(geo:lat,lng)` coordinates of an existing inline pin inside a vault
+ * note via `app.vault.process`, leaving its label, tags, and surrounding prose untouched.
+ * @param app Obsidian `App` instance.
+ * @param file Target Markdown vault file.
+ * @param hintLine Optional 0-based line index hint.
+ * @param oldLatLng Previous pin coordinates used to locate the pin.
+ * @param newLatLng Replacement coordinates.
+ * @param expectedLabel Optional previous label to disambiguate co-located pins.
+ * @returns Promise resolving to `{ lineIndex }` where the pin was updated, or `null` if not found.
+ */
 export async function updatePinCoordsInNote(
     app: App,
     file: TFile,
@@ -774,6 +1002,12 @@ export async function updatePinCoordsInNote(
     return resultLine !== null ? { lineIndex: resultLine } : null;
 }
 
+/**
+ * Build a fenced ```` ```mapview ```` code block configured in `listMode` scoped to the current
+ * note (`path:"$filename$"`) and optionally narrowed to a specific heading section.
+ * @param options Optional heading filter, sequential line-connection flag (defaults to `true`), and height in pixels (defaults to `320`).
+ * @returns Fenced Markdown `mapview` code block string.
+ */
 export function buildEmbeddedListMapCodeBlock(
     options: {
         heading?: string | null;
@@ -796,6 +1030,19 @@ export function buildEmbeddedListMapCodeBlock(
     return `\`\`\`mapview\n${JSON.stringify(payload)}\n\`\`\``;
 }
 
+/**
+ * Append a newly formatted inline pin line to a vault note using `app.vault.process`.
+ *
+ * Ensures inline-location frontmatter is present via `verifyOrAddFrontMatterForInline` *before*
+ * running {@link appendPinToContent} so the returned 0-based `lineIndex` reflects any frontmatter
+ * lines that were added at the top of the file.
+ * @param app Obsidian `App` instance.
+ * @param file Target Markdown vault file.
+ * @param settings Plugin settings used by `verifyOrAddFrontMatterForInline`.
+ * @param pin Structured pin data to serialize.
+ * @param options Optional target `heading` and `asBullet` flag (defaults to `true`).
+ * @returns Promise resolving to `{ lineIndex, lineText }` of the inserted pin.
+ */
 export async function appendPinToNote(
     app: App,
     file: TFile,
@@ -817,6 +1064,17 @@ export async function appendPinToNote(
     return { lineIndex: insertedLine, lineText: pinLine };
 }
 
+/**
+ * Atomically replace an existing inline pin (coordinates, label, tags, and note) in a vault file
+ * via `app.vault.process` and {@link replacePinInContent}.
+ * @param app Obsidian `App` instance.
+ * @param file Target Markdown vault file.
+ * @param hintLine Optional 0-based line index hint.
+ * @param oldLatLng Previous coordinates used to locate the pin.
+ * @param updatedPin Updated pin data to serialize.
+ * @param expectedLabel Optional previous label to disambiguate co-located pins.
+ * @returns Promise resolving to `{ lineIndex }` where the pin was updated, or `null` if not found.
+ */
 export async function updatePinInNote(
     app: App,
     file: TFile,
@@ -841,6 +1099,16 @@ export async function updatePinInNote(
     return resultLine !== null ? { lineIndex: resultLine } : null;
 }
 
+/**
+ * Atomically delete an existing inline pin from a vault file via `app.vault.process` and
+ * {@link deletePinInContent}.
+ * @param app Obsidian `App` instance.
+ * @param file Target Markdown vault file.
+ * @param hintLine Optional 0-based line index hint.
+ * @param oldLatLng Pin coordinates used to locate the pin.
+ * @param expectedLabel Optional label to disambiguate co-located pins.
+ * @returns Promise resolving to `true` if a matching pin was removed, or `false` if not found.
+ */
 export async function deletePinFromNote(
     app: App,
     file: TFile,

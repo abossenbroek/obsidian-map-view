@@ -1,3 +1,11 @@
+/**
+ * @module settingsTab
+ *
+ * Obsidian settings tab UI for Map View.
+ * Renders all plugin configuration controls, dynamic list editors for map
+ * sources, custom "Open In" actions, and URL parsing rules, plus launchers for
+ * Svelte dialogs (Display Rules and Offline Storage manager).
+ */
 import {
     App,
     DropdownComponent,
@@ -22,22 +30,43 @@ import {
 import { SvelteModal } from 'src/svelte';
 import DisplayRules from './components/DisplayRules.svelte';
 
+/**
+ * Obsidian `PluginSettingTab` subclass managing Map View's settings panel and
+ * deferred map refresh when tile/cluster/provider settings change.
+ */
 export class SettingsTab extends PluginSettingTab {
     plugin: MapViewPlugin;
     private refreshPluginOnHide: boolean = false;
 
+    /**
+     * Creates the Map View settings tab.
+     *
+     * @param app Obsidian application instance.
+     * @param plugin Active Map View plugin instance whose settings are edited and saved.
+     */
     constructor(app: App, plugin: MapViewPlugin) {
         super(app, plugin);
         this.plugin = plugin;
     }
 
-    // Map View's settings tab includes dynamic list editors and Svelte modals
-    // rendered by display(); returning an empty list ensures Obsidian 1.13+
-    // falls back to display().
+    /**
+     * Intentionally returns an empty array so Obsidian 1.13+ falls back to
+     * `display()`, which is required for Map View's dynamic list editors and
+     * Svelte modal launchers.
+     *
+     * @returns Empty array signaling fallback to imperative `display()` rendering.
+     */
     getSettingDefinitions(): unknown[] {
         return [];
     }
 
+    /**
+     * Rebuilds the entire Map View settings pane inside `this.containerEl`,
+     * covering geocoding, note templates, clustering/zoom, geolinks, hover
+     * previews, pane/tab behaviors, tile sources, "Open In" URLs, URL parsing
+     * rules, display rules, paths/GeoJSON, routing, offline tiles, GPS/quick
+     * pin-drop options, and debug logging.
+     */
     display(): void {
         const { containerEl } = this;
 
@@ -1151,6 +1180,11 @@ export class SettingsTab extends PluginSettingTab {
             });
     }
 
+    /**
+     * Triggered when the settings tab closes. Refreshes an open Map View if
+     * any map-affecting setting (such as tile sources, zoom limits, or cluster
+     * previews) was modified during the session.
+     */
     hide() {
         if (this.refreshPluginOnHide) {
             const mapView = this.findMapView();
@@ -1158,6 +1192,11 @@ export class SettingsTab extends PluginSettingTab {
         }
     }
 
+    /**
+     * Finds the first open Map View leaf in the workspace.
+     *
+     * @returns First open `BaseMapView` instance, or `null` if no Map View leaf is currently open.
+     */
     findMapView() {
         const mapViews = this.app.workspace.getLeavesOfType(
             consts.MAP_VIEW_NAME,
@@ -1168,6 +1207,14 @@ export class SettingsTab extends PluginSettingTab {
         return null;
     }
 
+    /**
+     * Re-renders the editable list of tile map sources inside `containerEl`.
+     * Clamps edited `maxZoom` values to `[0, MAX_ZOOM]`, marks
+     * `refreshPluginOnHide`, and hides the Delete button for built-in preset
+     * sources (`setting.preset === true`).
+     *
+     * @param containerEl Container element cleared and repopulated with tile source rows.
+     */
     refreshMapSourceSettings(containerEl: HTMLElement) {
         containerEl.empty();
         for (const setting of this.plugin.settings.mapSources) {
@@ -1236,6 +1283,12 @@ export class SettingsTab extends PluginSettingTab {
         }
     }
 
+    /**
+     * Re-renders the editable list of custom "Open In" external URL templates
+     * inside `containerEl`.
+     *
+     * @param containerEl Container element cleared and repopulated with "Open In" action rows.
+     */
     refreshOpenInSettings(containerEl: HTMLElement) {
         containerEl.empty();
         for (const setting of this.plugin.settings.openIn) {
@@ -1269,6 +1322,15 @@ export class SettingsTab extends PluginSettingTab {
         }
     }
 
+    /**
+     * Re-renders the editable list of URL parsing rules inside `containerEl`.
+     * Automatically appends any missing default rules from
+     * `DEFAULT_SETTINGS.urlParsingRules` (persisting settings if updated),
+     * toggles secondary content-parsing controls for `'fetch'` rules, and
+     * prevents deletion of preset rules (`setting.preset === true`).
+     *
+     * @param containerEl Container element cleared and repopulated with URL parsing rule editors.
+     */
     refreshUrlParsingRules(containerEl: HTMLElement) {
         containerEl.empty();
         const parsingRules = this.plugin.settings.urlParsingRules;
