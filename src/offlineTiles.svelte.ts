@@ -147,8 +147,8 @@ async function getBlobFromImageElement(
     image.crossOrigin = 'Anonymous';
     // Wait for the image to be fully loaded
     await image.decode();
-    let bitmap = await createImageBitmap(image);
-    let ctx = helperCanvas.getContext('2d');
+    const bitmap = await createImageBitmap(image);
+    const ctx = helperCanvas.getContext('2d');
     helperCanvas.width = bitmap.width;
     helperCanvas.height = bitmap.height;
     ctx.drawImage(bitmap, 0, 0, bitmap.width, bitmap.height);
@@ -270,7 +270,7 @@ export async function calculateTilesToDownload(
     maxTiles: number,
     signal?: AbortSignal,
 ) {
-    let newTiles: TileInfo[] = [];
+    const newTiles: TileInfo[] = [];
     const MIN_ZOOM = 5;
     fromZoom = Math.max(fromZoom, MIN_ZOOM);
 
@@ -348,7 +348,7 @@ export async function purgeTilesBySettings(settings: PluginSettings) {
         settings.offlineMaxStorageGb === 0
     )
         return 0;
-    let allTiles: StoredTile[] = [];
+    const allTiles: StoredTile[] = [];
     let numPurged = 0;
     let totalSize = 0;
     const sources = settings.mapSources;

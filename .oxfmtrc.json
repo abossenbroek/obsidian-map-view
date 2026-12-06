@@ -1,0 +1,18 @@
+{
+    "$schema": "./node_modules/oxfmt/configuration_schema.json",
+    "printWidth": 80,
+    "tabWidth": 4,
+    "singleQuote": true,
+    "sortPackageJson": false,
+    "svelte": true,
+    "ignorePatterns": [
+        "build/**",
+        ".claude/**",
+        "dist/**",
+        "node_modules/**",
+        "package-lock.json",
+        "docs/.vitepress/dist/**",
+        "docs/.vitepress/cache/**",
+        "main.js"
+    ]
+}

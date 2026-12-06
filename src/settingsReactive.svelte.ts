@@ -15,6 +15,6 @@ import type { PluginSettings } from './settings';
  * @returns Reactive `$state` proxy wrapping `settings`.
  */
 export function makeSettingsReactive(settings: PluginSettings): PluginSettings {
-    let reactive: PluginSettings = $state(settings);
+    const reactive: PluginSettings = $state(settings);
     return reactive;
 }

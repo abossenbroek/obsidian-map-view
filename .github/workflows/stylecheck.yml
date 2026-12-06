@@ -22,7 +22,7 @@ jobs:
             - run: npm ci --ignore-scripts
             - run: npm run stylecheck
 
-    biome:
+    oxlint:
         runs-on: ubuntu-latest
         steps:
             - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -33,20 +33,7 @@ jobs:
                   node-version: 22
                   cache: npm
             - run: npm ci --ignore-scripts
-            - run: npm run biome
-
-    test:
-        runs-on: ubuntu-latest
-        steps:
-            - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-              with:
-                  persist-credentials: false
-            - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-              with:
-                  node-version: 22
-                  cache: npm
-            - run: npm ci --ignore-scripts
-            - run: npm test
+            - run: npm run oxlint
 
     lint:
         runs-on: ubuntu-latest
@@ -59,7 +46,7 @@ jobs:
                   node-version: 22
                   cache: npm
             - run: npm ci --ignore-scripts
-            - run: npm run lint
+            - run: npm run lint:obsidian
 
     doc-lint:
         runs-on: ubuntu-latest
@@ -73,6 +60,32 @@ jobs:
                   cache: npm
             - run: npm ci --ignore-scripts
             - run: npm run doc-lint
+
+    docs-build:
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+              with:
+                  persist-credentials: false
+            - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+              with:
+                  node-version: 22
+                  cache: npm
+            - run: npm ci --ignore-scripts
+            - run: npm run docs:build
+
+    test:
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+              with:
+                  persist-credentials: false
+            - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+              with:
+                  node-version: 22
+                  cache: npm
+            - run: npm ci --ignore-scripts
+            - run: npm test
 
     build:
         runs-on: ubuntu-latest

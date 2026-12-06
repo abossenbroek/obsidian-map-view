@@ -46,14 +46,17 @@ jobs:
             - name: Stylecheck
               run: npm run stylecheck
 
-            - name: Biome check
-              run: npm run biome
+            - name: Oxlint
+              run: npm run oxlint
 
-            - name: Lint
-              run: npm run lint
+            - name: Obsidian lint
+              run: npm run lint:obsidian
 
             - name: Doc lint
               run: npm run doc-lint
+
+            - name: Build docs
+              run: npm run docs:build
 
             - name: Test
               run: npm test

@@ -732,6 +732,7 @@ export function getTagUnderCursor(
  *
  * @param iterables Zero or more iterables to yield sequentially.
  * @returns A single-pass `Iterable` yielding all elements from each input iterable in order.
+ * @yields Each element from the input iterables in sequence.
  */
 export function* combineIterables<T>(...iterables: Iterable<T>[]): Iterable<T> {
     for (const iterable of iterables) {

@@ -68,26 +68,29 @@
 
     function shrinkDisplayRule(rule: DisplayRule) {
         const cleanedRule = structuredClone(rule);
-        const iconDetails = cleanedRule.iconDetails as any;
+        const iconDetails = cleanedRule.iconDetails as Record<string, unknown>;
         for (const key in iconDetails) {
             if (iconDetails[key] === '' || iconDetails[key] === null) {
-                delete cleanedRule.iconDetails[key];
+                delete iconDetails[key];
             }
         }
-        const pathOptions = cleanedRule.pathOptions as any;
+        const pathOptions = cleanedRule.pathOptions as Record<string, unknown>;
         for (const key in pathOptions) {
             if (
                 pathOptions[key] === '' ||
                 pathOptions[key] === null ||
                 pathOptions[key] === 0
             ) {
-                delete (cleanedRule.pathOptions as any)[key];
+                delete pathOptions[key];
             }
         }
-        const badgeOptions = cleanedRule.badgeOptions as any;
+        const badgeOptions = cleanedRule.badgeOptions as Record<
+            string,
+            unknown
+        >;
         for (const key in badgeOptions) {
             if (badgeOptions[key] === '' || badgeOptions[key] === null) {
-                delete (cleanedRule.badgeOptions as any)[key];
+                delete badgeOptions[key];
             }
         }
         return cleanedRule;
@@ -342,8 +345,7 @@
                         }
                     }}
                     rows="10"
-                    style="width: 100%; font-family: monospace;"
-                ></textarea>
+                    style="width: 100%; font-family: monospace;"></textarea>
             </ViewCollapsibleSection>
         </div>
     </div>

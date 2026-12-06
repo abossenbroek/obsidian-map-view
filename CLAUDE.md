@@ -15,11 +15,14 @@ npm run dev-dist
 # Production build
 npm run build
 
-# Code formatting
-npm run prettier
+# Code formatting (Oxfmt)
+npm run format
 
 # Check code formatting
 npm run stylecheck
+
+# Lint (Oxlint + Obsidian ESLint)
+npm run lint
 ```
 
 ## Tech Stack

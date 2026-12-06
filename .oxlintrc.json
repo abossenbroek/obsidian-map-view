@@ -1,0 +1,126 @@
+{
+    "$schema": "./node_modules/oxlint/configuration_schema.json",
+    "plugins": ["typescript", "jsdoc", "oxc"],
+    "categories": {
+        "correctness": "error",
+        "suspicious": "error",
+        "perf": "error"
+    },
+    "env": {
+        "browser": true,
+        "es2022": true,
+        "node": true
+    },
+    "ignorePatterns": [
+        "dist/**",
+        "node_modules/**",
+        "docs/.vitepress/dist/**",
+        "docs/.vitepress/cache/**",
+        "main.js",
+        "*.d.ts",
+        "rollup.config.js"
+    ],
+    "rules": {
+        "no-eval": "error",
+        "no-alert": "error",
+        "no-var": "error",
+        "prefer-const": [
+            "error",
+            {
+                "destructuring": "all"
+            }
+        ],
+        "prefer-arrow-callback": "error",
+        "no-cond-assign": ["error", "always"],
+        "no-return-assign": ["error", "always"],
+        "no-self-compare": "error",
+        "no-fallthrough": "error",
+        "no-redeclare": "error",
+        "no-restricted-globals": [
+            "error",
+            {
+                "name": "isNaN",
+                "message": "Use Number.isNaN() instead."
+            }
+        ],
+        "no-shadow-restricted-names": "error",
+        "no-prototype-builtins": "error",
+        "no-dupe-keys": "error",
+        "array-callback-return": "error",
+        "no-console": [
+            "error",
+            {
+                "allow": ["warn", "error", "debug"]
+            }
+        ],
+        "no-unused-vars": [
+            "error",
+            {
+                "argsIgnorePattern": "^_",
+                "varsIgnorePattern": "^_",
+                "caughtErrorsIgnorePattern": "^_"
+            }
+        ],
+        "no-unused-private-class-members": "error",
+        "no-new": "off",
+        "no-shadow": "off",
+        "no-underscore-dangle": "off",
+        "no-await-in-loop": "off",
+        "oxc/no-map-spread": "off",
+        "typescript/no-explicit-any": "error",
+        "typescript/no-empty-object-type": "error",
+        "typescript/ban-ts-comment": [
+            "error",
+            {
+                "ts-ignore": true,
+                "ts-nocheck": true
+            }
+        ],
+        "typescript/no-unnecessary-type-constraint": "error",
+        "typescript/no-wrapper-object-types": "error",
+        "typescript/no-unsafe-function-type": "error",
+        "oxc/no-accumulating-spread": "error",
+        "jsdoc/check-access": "error",
+        "jsdoc/check-property-names": "error",
+        "jsdoc/check-tag-names": "error",
+        "jsdoc/empty-tags": "error",
+        "jsdoc/implements-on-classes": "error",
+        "jsdoc/no-blank-blocks": "error",
+        "jsdoc/no-defaults": "error",
+        "jsdoc/require-param-name": "error",
+        "jsdoc/require-param-description": "error",
+        "jsdoc/require-returns-description": "error",
+        "jsdoc/require-throws-description": "error",
+        "jsdoc/require-yields": "error",
+        "jsdoc/require-yields-description": "error"
+    },
+    "overrides": [
+        {
+            "files": ["tests/**/*.ts"],
+            "rules": {
+                "typescript/no-explicit-any": "off",
+                "typescript/no-extraneous-class": "off",
+                "no-console": "off",
+                "jsdoc/check-access": "off",
+                "jsdoc/check-property-names": "off",
+                "jsdoc/check-tag-names": "off",
+                "jsdoc/empty-tags": "off",
+                "jsdoc/implements-on-classes": "off",
+                "jsdoc/no-blank-blocks": "off",
+                "jsdoc/no-defaults": "off",
+                "jsdoc/require-param-name": "off",
+                "jsdoc/require-param-description": "off",
+                "jsdoc/require-returns-description": "off",
+                "jsdoc/require-throws-description": "off",
+                "jsdoc/require-yields": "off",
+                "jsdoc/require-yields-description": "off"
+            }
+        },
+        {
+            "files": ["scripts/**/*.mjs"],
+            "rules": {
+                "no-console": "off"
+            }
+        }
+    ]
+}
