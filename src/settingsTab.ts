@@ -10,6 +10,7 @@ import {
     App,
     DropdownComponent,
     Notice,
+    Platform,
     PluginSettingTab,
     Setting,
     type SplitDirection,
@@ -22,12 +23,25 @@ import MapViewPlugin from 'src/main';
 import { openManagerDialog } from 'src/offlineTiles.svelte';
 import {
     DEFAULT_SETTINGS,
+    getMapSourceType,
+    inferStyleCategory,
     type LinkNamePopupBehavior,
+    type MapSourceType,
+    type MapStyleCategory,
+    migrateVectorStylePresets,
     type OpenBehavior,
+    type ProtomapsFlavor,
     type UrlParsingContentType,
     type UrlParsingRuleType,
 } from 'src/settings';
 import { SvelteModal } from 'src/svelte';
+import {
+    deleteOpfsPmtiles,
+    importPmtilesToOpfs,
+    isOpfsSupported,
+    isOpfsWriteSupported,
+    listOpfsPmtiles,
+} from 'src/vector/pmtilesSource';
 import DisplayRules from './components/DisplayRules.svelte';
 
 /**
@@ -743,18 +757,39 @@ export class SettingsTab extends PluginSettingTab {
             .setDesc(mapSourcesDesc);
 
         let mapSourcesDiv: HTMLDivElement = null;
-        new Setting(containerEl).addButton((component) =>
-            component.setButtonText('New map source').onClick(() => {
-                this.plugin.settings.mapSources.push({
-                    name: '',
-                    urlLight: '',
-                    maxZoom: DEFAULT_MAX_TILE_ZOOM,
-                    currentMode: 'auto',
-                });
-                this.refreshMapSourceSettings(mapSourcesDiv);
-                this.refreshPluginOnHide = true;
-            }),
-        );
+        new Setting(containerEl)
+            .addButton((component) =>
+                component.setButtonText('New map source').onClick(() => {
+                    this.plugin.settings.mapSources.push({
+                        name: '',
+                        type: 'raster',
+                        styleCategory: 'light',
+                        urlLight: '',
+                        maxZoom: DEFAULT_MAX_TILE_ZOOM,
+                        currentMode: 'auto',
+                    });
+                    this.refreshMapSourceSettings(mapSourcesDiv);
+                    this.refreshPluginOnHide = true;
+                }),
+            )
+            .addButton((component) =>
+                component
+                    .setButtonText('Restore FOSS vector presets')
+                    .onClick(async () => {
+                        this.plugin.settings.vectorPresetsMigrated = false;
+                        const report = migrateVectorStylePresets(
+                            this.plugin.settings,
+                        );
+                        await this.plugin.saveSettings();
+                        this.refreshMapSourceSettings(mapSourcesDiv);
+                        this.refreshPluginOnHide = true;
+                        new Notice(
+                            report.addedPresets > 0
+                                ? `Map View: added ${report.addedPresets} FOSS vector/basemap preset(s).`
+                                : 'Map View: all built-in FOSS vector presets are already present.',
+                        );
+                    }),
+            );
         mapSourcesDiv = containerEl.createDiv();
         this.refreshMapSourceSettings(mapSourcesDiv);
 
@@ -1037,6 +1072,168 @@ export class SettingsTab extends PluginSettingTab {
                     });
             });
 
+        new Setting(containerEl)
+            .setHeading()
+            .setName('Offline Vector Basemaps (PMTiles)')
+            .setDesc(
+                'Use single-file .pmtiles vector archives for 100% offline, zero-CDN maps with native Light/Dark switching. On desktop, reference external paths like ~/Maps/region.pmtiles (keeps Obsidian Sync clean). On mobile, import .pmtiles into device-local OPFS storage for O(1)-RAM streaming.',
+            );
+
+        if (Platform.isDesktopApp) {
+            let localName = '';
+            let localPath = '';
+            let localFlavor: ProtomapsFlavor = 'light';
+            new Setting(containerEl)
+                .setName('Add local offline .pmtiles basemap (Desktop)')
+                .setDesc(
+                    'Enter an external path (e.g. ~/Maps/highveld.pmtiles) or a vault-relative path.',
+                )
+                .addText((text) => {
+                    text.setPlaceholder('Name (e.g. Offline Highveld)')
+                        .onChange((val) => {
+                            localName = val.trim();
+                        })
+                        .inputEl.addClass('mv-setting-input-medium');
+                })
+                .addText((text) => {
+                    text.setPlaceholder('~/Maps/highveld.pmtiles').onChange(
+                        (val) => {
+                            localPath = val.trim();
+                        },
+                    );
+                })
+                .addDropdown((dropdown) => {
+                    dropdown
+                        .addOption('light', 'Light')
+                        .addOption('dark', 'Dark')
+                        .addOption('grayscale', 'Grayscale')
+                        .addOption('white', 'White')
+                        .addOption('black', 'Black')
+                        .setValue(localFlavor)
+                        .onChange((val) => {
+                            localFlavor = val as ProtomapsFlavor;
+                        });
+                })
+                .addButton((btn) => {
+                    btn.setButtonText('Add basemap')
+                        .setCta()
+                        .onClick(async () => {
+                            if (!localPath) {
+                                new Notice(
+                                    'Please enter a path to a .pmtiles archive first.',
+                                );
+                                return;
+                            }
+                            const derivedName =
+                                localName ||
+                                localPath
+                                    .split(/[/\\]/)
+                                    .pop()
+                                    ?.replace(/\.pmtiles$/i, '') ||
+                                'Offline PMTiles';
+                            this.plugin.settings.mapSources.push({
+                                name: derivedName,
+                                type: 'pmtiles',
+                                styleCategory:
+                                    localFlavor === 'dark' ||
+                                    localFlavor === 'black'
+                                        ? 'dark'
+                                        : 'light',
+                                urlLight: localPath,
+                                vectorFlavor: localFlavor,
+                                offlineOnly: true,
+                                maxZoom: 19,
+                                currentMode: 'auto',
+                            });
+                            await this.plugin.saveSettings();
+                            this.refreshMapSourceSettings(mapSourcesDiv);
+                            this.refreshPluginOnHide = true;
+                            new Notice(
+                                `Added offline PMTiles basemap "${derivedName}".`,
+                            );
+                        });
+                });
+        }
+
+        const opfsListDiv = containerEl.createDiv('mv-opfs-list');
+        const opfsFileInput = containerEl.createEl('input', {
+            type: 'file',
+            cls: 'mv-opfs-file-input',
+        });
+        // On iOS Safari/WKWebView, `.pmtiles` is an unregistered UTI and setting `accept=".pmtiles"` greys files out.
+        if (!Platform.isMobileApp) {
+            opfsFileInput.accept = '.pmtiles';
+        }
+        opfsFileInput.addEventListener('change', () => {
+            const file = opfsFileInput.files?.[0];
+            opfsFileInput.value = '';
+            if (!file) return;
+            void (async () => {
+                try {
+                    new Notice(
+                        `Importing "${file.name}" into device offline storage (OPFS)...`,
+                        4000,
+                    );
+                    const imported = await importPmtilesToOpfs(file);
+                    const exists = this.plugin.settings.mapSources.some(
+                        (s) => s.urlLight === imported.uri,
+                    );
+                    if (!exists) {
+                        const baseName = imported.name.replace(
+                            /\.pmtiles$/i,
+                            '',
+                        );
+                        this.plugin.settings.mapSources.push({
+                            name: `${baseName} (Offline OPFS)`,
+                            type: 'pmtiles',
+                            styleCategory: 'light',
+                            urlLight: imported.uri,
+                            vectorFlavor: 'light',
+                            offlineOnly: true,
+                            maxZoom: 19,
+                            currentMode: 'auto',
+                        });
+                        await this.plugin.saveSettings();
+                        this.refreshMapSourceSettings(mapSourcesDiv);
+                    }
+                    this.refreshPluginOnHide = true;
+                    this.plugin.refreshAllMapViews();
+                    await this.refreshOpfsPmtilesList(
+                        opfsListDiv,
+                        mapSourcesDiv,
+                    );
+                    new Notice(
+                        `Imported "${imported.name}" (${(imported.sizeBytes / (1024 * 1024)).toFixed(1)} MB) to device storage.`,
+                    );
+                } catch (err) {
+                    new Notice(
+                        `Failed to import .pmtiles: ${err instanceof Error ? err.message : String(err)}`,
+                        7000,
+                    );
+                }
+            })();
+        });
+
+        const opfsCanWrite = isOpfsWriteSupported();
+        new Setting(containerEl)
+            .setName('Import .pmtiles to device storage (OPFS)')
+            .setDesc(
+                opfsCanWrite
+                    ? 'Copy a .pmtiles archive into local Origin Private File System storage (excluded from Obsidian Sync; works on iOS, Android, and Desktop).'
+                    : 'OPFS writing is not supported in this browser/WebView.',
+            )
+            .addButton((btn) => {
+                btn.setButtonText('Import .pmtiles...')
+                    .setDisabled(!opfsCanWrite)
+                    .onClick(() => {
+                        opfsFileInput.click();
+                    });
+            });
+
+        // Move opfsListDiv directly beneath the import setting
+        containerEl.appendChild(opfsListDiv);
+        void this.refreshOpfsPmtilesList(opfsListDiv, mapSourcesDiv);
+
         const gpsTitle = new Setting(containerEl).setHeading().setName('GPS');
         const warningFragment = createFragment((fragment) => {
             fragment.createDiv({ text: 'Requires location permissions.' });
@@ -1230,7 +1427,10 @@ export class SettingsTab extends PluginSettingTab {
     }
 
     /**
-     * Re-renders the editable list of tile map sources inside `containerEl`.
+     * Re-renders the editable list of tile map sources inside `containerEl`,
+     * supporting raster XYZ servers, online FOSS vector styles, hybrid raster +
+     * vector labels, and 100% offline PMTiles archives.
+     *
      * Clamps edited `maxZoom` values to `[0, MAX_ZOOM]`, marks
      * `refreshPluginOnHide`, and hides the Delete button for built-in preset
      * sources (`setting.preset === true`).
@@ -1240,7 +1440,10 @@ export class SettingsTab extends PluginSettingTab {
     refreshMapSourceSettings(containerEl: HTMLElement) {
         containerEl.empty();
         for (const setting of this.plugin.settings.mapSources) {
-            const controls = new Setting(containerEl)
+            const card = containerEl.createDiv('mv-map-source-card');
+            const sourceType = getMapSourceType(setting);
+
+            const row1 = new Setting(card)
                 .addText((component) => {
                     component
                         .setPlaceholder('Name')
@@ -1252,38 +1455,51 @@ export class SettingsTab extends PluginSettingTab {
                         })
                         .inputEl.addClass('mv-setting-input-medium');
                 })
-                .addText((component) => {
+                .addDropdown((component) => {
                     component
-                        .setPlaceholder('URL (light/default)')
-                        .setValue(setting.urlLight)
+                        .addOption('raster', 'Raster XYZ')
+                        .addOption('vector-style', 'Vector Style')
+                        .addOption('pmtiles', 'Offline PMTiles')
+                        .setValue(sourceType)
                         .onChange(async (value: string) => {
-                            setting.urlLight = value;
+                            const nextType = value as MapSourceType;
+                            setting.type = nextType;
+                            if (nextType === 'pmtiles') {
+                                setting.offlineOnly = true;
+                                setting.vectorFlavor ??= 'light';
+                            } else {
+                                setting.offlineOnly = false;
+                            }
+                            this.refreshPluginOnHide = true;
+                            await this.plugin.saveSettings();
+                            this.refreshMapSourceSettings(containerEl);
+                        });
+                })
+                .addDropdown((component) => {
+                    component
+                        .addOption('light', 'Light')
+                        .addOption('dark', 'Dark')
+                        .addOption('topo', 'Topo')
+                        .addOption('height', 'Height')
+                        .addOption('satellite', 'Satellite')
+                        .setValue(inferStyleCategory(setting))
+                        .onChange(async (value: string) => {
+                            setting.styleCategory = value as MapStyleCategory;
                             this.refreshPluginOnHide = true;
                             await this.plugin.saveSettings();
                         });
                 })
                 .addText((component) => {
                     component
-                        .setPlaceholder('URL (dark) (opt.)')
-                        .setValue(setting.urlDark)
-                        .onChange(async (value: string) => {
-                            setting.urlDark = value;
-                            this.refreshPluginOnHide = true;
-                            await this.plugin.saveSettings();
-                        })
-                        .inputEl.addClass('mv-setting-input-medium');
-                })
-                .addText((component) => {
-                    component
-                        .setPlaceholder('Max Tile Zoom')
+                        .setPlaceholder('Max Zoom')
                         .setValue(
                             (
                                 setting.maxZoom ?? DEFAULT_MAX_TILE_ZOOM
                             ).toString(),
                         )
                         .onChange(async (value: string) => {
-                            let zoom = parseInt(value);
-                            if (typeof zoom == 'number') {
+                            let zoom = parseInt(value, 10);
+                            if (!Number.isNaN(zoom)) {
                                 zoom = Math.min(Math.max(0, zoom), MAX_ZOOM);
                                 setting.maxZoom = zoom;
                                 this.refreshPluginOnHide = true;
@@ -1292,8 +1508,8 @@ export class SettingsTab extends PluginSettingTab {
                         })
                         .inputEl.addClass('mv-setting-input-short');
                 });
-            if (!setting.preset)
-                controls.addButton((component) =>
+            if (!setting.preset) {
+                row1.addButton((component) =>
                     component.setButtonText('Delete').onClick(async () => {
                         this.plugin.settings.mapSources.remove(setting);
                         this.refreshPluginOnHide = true;
@@ -1301,7 +1517,200 @@ export class SettingsTab extends PluginSettingTab {
                         this.refreshMapSourceSettings(containerEl);
                     }),
                 );
-            controls.settingEl.addClass('mv-setting-compact');
+            }
+            row1.settingEl.addClass('mv-setting-compact');
+
+            const lightPlaceholder =
+                sourceType === 'pmtiles'
+                    ? 'Path: ~/Maps/region.pmtiles or opfs://region.pmtiles'
+                    : sourceType === 'vector-style'
+                      ? 'Style JSON URL (e.g. https://tiles.openfreemap.org/styles/bright)'
+                      : 'URL (light/default)';
+
+            const row2 = new Setting(card).addText((component) => {
+                component
+                    .setPlaceholder(lightPlaceholder)
+                    .setValue(setting.urlLight ?? '')
+                    .onChange(async (value: string) => {
+                        setting.urlLight = value;
+                        this.refreshPluginOnHide = true;
+                        await this.plugin.saveSettings();
+                    });
+            });
+
+            if (sourceType !== 'pmtiles') {
+                row2.addText((component) => {
+                    component
+                        .setPlaceholder('URL (dark) (opt.)')
+                        .setValue(setting.urlDark ?? '')
+                        .onChange(async (value: string) => {
+                            setting.urlDark = value;
+                            this.refreshPluginOnHide = true;
+                            await this.plugin.saveSettings();
+                        })
+                        .inputEl.addClass('mv-setting-input-medium');
+                });
+            }
+            row2.settingEl.addClass('mv-setting-compact');
+
+            if (sourceType === 'pmtiles') {
+                const row3 = new Setting(card)
+                    .setName('Offline PMTiles options')
+                    .setDesc(
+                        'Protomaps flavor, optional local PBF glyphs dir (leave empty for TinySDF), and offline-only firewall (always on for local files).',
+                    )
+                    .addDropdown((component) => {
+                        component
+                            .addOption('light', 'Flavor: Light')
+                            .addOption('dark', 'Flavor: Dark')
+                            .addOption('grayscale', 'Flavor: Grayscale')
+                            .addOption('white', 'Flavor: White')
+                            .addOption('black', 'Flavor: Black')
+                            .setValue(setting.vectorFlavor ?? 'light')
+                            .onChange(async (value: string) => {
+                                setting.vectorFlavor = value as ProtomapsFlavor;
+                                this.refreshPluginOnHide = true;
+                                await this.plugin.saveSettings();
+                            });
+                    })
+                    .addText((component) => {
+                        component
+                            .setPlaceholder(
+                                'Local glyphs dir (empty = TinySDF)',
+                            )
+                            .setValue(setting.localGlyphsPath ?? '')
+                            .onChange(async (value: string) => {
+                                setting.localGlyphsPath = value.trim();
+                                this.refreshPluginOnHide = true;
+                                await this.plugin.saveSettings();
+                            })
+                            .inputEl.addClass('mv-setting-input-medium');
+                    })
+                    .addToggle((toggle) => {
+                        toggle
+                            .setTooltip(
+                                'Offline-only firewall: block all outbound remote requests',
+                            )
+                            .setValue(setting.offlineOnly ?? true)
+                            .onChange(async (val) => {
+                                setting.offlineOnly = val;
+                                this.refreshPluginOnHide = true;
+                                await this.plugin.saveSettings();
+                            });
+                    });
+                row3.settingEl.addClass('mv-setting-compact');
+            } else if (sourceType === 'raster') {
+                const row3 = new Setting(card)
+                    .setName('Hybrid vector labels (opt.)')
+                    .addText((component) => {
+                        component
+                            .setPlaceholder(
+                                'Optional FOSS vector style URL for labels',
+                            )
+                            .setValue(setting.hybridLabelStyleUrl ?? '')
+                            .onChange(async (value: string) => {
+                                setting.hybridLabelStyleUrl = value.trim();
+                                this.refreshPluginOnHide = true;
+                                await this.plugin.saveSettings();
+                            });
+                    });
+                row3.settingEl.addClass('mv-setting-compact');
+            }
+        }
+    }
+
+    /**
+     * Populates `containerEl` with all `.pmtiles` archives currently cached in
+     * device-local OPFS storage, providing buttons to add each archive as a map
+     * source or delete it from device storage.
+     *
+     * @param containerEl Host element cleared and repopulated with OPFS archive rows.
+     * @param mapSourcesDiv Map sources list container refreshed when adding a basemap entry.
+     * @returns Promise resolving after the OPFS listing finishes rendering.
+     */
+    async refreshOpfsPmtilesList(
+        containerEl: HTMLElement,
+        mapSourcesDiv: HTMLElement,
+    ): Promise<void> {
+        containerEl.empty();
+        if (!isOpfsSupported()) {
+            return;
+        }
+        try {
+            const entries = await listOpfsPmtiles();
+            if (entries.length === 0) {
+                containerEl.createDiv({
+                    cls: 'mv-opfs-empty',
+                    text: 'No .pmtiles archives imported into device OPFS storage yet.',
+                });
+                return;
+            }
+            for (const entry of entries) {
+                const sizeMb = (entry.sizeBytes / (1024 * 1024)).toFixed(1);
+                const row = new Setting(containerEl)
+                    .setName(entry.name)
+                    .setDesc(`${entry.uri} (${sizeMb} MB)`)
+                    .addButton((btn) => {
+                        btn.setButtonText('Add as basemap').onClick(
+                            async () => {
+                                const already =
+                                    this.plugin.settings.mapSources.some(
+                                        (s) => s.urlLight === entry.uri,
+                                    );
+                                if (already) {
+                                    new Notice(
+                                        `"${entry.name}" is already in Map Sources.`,
+                                    );
+                                    return;
+                                }
+                                this.plugin.settings.mapSources.push({
+                                    name: `${entry.name.replace(/\.pmtiles$/i, '')} (Offline OPFS)`,
+                                    type: 'pmtiles',
+                                    styleCategory: 'light',
+                                    urlLight: entry.uri,
+                                    vectorFlavor: 'light',
+                                    offlineOnly: true,
+                                    maxZoom: 19,
+                                    currentMode: 'auto',
+                                });
+                                await this.plugin.saveSettings();
+                                this.refreshMapSourceSettings(mapSourcesDiv);
+                                this.refreshPluginOnHide = true;
+                                new Notice(
+                                    `Added "${entry.name}" to Map Sources.`,
+                                );
+                            },
+                        );
+                    })
+                    .addButton((btn) => {
+                        btn.setButtonText('Delete').onClick(async () => {
+                            await deleteOpfsPmtiles(entry.name);
+                            this.refreshPluginOnHide = true;
+                            this.plugin.refreshAllMapViews();
+                            await this.refreshOpfsPmtilesList(
+                                containerEl,
+                                mapSourcesDiv,
+                            );
+                            const referenced =
+                                this.plugin.settings.mapSources.some(
+                                    (s) => s.urlLight === entry.uri,
+                                );
+                            new Notice(
+                                referenced
+                                    ? `Deleted "${entry.name}" from device storage. Note: a Map Source still references ${entry.uri} — remove or update it in Map Sources.`
+                                    : `Deleted "${entry.name}" from device storage.`,
+                                referenced ? 7000 : 4000,
+                            );
+                        });
+                        btn.buttonEl.addClass('mod-warning');
+                    });
+                row.settingEl.addClass('mv-setting-compact');
+            }
+        } catch (err) {
+            containerEl.createDiv({
+                cls: 'mv-opfs-empty',
+                text: `Unable to read OPFS storage: ${err instanceof Error ? err.message : String(err)}`,
+            });
         }
     }
 

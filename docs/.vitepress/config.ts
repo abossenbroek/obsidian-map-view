@@ -53,6 +53,10 @@ export default defineConfig({
                         link: '/search',
                     },
                     { text: 'Map Sources', link: '/map-sources' },
+                    {
+                        text: 'Vector & Offline Maps (FOSS)',
+                        link: '/vector-and-offline-maps',
+                    },
                     { text: 'Presets', link: '/presets' },
                     { text: 'Routing', link: '/routing' },
                     { text: 'Open In', link: '/open-in' },

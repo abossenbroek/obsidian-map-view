@@ -4,8 +4,8 @@ import * as leaflet from 'leaflet';
 // Use try-catch in case ExtraMarkers was already defined as non-configurable
 const extraMarkersStub = {
     icon: (options: any) => ({
-        createIcon: () => null,
-        createShadow: () => null,
+        createIcon: (): null => null,
+        createShadow: (): null => null,
         options,
     }),
 };

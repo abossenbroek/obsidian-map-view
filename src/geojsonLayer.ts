@@ -293,12 +293,14 @@ function withFileWriteLock<T>(
     task: () => Promise<T>,
 ): Promise<T> {
     const prev = fileWriteQueues.get(filePath) ?? Promise.resolve();
-    const next = prev.catch(() => undefined).then(task);
-    const cleanup = next.finally(() => {
-        if (fileWriteQueues.get(filePath) === cleanup) {
-            fileWriteQueues.delete(filePath);
-        }
-    });
+    const next = prev.catch((): void => undefined).then(task);
+    const cleanup = next
+        .catch((): void => undefined)
+        .finally(() => {
+            if (fileWriteQueues.get(filePath) === cleanup) {
+                fileWriteQueues.delete(filePath);
+            }
+        });
     fileWriteQueues.set(filePath, cleanup);
     return next;
 }
@@ -461,7 +463,16 @@ export function reconstructEditedFeature(
             });
         };
         collectGeoms(parentFeatureGroup);
-        if (geometries.length === 0) return null;
+        const expectedCount =
+            originalFeature?.geometry?.type === 'GeometryCollection'
+                ? originalFeature.geometry.geometries.length
+                : 0;
+        if (
+            geometries.length === 0 ||
+            (expectedCount > 0 && geometries.length !== expectedCount)
+        ) {
+            return null;
+        }
         return {
             type: 'Feature',
             geometry: {

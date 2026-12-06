@@ -1152,3 +1152,101 @@ div.map-view-highlight.marker-cluster {
     font-size: 11px;
     padding: 0 4px;
 }
+
+/* ── FOSS Vector & Offline PMTiles Basemap Layer ── */
+
+.mv-vector-basemap-container {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 1;
+    transform-origin: 0 0;
+    pointer-events: none;
+    overflow: hidden;
+    filter: none !important;
+}
+
+.mv-vector-basemap-container .maplibregl-control-container {
+    display: none;
+}
+
+.mv-vector-basemap-gl,
+.mv-vector-basemap-container .maplibregl-map,
+.mv-vector-basemap-container .maplibregl-canvas-container,
+.mv-vector-basemap-container .maplibregl-canvas {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+}
+
+.mv-vector-basemap-snapshot {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    pointer-events: none;
+}
+
+.mv-style-category-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 3px;
+    margin-bottom: 5px;
+}
+
+.mv-style-pill {
+    font-size: 10px;
+    line-height: 1.2;
+    padding: 2px 6px;
+    height: auto;
+    border-radius: 999px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+    color: var(--text-muted);
+    cursor: pointer;
+    box-shadow: none;
+}
+
+.mv-style-pill:hover {
+    color: var(--text-normal);
+    border-color: var(--interactive-accent);
+}
+
+.mv-style-pill.is-active {
+    background: var(--interactive-accent);
+    border-color: var(--interactive-accent);
+    color: var(--text-on-accent);
+    font-weight: 600;
+}
+
+.mv-map-source-card {
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--radius-s);
+    padding: 6px 8px;
+    margin-bottom: 6px;
+    background: var(--background-secondary);
+}
+
+.mv-map-source-card .setting-item {
+    border-top: none;
+    padding: 3px 0;
+}
+
+.mv-opfs-file-input {
+    display: none;
+}
+
+.mv-opfs-list {
+    margin-top: 6px;
+}
+
+.mv-opfs-empty {
+    color: var(--text-muted);
+    font-size: var(--font-ui-small);
+    padding: 4px 0;
+}

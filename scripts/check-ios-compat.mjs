@@ -326,6 +326,37 @@ function buildBrowserHarnessSource() {
     win.CSSStyleSheet = function CSSStyleSheet() {};
     win.Image = function Image() {};
     win.CanvasRenderingContext2D = function CanvasRenderingContext2D() {};
+    if (typeof win.TextDecoder === 'undefined') {
+        win.TextDecoder = function TextDecoder() {
+            this.decode = function () { return ''; };
+        };
+    }
+    if (typeof win.TextEncoder === 'undefined') {
+        win.TextEncoder = function TextEncoder() {
+            this.encode = function () { return new Uint8Array(0); };
+        };
+    }
+    if (typeof win.Blob === 'undefined') {
+        win.Blob = function Blob(parts, opts) {
+            this.parts = parts || [];
+            this.type = (opts && opts.type) || '';
+            this.size = 0;
+        };
+    }
+    if (typeof win.URL === 'undefined') {
+        win.URL = function URL(url) { this.href = String(url); this.protocol = 'https:'; this.hostname = 'localhost'; };
+        win.URL.createObjectURL = function () { return 'blob:ios-sandbox/0'; };
+        win.URL.revokeObjectURL = function () {};
+    } else if (typeof win.URL.createObjectURL !== 'function') {
+        win.URL.createObjectURL = function () { return 'blob:ios-sandbox/0'; };
+        win.URL.revokeObjectURL = function () {};
+    }
+    if (typeof win.AbortController === 'undefined') {
+        win.AbortController = function AbortController() {
+            this.signal = { aborted: false, addEventListener: function () {}, removeEventListener: function () {} };
+            this.abort = function () { this.signal.aborted = true; };
+        };
+    }
 
     function BaseClass() {}
     var obsidianStub = {

@@ -110,6 +110,10 @@ export class PopoverSuggest<T> {
     selectSuggestion(_value: T, _evt: MouseEvent | KeyboardEvent) {}
 }
 
+export class EditorSuggest<T> extends PopoverSuggest<T> {}
+
+export class AbstractInputSuggest<T> extends PopoverSuggest<T> {}
+
 export class Scope {}
 
 export class TextComponent {
@@ -157,6 +161,18 @@ export class MenuItem {
 
 export class FileView extends ItemView {}
 
+export class BasesView extends Component {
+    containerEl: HTMLElement = document.createElement('div');
+}
+
+export class MarkdownRenderChild extends Component {
+    containerEl: HTMLElement;
+    constructor(containerEl: HTMLElement) {
+        super();
+        this.containerEl = containerEl;
+    }
+}
+
 export class Modal {
     app: App;
     contentEl: HTMLElement = document.createElement('div');
@@ -167,6 +183,24 @@ export class Modal {
     close() {}
     onOpen() {}
     onClose() {}
+}
+
+export class SuggestModal<T> extends Modal {
+    getSuggestions(_query: string): T[] {
+        return [];
+    }
+    renderSuggestion(_value: T, _el: HTMLElement) {}
+    onChooseSuggestion(_item: T, _evt: MouseEvent | KeyboardEvent) {}
+}
+
+export class FuzzySuggestModal<T> extends SuggestModal<T> {
+    getItems(): T[] {
+        return [];
+    }
+    getItemText(_item: T): string {
+        return '';
+    }
+    onChooseItem(_item: T, _evt: MouseEvent | KeyboardEvent) {}
 }
 
 export class Setting {
@@ -222,10 +256,34 @@ export class PluginSettingTab {
 export const Platform = {
     isMobile: false,
     isDesktop: true,
+    isDesktopApp: true,
     isMacOS: false,
     isIosApp: false,
     isAndroidApp: false,
 };
+
+export async function requestUrl(_request: {
+    url: string;
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    contentType?: string;
+    throw?: boolean;
+}): Promise<{
+    status: number;
+    headers: Record<string, string>;
+    arrayBuffer: ArrayBuffer;
+    json: unknown;
+    text: string;
+}> {
+    return {
+        status: 200,
+        headers: {},
+        arrayBuffer: new ArrayBuffer(0),
+        json: {},
+        text: '{}',
+    };
+}
 
 export function getAllTags(_cache: any): string[] {
     return [];
@@ -239,7 +297,7 @@ export function parseLinktext(_linktext: string) {
     return { path: _linktext, subpath: '' };
 }
 
-export function resolveSubpath(_cache: any, _subpath: string) {
+export function resolveSubpath(_cache: any, _subpath: string): null {
     return null;
 }
 

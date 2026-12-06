@@ -151,7 +151,10 @@ export class BasesMapView extends BasesView {
      * `autoFitMapToMarkers` when `autoFit` is active.
      */
     onResize(): void {
-        if (this.mapContainer.display.mapDiv) {
+        if (
+            this.mapContainer?.display?.mapDiv &&
+            this.mapContainer.display.map
+        ) {
             this.mapContainer.display.map.invalidateSize();
             const mapSize = this.mapContainer.display.map.getSize();
             if (mapSize.x > 0 && mapSize.y > 0) {

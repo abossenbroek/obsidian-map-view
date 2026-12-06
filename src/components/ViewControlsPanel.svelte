@@ -1,7 +1,12 @@
 <script lang="ts">
     import { untrack, onMount } from 'svelte';
     import { Notice, App, setIcon, TFile, type HeadingCache } from 'obsidian';
-    import { type PluginSettings } from '../settings';
+    import {
+        inferStyleCategory,
+        isVectorTileSource,
+        type MapStyleCategory,
+        type PluginSettings,
+    } from '../settings';
     import { type ViewSettings, MapContainer } from '../mapContainer';
     import MapViewPlugin from '../main';
     import ViewCollapsibleSection from './ViewCollapsibleSection.svelte';
@@ -354,6 +359,56 @@
         lastSavedState = copyState($state.snapshot(mapState));
     }
 
+    const STYLE_CATEGORIES: { id: MapStyleCategory; label: string }[] = [
+        { id: 'light', label: 'Light' },
+        { id: 'dark', label: 'Dark' },
+        { id: 'topo', label: 'Topo' },
+        { id: 'height', label: 'Height' },
+        { id: 'satellite', label: 'Satellite' },
+    ];
+
+    function getActiveStyleCategory(): MapStyleCategory {
+        const current =
+            settings.mapSources[mapState?.chosenMapSource ?? 0] ??
+            settings.mapSources[0];
+        return inferStyleCategory(current);
+    }
+
+    function hasCategorySource(category: MapStyleCategory): boolean {
+        return settings.mapSources.some(
+            (src) => inferStyleCategory(src) === category,
+        );
+    }
+
+    function selectStyleCategory(category: MapStyleCategory) {
+        const matchingIndices: number[] = [];
+        for (let i = 0; i < settings.mapSources.length; i++) {
+            if (inferStyleCategory(settings.mapSources[i]) === category) {
+                matchingIndices.push(i);
+            }
+        }
+        if (matchingIndices.length === 0) return;
+        const currentIdx = mapState.chosenMapSource ?? 0;
+        const pos = matchingIndices.indexOf(currentIdx);
+        if (pos >= 0 && matchingIndices.length > 1) {
+            // Clicking the already-active category cycles among variants (e.g. OpenFreeMap vs OSM or Hybrid vs Pure Satellite)
+            mapState.chosenMapSource =
+                matchingIndices[(pos + 1) % matchingIndices.length];
+            return;
+        }
+        // Prefer crisp FOSS vector / hybrid presets first when entering a category
+        const preferred =
+            matchingIndices.find((idx) =>
+                isVectorTileSource(settings.mapSources[idx]),
+            ) ?? matchingIndices[0];
+        mapState.chosenMapSource = preferred;
+    }
+
+    async function onMapModeDropdownChange() {
+        await plugin.saveSettings();
+        plugin.notifyMapModeChangeAllViews();
+    }
+
     // Return true if the two states are identical except their query field
     function statesDifferOnlyInQuery(state1: MapState, state2: MapState) {
         if (state1.query == state2.query) return false;
@@ -432,6 +487,26 @@
                     afterToggle={(expanded) =>
                         setMapControl('viewDisplayed', expanded)}
                 >
+                    <div
+                        class="mv-style-category-pills"
+                        role="group"
+                        aria-label="Basemap style category"
+                    >
+                        {#each STYLE_CATEGORIES as cat (cat.id)}
+                            {#if hasCategorySource(cat.id)}
+                                <button
+                                    type="button"
+                                    class="mv-style-pill"
+                                    class:is-active={getActiveStyleCategory() ===
+                                        cat.id}
+                                    title={`Switch basemap style to ${cat.label} (click again to cycle variants)`}
+                                    onclick={() => selectStyleCategory(cat.id)}
+                                >
+                                    {cat.label}
+                                </button>
+                            {/if}
+                        {/each}
+                    </div>
                     <select
                         class="dropdown mv-map-control"
                         bind:value={mapState.chosenMapSource}
@@ -443,6 +518,7 @@
                     <select
                         class="dropdown mv-map-control"
                         bind:value={settings.chosenMapMode}
+                        onchange={() => onMapModeDropdownChange()}
                     >
                         <option value="auto">Auto</option>
                         <option value="light">Light</option>
