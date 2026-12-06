@@ -115,10 +115,16 @@ import { type RoutingResult } from 'src/routing';
 import {
     DEFAULT_SETTINGS,
     getTileSubdomains,
+    isVectorTileSource,
     type OpenBehavior,
     type PluginSettings,
     type TileSource,
 } from 'src/settings';
+import {
+    shouldSuppressDarkModeCssInvert,
+    VectorBasemapLayer,
+} from 'src/vector/vectorBasemapLayer';
+import { resolveTileSourceAttribution } from 'src/vector/vectorStyleBuilder';
 import * as utils from 'src/utils';
 import {
     AddFileControl,
@@ -230,7 +236,7 @@ export class MapContainer {
         popupClickEventListener: (ev: MouseEvent) => void;
         /** The leaflet map instance */
         map: leaflet.Map;
-        tileLayer: TileLayerOffline;
+        tileLayer: TileLayerOffline | VectorBasemapLayer;
         /** The cluster management class */
         clusterGroup: leaflet.MarkerClusterGroup;
         /** Dedicated non-clustered overlay group for GeoJSON polygons, lines, and trajectory points */
@@ -370,7 +376,7 @@ export class MapContainer {
         this.parentEl = parentEl;
 
         this.cssChangeEventRef = this.app.workspace.on('css-change', () => {
-            void this.refreshMap();
+            this.onMapModeChange();
         });
     }
 
@@ -521,10 +527,29 @@ export class MapContainer {
     private lastCartographyOverlayKey: string = '';
 
     /**
+     * Responds to Obsidian theme (`css-change`) or Map View light/dark mode
+     * toggles. Swaps styles in-place on an active {@link VectorBasemapLayer}
+     * without destroying Leaflet, or falls back to {@link refreshMap} for raster
+     * tile layers.
+     */
+    public onMapModeChange() {
+        if (!this.isOpen) return;
+        if (this.display?.tileLayer instanceof VectorBasemapLayer) {
+            this.display.tileLayer.setStyleSource(
+                this.getMapSource(),
+                this.isDarkMode(this.settings),
+            );
+            return;
+        }
+        void this.refreshMap();
+    }
+
+    /**
      * Tears down all container-owned resources: `css-change` workspace listener,
      * `parentEl.doc` touchmove listener, stale-popup polling interval, active
      * Svelte marker popup, ordered polylines, flow decorators, SVG pattern registry,
-     * cartographic legend control, `PinDropController`, and real-time GPS update registration.
+     * cartographic legend control, `PinDropController`, active basemap tile/WebGL
+     * layer, Leaflet map instance, and real-time GPS update registration.
      */
     onClose() {
         this.isOpen = false;
@@ -550,6 +575,15 @@ export class MapContainer {
         this.clearOrderPolylines();
         this.pinDropController?.destroy();
         this.pinDropController = null;
+        if (this.display.tileLayer) {
+            this.display.tileLayer.remove();
+            this.display.tileLayer = null;
+        }
+        if (this.display.map) {
+            this.display.map.off();
+            this.display.map.remove();
+            this.display.map = null;
+        }
         unregisterLocationUpdates(this);
     }
 
@@ -759,38 +793,28 @@ export class MapContainer {
     }
 
     /**
-     * Returns required HTML attribution markup for known tile hosts
-     * (OpenTopoMap, OpenStreetMap, Esri/ArcGIS), or an empty string otherwise.
+     * Returns required HTML attribution markup for known FOSS vector, offline
+     * Protomaps, and raster tile hosts, or an empty string otherwise.
      *
-     * @param mapSourceUrl Tile URL template whose hostname is inspected.
+     * @param source Active {@link TileSource} descriptor.
+     * @param mapSourceUrl Effective tile or style URL currently active.
      * @returns Attribution HTML string, or `''` for unknown/unparseable URLs.
      */
-    private getTileAttribution(mapSourceUrl: string): string {
-        let hostname = '';
-        try {
-            const normalizedUrl = mapSourceUrl.replace(/\{[^}]+\}/g, 'a');
-            hostname = new URL(normalizedUrl).hostname.toLowerCase();
-        } catch {
-            return '';
-        }
-        const matchesHost = (domain: string) =>
-            hostname === domain || hostname.endsWith(`.${domain}`);
-        if (matchesHost('opentopomap.org')) {
-            return 'Map data: &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors | Map style: &copy; <a href="https://opentopomap.org">OpenTopoMap</a> (<a href="https://creativecommons.org/licenses/by-sa/3.0/">CC-BY-SA</a>)';
-        }
-        if (matchesHost('openstreetmap.org')) {
-            return '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
-        }
-        if (matchesHost('arcgisonline.com') || matchesHost('arcgis.com')) {
-            return 'Tiles &copy; <a href="https://www.esri.com/">Esri</a>';
-        }
-        return '';
+    private getTileAttribution(
+        source: TileSource,
+        mapSourceUrl: string,
+    ): string {
+        return resolveTileSourceAttribution(source, mapSourceUrl);
     }
 
     /**
-     * Ensures the active Leaflet offline-capable tile layer matches
-     * `newState.chosenMapSource` and the current light/dark mode, recreating the
-     * tile layer if the source changed or none is mounted yet.
+     * Ensures the active basemap layer (either a raster `TileLayerOffline` or a
+     * WebGL {@link VectorBasemapLayer}) matches `newState.chosenMapSource` and
+     * the current light/dark mode, recreating the layer if the source changed or
+     * none is mounted yet.
+     *
+     * Vector, PMTiles, hybrid-label, dark-category, and satellite sources never
+     * receive the legacy `.dark-mode` CSS `invert()` filter.
      *
      * @param newState Target state providing `chosenMapSource`.
      */
@@ -806,22 +830,49 @@ export class MapContainer {
         if (!this.display.tileLayer) {
             const isDark = this.isDarkMode(this.settings);
             const chosenMapSource = this.getMapSource();
+            const maxNativeZoom =
+                chosenMapSource.maxZoom ?? consts.DEFAULT_MAX_TILE_ZOOM;
+            const effectiveMaxZoom = this.settings.letZoomBeyondMax
+                ? consts.MAX_ZOOM
+                : maxNativeZoom;
+
+            if (isVectorTileSource(chosenMapSource)) {
+                const effectiveUrl =
+                    isDark && chosenMapSource.urlDark
+                        ? chosenMapSource.urlDark
+                        : chosenMapSource.urlLight;
+                const attribution = this.getTileAttribution(
+                    chosenMapSource,
+                    effectiveUrl,
+                );
+                this.display.tileLayer = new VectorBasemapLayer({
+                    source: chosenMapSource,
+                    isDark,
+                    app: this.app,
+                    isEmbedded: this.viewSettings.viewTabType === 'mini',
+                    attribution,
+                    maxZoom: effectiveMaxZoom,
+                });
+                this.display.map.addLayer(this.display.tileLayer);
+                return;
+            }
+
             let revertMap = false;
             let mapSourceUrl = chosenMapSource.urlLight;
             if (isDark) {
                 if (chosenMapSource.urlDark)
                     mapSourceUrl = chosenMapSource.urlDark;
-                else revertMap = true;
+                else if (!shouldSuppressDarkModeCssInvert(chosenMapSource))
+                    revertMap = true;
             }
-            const attribution = this.getTileAttribution(mapSourceUrl);
+            const attribution = this.getTileAttribution(
+                chosenMapSource,
+                mapSourceUrl,
+            );
             const subdomains = this.getTileSubdomains(mapSourceUrl);
             const neededClassName = revertMap ? 'dark-mode' : '';
-            const maxNativeZoom =
-                chosenMapSource.maxZoom ?? consts.DEFAULT_MAX_TILE_ZOOM;
             this.display.tileLayer = this.createTileLayer(mapSourceUrl, {
-                maxZoom: this.settings.letZoomBeyondMax
-                    ? consts.MAX_ZOOM
-                    : maxNativeZoom,
+                maxZoom: effectiveMaxZoom,
                 maxNativeZoom: maxNativeZoom,
                 subdomains: subdomains,
                 attribution: attribution,

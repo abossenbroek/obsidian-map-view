@@ -99,6 +99,8 @@ import { SvelteModal } from 'src/svelte';
 import { TagSuggest } from 'src/tagSuggest';
 import { UrlConvertor } from 'src/urlConvertor';
 import * as utils from 'src/utils';
+import { disposeVectorProtocols } from 'src/vector/pmtilesSource';
+import { disposeSharedWebGLContextPool } from 'src/vector/webglPool';
 import TextBoxDialog from './components/TextBoxDialog.svelte';
 
 /**
@@ -1251,6 +1253,8 @@ export default class MapViewPlugin extends Plugin {
             container.onClose();
         }
         this.allMapContainers = [];
+        disposeSharedWebGLContextPool();
+        void disposeVectorProtocols();
         cleanupRealTimeLocation();
         if (this.settings.handlePathEmbeds) {
             const embedRegistry: EmbedRegistry = this.app.embedRegistry;

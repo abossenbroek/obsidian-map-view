@@ -1,6 +1,6 @@
 <script lang="ts">
     import { Modal, Notice, App, setIcon } from 'obsidian';
-    import { type PluginSettings } from '../settings';
+    import { isVectorTileSource, type PluginSettings } from '../settings';
     import MapViewPlugin from '../main';
     import { SvelteModal } from '../svelte';
     import OfflineNewJobDialog from './OfflineNewJobDialog.svelte';
@@ -79,6 +79,12 @@
         downloadedTiles = [];
         const sources = settings.mapSources;
         for (const mapSource of sources) {
+            if (
+                isVectorTileSource(mapSource) ||
+                !/^https?:\/\//i.test(mapSource.urlLight ?? '')
+            ) {
+                continue;
+            }
             const url = mapSource.urlLight;
             const storageInfo = await getStorageInfo(url);
             if (storageInfo.length > 0) {

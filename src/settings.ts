@@ -129,6 +129,8 @@ export type PluginSettings = {
     handleGeoJsonCodeBlocks: boolean;
     /** One-shot migration guard indicating legacy CartoDB tile sources have already been migrated. */
     migratedFromCarto?: boolean;
+    /** One-shot migration guard indicating built-in FOSS vector and 5-style presets have been appended. */
+    vectorPresetsMigrated?: boolean;
     /** Whether to render a one-tap GPS pin-drop button in note view headers. */
     showNotePinDropButton?: boolean;
     /** Default auto-generated label style for quick GPS/thumb pins (`'time'`, `'sequential'`, or `'empty'`). */
@@ -183,24 +185,137 @@ export type DepracatedFields = {
 export type MapLightDark = 'auto' | 'light' | 'dark';
 
 /**
- * Configuration entry for a Leaflet XYZ/TMS tile layer source.
+ * Basemap backend renderer type. Defaults to `'raster'` when omitted so existing
+ * `data.json` files and `chosenMapSource` embeds stay 100% backwards-compatible.
+ */
+export type MapSourceType = 'raster' | 'vector-style' | 'pmtiles';
+
+/**
+ * High-level cartographic style category surfaced in the quick-switcher UI.
+ */
+export type MapStyleCategory =
+    | 'light'
+    | 'dark'
+    | 'topo'
+    | 'height'
+    | 'satellite';
+
+/**
+ * Built-in `@protomaps/basemaps` visual flavor used when rendering offline `.pmtiles` archives.
+ */
+export type ProtomapsFlavor =
+    | 'light'
+    | 'dark'
+    | 'grayscale'
+    | 'white'
+    | 'black';
+
+/**
+ * Configuration entry for a Leaflet raster tile layer, MapLibre FOSS vector style URL,
+ * hybrid raster + vector labels basemap, or 100% offline PMTiles vector archive.
  */
 export type TileSource = {
     /** Display label shown in the map source switcher. */
     name: string;
-    /** Primary (light/default) tile URL template supporting `{z}`, `{x}`, `{y}`, and optional `{s}`. */
+    /** Basemap backend type (`'raster'`, `'vector-style'`, or `'pmtiles'`). Defaults to `'raster'`. */
+    type?: MapSourceType;
+    /** First-class basemap category used by the quick-switcher (`light`, `dark`, `topo`, `height`, `satellite`). */
+    styleCategory?: MapStyleCategory;
+    /**
+     * Primary (light/default) tile source location:
+     * - `'raster'`: XYZ/TMS tile URL template supporting `{z}`, `{x}`, `{y}`, and optional `{s}`.
+     * - `'vector-style'`: MapLibre v8 style JSON URL (e.g. `https://tiles.openfreemap.org/styles/bright`).
+     * - `'pmtiles'`: Local vault path, desktop path (e.g. `~/Maps/highveld.pmtiles`), or `opfs://<file>.pmtiles`.
+     */
     urlLight: string;
-    /** Optional dark-mode tile URL template; if omitted in dark mode, `urlLight` is CSS-inverted. */
+    /** Optional dark-mode URL (raster tile template or MapLibre vector style JSON URL). */
     urlDark?: string;
+    /** Protomaps visual flavor used for `'pmtiles'` sources (`'light'`, `'dark'`, `'grayscale'`, `'white'`, `'black'`). */
+    vectorFlavor?: ProtomapsFlavor;
+    /** When `true` (always enforced for local `'pmtiles'` sources), blocks all outbound `http(s)://` requests. */
+    offlineOnly?: boolean;
+    /** Optional local directory path containing PBF glyph ranges (`{fontstack}/{range}.pbf`); omit to use local TinySDF. */
+    localGlyphsPath?: string;
+    /** Optional transparent FOSS vector style URL rendered as a road/place-label overlay atop raster imagery (e.g. Satellite or Terrain Relief). */
+    hybridLabelStyleUrl?: string;
+    /** Optional local Terrarium DEM `.pmtiles` path hook reserved for offline elevation contours and hillshade. */
+    contourDemPath?: string;
+    /** Preferred label language code for `@protomaps/basemaps` (defaults to `'en'`). */
+    labelLang?: string;
     /** Per-source theme mode override. */
     currentMode?: MapLightDark;
     /** When `true`, marks a built-in preset source that cannot be deleted in Settings. */
     preset?: boolean;
     /** Suppresses tile loading error notifications when `true`. */
     ignoreErrors?: boolean;
-    /** Native maximum tile zoom level supported by the tile server. */
+    /** Native maximum tile zoom level supported by the tile server or vector archive. */
     maxZoom?: number;
 };
+
+/**
+ * Built-in 100% FOSS vector, terrain height, and hybrid satellite basemap presets
+ * appended after the legacy raster slots (preserving index `0 = OpenStreetMap`).
+ */
+export const FOSS_VECTOR_STYLE_PRESETS: TileSource[] = [
+    {
+        name: 'OpenFreeMap Bright (FOSS Vector)',
+        type: 'vector-style',
+        styleCategory: 'light',
+        urlLight: 'https://tiles.openfreemap.org/styles/bright',
+        urlDark: 'https://tiles.openfreemap.org/styles/dark',
+        maxZoom: 19,
+        currentMode: 'auto',
+    },
+    {
+        name: 'OpenFreeMap Dark (FOSS Vector)',
+        type: 'vector-style',
+        styleCategory: 'dark',
+        urlLight: 'https://tiles.openfreemap.org/styles/dark',
+        urlDark: 'https://tiles.openfreemap.org/styles/dark',
+        maxZoom: 19,
+        currentMode: 'dark',
+    },
+    {
+        name: 'VersaTiles Eclipse (FOSS Vector)',
+        type: 'vector-style',
+        styleCategory: 'dark',
+        urlLight:
+            'https://tiles.versatiles.org/assets/styles/eclipse/style.json',
+        urlDark:
+            'https://tiles.versatiles.org/assets/styles/eclipse/style.json',
+        maxZoom: 19,
+        currentMode: 'dark',
+    },
+    {
+        name: 'OpenFreeMap Liberty (FOSS Vector Topo)',
+        type: 'vector-style',
+        styleCategory: 'topo',
+        urlLight: 'https://tiles.openfreemap.org/styles/liberty',
+        urlDark: 'https://tiles.openfreemap.org/styles/dark',
+        maxZoom: 19,
+        currentMode: 'auto',
+    },
+    {
+        name: 'Terrain Relief & Elevation (Height)',
+        type: 'raster',
+        styleCategory: 'height',
+        urlLight:
+            'https://server.arcgisonline.com/ArcGIS/rest/services/World_Shaded_Relief/MapServer/tile/{z}/{y}/{x}',
+        hybridLabelStyleUrl: 'https://tiles.openfreemap.org/styles/bright',
+        maxZoom: 13,
+        currentMode: 'auto',
+    },
+    {
+        name: 'Satellite + FOSS Vector Labels (Hybrid)',
+        type: 'raster',
+        styleCategory: 'satellite',
+        urlLight:
+            'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+        hybridLabelStyleUrl: 'https://tiles.openfreemap.org/styles/bright',
+        maxZoom: 19,
+        currentMode: 'auto',
+    },
+];
 
 /**
  * Definition of a custom "Open in ..." external map action using `{x}`, `{y}`,
@@ -437,6 +552,8 @@ export const DEFAULT_SETTINGS: PluginSettings = {
     mapSources: [
         {
             name: 'OpenStreetMap',
+            type: 'raster',
+            styleCategory: 'light',
             urlLight: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
             maxZoom: 19,
             currentMode: 'auto',
@@ -444,12 +561,16 @@ export const DEFAULT_SETTINGS: PluginSettings = {
         },
         {
             name: 'OpenTopoMap',
+            type: 'raster',
+            styleCategory: 'topo',
             urlLight: 'https://a.tile.opentopomap.org/{z}/{x}/{y}.png',
             maxZoom: 17,
             currentMode: 'auto',
         },
         {
             name: 'Esri World Topo',
+            type: 'raster',
+            styleCategory: 'topo',
             urlLight:
                 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',
             maxZoom: 19,
@@ -457,11 +578,14 @@ export const DEFAULT_SETTINGS: PluginSettings = {
         },
         {
             name: 'Esri World Imagery',
+            type: 'raster',
+            styleCategory: 'satellite',
             urlLight:
                 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
             maxZoom: 19,
             currentMode: 'auto',
         },
+        ...FOSS_VECTOR_STYLE_PRESETS.map((preset) => ({ ...preset })),
     ],
     frontMatterKey: 'location',
     chosenMapMode: 'auto',
@@ -491,6 +615,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
     loadLayersAhead: true,
     handleGeoJsonCodeBlocks: true,
     migratedFromCarto: false,
+    vectorPresetsMigrated: false,
     showNotePinDropButton: true,
     quickPinLabelFormat: 'time',
     quickPinAsBullet: true,
@@ -588,6 +713,169 @@ export function convertLegacyDefaultState(
         return true;
     }
     return false;
+}
+
+/**
+ * Returns the effective {@link MapSourceType} for `source`, defaulting omitted
+ * `type` fields to `'raster'` for full backwards-compatibility.
+ *
+ * @param source Candidate tile source configuration, or `null`/`undefined`.
+ * @returns `'raster'`, `'vector-style'`, or `'pmtiles'`.
+ */
+export function getMapSourceType(source?: TileSource | null): MapSourceType {
+    const t = source?.type;
+    if (t === 'vector-style' || t === 'pmtiles' || t === 'raster') {
+        return t;
+    }
+    return 'raster';
+}
+
+/**
+ * Checks whether `source` should be rendered by the MapLibre GL vector basemap
+ * layer rather than Leaflet's raster `TileLayerOffline`.
+ *
+ * Returns `true` for `'vector-style'` sources, `'pmtiles'` offline archives, and
+ * hybrid raster sources configured with a transparent `hybridLabelStyleUrl` overlay.
+ *
+ * @param source Candidate tile source configuration, or `null`/`undefined`.
+ * @returns `true` if the source renders through `VectorBasemapLayer`; `false` for pure raster sources.
+ */
+export function isVectorTileSource(source?: TileSource | null): boolean {
+    if (!source) return false;
+    const type = getMapSourceType(source);
+    if (type === 'vector-style' || type === 'pmtiles') {
+        return true;
+    }
+    return Boolean(source.hybridLabelStyleUrl?.trim());
+}
+
+/**
+ * Resolves the {@link MapStyleCategory} for `source`, honoring an explicit
+ * `source.styleCategory` and otherwise inferring a sensible category from the
+ * source's name, flavor, or URL.
+ *
+ * @param source Candidate tile source configuration, or `null`/`undefined`.
+ * @returns One of `'light'`, `'dark'`, `'topo'`, `'height'`, or `'satellite'`.
+ */
+export function inferStyleCategory(
+    source?: TileSource | null,
+): MapStyleCategory {
+    if (source?.styleCategory) {
+        return source.styleCategory;
+    }
+    const haystack =
+        `${source?.name ?? ''} ${source?.urlLight ?? ''}`.toLowerCase();
+    if (
+        haystack.includes('satellite') ||
+        haystack.includes('world_imagery') ||
+        haystack.includes('imagery') ||
+        haystack.includes('aerial')
+    ) {
+        return 'satellite';
+    }
+    if (
+        haystack.includes('shaded_relief') ||
+        haystack.includes('hillshade') ||
+        haystack.includes('elevation') ||
+        haystack.includes('height') ||
+        haystack.includes('terrain') ||
+        Boolean(source?.contourDemPath?.trim())
+    ) {
+        return 'height';
+    }
+    if (
+        haystack.includes('topo') ||
+        haystack.includes('liberty') ||
+        haystack.includes('contour')
+    ) {
+        return 'topo';
+    }
+    if (
+        source?.vectorFlavor === 'dark' ||
+        source?.vectorFlavor === 'black' ||
+        haystack.includes('dark') ||
+        haystack.includes('eclipse') ||
+        haystack.includes('night')
+    ) {
+        return 'dark';
+    }
+    return 'light';
+}
+
+/**
+ * Summary returned by {@link migrateVectorStylePresets} describing any appended
+ * built-in FOSS vector/5-style presets and backfilled style categories.
+ */
+export interface VectorPresetMigrationReport {
+    /** `true` if any preset was appended, any category was backfilled, or the migration flag changed. */
+    changed: boolean;
+    /** Number of new built-in FOSS vector, terrain height, or hybrid satellite presets appended. */
+    addedPresets: number;
+    /** Number of existing sources whose missing `styleCategory` was inferred in-place. */
+    backfilledCategories: number;
+}
+
+/**
+ * Idempotently appends the built-in 5-style FOSS vector, height, and hybrid
+ * satellite presets after a user's existing `mapSources` without shifting index `0`
+ * or overwriting customized entries.
+ *
+ * Guarded by `settings.vectorPresetsMigrated` so presets intentionally deleted by
+ * the user are never re-added on subsequent startups.
+ *
+ * @param settings Plugin settings mutated in-place.
+ * @returns {@link VectorPresetMigrationReport} detailing appended presets and backfilled categories.
+ */
+export function migrateVectorStylePresets(
+    settings: PluginSettings,
+): VectorPresetMigrationReport {
+    settings.mapSources ??= [];
+    if (settings.vectorPresetsMigrated === true) {
+        return {
+            changed: false,
+            addedPresets: 0,
+            backfilledCategories: 0,
+        };
+    }
+
+    let backfilledCategories = 0;
+    for (const source of settings.mapSources) {
+        if (source && !source.styleCategory) {
+            source.styleCategory = inferStyleCategory(source);
+            backfilledCategories++;
+        }
+    }
+
+    const presetSignature = (s: TileSource): string =>
+        `${getMapSourceType(s)}|${(s.urlLight ?? '').trim().toLowerCase()}|${(s.hybridLabelStyleUrl ?? '').trim().toLowerCase()}`;
+
+    const existingSignatures = new Set(
+        settings.mapSources.filter(Boolean).map(presetSignature),
+    );
+    const existingNames = new Set(
+        settings.mapSources
+            .filter(Boolean)
+            .map((s) => (s.name ?? '').trim().toLowerCase()),
+    );
+
+    let addedPresets = 0;
+    for (const preset of FOSS_VECTOR_STYLE_PRESETS) {
+        const sig = presetSignature(preset);
+        const normName = preset.name.trim().toLowerCase();
+        if (!existingSignatures.has(sig) && !existingNames.has(normName)) {
+            settings.mapSources.push({ ...preset });
+            existingSignatures.add(sig);
+            existingNames.add(normName);
+            addedPresets++;
+        }
+    }
+
+    settings.vectorPresetsMigrated = true;
+    return {
+        changed: addedPresets > 0 || backfilledCategories > 0,
+        addedPresets,
+        backfilledCategories,
+    };
 }
 
 /**
@@ -1049,6 +1337,11 @@ export async function convertLegacySettings(
                 `Map View: cleared ${cartoReport.clearedDarkUrls} legacy CartoDB dark tile ${cartoReport.clearedDarkUrls === 1 ? 'URL' : 'URLs'} in-place without shifting saved map indices.`,
             );
         }
+    }
+    const hadVectorPresetsMigrated = settings.vectorPresetsMigrated === true;
+    const vectorPresetReport = migrateVectorStylePresets(settings);
+    if (vectorPresetReport.changed || !hadVectorPresetsMigrated) {
+        changed = true;
     }
     if (removeLegacyPresets1(settings)) {
         changed = true;

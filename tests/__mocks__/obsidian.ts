@@ -222,10 +222,34 @@ export class PluginSettingTab {
 export const Platform = {
     isMobile: false,
     isDesktop: true,
+    isDesktopApp: true,
     isMacOS: false,
     isIosApp: false,
     isAndroidApp: false,
 };
+
+export async function requestUrl(_request: {
+    url: string;
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    contentType?: string;
+    throw?: boolean;
+}): Promise<{
+    status: number;
+    headers: Record<string, string>;
+    arrayBuffer: ArrayBuffer;
+    json: unknown;
+    text: string;
+}> {
+    return {
+        status: 200,
+        headers: {},
+        arrayBuffer: new ArrayBuffer(0),
+        json: {},
+        text: '{}',
+    };
+}
 
 export function getAllTags(_cache: any): string[] {
     return [];

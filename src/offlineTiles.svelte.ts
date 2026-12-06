@@ -17,8 +17,9 @@ import {
 import { Notice, requestUrl } from 'obsidian';
 import MapViewPlugin from 'src/main';
 import { MapContainer } from 'src/mapContainer';
-import type { PluginSettings } from 'src/settings';
+import { isVectorTileSource, type PluginSettings } from 'src/settings';
 import { SvelteModal } from 'src/svelte';
+import { VectorBasemapLayer } from 'src/vector/vectorBasemapLayer';
 import OfflineManagerDialog from './components/OfflineManagerDialog.svelte';
 
 interface Job {
@@ -46,6 +47,17 @@ export function openManagerDialog(
     settings: PluginSettings,
     mapContainer: MapContainer,
 ) {
+    const activeSource = mapContainer.getMapSource();
+    if (
+        mapContainer.display.tileLayer instanceof VectorBasemapLayer ||
+        isVectorTileSource(activeSource)
+    ) {
+        new Notice(
+            'Offline Tile Manager applies to raster tile sources. For 100% offline vector maps, configure a local .pmtiles archive in Settings -> Offline Vector Basemaps (PMTiles / OPFS).',
+            7000,
+        );
+        return;
+    }
     const dialog = new SvelteModal(
         OfflineManagerDialog,
         plugin.app,
@@ -358,6 +370,12 @@ export async function purgeTilesBySettings(settings: PluginSettings) {
     now.setHours(0, 0, 0, 0);
     const todayMidnight = now.getTime();
     for (const mapSource of sources) {
+        if (
+            isVectorTileSource(mapSource) ||
+            !/^https?:\/\//i.test(mapSource.urlLight ?? '')
+        ) {
+            continue;
+        }
         const url = mapSource.urlLight;
         const storageInfo = await getStorageInfo(url);
         for (const tile of storageInfo) {
