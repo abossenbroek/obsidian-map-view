@@ -940,11 +940,14 @@ export class MapContainer {
     async refreshMap() {
         if (!this._isOpen) return;
         this.clearAllCartographyResources();
+        this.clearOrderPolylines();
         this.display?.tileLayer?.remove();
         this.display.tileLayer = null;
         this.display?.map?.off();
         this.display?.map?.remove();
         this.display.map = null;
+        this.display.zoomControls = null;
+        this.display.addFileControl = null;
         this.display?.layers?.clear();
         this.display?.controls?.reload();
         await this.createMap();
@@ -2765,7 +2768,8 @@ export class MapContainer {
         if (highlight) {
             if (highlight instanceof leaflet.Marker) {
                 const parent =
-                    this.display.clusterGroup.getVisibleParent(highlight);
+                    this.display.clusterGroup?.getVisibleParent(highlight) ??
+                    null;
                 actualHighlight = parent || highlight;
             }
         }
@@ -2989,74 +2993,77 @@ export class MapContainer {
      * @param name Optional label displayed in the routing-source hover popup.
      */
     setRoutingSource(location: leaflet.LatLng, name?: string) {
-        if (!this._isOpen || !this.display.map) return;
         if (this.display.routingSource) {
-            this.display.routingSource.removeFrom(this.display.map);
+            if (this.display.map)
+                this.display.routingSource.removeFrom(this.display.map);
             this.display.routingSource = null;
         }
-        if (location) {
-            this.display.routingSource = leaflet
-                .marker(location, {
-                    icon: getIconFromOptions(
-                        consts.ROUTING_SOURCE_MARKER,
-                        [],
-                        this.plugin.iconFactory,
-                    ),
-                    zIndexOffset: 1000, // Ensure this marker appears on top of others
-                })
-                .addTo(this.display.map);
-
-            const marker = this.display.routingSource;
-            marker.on('mouseover', (_event: leaflet.LeafletMouseEvent) => {
-                const popupEl = this.parentEl.doc.win.createSpan({
-                    text: name ? `Routing source: ${name}` : 'Routing source',
-                });
-                this.display.routingSource
-                    .bindPopup(popupEl, { autoClose: true })
-                    .openPopup();
-            });
-            marker.on('mouseout', (_event: leaflet.LeafletMouseEvent) => {
-                marker.closePopup();
-            });
-            marker.on('contextmenu', (ev: leaflet.LeafletMouseEvent) => {
-                const routingSourcePopup = new Menu();
-                routingSourcePopup.addItem((item: MenuItem) => {
-                    item.setTitle('Remove routing source');
-                    item.setIcon('trash');
-                    item.onClick(() => {
-                        this.setRoutingSource(null);
-                    });
-                });
-                routingSourcePopup.addItem((item: MenuItem) => {
-                    item.setTitle('Route to...');
-                    item.setIcon('milestone');
-                    item.onClick(async () => {
-                        const result = await getMarkerFromUser(
-                            this.getState().mapCenter,
-                            'Select a marker for routing',
-                            this.app,
-                            this.plugin,
-                            this.settings,
-                        );
-                        if (!this._isOpen || !this.display.map) return;
-                        if (result) {
-                            const [marker, _] = result;
-                            if (marker && marker instanceof FileMarker) {
-                                const menu = new Menu();
-                                menus.populateRouteToPoint(
-                                    this,
-                                    marker.location,
-                                    menu,
-                                    this.settings,
-                                );
-                                menu.showAtMouseEvent(ev.originalEvent);
-                            }
-                        }
-                    });
-                });
-                routingSourcePopup.showAtPosition(ev.originalEvent);
-            });
+        if (!location) {
+            this.display.routingControls?.updateControlsToState();
+            return;
         }
+        if (!this._isOpen || !this.display.map) return;
+        this.display.routingSource = leaflet
+            .marker(location, {
+                icon: getIconFromOptions(
+                    consts.ROUTING_SOURCE_MARKER,
+                    [],
+                    this.plugin.iconFactory,
+                ),
+                zIndexOffset: 1000, // Ensure this marker appears on top of others
+            })
+            .addTo(this.display.map);
+
+        const marker = this.display.routingSource;
+        marker.on('mouseover', (_event: leaflet.LeafletMouseEvent) => {
+            const popupEl = this.parentEl.doc.win.createSpan({
+                text: name ? `Routing source: ${name}` : 'Routing source',
+            });
+            this.display.routingSource
+                .bindPopup(popupEl, { autoClose: true })
+                .openPopup();
+        });
+        marker.on('mouseout', (_event: leaflet.LeafletMouseEvent) => {
+            marker.closePopup();
+        });
+        marker.on('contextmenu', (ev: leaflet.LeafletMouseEvent) => {
+            const routingSourcePopup = new Menu();
+            routingSourcePopup.addItem((item: MenuItem) => {
+                item.setTitle('Remove routing source');
+                item.setIcon('trash');
+                item.onClick(() => {
+                    this.setRoutingSource(null);
+                });
+            });
+            routingSourcePopup.addItem((item: MenuItem) => {
+                item.setTitle('Route to...');
+                item.setIcon('milestone');
+                item.onClick(async () => {
+                    const result = await getMarkerFromUser(
+                        this.getState().mapCenter,
+                        'Select a marker for routing',
+                        this.app,
+                        this.plugin,
+                        this.settings,
+                    );
+                    if (!this._isOpen || !this.display.map) return;
+                    if (result) {
+                        const [marker, _] = result;
+                        if (marker && marker instanceof FileMarker) {
+                            const menu = new Menu();
+                            menus.populateRouteToPoint(
+                                this,
+                                marker.location,
+                                menu,
+                                this.settings,
+                            );
+                            menu.showAtMouseEvent(ev.originalEvent);
+                        }
+                    }
+                });
+            });
+            routingSourcePopup.showAtPosition(ev.originalEvent);
+        });
         this.display.routingControls?.updateControlsToState();
     }
 
@@ -3244,6 +3251,12 @@ export class MapContainer {
             element.style.height = tileSize.y + 1 + 'px';
             const key = tileLayer._getStorageKey(coords);
             void hasTile(key).then((availableOffline) => {
+                if (
+                    !this._isOpen ||
+                    !this.display.map ||
+                    this.display.tileLayer !== tileLayer
+                )
+                    return;
                 if (availableOffline) element.classList.add('mv-offline');
                 else {
                     element.classList.add('mv-online');

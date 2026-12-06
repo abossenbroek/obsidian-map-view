@@ -4,7 +4,17 @@ import type { ResourceType } from 'maplibre-gl';
 import { App } from 'obsidian';
 import { describe, expect, it, vi } from 'vitest';
 
-const noticeSpy = vi.fn();
+const {
+    noticeSpy,
+    hasTileMock,
+    saveDownloadedTileMock,
+    registerToLocationUpdatesMock,
+} = vi.hoisted(() => ({
+    noticeSpy: vi.fn(),
+    hasTileMock: vi.fn<() => Promise<boolean>>(async () => false),
+    saveDownloadedTileMock: vi.fn(),
+    registerToLocationUpdatesMock: vi.fn(),
+}));
 vi.mock('obsidian', async (importOriginal) => {
     const actual = await importOriginal<typeof import('obsidian')>();
     class TrackedNotice extends actual.Notice {
@@ -15,12 +25,25 @@ vi.mock('obsidian', async (importOriginal) => {
     }
     return { ...actual, Notice: TrackedNotice };
 });
+vi.mock('leaflet.offline', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('leaflet.offline')>();
+    return {
+        ...actual,
+        hasTile: () => hasTileMock(),
+        tileLayerOffline: () => ({
+            createTile: () => document.createElement('img'),
+            getTileSize: () => ({ x: 256, y: 256 }),
+            _getStorageKey: () => 'tile-key',
+            remove: vi.fn(),
+        }),
+    };
+});
 
 vi.mock('leaflet.markercluster', () => ({}));
 vi.mock('leaflet-fullscreen', () => ({}));
 vi.mock('src/offlineTiles.svelte', () => ({
     openManagerDialog: vi.fn(),
-    saveDownloadedTile: vi.fn(),
+    saveDownloadedTile: saveDownloadedTileMock,
 }));
 vi.mock('src/components/MarkerPopup.svelte', () => ({ default: {} }));
 vi.mock('src/components/CartographicLegend.svelte', () => ({ default: {} }));
@@ -40,10 +63,11 @@ vi.mock('src/cartography/legendControl', () => ({ LegendControl: class {} }));
 vi.mock('src/realTimeLocation', () => ({
     getAccuracyVisualStyle: vi.fn(),
     isSame: vi.fn(() => false),
-    registerToLocationUpdates: vi.fn(),
+    registerToLocationUpdates: registerToLocationUpdatesMock,
     unregisterLocationUpdates: vi.fn(),
 }));
 
+import { EmbeddedMap } from '../src/embeddedMap';
 import { MapContainer } from '../src/mapContainer';
 import { DEFAULT_SETTINGS } from '../src/settings';
 import {
@@ -718,9 +742,45 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
             registerMapContainer: vi.fn(),
         } as any;
 
+        const attachObsidianDomHelpers = (el: HTMLElement): HTMLElement => {
+            const anyEl = el as any;
+            anyEl.doc = document;
+            anyEl.addClass = (cls: string) => {
+                el.classList.add(cls);
+                return el;
+            };
+            anyEl.addClasses = (clss: string[]) => {
+                el.classList.add(...clss);
+                return el;
+            };
+            anyEl.removeClass = (cls: string) => {
+                el.classList.remove(cls);
+                return el;
+            };
+            anyEl.createDiv = (opts?: string | { cls?: string }) => {
+                const div = attachObsidianDomHelpers(
+                    document.createElement('div'),
+                );
+                if (typeof opts === 'string' && opts) div.classList.add(opts);
+                else if (opts && typeof opts === 'object' && opts.cls)
+                    div.classList.add(opts.cls);
+                el.appendChild(div);
+                return div;
+            };
+            anyEl.createEl = (tag: string) => {
+                const child = attachObsidianDomHelpers(
+                    document.createElement(tag),
+                );
+                el.appendChild(child);
+                return child;
+            };
+            return el;
+        };
+
         const makeContainer = () => {
-            const parentEl = document.createElement('div');
-            Object.defineProperty(parentEl, 'doc', { value: document });
+            const parentEl = attachObsidianDomHelpers(
+                document.createElement('div'),
+            );
             const container = new MapContainer(
                 parentEl,
                 structuredClone(DEFAULT_SETTINGS),
@@ -749,6 +809,7 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
             );
             const pmAddControls = vi.fn();
             const pmRemoveControls = vi.fn();
+            const draggingDisable = vi.fn();
             const updateControlsToState = vi.fn();
             const lockUpdateFromState = vi.fn();
             const editUpdateFromState = vi.fn();
@@ -765,7 +826,7 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
                     addControls: pmAddControls,
                     removeControls: pmRemoveControls,
                 },
-                dragging: { disable: vi.fn(), enable: vi.fn() },
+                dragging: { disable: draggingDisable, enable: vi.fn() },
                 touchZoom: { disable: vi.fn(), enable: vi.fn() },
                 doubleClickZoom: { disable: vi.fn(), enable: vi.fn() },
                 scrollWheelZoom: { disable: vi.fn(), enable: vi.fn() },
@@ -774,6 +835,7 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
             } as any;
             container.display.controls = {
                 updateControlsToState,
+                reload: vi.fn(),
             } as any;
             container.display.lockControl = {
                 updateFromState: lockUpdateFromState,
@@ -786,6 +848,7 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
                 container,
                 pmAddControls,
                 pmRemoveControls,
+                draggingDisable,
                 updateControlsToState,
                 lockUpdateFromState,
                 editUpdateFromState,
@@ -815,6 +878,7 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
         resolveMarkers();
         await expect(inFlight1).resolves.toBeUndefined();
         expect(autoFitSpy1).not.toHaveBeenCalled();
+        expect(c1.draggingDisable).not.toHaveBeenCalled();
         expect(c1.pmAddControls).not.toHaveBeenCalled();
         expect(c1.pmRemoveControls).not.toHaveBeenCalled();
         expect(c1.updateControlsToState).not.toHaveBeenCalled();
@@ -827,12 +891,14 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
             undefined,
         );
         let resolveAutoFit!: () => void;
-        vi.spyOn(c2.container, 'autoFitMapToMarkers').mockImplementation(
-            () =>
-                new Promise<void>((resolve) => {
-                    resolveAutoFit = resolve;
-                }),
-        );
+        const autoFitSpy2 = vi
+            .spyOn(c2.container, 'autoFitMapToMarkers')
+            .mockImplementation(
+                () =>
+                    new Promise<void>((resolve) => {
+                        resolveAutoFit = resolve;
+                    }),
+            );
 
         const inFlight2 = c2.container.internalSetViewState({
             ...c2.container.defaultState,
@@ -844,12 +910,14 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
         c2.container.onClose();
         resolveAutoFit();
         await expect(inFlight2).resolves.toBeUndefined();
+        expect(autoFitSpy2).toHaveBeenCalledTimes(1);
+        expect(c2.draggingDisable).not.toHaveBeenCalled();
         expect(c2.pmAddControls).not.toHaveBeenCalled();
         expect(c2.updateControlsToState).not.toHaveBeenCalled();
         expect(c2.lockUpdateFromState).not.toHaveBeenCalled();
         expect(c2.editUpdateFromState).not.toHaveBeenCalled();
 
-        // 3. Post-onClose() direct calls to applyLock(), addZoomButtons(), updateTileLayerByState(), and internalSetViewState() never throw
+        // 3. Post-onClose() direct calls never throw and preserve null post-conditions
         expect(() => c1.container.applyLock()).not.toThrow();
         expect(() => c1.container.addZoomButtons()).not.toThrow();
         expect(() =>
@@ -858,5 +926,187 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
         await expect(
             c1.container.internalSetViewState(c1.container.defaultState),
         ).resolves.toBeUndefined();
+        expect(c1.container.display.tileLayer).toBeNull();
+        expect(c1.container.display.zoomControls).toBeNull();
+        expect(c1.container.display.addFileControl).toBeNull();
+
+        // 4. clearAllRouting(true) and removeSearchResultMarker() still clear stale refs post-onClose()
+        c1.container.display.routingSource = { removeFrom: vi.fn() } as any;
+        c1.container.display.calculatedRoutes = [{} as any];
+        c1.container.display.searchResult = { removeFrom: vi.fn() } as any;
+        expect(() => c1.container.clearAllRouting(true)).not.toThrow();
+        expect(() => c1.container.removeSearchResultMarker()).not.toThrow();
+        expect(c1.container.display.routingSource).toBeNull();
+        expect(c1.container.display.calculatedRoutes).toEqual([]);
+        expect(c1.container.display.searchResult).toBeNull();
+
+        // 5. refreshMap() resets stale zoomControls/addFileControl and aborts cleanly if onClose() runs mid-flight
+        const c3 = makeContainer();
+        c3.container.display.zoomControls = {} as any;
+        c3.container.display.addFileControl = {} as any;
+        let resolveCreateMap!: () => void;
+        vi.spyOn(c3.container, 'createMap').mockImplementation(
+            () =>
+                new Promise<void>((resolve) => {
+                    resolveCreateMap = resolve;
+                }),
+        );
+        const refreshMarkersSpy = vi
+            .spyOn(c3.container, 'updateMarkersToState')
+            .mockResolvedValue(undefined);
+        const inFlightRefresh = c3.container.refreshMap();
+        expect(c3.container.display.zoomControls).toBeNull();
+        expect(c3.container.display.addFileControl).toBeNull();
+        c3.container.onClose();
+        resolveCreateMap();
+        await expect(inFlightRefresh).resolves.toBeUndefined();
+        expect(refreshMarkersSpy).not.toHaveBeenCalled();
+        expect(c3.updateControlsToState).not.toHaveBeenCalled();
+
+        // 6. onOpen() aborts cleanly without registering GPS listeners if onClose() fires during createMap()
+        const c4 = makeContainer();
+        (c4.container as unknown as { _isOpen: boolean })._isOpen = false;
+        c4.container.settings.supportRealTimeGeolocation = true;
+        c4.container.viewSettings.showMapControls = false;
+        registerToLocationUpdatesMock.mockClear();
+        let resolveOpenCreateMap!: () => void;
+        vi.spyOn(c4.container, 'createMap').mockImplementation(
+            () =>
+                new Promise<void>((resolve) => {
+                    resolveOpenCreateMap = resolve;
+                }),
+        );
+        const inFlightOpen = c4.container.onOpen();
+        c4.container.onClose();
+        resolveOpenCreateMap();
+        await expect(inFlightOpen).resolves.toBeUndefined();
+        expect(registerToLocationUpdatesMock).not.toHaveBeenCalled();
+        expect(c4.container.display.popupDiv).toBeUndefined();
+
+        // 7. createTileLayer() async hasTile().then() ignores late completion after onClose() with cacheAllTiles: true
+        const c5 = makeContainer();
+        c5.container.settings.cacheAllTiles = true;
+        saveDownloadedTileMock.mockClear();
+        let resolveHasTile!: (val: boolean) => void;
+        hasTileMock.mockImplementationOnce(
+            () =>
+                new Promise<boolean>((resolve) => {
+                    resolveHasTile = resolve;
+                }),
+        );
+        const tileLayer = c5.container.createTileLayer(
+            'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+            {},
+        );
+        c5.container.display.tileLayer = tileLayer;
+        const tileEl = tileLayer.createTile(
+            { x: 1, y: 2, z: 3 } as leaflet.Coords,
+            vi.fn(),
+        );
+        expect(tileEl).toBeTruthy();
+        c5.container.onClose();
+        resolveHasTile(false);
+        await new Promise((r) => setTimeout(r, 0));
+        expect(saveDownloadedTileMock).not.toHaveBeenCalled();
+
+        // 8. EmbeddedMap.open() refuses to open or leak ResizeObserver if close() fires before or during open()
+        const roObserve = vi.fn();
+        const roDisconnect = vi.fn();
+        const resizeObserverCtor = vi.fn(function (this: any) {
+            this.observe = roObserve;
+            this.disconnect = roDisconnect;
+        });
+        vi.stubGlobal('ResizeObserver', resizeObserverCtor);
+        try {
+            const makeEmbed = () => {
+                const el = document.createElement('div');
+                Object.defineProperty(el, 'doc', { value: document });
+                const embedPlugin = {
+                    app,
+                    registerMapContainer: vi.fn(),
+                } as any;
+                return new EmbeddedMap(
+                    el,
+                    null,
+                    app,
+                    structuredClone(DEFAULT_SETTINGS),
+                    embedPlugin,
+                );
+            };
+
+            // 8a. close() called BEFORE open() -> never calls onOpen() or constructs ResizeObserver
+            const embedBefore = makeEmbed();
+            const onOpenSpyBefore = vi
+                .spyOn(embedBefore.mapContainer, 'onOpen')
+                .mockResolvedValue(undefined);
+            embedBefore.close();
+            await embedBefore.open(
+                structuredClone(embedBefore.mapContainer.defaultState),
+            );
+            expect(onOpenSpyBefore).not.toHaveBeenCalled();
+            expect(resizeObserverCtor).not.toHaveBeenCalled();
+
+            // 8b. close() called MID-FLIGHT during mapContainer.onOpen() -> never leaks ResizeObserver
+            const embedDuringOpen = makeEmbed();
+            let resolveEmbedOnOpen!: () => void;
+            vi.spyOn(embedDuringOpen.mapContainer, 'onOpen').mockImplementation(
+                () =>
+                    new Promise<void>((resolve) => {
+                        resolveEmbedOnOpen = resolve;
+                    }),
+            );
+            const openPromise = embedDuringOpen.open(
+                structuredClone(embedDuringOpen.mapContainer.defaultState),
+            );
+            embedDuringOpen.close();
+            resolveEmbedOnOpen();
+            await openPromise;
+            expect(resizeObserverCtor).not.toHaveBeenCalled();
+            expect(roObserve).not.toHaveBeenCalled();
+
+            // 8c. close() called MID-FLIGHT during highLevelSetViewStateAsync() -> disconnects ResizeObserver and never applies late height/onResize
+            const embedDuringSetState = makeEmbed();
+            vi.spyOn(
+                embedDuringSetState.mapContainer,
+                'onOpen',
+            ).mockImplementation(async () => {
+                (
+                    embedDuringSetState.mapContainer as unknown as {
+                        _isOpen: boolean;
+                    }
+                )._isOpen = true;
+                embedDuringSetState.mapContainer.display.mapDiv =
+                    document.createElement('div');
+                embedDuringSetState.mapContainer.display.map = {
+                    off: vi.fn(),
+                    remove: vi.fn(),
+                } as any;
+            });
+            let resolveSetState!: () => void;
+            vi.spyOn(
+                embedDuringSetState.mapContainer,
+                'highLevelSetViewStateAsync',
+            ).mockImplementation(
+                () =>
+                    new Promise<any>((resolve) => {
+                        resolveSetState = () => resolve(null);
+                    }),
+            );
+            const onResizeSpy = vi.spyOn(embedDuringSetState, 'onResize');
+            const openPromise2 = embedDuringSetState.open({
+                ...structuredClone(
+                    embedDuringSetState.mapContainer.defaultState,
+                ),
+                embeddedHeight: 420,
+            });
+            await Promise.resolve();
+            embedDuringSetState.close();
+            resolveSetState();
+            await openPromise2;
+            expect(roDisconnect).toHaveBeenCalledTimes(1);
+            expect(onResizeSpy).not.toHaveBeenCalled();
+        } finally {
+            vi.unstubAllGlobals();
+        }
     });
 });

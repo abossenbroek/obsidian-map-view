@@ -218,6 +218,7 @@ export abstract class BaseMapView extends ItemView {
         // (this is partially cheating because we use the actual map and not the state object)
         if (
             this.lastSavedState.mapCenter &&
+            this.mapContainer.display.map &&
             !this.mapContainer.display.map
                 .getBounds()
                 .contains(this.lastSavedState.mapCenter)

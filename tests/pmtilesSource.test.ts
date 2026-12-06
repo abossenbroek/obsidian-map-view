@@ -705,7 +705,10 @@ describe('VectorProtocolRegistry archive registration, overwrite refresh & unreg
                 true,
             );
 
-            // 3. Aborted request MUST NOT evict the cached remote Protocol.tiles entry
+            // 3. Aborted request (AbortError) MUST NOT evict an active cached remote Protocol.tiles entry
+            const cachedEntry = { marker: 'live-remote-instance' };
+            internals.protocol.tiles.set(archiveKey, cachedEntry);
+            expect(internals.protocol.tiles.has(archiveKey)).toBe(true);
             deleteSpy.mockClear();
             const abortCtrl = new AbortController();
             abortCtrl.abort();
@@ -721,8 +724,51 @@ describe('VectorProtocolRegistry archive registration, overwrite refresh & unreg
                 ),
             ).rejects.toThrow(/Aborted/i);
             expect(deleteSpy).not.toHaveBeenCalled();
+            expect(internals.protocol.tiles.get(archiveKey)).toBe(cachedEntry);
             expect(internals.registeredRemoteOnlineKeys.has(archiveKey)).toBe(
                 true,
+            );
+
+            // 4. Aborted AbortController paired with a real non-abort network header failure STILL evicts the poisoned cache entry
+            const abortedNetworkCtrl = new AbortController();
+            abortedNetworkCtrl.abort();
+            vi.spyOn(internals.protocol, 'tilev4').mockRejectedValueOnce(
+                new Error('TypeError: Failed to fetch'),
+            );
+            await expect(
+                registry.handlePMTilesRequest(
+                    { url: remoteUrl, type: 'json' },
+                    abortedNetworkCtrl,
+                ),
+            ).rejects.toThrow(/Failed to fetch/i);
+            expect(deleteSpy).toHaveBeenCalledWith(archiveKey);
+            expect(internals.protocol.tiles.has(archiveKey)).toBe(false);
+            expect(internals.registeredRemoteOnlineKeys.has(archiveKey)).toBe(
+                true,
+            );
+
+            // 5. Slow rejection from an older instance MUST NOT evict a newer healthy instance in Protocol.tiles
+            const oldInstance = { marker: 'old-instance' };
+            const freshInstance = { marker: 'fresh-healthy-instance' };
+            internals.protocol.tiles.set(archiveKey, oldInstance);
+            deleteSpy.mockClear();
+            let rejectStale!: (err: Error) => void;
+            vi.spyOn(internals.protocol, 'tilev4').mockImplementationOnce(
+                () =>
+                    new Promise((_resolve, reject) => {
+                        rejectStale = reject;
+                    }),
+            );
+            const staleReq = registry.handlePMTilesRequest(
+                { url: remoteUrl, type: 'json' },
+                new AbortController(),
+            );
+            internals.protocol.tiles.set(archiveKey, freshInstance);
+            rejectStale(new Error('Stale network failure'));
+            await expect(staleReq).rejects.toThrow(/Stale network failure/i);
+            expect(deleteSpy).not.toHaveBeenCalled();
+            expect(internals.protocol.tiles.get(archiveKey)).toBe(
+                freshInstance,
             );
         } finally {
             vi.unstubAllGlobals();

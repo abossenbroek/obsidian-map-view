@@ -1712,7 +1712,8 @@ export class VectorProtocolRegistry {
         },
         abortController: AbortController,
     ): Promise<{ data: unknown; cacheControl?: string; expires?: string }> {
-        if (!this.protocol) {
+        const activeProtocol = this.protocol;
+        if (!activeProtocol) {
             throw new Error('PMTiles protocol has been disposed');
         }
         const archiveKey = extractPMTilesArchiveKeyFromUrl(params.url);
@@ -1724,17 +1725,31 @@ export class VectorProtocolRegistry {
                 `[Map View Offline Guard] Refused unregistered PMTiles archive key: ${archiveKey}`,
             );
         }
+        let failedInstance: PMTiles | undefined;
         try {
-            return await this.protocol.tilev4(params, abortController);
+            const pending = activeProtocol.tilev4(params, abortController);
+            failedInstance = activeProtocol.tiles.get(archiveKey);
+            return await pending;
         } catch (err: unknown) {
             const isAbort =
-                abortController.signal.aborted ||
-                (err instanceof Error && err.name === 'AbortError');
-            if (!isAbort) {
+                (err instanceof Error && err.name === 'AbortError') ||
+                (abortController.signal.aborted &&
+                    err === abortController.signal.reason);
+            if (!isAbort && this.protocol === activeProtocol) {
                 if (this.registeredArchives.has(archiveKey)) {
-                    this.resetLocalArchiveCacheInPlace(archiveKey);
+                    if (
+                        !failedInstance ||
+                        activeProtocol.tiles.get(archiveKey) === failedInstance
+                    ) {
+                        this.resetLocalArchiveCacheInPlace(archiveKey);
+                    }
                 } else if (this.registeredRemoteOnlineKeys.has(archiveKey)) {
-                    this.protocol?.tiles.delete(archiveKey);
+                    if (
+                        !failedInstance ||
+                        activeProtocol.tiles.get(archiveKey) === failedInstance
+                    ) {
+                        activeProtocol.tiles.delete(archiveKey);
+                    }
                 }
             }
             throw err;
