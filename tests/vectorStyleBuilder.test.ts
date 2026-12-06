@@ -1,5 +1,5 @@
 import type { ResourceType } from 'maplibre-gl';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
     DEFAULT_SETTINGS,
     FOSS_VECTOR_STYLE_PRESETS,
@@ -13,22 +13,31 @@ import {
 import {
     buildHybridRasterVectorStyle,
     buildProtomapsOfflineStyle,
+    clearRemoteStyleCache,
     createOfflineTransformRequest,
     loadRemoteVectorStyle,
     resolveProtomapsFlavor,
     resolveTileSourceAttribution,
 } from '../src/vector/vectorStyleBuilder';
 
-describe('createOfflineTransformRequest (Zero-Leak Offline Firewall)', () => {
-    it('hard-blocks http://, https://, //, ws://, and ftp:// URLs when offlineOnly is true', () => {
+describe('createOfflineTransformRequest (Strict Allowlist Offline Firewall)', () => {
+    it('hard-blocks every remote, relative, obfuscated, and control-char URL when offlineOnly is true', () => {
         const transform = createOfflineTransformRequest(true);
         const blocked = [
             'https://tiles.openfreemap.org/styles/bright',
             'http://example.com/tiles/0/0/0.pbf',
+            'https:/tiles.openfreemap.org/styles/bright',
+            'https:\\\\tiles.openfreemap.org/styles/bright',
             '//cdn.example.com/glyphs/0-255.pbf',
+            '/relative/tiles/0/0/0.pbf',
+            'tiles/0/0/0.pbf',
+            'pmtiles://https://build.protomaps.com/20261205.pmtiles',
+            'ht\ttp://example.com/tiles/0/0/0.pbf',
+            'pmtiles://opfs://bad\n.pmtiles',
             'HTTPS://FONTS.EXAMPLE.ORG/noto.pbf',
             'wss://telemetry.example.com/socket',
             'ftp://files.example.com/map.pmtiles',
+            '',
         ];
         for (const url of blocked) {
             expect(() => transform(url, 'Tile' as ResourceType)).toThrow(
@@ -37,12 +46,13 @@ describe('createOfflineTransformRequest (Zero-Leak Offline Firewall)', () => {
         }
     });
 
-    it('permits pmtiles://, mv-asset://, data:, and blob: URLs when offlineOnly is true', () => {
+    it('permits ONLY local pmtiles://(desktop-fs|opfs|vault-mem)://, mv-asset://, data:, and blob: URLs when offlineOnly is true', () => {
         const transform = createOfflineTransformRequest(true);
         const allowed = [
             'pmtiles://desktop-fs:///Users/anton/Maps/highveld.pmtiles',
             'pmtiles://opfs://highveld.pmtiles',
-            'mv-asset://fonts/Noto%20Sans%20Regular/0-255.pbf',
+            'pmtiles://vault-mem://_maps/site.pmtiles',
+            'mv-asset://fonts/r1/Noto%20Sans%20Regular/0-255.pbf',
             'data:image/png;base64,AAAA',
             'blob:app://obsidian.md/worker-123',
         ];
@@ -82,11 +92,9 @@ describe('buildProtomapsOfflineStyle (@protomaps/basemaps + TinySDF zero-CDN)', 
                 'pmtiles://opfs://highveld.pmtiles',
             );
             expect(style.layers.length).toBeGreaterThan(20);
-            // Zero-CDN TinySDF mode: glyphs and sprite MUST be omitted!
             expect(style.glyphs).toBeUndefined();
             expect(style.sprite).toBeUndefined();
 
-            // Verify zero icon-image sprite references remain and zero http(s) tile/glyph URLs exist
             for (const layer of style.layers) {
                 if (layer.type === 'symbol' && layer.layout) {
                     expect(
@@ -98,13 +106,16 @@ describe('buildProtomapsOfflineStyle (@protomaps/basemaps + TinySDF zero-CDN)', 
         },
     );
 
-    it('points glyphs to mv-asset:// when localGlyphsPath is configured', () => {
+    it('uses per-source glyphsProtocolTemplate when provided', () => {
         const style = buildProtomapsOfflineStyle({
             pmtilesUrl: 'pmtiles://desktop-fs:///Maps/highveld.pmtiles',
             flavor: 'light',
-            localGlyphsPath: '~/Maps/fonts',
+            glyphsProtocolTemplate:
+                'mv-asset://fonts/r42/{fontstack}/{range}.pbf',
         });
-        expect(style.glyphs).toBe('mv-asset://fonts/{fontstack}/{range}.pbf');
+        expect(style.glyphs).toBe(
+            'mv-asset://fonts/r42/{fontstack}/{range}.pbf',
+        );
         expect(style.sprite).toBeUndefined();
     });
 
@@ -119,7 +130,11 @@ describe('buildProtomapsOfflineStyle (@protomaps/basemaps + TinySDF zero-CDN)', 
 });
 
 describe('loadRemoteVectorStyle & buildHybridRasterVectorStyle', () => {
-    it('loads remote FOSS style JSON via Obsidian requestUrl and resolves relative URLs', async () => {
+    beforeEach(() => {
+        clearRemoteStyleCache();
+    });
+
+    it('normalizes relative url AND sources[id].tiles[] entries and caches cloned results', async () => {
         const requester = vi.fn().mockResolvedValue({
             status: 200,
             text: '',
@@ -131,6 +146,10 @@ describe('loadRemoteVectorStyle & buildHybridRasterVectorStyle', () => {
                     openmaptiles: {
                         type: 'vector',
                         url: '/planet',
+                    },
+                    versatiles_osm: {
+                        type: 'vector',
+                        tiles: ['../tiles/osm/{z}/{x}/{y}.pbf'],
                     },
                 },
                 layers: [
@@ -144,20 +163,47 @@ describe('loadRemoteVectorStyle & buildHybridRasterVectorStyle', () => {
             },
         });
 
-        const style = await loadRemoteVectorStyle(
-            'https://tiles.openfreemap.org/styles/bright',
-            requester,
+        const url =
+            'https://tiles.versatiles.org/assets/styles/eclipse/style.json';
+        const style1 = await loadRemoteVectorStyle(url, requester);
+        expect(style1.version).toBe(8);
+        expect(style1.glyphs).toBe(
+            'https://tiles.versatiles.org/assets/styles/fonts/{fontstack}/{range}.pbf',
         );
-        expect(style.version).toBe(8);
-        expect(style.glyphs).toBe(
-            'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
+        expect(style1.sprite).toBe(
+            'https://tiles.versatiles.org/assets/styles/eclipse/sprite',
         );
-        expect(style.sprite).toBe(
-            'https://tiles.openfreemap.org/styles/sprite',
+        expect((style1.sources.openmaptiles as { url?: string }).url).toBe(
+            'https://tiles.versatiles.org/planet',
         );
-        expect((style.sources.openmaptiles as { url?: string }).url).toBe(
-            'https://tiles.openfreemap.org/planet',
-        );
+        expect(
+            (style1.sources.versatiles_osm as { tiles?: string[] }).tiles,
+        ).toEqual([
+            'https://tiles.versatiles.org/assets/styles/tiles/osm/{z}/{x}/{y}.pbf',
+        ]);
+
+        // Mutate returned copy and confirm second call hits cache without refetching or leaking mutation
+        style1.name = 'MUTATED';
+        const style2 = await loadRemoteVectorStyle(url, requester);
+        expect(requester).toHaveBeenCalledTimes(1);
+        expect(style2.name).not.toBe('MUTATED');
+    });
+
+    it('handles Obsidian throwing response.json getter on HTML captive-portal HTTP 200 cleanly', async () => {
+        const requester = vi.fn().mockResolvedValue({
+            status: 200,
+            text: '<html><body>Captive Portal Login</body></html>',
+            get json(): unknown {
+                throw new SyntaxError('Unexpected token < in JSON');
+            },
+        });
+
+        await expect(
+            loadRemoteVectorStyle(
+                'https://tiles.openfreemap.org/styles/bright',
+                requester,
+            ),
+        ).rejects.toThrow(/Invalid JSON in vector map style/i);
     });
 
     it('composes hybrid satellite + transparent vector labels and strips opaque fill/background layers', async () => {
@@ -219,7 +265,7 @@ describe('loadRemoteVectorStyle & buildHybridRasterVectorStyle', () => {
 });
 
 describe('5-Style Basemap Presets & Idempotent Migration', () => {
-    it('preserves slot 0 = OpenStreetMap and covers all 5 style categories', () => {
+    it('preserves slot 0 = OpenStreetMap, covers all 5 categories, and keeps Light/Topo distinct in dark mode', () => {
         expect(DEFAULT_SETTINGS.mapSources[0].name).toBe('OpenStreetMap');
         expect(getMapSourceType(DEFAULT_SETTINGS.mapSources[0])).toBe('raster');
 
@@ -230,17 +276,34 @@ describe('5-Style Basemap Presets & Idempotent Migration', () => {
             new Set(['light', 'dark', 'topo', 'height', 'satellite']),
         );
 
-        const openFreeMap = DEFAULT_SETTINGS.mapSources.find((s) =>
+        const bright = DEFAULT_SETTINGS.mapSources.find((s) =>
             s.name.includes('OpenFreeMap Bright'),
         );
-        expect(openFreeMap).toBeDefined();
-        expect(isVectorTileSource(openFreeMap)).toBe(true);
-        expect(resolveTileSourceAttribution(openFreeMap!)).toContain(
-            'OpenFreeMap',
+        const liberty = DEFAULT_SETTINGS.mapSources.find((s) =>
+            s.name.includes('OpenFreeMap Liberty'),
+        );
+        const relief = DEFAULT_SETTINGS.mapSources.find((s) =>
+            s.name.includes('Terrain Relief'),
+        );
+        const satHybrid = DEFAULT_SETTINGS.mapSources.find((s) =>
+            s.name.includes('Satellite Imagery'),
+        );
+
+        expect(bright).toBeDefined();
+        expect(bright?.urlDark).toBeUndefined();
+        expect(liberty).toBeDefined();
+        expect(liberty?.urlDark).toBeUndefined();
+        expect(isVectorTileSource(bright)).toBe(true);
+        expect(resolveTileSourceAttribution(bright!)).toContain('OpenFreeMap');
+        expect(resolveTileSourceAttribution(relief!)).toContain(
+            'World Shaded Relief',
+        );
+        expect(resolveTileSourceAttribution(satHybrid!)).toContain(
+            'World Imagery',
         );
     });
 
-    it('appends FOSS vector presets without shifting legacy indices and stays idempotent', () => {
+    it('appends FOSS vector presets without shifting legacy indices, leaves custom sources un-guessed, and stays idempotent', () => {
         const settings: PluginSettings = structuredClone(DEFAULT_SETTINGS);
         delete settings.vectorPresetsMigrated;
         settings.mapSources = [
@@ -250,8 +313,8 @@ describe('5-Style Basemap Presets & Idempotent Migration', () => {
                 preset: true,
             },
             {
-                name: 'My Custom Topo',
-                urlLight: 'https://topo.example.org/{z}/{x}/{y}.png',
+                name: 'My Custom Studio Tiles',
+                urlLight: 'https://tiles.studio.example/{z}/{x}/{y}.png',
             },
         ];
 
@@ -259,14 +322,15 @@ describe('5-Style Basemap Presets & Idempotent Migration', () => {
         expect(first.changed).toBe(true);
         expect(first.addedPresets).toBe(FOSS_VECTOR_STYLE_PRESETS.length);
         expect(settings.mapSources[0].name).toBe('OpenStreetMap');
-        expect(settings.mapSources[1].name).toBe('My Custom Topo');
+        expect(settings.mapSources[0].styleCategory).toBe('light');
+        // Custom user source must NOT get a speculative guessed styleCategory persisted
+        expect(settings.mapSources[1].name).toBe('My Custom Studio Tiles');
+        expect(settings.mapSources[1].styleCategory).toBeUndefined();
         expect(settings.vectorPresetsMigrated).toBe(true);
 
-        // User intentionally deletes a preset
+        // User intentionally deletes a preset -> second run MUST NOT re-add it
         settings.mapSources.pop();
         const countAfterDelete = settings.mapSources.length;
-
-        // Second migration MUST NOT re-add deleted presets
         const second = migrateVectorStylePresets(settings);
         expect(second.changed).toBe(false);
         expect(second.addedPresets).toBe(0);

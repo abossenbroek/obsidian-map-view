@@ -7,7 +7,9 @@
  * popups, and pin-drop controls stay 100% intact on top of crisp FOSS vector
  * tiles and 100% offline `.pmtiles` archives.
  *
- * Coordinates WebGL context budgets via {@link WebGLContextPool}, supports
+ * Coordinates WebGL context budgets via {@link WebGLContextPool}, registers
+ * Leaflet zoom limits (`_addZoomLimit` / `_removeZoomLimit`), aligns zoom
+ * animations (`leaflet-zoom-animated` + `transform-origin: 0 0`), supports
  * instant light/dark style switching without rebuilding Leaflet, and enforces
  * {@link createOfflineTransformRequest} whenever offline mode is active.
  */
@@ -23,8 +25,8 @@ import {
 } from 'src/settings';
 import {
     ensureVectorProtocolsRegistered,
+    registerLocalGlyphRootTemplate,
     registerPMTilesArchive,
-    setLocalGlyphsBasePath,
 } from 'src/vector/pmtilesSource';
 import {
     buildHybridRasterVectorStyle,
@@ -64,6 +66,7 @@ export interface MapLibreInstanceLike {
     setStyle(style: StyleSpecification | string): void;
     getCanvas(): HTMLCanvasElement;
     remove(): void;
+    once?(event: string, listener: () => void): unknown;
 }
 
 /**
@@ -89,12 +92,24 @@ export interface VectorBasemapLayerOptions extends leaflet.LayerOptions {
     isEmbedded?: boolean;
     /** Optional explicit attribution string overriding automatic resolution. */
     attribution?: string;
-    /** Optional maximum zoom level cap. */
+    /** Optional minimum Leaflet zoom level registered with Leaflet's zoom limits. */
+    minZoom?: number;
+    /** Optional maximum Leaflet zoom level registered with Leaflet's zoom limits. */
     maxZoom?: number;
     /** Optional callback invoked if remote style loading or PMTiles opening fails. */
     onStyleError?: (error: Error) => void;
     /** Optional MapLibre constructor override for unit testing. */
     mapFactory?: MapLibreFactory;
+}
+
+interface LeafletMapWithZoomLimits extends leaflet.Map {
+    _addZoomLimit?: (layer: leaflet.Layer) => void;
+    _removeZoomLimit?: (layer: leaflet.Layer) => void;
+    _latLngToNewLayerPoint?: (
+        latlng: leaflet.LatLng,
+        zoom: number,
+        center: leaflet.LatLng,
+    ) => leaflet.Point;
 }
 
 /**
@@ -163,7 +178,19 @@ export class VectorBasemapLayer extends leaflet.Layer {
     constructor(options: VectorBasemapLayerOptions) {
         const attribution =
             options.attribution ?? resolveTileSourceAttribution(options.source);
-        super({ ...options, attribution });
+        const minZoom = options.minZoom ?? 0;
+        const maxZoom = options.maxZoom ?? options.source.maxZoom ?? 19;
+        super({
+            ...options,
+            attribution,
+        });
+        const optsWithZoom = this.options as leaflet.LayerOptions & {
+            minZoom?: number;
+            maxZoom?: number;
+        };
+        optsWithZoom.minZoom = minZoom;
+        optsWithZoom.maxZoom = maxZoom;
+
         this.layerOptions = options;
         this.currentSource = options.source;
         this.currentIsDark = options.isDark;
@@ -209,6 +236,18 @@ export class VectorBasemapLayer extends leaflet.Layer {
     }
 
     /**
+     * Registers this layer's `minZoom` and `maxZoom` bounds with Leaflet before
+     * `onAdd()` executes, matching `L.GridLayer.beforeAdd()`.
+     *
+     * @param map Hosting Leaflet `Map` instance.
+     * @returns This layer instance for Leaflet chaining.
+     */
+    beforeAdd(map: leaflet.Map): this {
+        (map as LeafletMapWithZoomLimits)._addZoomLimit?.(this);
+        return this;
+    }
+
+    /**
      * Mounts the basemap container inside Leaflet's `tilePane`, binds Leaflet
      * pan/zoom/resize synchronization events, and registers with {@link WebGLContextPool}.
      *
@@ -220,9 +259,12 @@ export class VectorBasemapLayer extends leaflet.Layer {
         ensureVectorProtocolsRegistered();
 
         const tilePane = map.getPanes().tilePane;
+        const containerClass = map.options.zoomAnimation
+            ? 'mv-vector-basemap-container leaflet-zoom-animated'
+            : 'mv-vector-basemap-container';
         const container = leaflet.DomUtil.create(
             'div',
-            'mv-vector-basemap-container',
+            containerClass,
             tilePane,
         );
 
@@ -239,6 +281,8 @@ export class VectorBasemapLayer extends leaflet.Layer {
 
         this.updateContainerSizeAndOrigin();
 
+        map.on('movestart', this.handleInteractionStart);
+        map.on('zoomstart', this.handleInteractionStart);
         map.on('move', this.handleSyncEvent);
         map.on('zoom', this.handleSyncEvent);
         map.on('zoomend', this.handleZoomEnd);
@@ -273,14 +317,18 @@ export class VectorBasemapLayer extends leaflet.Layer {
     }
 
     /**
-     * Tears down Leaflet listeners, releases the WebGL context from
-     * {@link WebGLContextPool}, removes the MapLibre instance, and detaches DOM elements.
+     * Tears down Leaflet listeners and zoom limits, releases the WebGL context
+     * from {@link WebGLContextPool}, removes the MapLibre instance, and detaches
+     * DOM elements (clearing any snapshot data URL to free memory).
      *
      * @param map Hosting Leaflet `Map` instance.
      * @returns This layer instance for Leaflet chaining.
      */
     onRemove(map: leaflet.Map): this {
         this.styleGeneration++;
+        (map as LeafletMapWithZoomLimits)._removeZoomLimit?.(this);
+        map.off('movestart', this.handleInteractionStart);
+        map.off('zoomstart', this.handleInteractionStart);
         map.off('move', this.handleSyncEvent);
         map.off('zoom', this.handleSyncEvent);
         map.off('zoomend', this.handleZoomEnd);
@@ -304,6 +352,7 @@ export class VectorBasemapLayer extends leaflet.Layer {
 
         this.pool.release(this.poolId);
         this.destroyMapLibreInstance();
+        this.hideAndClearSnapshot();
 
         if (this.containerEl?.parentNode) {
             this.containerEl.parentNode.removeChild(this.containerEl);
@@ -318,6 +367,9 @@ export class VectorBasemapLayer extends leaflet.Layer {
      * Swaps the active vector or hybrid basemap style (for example on Obsidian
      * `css-change` dark-mode toggles) without destroying or rebuilding Leaflet.
      *
+     * Cancels in-flight style loads via `styleGeneration`, clears any stale
+     * evicted snapshot, and re-hydrates when appropriate.
+     *
      * @param source Updated {@link TileSource} configuration.
      * @param isDark Updated dark-mode state.
      */
@@ -326,6 +378,8 @@ export class VectorBasemapLayer extends leaflet.Layer {
         const nextOffline = this.isOfflineEnforced(source);
         this.currentSource = source;
         this.currentIsDark = isDark;
+        this.styleGeneration++;
+        this.hideAndClearSnapshot();
 
         if (!this.leafletMap) {
             return;
@@ -338,6 +392,8 @@ export class VectorBasemapLayer extends leaflet.Layer {
         }
         if (this.glMap) {
             void this.applyResolvedStyle(this.glMap);
+        } else if (!this.layerOptions.isEmbedded) {
+            this.pool.touch(this.poolId);
         }
     }
 
@@ -351,6 +407,8 @@ export class VectorBasemapLayer extends leaflet.Layer {
         }
         this.updateContainerSizeAndOrigin();
         if (!this.glMap) {
+            // Never allow Leaflet markers to drift over a stale evicted snapshot
+            this.hideAndClearSnapshot();
             return;
         }
         const center = this.leafletMap.getCenter();
@@ -369,15 +427,26 @@ export class VectorBasemapLayer extends leaflet.Layer {
             isEmbedded: Boolean(this.layerOptions.isEmbedded),
             getContainerElement: () => this.leafletMap?.getContainer() ?? null,
             mountWebGL: () => this.mountWebGL(),
-            evictWebGL: () => this.evictWebGL(),
+            evictWebGL: (captureSnapshot = true) =>
+                this.evictWebGL(captureSnapshot),
             isWebGLActive: () => this.isWebGLActive(),
         };
     }
 
     private isOfflineEnforced(source: TileSource): boolean {
-        return getMapSourceType(source) === 'pmtiles'
-            ? true
-            : Boolean(source.offlineOnly);
+        if (getMapSourceType(source) === 'pmtiles') {
+            const raw = (source.urlLight ?? '').trim();
+            const isRemoteHttp = /^(?:https?:)?\/\//i.test(raw);
+            // Local PMTiles (desktop paths, opfs://, vault paths) ALWAYS enforce offline firewall.
+            return isRemoteHttp ? source.offlineOnly !== false : true;
+        }
+        return Boolean(source.offlineOnly);
+    }
+
+    private hideAndClearSnapshot(): void {
+        if (!this.snapshotImgEl) return;
+        this.snapshotImgEl.classList.add('mv-hidden');
+        this.snapshotImgEl.removeAttribute('src');
     }
 
     private mountWebGL(): void {
@@ -396,6 +465,8 @@ export class VectorBasemapLayer extends leaflet.Layer {
         const center = this.leafletMap.getCenter();
         const glZoom = leafletZoomToMapLibreZoom(this.leafletMap.getZoom());
         const offlineOnly = this.isOfflineEnforced(this.currentSource);
+        const maxLeafletZoom =
+            this.layerOptions.maxZoom ?? this.currentSource.maxZoom ?? 19;
 
         try {
             const instance = this.mapFactory({
@@ -403,6 +474,8 @@ export class VectorBasemapLayer extends leaflet.Layer {
                 style: EMPTY_INITIAL_STYLE,
                 center: [center.lng, center.lat],
                 zoom: glZoom,
+                minZoom: 0,
+                maxZoom: leafletZoomToMapLibreZoom(maxLeafletZoom),
                 interactive: false,
                 dragRotate: false,
                 pitchWithRotate: false,
@@ -415,13 +488,21 @@ export class VectorBasemapLayer extends leaflet.Layer {
                 transformRequest: createOfflineTransformRequest(offlineOnly),
             });
             this.glMap = instance;
-            if (this.snapshotImgEl) {
-                this.snapshotImgEl.classList.add('mv-hidden');
+            if (typeof instance.once === 'function') {
+                // Keep snapshot visible during rehydration until the first painted idle frame
+                instance.once('idle', () => {
+                    if (this.glMap === instance) {
+                        this.hideAndClearSnapshot();
+                    }
+                });
+            } else {
+                this.hideAndClearSnapshot();
             }
             this.syncPosition();
             void this.applyResolvedStyle(instance);
         } catch (err) {
             this.destroyMapLibreInstance();
+            this.hideAndClearSnapshot();
             const error = err instanceof Error ? err : new Error(String(err));
             console.error(
                 'Map View: failed to initialize MapLibre GL vector basemap:',
@@ -431,21 +512,23 @@ export class VectorBasemapLayer extends leaflet.Layer {
         }
     }
 
-    private evictWebGL(): string | null {
+    private evictWebGL(captureSnapshot: boolean = true): string | null {
         if (!this.glMap) {
             return null;
         }
         let snapshotUrl: string | null = null;
-        try {
-            const canvas = this.glMap.getCanvas();
-            if (canvas && typeof canvas.toDataURL === 'function') {
-                const raw = canvas.toDataURL('image/png');
-                if (raw && raw.startsWith('data:image/')) {
-                    snapshotUrl = raw;
+        if (captureSnapshot) {
+            try {
+                const canvas = this.glMap.getCanvas();
+                if (canvas && typeof canvas.toDataURL === 'function') {
+                    const raw = canvas.toDataURL('image/png');
+                    if (raw && raw.startsWith('data:image/')) {
+                        snapshotUrl = raw;
+                    }
                 }
+            } catch {
+                snapshotUrl = null;
             }
-        } catch {
-            snapshotUrl = null;
         }
 
         this.styleGeneration++;
@@ -454,6 +537,8 @@ export class VectorBasemapLayer extends leaflet.Layer {
         if (snapshotUrl && this.snapshotImgEl) {
             this.snapshotImgEl.src = snapshotUrl;
             this.snapshotImgEl.classList.remove('mv-hidden');
+        } else {
+            this.hideAndClearSnapshot();
         }
         return snapshotUrl;
     }
@@ -480,25 +565,26 @@ export class VectorBasemapLayer extends leaflet.Layer {
         const source = this.currentSource;
         const isDark = this.currentIsDark;
         const sourceType = getMapSourceType(source);
+        const offlineEnforced = this.isOfflineEnforced(source);
 
         try {
             let style: StyleSpecification;
             if (sourceType === 'pmtiles') {
-                setLocalGlyphsBasePath(
+                const glyphsTemplate = registerLocalGlyphRootTemplate(
                     source.localGlyphsPath ?? '',
                     this.layerOptions.app,
                 );
                 const pmtilesUrl = registerPMTilesArchive(
                     source.urlLight,
                     this.layerOptions.app,
-                    true,
+                    offlineEnforced,
                 );
                 style = buildProtomapsOfflineStyle({
                     pmtilesUrl,
                     flavor: source.vectorFlavor,
                     isDark,
                     lang: source.labelLang,
-                    localGlyphsPath: source.localGlyphsPath,
+                    glyphsProtocolTemplate: glyphsTemplate,
                     attribution: resolveTileSourceAttribution(source),
                 });
             } else if (sourceType === 'vector-style') {
@@ -506,7 +592,7 @@ export class VectorBasemapLayer extends leaflet.Layer {
                     isDark && source.urlDark?.trim()
                         ? source.urlDark.trim()
                         : source.urlLight.trim();
-                if (this.isOfflineEnforced(source)) {
+                if (offlineEnforced) {
                     throw new Error(
                         `[Map View Offline Guard] Remote vector style "${effectiveUrl}" blocked in offline-only mode.`,
                     );
@@ -518,6 +604,11 @@ export class VectorBasemapLayer extends leaflet.Layer {
                     isDark && source.urlDark?.trim()
                         ? source.urlDark.trim()
                         : source.urlLight.trim();
+                if (offlineEnforced) {
+                    throw new Error(
+                        `[Map View Offline Guard] Remote hybrid basemap "${source.name}" blocked in offline-only mode.`,
+                    );
+                }
                 style = await buildHybridRasterVectorStyle({
                     rasterTileUrl: effectiveRaster,
                     maxZoom: source.maxZoom,
@@ -572,6 +663,12 @@ export class VectorBasemapLayer extends leaflet.Layer {
         }
     }
 
+    private readonly handleInteractionStart = (): void => {
+        if (this.leafletMap && !this.glMap) {
+            this.pool.touch(this.poolId);
+        }
+    };
+
     private readonly handleSyncEvent = (): void => {
         if (this.animatingZoom) {
             return;
@@ -597,13 +694,7 @@ export class VectorBasemapLayer extends leaflet.Layer {
         }
         this.animatingZoom = true;
         const scale = this.leafletMap.getZoomScale(ev.zoom);
-        const mapWithInternal = this.leafletMap as leaflet.Map & {
-            _latLngToNewLayerPoint?: (
-                latlng: leaflet.LatLng,
-                zoom: number,
-                center: leaflet.LatLng,
-            ) => leaflet.Point;
-        };
+        const mapWithInternal = this.leafletMap as LeafletMapWithZoomLimits;
         if (typeof mapWithInternal._latLngToNewLayerPoint === 'function') {
             const topLeft = this.leafletMap.containerPointToLatLng([0, 0]);
             const offset = mapWithInternal._latLngToNewLayerPoint(

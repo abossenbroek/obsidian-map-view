@@ -837,20 +837,11 @@ export class MapContainer {
                 : maxNativeZoom;
 
             if (isVectorTileSource(chosenMapSource)) {
-                const effectiveUrl =
-                    isDark && chosenMapSource.urlDark
-                        ? chosenMapSource.urlDark
-                        : chosenMapSource.urlLight;
-                const attribution = this.getTileAttribution(
-                    chosenMapSource,
-                    effectiveUrl,
-                );
                 this.display.tileLayer = new VectorBasemapLayer({
                     source: chosenMapSource,
                     isDark,
                     app: this.app,
                     isEmbedded: this.viewSettings.viewTabType === 'mini',
-                    attribution,
                     maxZoom: effectiveMaxZoom,
                 });
                 this.display.map.addLayer(this.display.tileLayer);
@@ -928,6 +919,7 @@ export class MapContainer {
      * @returns Promise resolving after the recreated map finishes rendering markers.
      */
     async refreshMap() {
+        if (!this.isOpen) return;
         this.clearAllCartographyResources();
         this.display?.tileLayer?.remove();
         this.display.tileLayer = null;
@@ -1434,6 +1426,7 @@ export class MapContainer {
             return;
         }
         await this.plugin.waitForInitialization();
+        if (!this.isOpen || !this.display?.map) return;
         if (this.display.loadAnimationDiv)
             this.display.loadAnimationDiv.addClass('mv-hidden');
         const allLayers = this.filterAndPrepareMarkers(
@@ -2411,6 +2404,7 @@ export class MapContainer {
      * @returns Promise resolving after `fitBounds` or `setView` has been invoked.
      */
     public async autoFitMapToMarkers() {
+        if (!this.isOpen || !this.display?.map) return;
         const mapSize = this.display?.map?.getSize();
         if (!(mapSize && mapSize.x > 0 && mapSize.y > 0)) {
             // The map is not ready for an auto-fit.
@@ -2904,6 +2898,7 @@ export class MapContainer {
         location: RealTimeLocation | null,
         forceRefresh: boolean = false,
     ) {
+        if (!this.isOpen || !this.display?.map) return;
         if (!isSame(location, this.lastRealTimeLocation) || forceRefresh) {
             this.lastRealTimeLocation = location;
             this.updateRealTimeLocationMarkers();
@@ -3354,7 +3349,7 @@ export class MapContainer {
                     );
                     if (!reconstructed) {
                         new Notice(
-                            'Cannot safely edit this complex GeoJSON geometry.',
+                            'Edit discarded: cannot safely save changes to this complex GeoJSON geometry.',
                         );
                         return;
                     }

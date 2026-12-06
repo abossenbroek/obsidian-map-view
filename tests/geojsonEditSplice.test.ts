@@ -347,4 +347,87 @@ describe('spliceEditedFeature (multi-feature pm:edit data-loss fix)', () => {
             'Feature B',
         );
     });
+
+    it('refuses GeometryCollection overwrite when reconstructed geometry count differs from original', () => {
+        const originalFeature: Feature<Geometry> = {
+            type: 'Feature',
+            properties: { name: 'Mixed collection' },
+            geometry: {
+                type: 'GeometryCollection',
+                geometries: [
+                    {
+                        type: 'LineString',
+                        coordinates: [
+                            [29.1, -26.5],
+                            [29.2, -26.6],
+                        ],
+                    },
+                    {
+                        type: 'Point',
+                        coordinates: [29.15, -26.55],
+                    },
+                ],
+            },
+        };
+
+        // Parent group missing the Point child (e.g. moved to clusterGroup via marker-cluster: always)
+        const onlyLine = leaflet.polyline([
+            [-26.5, 29.1],
+            [-26.6, 29.2],
+        ]);
+        const partialParent = leaflet.featureGroup([onlyLine]);
+        expect(
+            reconstructEditedFeature(onlyLine, originalFeature, partialParent),
+        ).toBeNull();
+
+        // When all original child geometries are present, reconstruction succeeds cleanly
+        const pointLayer = leaflet.marker([-26.55, 29.15]);
+        const completeParent = leaflet.featureGroup([onlyLine, pointLayer]);
+        const validResult = reconstructEditedFeature(
+            onlyLine,
+            originalFeature,
+            completeParent,
+        );
+        expect(validResult).not.toBeNull();
+        expect(validResult?.geometry.type).toBe('GeometryCollection');
+        if (validResult?.geometry.type === 'GeometryCollection') {
+            expect(validResult.geometry.geometries).toHaveLength(2);
+        }
+    });
+
+    it('recovers the per-file write lock queue after a rejected write without leaving unhandled rejections', async () => {
+        const { app } = makeApp();
+        let disk = JSON.stringify(MULTI_FEATURE_COLLECTION);
+        let callIdx = 0;
+        (app.vault.read as any) = vi.fn(async () => {
+            callIdx++;
+            if (callIdx === 1) {
+                return 'NOT VALID JSON {{{';
+            }
+            return disk;
+        });
+        (app.vault.modify as any) = vi.fn(async (_f: unknown, next: string) => {
+            disk = next;
+        });
+
+        const file = makeFile('recover.geojson');
+        const feat1: Feature<Geometry> = {
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [29.1, -26.5] },
+            properties: { name: 'Fails First' },
+        };
+        const feat2: Feature<Geometry> = {
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [29.2, -26.6] },
+            properties: { name: 'Succeeds Second' },
+        };
+
+        // First write rejects on malformed JSON; second queued write on same path MUST still succeed cleanly
+        await expect(
+            appendFeatureToGeoJsonFile(feat1, file, app),
+        ).rejects.toThrow(/not valid GeoJSON/i);
+        const updated = await appendFeatureToGeoJsonFile(feat2, file, app);
+        expect(updated.features).toHaveLength(4);
+        expect(updated.features[3].properties?.name).toBe('Succeeds Second');
+    });
 });

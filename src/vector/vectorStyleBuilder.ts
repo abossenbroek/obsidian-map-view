@@ -3,15 +3,17 @@
  *
  * Builds MapLibre GL JS v8 `StyleSpecification` objects for:
  * 1. 100% offline Protomaps `.pmtiles` vector archives via `@protomaps/basemaps`
- *    with zero-CDN `TinySDF` local OS-font label synthesis (or optional local
- *    `mv-asset://fonts/{fontstack}/{range}.pbf` glyphs) and stripped external sprites.
- * 2. Online 100% FOSS vector style URLs (OpenFreeMap, VersaTiles, etc.) fetched
- *    via `Obsidian.requestUrl` to bypass CORS cleanly.
+ *    with zero-CDN `TinySDF` local OS-font label synthesis (or optional per-source
+ *    local `mv-asset://fonts/<rootId>/{fontstack}/{range}.pbf` glyphs) and
+ *    stripped external sprites.
+ * 2. Online FOSS vector style URLs (OpenFreeMap, VersaTiles, etc.) fetched
+ *    via `Obsidian.requestUrl` (CORS-free) with bounded in-memory style caching,
+ *    relative `sources[id].tiles[]` normalization, and safe JSON parsing.
  * 3. Hybrid raster + transparent FOSS vector road/place-label overlays (for
  *    Satellite Hybrid and Terrain Relief / Height styles).
- * 4. Strict zero-leak offline `transformRequest` firewall that hard-throws on
- *    any `http://`, `https://`, or protocol-relative `//` URL whenever
- *    `offlineOnly === true`.
+ * 4. Strict allowlist zero-leak offline `transformRequest` firewall permitting
+ *    ONLY local `pmtiles://(desktop-fs|opfs|vault-mem)://`, `mv-asset://`,
+ *    `data:`, and `blob:` URLs whenever `offlineOnly === true`.
  */
 
 import { layers as protomapsLayers, namedFlavor } from '@protomaps/basemaps';
@@ -35,6 +37,38 @@ import {
 export const DEFAULT_PROTOMAPS_ATTRIBUTION =
     'Protomaps &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
 
+/** Maximum number of remote MapLibre style specifications cached in memory. */
+const MAX_REMOTE_STYLE_CACHE = 16;
+
+const remoteStyleCache = new Map<string, StyleSpecification>();
+
+/**
+ * Checks whether `value` contains any ASCII control character (`0x00-0x1f` or `0x7f`).
+ *
+ * @param value Raw candidate URL string.
+ * @returns `true` if any control character is present.
+ */
+function hasAsciiControlChars(value: string): boolean {
+    for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        if (code <= 0x1f || code === 0x7f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Strict allowlist patterns permitted by {@link createOfflineTransformRequest}
+ * when `offlineOnly === true`.
+ */
+const OFFLINE_ALLOWED_URL_PATTERNS: RegExp[] = [
+    /^pmtiles:\/\/(?:desktop-fs|opfs|vault-mem):\/\//i,
+    /^mv-asset:\/\//i,
+    /^data:/i,
+    /^blob:/i,
+];
+
 /**
  * Minimal HTTP requester signature matching `Obsidian.requestUrl` (injectable for tests).
  */
@@ -57,7 +91,7 @@ export interface ProtomapsOfflineStyleOptions {
     lang?: string;
     /** Optional local directory containing PBF glyph ranges; when omitted, `style.glyphs` is left `undefined` so MapLibre v5 uses built-in `TinySDF`. */
     localGlyphsPath?: string;
-    /** Override for the local glyph protocol URL template (defaults to `'mv-asset://fonts/{fontstack}/{range}.pbf'`). */
+    /** Per-source `mv-asset://fonts/<rootId>/{fontstack}/{range}.pbf` glyph template when local glyphs are configured. */
     glyphsProtocolTemplate?: string;
     /** Optional HTML attribution string attached to the `protomaps` vector source. */
     attribution?: string;
@@ -81,14 +115,18 @@ export interface HybridRasterStyleOptions {
 }
 
 /**
- * Creates a strict MapLibre GL `transformRequest` callback that enforces a
- * zero-leak offline network firewall whenever `offlineOnly === true`.
+ * Creates a strict allowlist MapLibre GL `transformRequest` callback that
+ * enforces a zero-leak offline network firewall whenever `offlineOnly === true`.
  *
- * When `offlineOnly` is enabled, any `http://`, `https://`, protocol-relative
- * `//`, `ws://`, `wss://`, or `ftp://` request throws immediately, while local
- * `pmtiles://`, `mv-asset://`, `data:`, and `blob:` resources pass through.
+ * When `offlineOnly` is enabled:
+ * - Rejects any URL containing ASCII control characters (`0x00-0x1f`, `0x7f`).
+ * - Permits ONLY `pmtiles://desktop-fs://...`, `pmtiles://opfs://...`,
+ *   `pmtiles://vault-mem://...`, `mv-asset://...`, `data:...`, and `blob:...`.
+ * - Hard-throws on EVERY other URL, including `http://`, `https://`, `https:/`,
+ *   `https:\\`, protocol-relative `//`, relative `/tiles/...`, `pmtiles://https://`,
+ *   `ws://`, `wss://`, and `ftp://`.
  *
- * @param offlineOnly When `true`, blocks all outbound network URLs with a hard throw.
+ * @param offlineOnly When `true`, enforces the strict local-only allowlist.
  * @returns MapLibre `RequestTransformFunction` ready for `new maplibregl.Map({ transformRequest })`.
  */
 export function createOfflineTransformRequest(
@@ -96,10 +134,12 @@ export function createOfflineTransformRequest(
 ): RequestTransformFunction {
     return (url: string, resourceType?: ResourceType): RequestParameters => {
         if (offlineOnly) {
-            const trimmed = (url ?? '').trim();
+            const raw = url ?? '';
+            const trimmed = raw.trim();
             if (
-                /^(?:https?:)?\/\//i.test(trimmed) ||
-                /^(?:wss?|ftp):\/\//i.test(trimmed)
+                !trimmed ||
+                hasAsciiControlChars(raw) ||
+                !OFFLINE_ALLOWED_URL_PATTERNS.some((re) => re.test(trimmed))
             ) {
                 throw new Error(
                     `[Map View Offline Guard] Blocked outbound ${resourceType ?? 'network'} request: ${trimmed}`,
@@ -172,10 +212,11 @@ function stripExternalSpriteIcons(
  *
  * Guarantees zero external CDN calls:
  * - Omits `sprite` completely.
- * - Omits `glyphs` (`undefined`) when `localGlyphsPath` is unset so MapLibre v5
- *   synthesizes all Unicode labels locally via built-in `TinySDF`.
- * - Points `glyphs` to `mv-asset://fonts/{fontstack}/{range}.pbf` when
- *   `localGlyphsPath` is configured.
+ * - Omits `glyphs` (`undefined`) when neither `glyphsProtocolTemplate` nor
+ *   `localGlyphsPath` is set so MapLibre v5 synthesizes all Unicode labels
+ *   locally via built-in `TinySDF`.
+ * - Points `glyphs` to the per-source `mv-asset://fonts/<rootId>/{fontstack}/{range}.pbf`
+ *   template when local glyphs are configured.
  *
  * @param options Offline Protomaps style configuration.
  * @returns Complete MapLibre v8 `StyleSpecification` with zero external URLs.
@@ -211,10 +252,10 @@ export function buildProtomapsOfflineStyle(
         layers: cleanLayers,
     };
 
-    if (options.localGlyphsPath?.trim()) {
-        style.glyphs =
-            options.glyphsProtocolTemplate ??
-            'mv-asset://fonts/{fontstack}/{range}.pbf';
+    if (options.glyphsProtocolTemplate?.trim()) {
+        style.glyphs = options.glyphsProtocolTemplate.trim();
+    } else if (options.localGlyphsPath?.trim()) {
+        style.glyphs = 'mv-asset://fonts/default/{fontstack}/{range}.pbf';
     }
 
     return style;
@@ -222,11 +263,12 @@ export function buildProtomapsOfflineStyle(
 
 /**
  * Resolves a potentially relative style asset URL (`glyphs`, `sprite`, TileJSON
- * `url`) against the base style JSON URL.
+ * `url`, or `tiles[]` entry) against the base style JSON URL while preserving
+ * `{z}`, `{x}`, `{y}`, `{fontstack}`, and `{range}` placeholders.
  *
  * @param candidate Raw asset URL or template string from a remote MapLibre style.
  * @param baseStyleUrl Absolute URL from which the style JSON was fetched.
- * @returns Absolute URL string (preserving `{fontstack}` / `{range}` templates).
+ * @returns Absolute URL string.
  */
 function resolveRelativeStyleUrl(
     candidate: string,
@@ -241,7 +283,6 @@ function resolveRelativeStyleUrl(
         return trimmed;
     }
     try {
-        // Temporarily mask `{...}` placeholders so `new URL` does not percent-encode them.
         const placeholders: string[] = [];
         const masked = trimmed.replace(/\{[^}]+\}/g, (match) => {
             const token = `__MV_TPL_${placeholders.length}__`;
@@ -259,30 +300,67 @@ function resolveRelativeStyleUrl(
 }
 
 /**
- * Fetches and validates a remote MapLibre v8 vector style JSON document via
- * `Obsidian.requestUrl({ url, throw: false })` so CORS restrictions never block
- * OpenFreeMap, VersaTiles, or self-hosted FOSS vector styles.
+ * Clears the in-memory remote vector style JSON cache (used on plugin unload
+ * and in unit tests).
+ */
+export function clearRemoteStyleCache(): void {
+    remoteStyleCache.clear();
+}
+
+/**
+ * Fetches, validates, normalizes, and caches a remote MapLibre v8 vector style
+ * JSON document via `Obsidian.requestUrl({ url, throw: false })` so CORS
+ * restrictions never block OpenFreeMap, VersaTiles, or self-hosted FOSS styles.
+ *
+ * Normalizes both `sources[id].url` and `sources[id].tiles[]` relative URLs,
+ * safely guards Obsidian's throwing `response.json` getter (e.g. HTML captive
+ * portals returning HTTP 200), and returns a cloned specification from a bounded
+ * LRU cache to avoid redundant network fetches on mount/rehydrate/theme swaps.
  *
  * @param styleUrl Remote MapLibre style JSON URL.
  * @param requester Optional requester override for unit testing (defaults to `Obsidian.requestUrl`).
+ * @param useCache Whether to read/write the in-memory style cache (default `true`).
  * @returns Promise resolving to a normalized MapLibre v8 `StyleSpecification`.
  * @throws When the network request fails, returns a non-2xx HTTP status, or yields invalid style JSON.
  */
 export async function loadRemoteVectorStyle(
     styleUrl: string,
     requester: StyleUrlRequester = requestUrl,
+    useCache: boolean = true,
 ): Promise<StyleSpecification> {
+    const cacheKey = styleUrl.trim();
+    if (useCache) {
+        const cached = remoteStyleCache.get(cacheKey);
+        if (cached) {
+            // Promote to MRU tail
+            remoteStyleCache.delete(cacheKey);
+            remoteStyleCache.set(cacheKey, cached);
+            return structuredClone(cached);
+        }
+    }
+
     const response = await requester({
-        url: styleUrl,
+        url: cacheKey,
         throw: false,
     });
     if (response.status < 200 || response.status >= 300) {
         throw new Error(
-            `Failed to load vector map style (${response.status}) from ${styleUrl}`,
+            `Failed to load vector map style (${response.status}) from ${cacheKey}`,
         );
     }
 
-    let parsed: unknown = response.json;
+    let parsed: unknown = null;
+    try {
+        // Guard response.json inside try/catch because Obsidian's getter calls JSON.parse(this.text)
+        // and throws SyntaxError on HTML/captive-portal HTTP 200 responses.
+        const fromGetter: unknown = response.json;
+        if (fromGetter && typeof fromGetter === 'object') {
+            parsed = fromGetter;
+        }
+    } catch {
+        parsed = null;
+    }
+
     if (!parsed || typeof parsed !== 'object') {
         try {
             const rawParsed: unknown = JSON.parse(response.text);
@@ -295,7 +373,7 @@ export async function loadRemoteVectorStyle(
                       ? err
                       : 'parse error';
             throw new Error(
-                `Invalid JSON in vector map style from ${styleUrl}: ${detail}`,
+                `Invalid JSON in vector map style from ${cacheKey}: ${detail}`,
                 { cause: err },
             );
         }
@@ -309,22 +387,31 @@ export async function loadRemoteVectorStyle(
         !Array.isArray(style.layers)
     ) {
         throw new Error(
-            `Malformed MapLibre v8 style specification from ${styleUrl}`,
+            `Malformed MapLibre v8 style specification from ${cacheKey}`,
         );
     }
 
     const normalizedSources: Record<string, SourceSpecification> = {};
     for (const [id, src] of Object.entries(style.sources)) {
-        if (
-            src &&
-            typeof src === 'object' &&
-            'url' in src &&
-            typeof src.url === 'string'
-        ) {
-            normalizedSources[id] = {
-                ...src,
-                url: resolveRelativeStyleUrl(src.url, styleUrl),
-            };
+        if (src && typeof src === 'object') {
+            let nextSrc: SourceSpecification = src;
+            if ('url' in src && typeof src.url === 'string') {
+                nextSrc = {
+                    ...nextSrc,
+                    url: resolveRelativeStyleUrl(src.url, cacheKey),
+                } as SourceSpecification;
+            }
+            if ('tiles' in src && Array.isArray(src.tiles)) {
+                nextSrc = {
+                    ...nextSrc,
+                    tiles: src.tiles.map((t) =>
+                        typeof t === 'string'
+                            ? resolveRelativeStyleUrl(t, cacheKey)
+                            : t,
+                    ),
+                } as SourceSpecification;
+            }
+            normalizedSources[id] = nextSrc;
         } else {
             normalizedSources[id] = src;
         }
@@ -338,19 +425,29 @@ export async function loadRemoteVectorStyle(
     if (typeof normalized.glyphs === 'string') {
         normalized.glyphs = resolveRelativeStyleUrl(
             normalized.glyphs,
-            styleUrl,
+            cacheKey,
         );
     }
     if (typeof normalized.sprite === 'string') {
         normalized.sprite = resolveRelativeStyleUrl(
             normalized.sprite,
-            styleUrl,
+            cacheKey,
         );
     } else if (Array.isArray(normalized.sprite)) {
         normalized.sprite = normalized.sprite.map((entry) => ({
             ...entry,
-            url: resolveRelativeStyleUrl(entry.url, styleUrl),
+            url: resolveRelativeStyleUrl(entry.url, cacheKey),
         }));
+    }
+
+    if (useCache) {
+        if (remoteStyleCache.size >= MAX_REMOTE_STYLE_CACHE) {
+            for (const oldestKey of remoteStyleCache.keys()) {
+                remoteStyleCache.delete(oldestKey);
+                break;
+            }
+        }
+        remoteStyleCache.set(cacheKey, structuredClone(normalized));
     }
 
     return normalized;
@@ -449,6 +546,7 @@ export async function buildHybridRasterVectorStyle(
         const labelStyle = await loadRemoteVectorStyle(
             labelUrl,
             options.requester,
+            !options.requester,
         );
         const overlayLayers = extractTransparentOverlayLayers(
             labelStyle.layers,
@@ -488,7 +586,8 @@ export async function buildHybridRasterVectorStyle(
 
 /**
  * Returns required HTML attribution markup for known FOSS vector, offline
- * Protomaps, and raster tile providers.
+ * Protomaps, and raster tile providers (distinguishing Esri imagery/relief
+ * attribution cleanly from FOSS vector labels).
  *
  * @param source Active {@link TileSource} configuration.
  * @param effectiveUrl Optional resolved URL currently in use (e.g. `urlDark` vs `urlLight`).
@@ -505,12 +604,15 @@ export function resolveTileSourceAttribution(
     const candidateUrl = effectiveUrl ?? source.urlLight ?? '';
     const parts: string[] = [];
 
-    const appendHostAttribution = (rawUrl: string) => {
+    const appendHostAttribution = (rawUrl: string, isLabelOverlay: boolean) => {
         if (!rawUrl.trim()) return;
-        let hostname = '';
+        let hostname: string;
+        let pathname: string;
         try {
             const normalizedUrl = rawUrl.replace(/\{[^}]+\}/g, 'a');
-            hostname = new URL(normalizedUrl).hostname.toLowerCase();
+            const parsed = new URL(normalizedUrl);
+            hostname = parsed.hostname.toLowerCase();
+            pathname = parsed.pathname.toLowerCase();
         } catch {
             return;
         }
@@ -519,11 +621,13 @@ export function resolveTileSourceAttribution(
 
         let attr = '';
         if (matchesHost('openfreemap.org')) {
-            attr =
-                '&copy; <a href="https://openfreemap.org">OpenFreeMap</a> &copy; <a href="https://www.openmaptiles.org/">OpenMapTiles</a> &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
+            attr = isLabelOverlay
+                ? 'Labels &copy; <a href="https://openfreemap.org">OpenFreeMap</a> / <a href="https://www.openstreetmap.org/copyright">OSM</a>'
+                : '&copy; <a href="https://openfreemap.org">OpenFreeMap</a> &copy; <a href="https://www.openmaptiles.org/">OpenMapTiles</a> &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
         } else if (matchesHost('versatiles.org')) {
-            attr =
-                '&copy; <a href="https://versatiles.org">VersaTiles</a> &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
+            attr = isLabelOverlay
+                ? 'Labels &copy; <a href="https://versatiles.org">VersaTiles</a> / <a href="https://www.openstreetmap.org/copyright">OSM</a>'
+                : '&copy; <a href="https://versatiles.org">VersaTiles</a> &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
         } else if (matchesHost('opentopomap.org')) {
             attr =
                 'Map data: &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors | Map style: &copy; <a href="https://opentopomap.org">OpenTopoMap</a> (<a href="https://creativecommons.org/licenses/by-sa/3.0/">CC-BY-SA</a>)';
@@ -534,17 +638,25 @@ export function resolveTileSourceAttribution(
             matchesHost('arcgisonline.com') ||
             matchesHost('arcgis.com')
         ) {
-            attr = 'Tiles &copy; <a href="https://www.esri.com/">Esri</a>';
+            if (pathname.includes('world_shaded_relief')) {
+                attr =
+                    'Tiles &copy; <a href="https://www.esri.com/">Esri</a> — World Shaded Relief';
+            } else if (pathname.includes('world_imagery')) {
+                attr =
+                    'Tiles &copy; <a href="https://www.esri.com/">Esri</a> — World Imagery';
+            } else {
+                attr = 'Tiles &copy; <a href="https://www.esri.com/">Esri</a>';
+            }
         }
         if (attr && !parts.includes(attr)) {
             parts.push(attr);
         }
     };
 
-    appendHostAttribution(candidateUrl);
+    appendHostAttribution(candidateUrl, false);
     if (source.hybridLabelStyleUrl) {
-        appendHostAttribution(source.hybridLabelStyleUrl);
+        appendHostAttribution(source.hybridLabelStyleUrl, true);
     }
 
-    return parts.join(' | ');
+    return parts.join(' · ');
 }

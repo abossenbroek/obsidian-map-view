@@ -9,9 +9,11 @@ import {
 function makeMockClient(
     id: string,
     isEmbedded: boolean = true,
+    containerEl: HTMLElement = document.createElement('div'),
 ): WebGLPoolClient & {
     mountCount: number;
     evictCount: number;
+    lastCaptureSnapshotArg: boolean | undefined;
     active: boolean;
 } {
     const client = {
@@ -19,16 +21,18 @@ function makeMockClient(
         isEmbedded,
         mountCount: 0,
         evictCount: 0,
+        lastCaptureSnapshotArg: undefined as boolean | undefined,
         active: false,
-        getContainerElement: () => document.createElement('div'),
+        getContainerElement: () => containerEl,
         mountWebGL() {
             client.active = true;
             client.mountCount++;
         },
-        evictWebGL() {
+        evictWebGL(captureSnapshot: boolean = true) {
             client.active = false;
             client.evictCount++;
-            return `data:image/png;base64,SNAP_${id}`;
+            client.lastCaptureSnapshotArg = captureSnapshot;
+            return captureSnapshot ? `data:image/png;base64,SNAP_${id}` : null;
         },
         isWebGLActive() {
             return client.active;
@@ -38,7 +42,7 @@ function makeMockClient(
 }
 
 describe('WebGLContextPool', () => {
-    it('enforces LRU eviction at desktop cap (6) and captures canvas snapshot on eviction', () => {
+    it('enforces LRU eviction at desktop cap (6) and requests snapshot capture on eviction', () => {
         const pool = new WebGLContextPool({
             maxActiveContexts: DEFAULT_DESKTOP_WEBGL_CAP,
         });
@@ -57,14 +61,12 @@ describe('WebGLContextPool', () => {
         // Touch embed-1 so embed-2 becomes the LRU victim
         pool.touch('embed-1');
 
-        // Acquiring 7th context must evict embed-2 and store its PNG snapshot
+        // Acquiring 7th context must evict embed-2 with captureSnapshot = true
         pool.acquire(clients[6]);
         expect(pool.getActiveCount()).toBe(6);
         expect(clients[1].evictCount).toBe(1);
+        expect(clients[1].lastCaptureSnapshotArg).toBe(true);
         expect(clients[1].isWebGLActive()).toBe(false);
-        expect(pool.getLastSnapshot('embed-2')).toBe(
-            'data:image/png;base64,SNAP_embed-2',
-        );
         expect(clients[0].isWebGLActive()).toBe(true);
         expect(clients[6].isWebGLActive()).toBe(true);
 
@@ -74,40 +76,44 @@ describe('WebGLContextPool', () => {
         expect(clients[2].evictCount).toBe(1);
     });
 
-    it('enforces mobile cap (4), prefers off-screen victims first, and rehydrates on touch()', () => {
+    it('enforces mobile cap (4), prefers off-screen & hidden-tab victims first, and rehydrates on touch()', () => {
         const pool = new WebGLContextPool({
             maxActiveContexts: DEFAULT_MOBILE_WEBGL_CAP,
         });
         expect(pool.getMaxContexts()).toBe(4);
 
-        const c1 = makeMockClient('m1');
+        const hiddenTabEl = document.createElement('div');
+        hiddenTabEl.style.display = 'none';
+        document.body.appendChild(hiddenTabEl);
+
+        const fullHidden = makeMockClient('full-hidden', false, hiddenTabEl);
         const c2 = makeMockClient('m2');
         const c3 = makeMockClient('m3');
         const c4 = makeMockClient('m4');
         const c5 = makeMockClient('m5');
 
-        pool.acquire(c1);
+        pool.acquire(fullHidden);
         pool.acquire(c2);
         pool.acquire(c3);
         pool.acquire(c4);
 
-        // Mark m3 off-screen (even though m1 is older, off-screen m3 should be evicted first!)
-        pool.markOffscreen('m3', false);
+        // Hidden full-page tab should be evicted before visible embeds!
         pool.acquire(c5);
-
         expect(pool.getActiveCount()).toBe(4);
-        expect(c3.evictCount).toBe(1);
-        expect(c1.isWebGLActive()).toBe(true);
+        expect(fullHidden.evictCount).toBe(1);
+        expect(c2.isWebGLActive()).toBe(true);
         expect(c5.isWebGLActive()).toBe(true);
 
-        // Touching evicted m3 seamlessly rehydrates it and evicts oldest visible (m1)
-        pool.touch('m3');
-        expect(c3.isWebGLActive()).toBe(true);
-        expect(c3.mountCount).toBe(2);
-        expect(c1.evictCount).toBe(1);
+        // Mark c3 off-screen -> evicted next
+        pool.markOffscreen('m3', false);
+        pool.touch('full-hidden');
+        expect(c3.evictCount).toBe(1);
+        expect(fullHidden.mountCount).toBe(2);
+
+        hiddenTabEl.remove();
     });
 
-    it('releases slots cleanly on release() and disposes every active client on disposeAll()', () => {
+    it('releases slots cleanly on release() and skips GPU snapshots during disposeAll()', () => {
         const pool = new WebGLContextPool({ maxActiveContexts: 4 });
         const c1 = makeMockClient('a', false);
         const c2 = makeMockClient('b', true);
@@ -126,8 +132,8 @@ describe('WebGLContextPool', () => {
         const evictSpy3 = vi.spyOn(c3, 'evictWebGL');
         pool.disposeAll();
 
-        expect(evictSpy1).toHaveBeenCalledTimes(1);
-        expect(evictSpy3).toHaveBeenCalledTimes(1);
+        expect(evictSpy1).toHaveBeenCalledWith(false);
+        expect(evictSpy3).toHaveBeenCalledWith(false);
         expect(pool.getActiveCount()).toBe(0);
     });
 });

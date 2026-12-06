@@ -238,8 +238,6 @@ export type TileSource = {
     localGlyphsPath?: string;
     /** Optional transparent FOSS vector style URL rendered as a road/place-label overlay atop raster imagery (e.g. Satellite or Terrain Relief). */
     hybridLabelStyleUrl?: string;
-    /** Optional local Terrarium DEM `.pmtiles` path hook reserved for offline elevation contours and hillshade. */
-    contourDemPath?: string;
     /** Preferred label language code for `@protomaps/basemaps` (defaults to `'en'`). */
     labelLang?: string;
     /** Per-source theme mode override. */
@@ -253,21 +251,24 @@ export type TileSource = {
 };
 
 /**
- * Built-in 100% FOSS vector, terrain height, and hybrid satellite basemap presets
+ * Built-in FOSS vector, terrain relief, and hybrid satellite basemap presets
  * appended after the legacy raster slots (preserving index `0 = OpenStreetMap`).
+ *
+ * `Light` and `Topo` intentionally omit `urlDark` so all 5 style categories
+ * (`Light`, `Dark`, `Topo`, `Height`, `Satellite`) remain visually distinct
+ * in both Obsidian Light and Dark themes.
  */
 export const FOSS_VECTOR_STYLE_PRESETS: TileSource[] = [
     {
-        name: 'OpenFreeMap Bright (FOSS Vector)',
+        name: 'OpenFreeMap Bright (Vector Light)',
         type: 'vector-style',
         styleCategory: 'light',
         urlLight: 'https://tiles.openfreemap.org/styles/bright',
-        urlDark: 'https://tiles.openfreemap.org/styles/dark',
         maxZoom: 19,
-        currentMode: 'auto',
+        currentMode: 'light',
     },
     {
-        name: 'OpenFreeMap Dark (FOSS Vector)',
+        name: 'OpenFreeMap Dark (Vector Dark)',
         type: 'vector-style',
         styleCategory: 'dark',
         urlLight: 'https://tiles.openfreemap.org/styles/dark',
@@ -276,7 +277,7 @@ export const FOSS_VECTOR_STYLE_PRESETS: TileSource[] = [
         currentMode: 'dark',
     },
     {
-        name: 'VersaTiles Eclipse (FOSS Vector)',
+        name: 'VersaTiles Eclipse (Vector Dark)',
         type: 'vector-style',
         styleCategory: 'dark',
         urlLight:
@@ -287,16 +288,15 @@ export const FOSS_VECTOR_STYLE_PRESETS: TileSource[] = [
         currentMode: 'dark',
     },
     {
-        name: 'OpenFreeMap Liberty (FOSS Vector Topo)',
+        name: 'OpenFreeMap Liberty (Vector Topo)',
         type: 'vector-style',
         styleCategory: 'topo',
         urlLight: 'https://tiles.openfreemap.org/styles/liberty',
-        urlDark: 'https://tiles.openfreemap.org/styles/dark',
         maxZoom: 19,
-        currentMode: 'auto',
+        currentMode: 'light',
     },
     {
-        name: 'Terrain Relief & Elevation (Height)',
+        name: 'Terrain Relief (Esri Hillshade + FOSS Labels)',
         type: 'raster',
         styleCategory: 'height',
         urlLight:
@@ -306,7 +306,7 @@ export const FOSS_VECTOR_STYLE_PRESETS: TileSource[] = [
         currentMode: 'auto',
     },
     {
-        name: 'Satellite + FOSS Vector Labels (Hybrid)',
+        name: 'Satellite Imagery (Esri + FOSS Labels)',
         type: 'raster',
         styleCategory: 'satellite',
         urlLight:
@@ -778,8 +778,7 @@ export function inferStyleCategory(
         haystack.includes('hillshade') ||
         haystack.includes('elevation') ||
         haystack.includes('height') ||
-        haystack.includes('terrain') ||
-        Boolean(source?.contourDemPath?.trim())
+        haystack.includes('terrain')
     ) {
         return 'height';
     }
@@ -838,11 +837,31 @@ export function migrateVectorStylePresets(
         };
     }
 
+    const knownDefaultUrlCategory = (url: string): MapStyleCategory | null => {
+        const lower = url.trim().toLowerCase();
+        if (lower.includes('tile.openstreetmap.org/')) return 'light';
+        if (lower.includes('tile.opentopomap.org/')) return 'topo';
+        if (lower.includes('world_topo_map')) return 'topo';
+        if (lower.includes('world_imagery')) return 'satellite';
+        if (lower.includes('world_shaded_relief')) return 'height';
+        if (lower.includes('tiles.openfreemap.org/styles/bright'))
+            return 'light';
+        if (lower.includes('tiles.openfreemap.org/styles/dark')) return 'dark';
+        if (lower.includes('tiles.openfreemap.org/styles/liberty'))
+            return 'topo';
+        if (lower.includes('tiles.versatiles.org/assets/styles/eclipse'))
+            return 'dark';
+        return null;
+    };
+
     let backfilledCategories = 0;
     for (const source of settings.mapSources) {
         if (source && !source.styleCategory) {
-            source.styleCategory = inferStyleCategory(source);
-            backfilledCategories++;
+            const matched = knownDefaultUrlCategory(source.urlLight ?? '');
+            if (matched) {
+                source.styleCategory = matched;
+                backfilledCategories++;
+            }
         }
     }
 

@@ -280,7 +280,7 @@ export abstract class BaseMapView extends ItemView {
      * Notifies Leaflet to recalculate container dimensions when the Obsidian leaf resizes.
      */
     onResize() {
-        this.mapContainer.display.map.invalidateSize();
+        this.mapContainer?.display?.map?.invalidateSize();
     }
 
     /**

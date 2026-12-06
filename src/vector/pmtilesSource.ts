@@ -7,10 +7,14 @@
  * Implements a 3-tier reader strategy safe across Electron Desktop and
  * iOS/Android Capacitor WKWebView:
  * 1. {@link ElectronFsPMTilesSource}: Lazy desktop `fs.promises.open` byte-range
- *    reader with pooled, idle-closed `FileHandle`s supporting external paths
- *    such as `~/Maps/highveld.pmtiles` without touching Obsidian Sync.
+ *    reader with pooled, idle-closed `FileHandle`s, in-flight read reference
+ *    counting, and monotonic close-epoch guards supporting external paths such
+ *    as `~/Maps/highveld.pmtiles` without touching Obsidian Sync.
  * 2. {@link OpfsPMTilesSource}: Web Origin Private File System (`opfs://<file>`)
- *    using `File.slice().arrayBuffer()` for O(1) RAM on mobile and desktop.
+ *    using cached handle lookup + `File.slice().arrayBuffer()` for O(1) RAM on
+ *    mobile and desktop, plus atomic OPFS import supporting both `createWritable()`
+ *    and an inline Dedicated Web Worker `createSyncAccessHandle()` fallback for
+ *    iOS Safari / WKWebView < 26.
  * 3. {@link VaultMemoryPMTilesSource}: Bounded `<= 32 MiB` vault-binary reader
  *    for small single-site mobile extracts, explicitly refusing larger archives
  *    with a user-facing `Notice` directing to one-tap OPFS import.
@@ -36,8 +40,36 @@ export const OPFS_PMTILES_DIR = 'obsidian-map-view-pmtiles';
  */
 export const MAX_VAULT_MEMORY_PMTILES_BYTES = 32 * 1024 * 1024;
 
+/** Minimum valid byte size for a PMTiles v3 archive header. */
+export const PMTILES_HEADER_MIN_BYTES = 127;
+
+/** ASCII magic prefix bytes (`"PMTiles"`) required at offset 0 of valid PMTiles archives. */
+const PMTILES_MAGIC_BYTES = [0x50, 0x4d, 0x54, 0x69, 0x6c, 0x65, 0x73];
+
 /** Default idle duration (ms) before a pooled desktop `FileHandle` is closed. */
 const DEFAULT_IDLE_CLOSE_MS = 30_000;
+
+/** Strict pattern validating PBF glyph range filenames (e.g. `0-255.pbf`). */
+const GLYPH_RANGE_FILENAME_RE = /^\d+-\d+\.pbf$/;
+
+/** Strict pattern validating opaque per-source glyph root identifiers. */
+const GLYPH_ROOT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+/**
+ * Checks whether `value` contains any ASCII control character (`0x00-0x1f` or `0x7f`).
+ *
+ * @param value Candidate path segment string to inspect.
+ * @returns `true` if any ASCII control character is present.
+ */
+function hasAsciiControlChar(value: string): boolean {
+    for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        if (code <= 0x1f || code === 0x7f) {
+            return true;
+        }
+    }
+    return false;
+}
 
 /**
  * Minimal subset of Node's `fs.promises.FileHandle` used by {@link ElectronFsPMTilesSource}.
@@ -62,6 +94,8 @@ export interface FsPromisesLike {
     open(filePath: string, flags: string): Promise<FsFileHandleLike>;
     /** Reads an entire file into a byte buffer (used for small local PBF glyph ranges). */
     readFile(filePath: string): Promise<Uint8Array>;
+    /** Resolves symlinks to a canonical absolute path (used for containment verification). */
+    realpath?(filePath: string): Promise<string>;
 }
 
 /**
@@ -77,6 +111,7 @@ interface NodeOsLike {
 interface NodePathLike {
     isAbsolute(p: string): boolean;
     resolve(...segments: string[]): string;
+    relative(from: string, to: string): string;
 }
 
 /**
@@ -94,39 +129,54 @@ export interface VaultAdapterLike {
 /**
  * Minimal subset of OPFS `FileSystemWritableFileStream`.
  */
-interface OpfsWritableStreamLike {
+export interface OpfsWritableStreamLike {
+    /** Writes a chunk of bytes into the staging swap file. */
     write(data: Uint8Array | ArrayBuffer | Blob): Promise<void>;
+    /** Atomically commits written bytes into the target OPFS file. */
     close(): Promise<void>;
+    /** Aborts the write without modifying any pre-existing target file. */
+    abort?(reason?: unknown): Promise<void>;
 }
 
 /**
  * Minimal subset of OPFS `FileSystemFileHandle`.
  */
-interface OpfsFileHandleLike {
+export interface OpfsFileHandleLike {
+    /** Handle kind discriminator (`'file'`). */
     kind: 'file';
+    /** Basename of the OPFS file. */
     name: string;
+    /** Returns a `File` snapshot usable for O(1)-RAM `slice().arrayBuffer()` reads. */
     getFile(): Promise<File>;
+    /** Optional File System Access API writable stream (absent on iOS Safari < 26). */
     createWritable?: () => Promise<OpfsWritableStreamLike>;
 }
 
 /**
  * Minimal subset of OPFS `FileSystemDirectoryHandle`.
  */
-interface OpfsDirectoryHandleLike {
+export interface OpfsDirectoryHandleLike {
+    /** Handle kind discriminator (`'directory'`). */
     kind: 'directory';
+    /** Directory name. */
     name: string;
+    /** Opens or creates a child subdirectory handle. */
     getDirectoryHandle(
         name: string,
         options?: { create?: boolean },
     ): Promise<OpfsDirectoryHandleLike>;
+    /** Opens or creates a child file handle. */
     getFileHandle(
         name: string,
         options?: { create?: boolean },
     ): Promise<OpfsFileHandleLike>;
+    /** Deletes a child entry by name. */
     removeEntry(name: string): Promise<void>;
+    /** Optional async entry iterator. */
     entries?: () => AsyncIterable<
         [string, OpfsFileHandleLike | OpfsDirectoryHandleLike]
     >;
+    /** Optional async value iterator. */
     values?: () => AsyncIterable<OpfsFileHandleLike | OpfsDirectoryHandleLike>;
 }
 
@@ -145,6 +195,18 @@ export interface OpfsPmtilesEntry {
 }
 
 /**
+ * Parsed and strictly validated components of an `mv-asset://fonts/<rootId>/<fontstack>/<range>.pbf` URL.
+ */
+export interface ValidatedMvAssetGlyphPath {
+    /** Opaque per-source root identifier registered via {@link registerLocalGlyphRoot}. */
+    rootId: string;
+    /** Validated single-segment font stack directory name (no separators, traversal, or control chars). */
+    fontstack: string;
+    /** Validated PBF range filename strictly matching `/^\d+-\d+\.pbf$/`. */
+    rangeFile: string;
+}
+
+/**
  * Optional dependency-injection hooks for {@link ElectronFsPMTilesSource} (primarily for unit testing).
  */
 export interface ElectronFsSourceOptions {
@@ -156,6 +218,20 @@ export interface ElectronFsSourceOptions {
     fsPromises?: FsPromisesLike;
     /** Optional home directory override used for `~` expansion in tests. */
     homeDir?: string;
+}
+
+/**
+ * Optional dependency-injection hooks for {@link importPmtilesToOpfs} (used in unit tests).
+ */
+export interface ImportOpfsOptions {
+    /** Optional OPFS directory provider overriding `navigator.storage.getDirectory()`. */
+    dirOverride?: () => Promise<OpfsDirectoryHandleLike>;
+    /** Optional storage quota estimator overriding `navigator.storage.estimate()`. */
+    estimateStorage?: () => Promise<{ quota?: number; usage?: number }>;
+    /** Optional worker import runner overriding the inline Dedicated Web Worker fallback. */
+    workerImportRunner?: (file: Blob, safeName: string) => Promise<void>;
+    /** Optional explicit override for whether `createWritable` is available. */
+    supportsCreateWritable?: boolean;
 }
 
 type DesktopNodeRequire = (id: string) => unknown;
@@ -193,7 +269,23 @@ function loadDesktopFsPromises(): FsPromisesLike | null {
 }
 
 /**
- * Resolves a local desktop filesystem path, expanding a leading `~` via
+ * Lazily loads Node's `path` module on Desktop Electron only.
+ *
+ * @returns `NodePathLike` implementation, or `null` on mobile/non-Node runtimes.
+ */
+function loadDesktopPath(): NodePathLike | null {
+    const nodeRequire = getDesktopNodeRequire();
+    if (!nodeRequire) return null;
+    try {
+        return nodeRequire('path') as NodePathLike;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Resolves a user-configured local desktop filesystem path (trusted settings
+ * input, NEVER untrusted URL segments), expanding a leading `~` via
  * `os.homedir()` and resolving vault-relative paths against `vaultBasePath`.
  *
  * @param rawPath Raw path configured by the user (e.g. `~/Maps/highveld.pmtiles` or `_maps/site.pmtiles`).
@@ -231,9 +323,9 @@ export function resolveDesktopPath(
         }
     }
 
-    if (nodeRequire) {
+    const pathMod = loadDesktopPath();
+    if (pathMod) {
         try {
-            const pathMod = nodeRequire('path') as NodePathLike;
             if (pathMod.isAbsolute(expanded)) {
                 return pathMod.resolve(expanded);
             }
@@ -256,6 +348,70 @@ export function resolveDesktopPath(
 }
 
 /**
+ * Parses and strictly validates an `mv-asset://fonts/<rootId>/<fontstack>/<range>.pbf`
+ * request URL against path traversal, tilde expansion, drive letters, null bytes,
+ * control characters, malformed percent-encoding, and non-PBF extensions.
+ *
+ * @param url Candidate `mv-asset://` request URL.
+ * @returns Strictly validated `{ rootId, fontstack, rangeFile }` components.
+ * @throws When the URL scheme, segment count, encoding, characters, or `.pbf` range syntax are invalid.
+ */
+export function parseAndValidateMvAssetGlyphUrl(
+    url: string,
+): ValidatedMvAssetGlyphPath {
+    const prefix = 'mv-asset://fonts/';
+    if (!url.startsWith(prefix)) {
+        throw new Error(`Unsupported mv-asset URL: ${url}`);
+    }
+    const rawTail = url.slice(prefix.length);
+    const rawSegments = rawTail.split('/');
+    if (rawSegments.length !== 3) {
+        throw new Error(
+            `Rejected mv-asset glyph URL with invalid segment count: ${url}`,
+        );
+    }
+
+    const decoded: string[] = [];
+    for (const seg of rawSegments) {
+        let value: string;
+        try {
+            value = decodeURIComponent(seg);
+        } catch (err: unknown) {
+            throw new Error(
+                `Rejected malformed percent-encoding in mv-asset URL: ${url}`,
+                { cause: err },
+            );
+        }
+        if (
+            !value ||
+            value === '.' ||
+            value === '..' ||
+            value.includes('..') ||
+            value.includes('/') ||
+            value.includes('\\') ||
+            value.includes(':') ||
+            value.startsWith('~') ||
+            hasAsciiControlChar(value)
+        ) {
+            throw new Error(`Rejected unsafe mv-asset glyph segment: ${value}`);
+        }
+        decoded.push(value);
+    }
+
+    const [rootId, fontstack, rangeFile] = decoded;
+    if (!GLYPH_ROOT_ID_RE.test(rootId)) {
+        throw new Error(`Rejected invalid mv-asset glyph root ID: ${rootId}`);
+    }
+    if (!GLYPH_RANGE_FILENAME_RE.test(rangeFile)) {
+        throw new Error(
+            `Rejected non-PBF glyph range filename in mv-asset URL: ${rangeFile}`,
+        );
+    }
+
+    return { rootId, fontstack, rangeFile };
+}
+
+/**
  * Throws an `AbortError`-shaped error if `signal` has been aborted.
  *
  * @param signal Optional `AbortSignal` from a PMTiles byte-range request.
@@ -272,9 +428,10 @@ function throwIfAborted(signal?: AbortSignal): void {
 /**
  * Desktop Electron O(1)-RAM PMTiles `Source` backed by Node `fs.promises.open`.
  *
- * Shares a single lazily-opened `FileHandle` per archive, closes it after an
- * idle timeout to avoid descriptor leaks, and exposes {@link close} for explicit
- * plugin teardown.
+ * Shares a single lazily-opened `FileHandle` per archive, defers idle closing
+ * while any read is in flight (`inFlightReads > 0`), and uses a monotonic
+ * `closeEpoch` so a concurrent `close()` never leaks or poisons a resolving
+ * `fs.promises.open()`.
  */
 export class ElectronFsPMTilesSource implements Source {
     private readonly rawPath: string;
@@ -283,7 +440,9 @@ export class ElectronFsPMTilesSource implements Source {
     private readonly injectedFs?: FsPromisesLike;
     private handle: FsFileHandleLike | null = null;
     private openPromise: Promise<FsFileHandleLike> | null = null;
-    private idleTimer: ReturnType<typeof setTimeout> | null = null;
+    private idleTimer: number | null = null;
+    private inFlightReads = 0;
+    private closeEpoch = 0;
 
     /**
      * Constructs a desktop filesystem PMTiles reader for `filePath`.
@@ -299,7 +458,7 @@ export class ElectronFsPMTilesSource implements Source {
             options.homeDir,
         );
         this.idleCloseMs = Math.max(
-            500,
+            50,
             options.idleCloseMs ?? DEFAULT_IDLE_CLOSE_MS,
         );
         this.injectedFs = options.fsPromises;
@@ -345,36 +504,43 @@ export class ElectronFsPMTilesSource implements Source {
                 `Invalid PMTiles byte range: offset=${offset}, length=${length}`,
             );
         }
-        const fh = await this.acquireHandle();
-        throwIfAborted(signal);
-        this.scheduleIdleClose();
+        this.cancelIdleClose();
+        this.inFlightReads++;
+        try {
+            const fh = await this.acquireHandle();
+            throwIfAborted(signal);
 
-        const buffer = new Uint8Array(length);
-        if (length === 0) {
-            return { data: buffer.buffer };
+            const buffer = new Uint8Array(length);
+            if (length === 0) {
+                return { data: buffer.buffer };
+            }
+
+            const { bytesRead } = await fh.read(buffer, 0, length, offset);
+            throwIfAborted(signal);
+
+            if (bytesRead === length) {
+                return { data: buffer.buffer };
+            }
+            const trimmed = buffer.slice(0, bytesRead);
+            return { data: trimmed.buffer };
+        } finally {
+            this.inFlightReads = Math.max(0, this.inFlightReads - 1);
+            if (this.inFlightReads === 0 && this.handle !== null) {
+                this.scheduleIdleClose();
+            }
         }
-
-        const { bytesRead } = await fh.read(buffer, 0, length, offset);
-        this.scheduleIdleClose();
-        throwIfAborted(signal);
-
-        if (bytesRead === length) {
-            return { data: buffer.buffer };
-        }
-        const trimmed = buffer.slice(0, bytesRead);
-        return { data: trimmed.buffer };
     }
 
     /**
-     * Immediately closes any open `FileHandle` and cancels pending idle timers.
+     * Immediately increments `closeEpoch`, cancels pending idle timers, and
+     * closes any active or in-flight `FileHandle`.
      *
      * @returns Promise resolving once the handle is closed.
      */
     async close(): Promise<void> {
-        if (this.idleTimer !== null) {
-            window.clearTimeout(this.idleTimer);
-            this.idleTimer = null;
-        }
+        this.closeEpoch++;
+        this.cancelIdleClose();
+
         const pendingOpen = this.openPromise;
         this.openPromise = null;
         const activeHandle = this.handle;
@@ -393,13 +559,13 @@ export class ElectronFsPMTilesSource implements Source {
                 const opened = await pendingOpen;
                 await opened.close();
             } catch {
-                // Ignore failed open during teardown.
+                // Ignore failed or already-closed open during teardown.
             }
         }
     }
 
     private async acquireHandle(): Promise<FsFileHandleLike> {
-        if (this.handle) {
+        if (this.handle !== null) {
             return this.handle;
         }
         if (this.openPromise !== null) {
@@ -411,60 +577,87 @@ export class ElectronFsPMTilesSource implements Source {
                 `Desktop filesystem PMTiles reader is unavailable on this platform (${this.rawPath}). Use opfs:// import on mobile.`,
             );
         }
+        const openEpoch = this.closeEpoch;
         const opening = fsMod
             .open(this.resolvedPath, 'r')
-            .then((opened) => {
+            .then(async (opened) => {
+                if (this.closeEpoch !== openEpoch) {
+                    try {
+                        await opened.close();
+                    } catch {
+                        // Ignore close error on stale handle.
+                    }
+                    throw new Error(
+                        `PMTiles file handle closed while opening (${this.rawPath})`,
+                    );
+                }
                 this.handle = opened;
-                this.openPromise = null;
+                if (this.openPromise === opening) {
+                    this.openPromise = null;
+                }
                 return opened;
             })
-            .catch((err) => {
-                this.openPromise = null;
+            .catch((err: unknown) => {
+                if (this.openPromise === opening) {
+                    this.openPromise = null;
+                }
                 throw err;
             });
         this.openPromise = opening;
         return opening;
     }
 
-    private scheduleIdleClose(): void {
+    private cancelIdleClose(): void {
         if (this.idleTimer !== null) {
             window.clearTimeout(this.idleTimer);
+            this.idleTimer = null;
         }
+    }
+
+    private scheduleIdleClose(): void {
+        this.cancelIdleClose();
         this.idleTimer = window.setTimeout(() => {
             this.idleTimer = null;
-            void this.close();
+            if (this.inFlightReads === 0) {
+                void this.close();
+            }
         }, this.idleCloseMs);
     }
 }
 
 /**
- * Sanitizes an OPFS archive name, stripping any `opfs://` prefix and rejecting
- * path traversal or directory separators.
+ * Sanitizes an OPFS archive name, stripping any `opfs://` prefix
+ * case-insensitively before trimming and rejecting path traversal, separators,
+ * colons, control characters, or empty names.
  *
  * @param rawName Raw filename or `opfs://` URI.
  * @returns Safe basename suitable for OPFS `getFileHandle`.
  * @throws When the name is empty, contains path traversal (`..`), or contains invalid path characters.
  */
 export function sanitizeOpfsFileName(rawName: string): string {
-    const stripped = rawName.trim().startsWith(OPFS_PREFIX)
-        ? rawName.trim().slice(OPFS_PREFIX.length)
-        : rawName.trim();
+    const withoutScheme = rawName
+        .trim()
+        .replace(/^opfs:\/\//i, '')
+        .trim();
     if (
-        !stripped ||
-        stripped === '.' ||
-        stripped === '..' ||
-        stripped.includes('/') ||
-        stripped.includes('\\') ||
-        stripped.includes('..')
+        !withoutScheme ||
+        withoutScheme === '.' ||
+        withoutScheme === '..' ||
+        withoutScheme.includes('/') ||
+        withoutScheme.includes('\\') ||
+        withoutScheme.includes('..') ||
+        withoutScheme.includes(':') ||
+        withoutScheme.startsWith('~') ||
+        hasAsciiControlChar(withoutScheme)
     ) {
         throw new Error(`Invalid OPFS PMTiles filename: "${rawName}"`);
     }
-    return stripped.replace(/[^a-zA-Z0-9._-]/g, '_');
+    return withoutScheme.replace(/[^a-zA-Z0-9._-]/g, '_');
 }
 
 /**
- * Checks whether the current WebView/browser supports the Origin Private File
- * System (`navigator.storage.getDirectory`).
+ * Checks whether the current WebView/browser supports reading from the Origin
+ * Private File System (`navigator.storage.getDirectory`).
  *
  * @returns `true` if OPFS directory access is available; `false` otherwise.
  */
@@ -473,6 +666,46 @@ export function isOpfsSupported(): boolean {
         | { storage?: { getDirectory?: unknown } }
         | undefined;
     return typeof nav?.storage?.getDirectory === 'function';
+}
+
+/**
+ * Checks whether native `FileSystemFileHandle.prototype.createWritable` is available.
+ *
+ * @returns `true` when main-thread `createWritable()` is supported.
+ */
+function hasNativeCreateWritable(): boolean {
+    const ctor = (
+        window as unknown as {
+            FileSystemFileHandle?: { prototype?: { createWritable?: unknown } };
+        }
+    ).FileSystemFileHandle;
+    return typeof ctor?.prototype?.createWritable === 'function';
+}
+
+/**
+ * Checks whether OPFS writing is supported on this platform via either main-thread
+ * `createWritable()` or an inline Dedicated Web Worker using `createSyncAccessHandle()`
+ * (iOS Safari / WKWebView < 26).
+ *
+ * @returns `true` if importing `.pmtiles` into OPFS is supported; `false` otherwise.
+ */
+export function isOpfsWriteSupported(): boolean {
+    if (!isOpfsSupported()) {
+        return false;
+    }
+    if (hasNativeCreateWritable()) {
+        return true;
+    }
+    const winWithWorker = window as unknown as {
+        Worker?: unknown;
+        Blob?: unknown;
+        URL?: { createObjectURL?: unknown };
+    };
+    return (
+        typeof winWithWorker.Worker === 'function' &&
+        typeof winWithWorker.Blob === 'function' &&
+        typeof winWithWorker.URL?.createObjectURL === 'function'
+    );
 }
 
 /**
@@ -496,16 +729,176 @@ async function getOpfsPmtilesDirectory(): Promise<OpfsDirectoryHandleLike> {
 }
 
 /**
+ * Verifies that `file` begins with the 7-byte ASCII `"PMTiles"` magic header
+ * and meets the minimum 127-byte PMTiles v3 header size.
+ *
+ * @param file Candidate `.pmtiles` `File` or `Blob`.
+ * @returns Promise resolving once the header bytes are validated.
+ * @throws When the file is too small or lacks the `"PMTiles"` magic header.
+ */
+export async function validatePmtilesMagicHeader(file: Blob): Promise<void> {
+    if (file.size < PMTILES_HEADER_MIN_BYTES) {
+        throw new Error(
+            `File is too small (${file.size} bytes) to be a valid PMTiles archive (minimum ${PMTILES_HEADER_MIN_BYTES} bytes).`,
+        );
+    }
+    const headBuf = await file
+        .slice(0, PMTILES_MAGIC_BYTES.length)
+        .arrayBuffer();
+    const head = new Uint8Array(headBuf);
+    if (head.byteLength < PMTILES_MAGIC_BYTES.length) {
+        throw new Error('Could not read PMTiles header bytes from file.');
+    }
+    for (let i = 0; i < PMTILES_MAGIC_BYTES.length; i++) {
+        if (head[i] !== PMTILES_MAGIC_BYTES[i]) {
+            throw new Error(
+                'Selected file is not a valid PMTiles archive (missing "PMTiles" magic header).',
+            );
+        }
+    }
+}
+
+/**
+ * Runs an inline Dedicated Web Worker that streams `file` into OPFS via
+ * `FileSystemFileHandle.createSyncAccessHandle()` (required on iOS Safari /
+ * WKWebView < 26 where `createWritable()` is absent).
+ *
+ * Writes into a temporary `<safeName>.part` staging file first and promotes
+ * into `<safeName>` only after all chunks succeed so any pre-existing archive
+ * is never corrupted on error.
+ *
+ * @param file Validated `.pmtiles` `Blob` or `File`.
+ * @param safeName Sanitized destination filename inside `OPFS_PMTILES_DIR`.
+ * @returns Promise resolving once the archive is fully flushed and finalized.
+ * @throws When the worker cannot start or `createSyncAccessHandle()` fails.
+ */
+function importPmtilesViaSyncAccessWorker(
+    file: Blob,
+    safeName: string,
+): Promise<void> {
+    const workerSource = [
+        'self.onmessage = async function (ev) {',
+        '  var msg = ev.data;',
+        '  var blob = msg.blob;',
+        '  var dirName = msg.dirName;',
+        '  var targetName = msg.targetName;',
+        '  var partName = targetName + ".part";',
+        '  var dir = null;',
+        '  var partHandle = null;',
+        '  var access = null;',
+        '  var targetAccess = null;',
+        '  try {',
+        '    var root = await navigator.storage.getDirectory();',
+        '    dir = await root.getDirectoryHandle(dirName, { create: true });',
+        '    partHandle = await dir.getFileHandle(partName, { create: true });',
+        '    if (typeof partHandle.createSyncAccessHandle !== "function") {',
+        '      throw new Error("OPFS createSyncAccessHandle() is unavailable in this WebView.");',
+        '    }',
+        '    access = await partHandle.createSyncAccessHandle();',
+        '    access.truncate(0);',
+        '    var chunkSize = 4 * 1024 * 1024;',
+        '    for (var offset = 0; offset < blob.size; offset += chunkSize) {',
+        '      var slice = blob.slice(offset, Math.min(blob.size, offset + chunkSize));',
+        '      var buf = await slice.arrayBuffer();',
+        '      access.write(new Uint8Array(buf), { at: offset });',
+        '    }',
+        '    access.flush();',
+        '    access.close();',
+        '    access = null;',
+        '    if (typeof partHandle.move === "function") {',
+        '      await partHandle.move(targetName);',
+        '    } else {',
+        '      var stagedFile = await partHandle.getFile();',
+        '      var targetHandle = await dir.getFileHandle(targetName, { create: true });',
+        '      targetAccess = await targetHandle.createSyncAccessHandle();',
+        '      targetAccess.truncate(0);',
+        '      for (var pos = 0; pos < stagedFile.size; pos += chunkSize) {',
+        '        var partBuf = await stagedFile.slice(pos, Math.min(stagedFile.size, pos + chunkSize)).arrayBuffer();',
+        '        targetAccess.write(new Uint8Array(partBuf), { at: pos });',
+        '      }',
+        '      targetAccess.flush();',
+        '      targetAccess.close();',
+        '      targetAccess = null;',
+        '      await dir.removeEntry(partName);',
+        '    }',
+        '    self.postMessage({ ok: true });',
+        '  } catch (err) {',
+        '    try { if (access) access.close(); } catch (_e1) {}',
+        '    try { if (targetAccess) targetAccess.close(); } catch (_e2) {}',
+        '    try { if (dir) await dir.removeEntry(partName); } catch (_e3) {}',
+        '    self.postMessage({ ok: false, error: err && err.message ? err.message : String(err) });',
+        '  }',
+        '};',
+    ].join('\n');
+
+    return new Promise<void>((resolve, reject) => {
+        const blobUrl = URL.createObjectURL(
+            new Blob([workerSource], { type: 'text/javascript' }),
+        );
+        let worker: Worker;
+        try {
+            worker = new Worker(blobUrl);
+        } catch (err: unknown) {
+            URL.revokeObjectURL(blobUrl);
+            reject(
+                new Error(
+                    `Failed to start OPFS import worker: ${err instanceof Error ? err.message : 'worker error'}`,
+                    { cause: err },
+                ),
+            );
+            return;
+        }
+
+        const cleanup = () => {
+            worker.terminate();
+            URL.revokeObjectURL(blobUrl);
+        };
+
+        worker.onmessage = (
+            ev: MessageEvent<{ ok: boolean; error?: string }>,
+        ) => {
+            cleanup();
+            if (ev.data?.ok) {
+                resolve();
+            } else {
+                reject(
+                    new Error(
+                        ev.data?.error ||
+                            'OPFS Dedicated Worker import failed.',
+                    ),
+                );
+            }
+        };
+        worker.onerror = (ev: ErrorEvent) => {
+            cleanup();
+            reject(
+                new Error(
+                    ev.message || 'OPFS Dedicated Worker encountered an error.',
+                ),
+            );
+        };
+
+        worker.postMessage({
+            blob: file,
+            dirName: OPFS_PMTILES_DIR,
+            targetName: safeName,
+        });
+    });
+}
+
+/**
  * Cross-platform O(1)-RAM PMTiles `Source` backed by the Web Origin Private
  * File System (`opfs://<filename>`).
  *
- * Uses `File.slice(offset, offset + length).arrayBuffer()` instead of loading
- * the archive into memory, avoiding iOS WKWebView OOM kills and Capacitor HTTP
- * `206 Partial Content` bugs.
+ * Caches the resolved OPFS `File` snapshot across byte-range reads (invalidated
+ * automatically on overwrite/delete via {@link invalidateCache}) and slices
+ * ranges via `File.slice().arrayBuffer()` to avoid iOS WKWebView OOM kills and
+ * Capacitor HTTP `206` bugs.
  */
 export class OpfsPMTilesSource implements Source {
     private readonly fileName: string;
     private readonly dirOverride?: () => Promise<OpfsDirectoryHandleLike>;
+    private cachedFilePromise: Promise<File> | null = null;
 
     /**
      * Constructs an OPFS PMTiles reader for `opfsUriOrName`.
@@ -531,6 +924,14 @@ export class OpfsPMTilesSource implements Source {
     }
 
     /**
+     * Invalidates the cached OPFS `File` handle so subsequent reads open any
+     * newly imported version of the archive.
+     */
+    invalidateCache(): void {
+        this.cachedFilePromise = null;
+    }
+
+    /**
      * Reads `[offset, offset + length)` directly from OPFS via `File.slice()`.
      *
      * @param offset Zero-based starting byte offset.
@@ -552,19 +953,34 @@ export class OpfsPMTilesSource implements Source {
                 `Invalid OPFS PMTiles byte range: offset=${offset}, length=${length}`,
             );
         }
-        const dir = this.dirOverride
-            ? await this.dirOverride()
-            : await getOpfsPmtilesDirectory();
-        throwIfAborted(signal);
-        const fileHandle = await dir.getFileHandle(this.fileName, {
-            create: false,
-        });
-        const file = await fileHandle.getFile();
+        const file = await this.getCachedFile();
         throwIfAborted(signal);
         const slice = file.slice(offset, offset + length);
         const data = await slice.arrayBuffer();
         throwIfAborted(signal);
         return { data };
+    }
+
+    private getCachedFile(): Promise<File> {
+        if (this.cachedFilePromise !== null) {
+            return this.cachedFilePromise;
+        }
+        const loading = (async () => {
+            const dir = this.dirOverride
+                ? await this.dirOverride()
+                : await getOpfsPmtilesDirectory();
+            const fileHandle = await dir.getFileHandle(this.fileName, {
+                create: false,
+            });
+            return fileHandle.getFile();
+        })().catch((err: unknown) => {
+            if (this.cachedFilePromise === loading) {
+                this.cachedFilePromise = null;
+            }
+            throw err;
+        });
+        this.cachedFilePromise = loading;
+        return loading;
     }
 }
 
@@ -573,14 +989,25 @@ export class OpfsPMTilesSource implements Source {
  * storage (`opfs://<filename>`) so large regional archives stay excluded from
  * Obsidian Sync and readable in O(1) RAM on iOS/Android and Desktop.
  *
+ * Enforces:
+ * 1. PMTiles magic header & minimum size validation BEFORE touching OPFS.
+ * 2. Storage quota check via `navigator.storage.estimate()` when available.
+ * 3. Feature detection BEFORE creating any OPFS entry (zero 0-byte ghost files).
+ * 4. Atomic `writable.abort()` on failure (never committing truncated data over
+ *    a pre-existing archive) AND Dedicated Web Worker `createSyncAccessHandle()`
+ *    staging fallback for iOS Safari / WKWebView < 26.
+ * 5. Cache eviction of any previously loaded `opfs://<safeName>` protocol entry.
+ *
  * @param file User-selected `File` or `Blob` to persist into OPFS.
  * @param fileName Optional explicit archive name (defaults to `file.name` when `file` is a `File`).
+ * @param options Optional dependency overrides for unit testing.
  * @returns Promise resolving to the stored archive name, canonical `opfs://` URI, and byte size.
- * @throws When OPFS is unsupported, the filename is invalid, or writing fails.
+ * @throws When validation fails, quota is exceeded, OPFS writing is unsupported, or writing fails.
  */
 export async function importPmtilesToOpfs(
     file: File | Blob,
     fileName?: string,
+    options: ImportOpfsOptions = {},
 ): Promise<{ name: string; uri: string; sizeBytes: number }> {
     const rawName =
         fileName ??
@@ -592,76 +1019,180 @@ export async function importPmtilesToOpfs(
             ? rawName
             : `${rawName}.pmtiles`,
     );
-    const dir = await getOpfsPmtilesDirectory();
-    const fileHandle = await dir.getFileHandle(safeName, { create: true });
 
-    if (typeof fileHandle.createWritable !== 'function') {
-        throw new Error(
-            'This WebView does not support OPFS createWritable() for importing .pmtiles files.',
-        );
-    }
-    const writable = await fileHandle.createWritable();
-    try {
-        // Stream in bounded chunks (4 MiB) to avoid large contiguous memory spikes on mobile.
-        const chunkSize = 4 * 1024 * 1024;
-        for (let offset = 0; offset < file.size; offset += chunkSize) {
-            const chunkBuf = await file
-                .slice(offset, Math.min(file.size, offset + chunkSize))
-                .arrayBuffer();
-            await writable.write(chunkBuf);
-        }
-        await writable.close();
-    } catch (err) {
+    // 1. Validate PMTiles v3 magic header & minimum size before touching OPFS
+    await validatePmtilesMagicHeader(file);
+
+    // 2. Check available storage quota before writing
+    const estimator =
+        options.estimateStorage ??
+        (typeof (window.navigator as { storage?: { estimate?: unknown } })
+            ?.storage?.estimate === 'function'
+            ? () =>
+                  (
+                      window.navigator as unknown as {
+                          storage: {
+                              estimate(): Promise<{
+                                  quota?: number;
+                                  usage?: number;
+                              }>;
+                          };
+                      }
+                  ).storage.estimate()
+            : null);
+    if (estimator) {
         try {
-            await writable.close();
-        } catch {
-            // Ignore secondary close error.
+            const est = await estimator();
+            if (
+                typeof est.quota === 'number' &&
+                typeof est.usage === 'number' &&
+                est.quota > 0
+            ) {
+                const available = Math.max(0, est.quota - est.usage);
+                if (file.size > available) {
+                    const neededMb = (file.size / (1024 * 1024)).toFixed(1);
+                    const availMb = (available / (1024 * 1024)).toFixed(1);
+                    throw new Error(
+                        `Insufficient device offline storage quota: "${safeName}" needs ${neededMb} MB, only ${availMb} MB available.`,
+                    );
+                }
+            }
+        } catch (err: unknown) {
+            if (
+                err instanceof Error &&
+                err.message.startsWith('Insufficient device offline storage')
+            ) {
+                throw err;
+            }
+            // Non-fatal: some WebViews throw or omit quota details in estimate().
         }
-        throw err;
     }
+
+    const dir = options.dirOverride
+        ? await options.dirOverride()
+        : await getOpfsPmtilesDirectory();
+
+    // Check if an archive with this name already existed so error cleanup never deletes a good file
+    let existingHandle: OpfsFileHandleLike | null;
+    try {
+        existingHandle = await dir.getFileHandle(safeName, { create: false });
+    } catch {
+        existingHandle = null;
+    }
+    const existedBefore = existingHandle !== null;
+
+    // 3. Feature-detect createWritable BEFORE creating any target file handle
+    const canTryCreateWritable =
+        options.supportsCreateWritable !== undefined
+            ? options.supportsCreateWritable
+            : existingHandle !== null
+              ? typeof existingHandle.createWritable === 'function'
+              : hasNativeCreateWritable();
+
+    let usedCreateWritable = false;
+    if (canTryCreateWritable) {
+        const fileHandle =
+            existingHandle ??
+            (await dir.getFileHandle(safeName, { create: true }));
+
+        if (typeof fileHandle.createWritable === 'function') {
+            usedCreateWritable = true;
+            const writable = await fileHandle.createWritable();
+            try {
+                const chunkSize = 4 * 1024 * 1024;
+                for (let offset = 0; offset < file.size; offset += chunkSize) {
+                    const chunkBuf = await file
+                        .slice(offset, Math.min(file.size, offset + chunkSize))
+                        .arrayBuffer();
+                    await writable.write(chunkBuf);
+                }
+                await writable.close();
+            } catch (err: unknown) {
+                try {
+                    if (typeof writable.abort === 'function') {
+                        await writable.abort(err);
+                    }
+                } catch {
+                    // Ignore secondary abort error.
+                }
+                if (!existedBefore) {
+                    try {
+                        await dir.removeEntry(safeName);
+                    } catch {
+                        // Ignore cleanup error if entry was not committed.
+                    }
+                }
+                throw err;
+            }
+        } else if (!existedBefore) {
+            // Remove newly-created empty placeholder before falling back to Worker
+            try {
+                await dir.removeEntry(safeName);
+            } catch {
+                // Ignore cleanup error.
+            }
+        }
+    }
+
+    if (!usedCreateWritable) {
+        if (options.workerImportRunner) {
+            await options.workerImportRunner(file, safeName);
+        } else {
+            await importPmtilesViaSyncAccessWorker(file, safeName);
+        }
+    }
+
+    const uri = `${OPFS_PREFIX}${safeName}`;
+    evictPMTilesArchiveCache(uri);
 
     return {
         name: safeName,
-        uri: `${OPFS_PREFIX}${safeName}`,
+        uri,
         sizeBytes: file.size,
     };
 }
 
 /**
- * Lists all `.pmtiles` archives currently stored in device-local OPFS storage.
+ * Lists all `.pmtiles` archives currently stored in device-local OPFS storage
+ * (excluding temporary `.part` staging files).
  *
+ * @param dirOverride Optional OPFS directory provider injected for unit tests.
  * @returns Promise resolving to sorted {@link OpfsPmtilesEntry} records (empty array if OPFS is unavailable).
  */
-export async function listOpfsPmtiles(): Promise<OpfsPmtilesEntry[]> {
-    if (!isOpfsSupported()) {
+export async function listOpfsPmtiles(
+    dirOverride?: () => Promise<OpfsDirectoryHandleLike>,
+): Promise<OpfsPmtilesEntry[]> {
+    if (!dirOverride && !isOpfsSupported()) {
         return [];
     }
-    const dir = await getOpfsPmtilesDirectory();
+    const dir = dirOverride
+        ? await dirOverride()
+        : await getOpfsPmtilesDirectory();
     const entries: OpfsPmtilesEntry[] = [];
+
+    const pushIfArchive = async (
+        name: string,
+        handle: OpfsFileHandleLike | OpfsDirectoryHandleLike,
+    ) => {
+        if (handle.kind !== 'file' || name.endsWith('.part')) {
+            return;
+        }
+        const file = await handle.getFile();
+        entries.push({
+            name,
+            uri: `${OPFS_PREFIX}${name}`,
+            sizeBytes: file.size,
+            lastModified: file.lastModified ?? 0,
+        });
+    };
 
     if (typeof dir.values === 'function') {
         for await (const handle of dir.values()) {
-            if (handle.kind === 'file') {
-                const file = await handle.getFile();
-                entries.push({
-                    name: handle.name,
-                    uri: `${OPFS_PREFIX}${handle.name}`,
-                    sizeBytes: file.size,
-                    lastModified: file.lastModified ?? 0,
-                });
-            }
+            await pushIfArchive(handle.name, handle);
         }
     } else if (typeof dir.entries === 'function') {
         for await (const [name, handle] of dir.entries()) {
-            if (handle.kind === 'file') {
-                const file = await handle.getFile();
-                entries.push({
-                    name,
-                    uri: `${OPFS_PREFIX}${name}`,
-                    sizeBytes: file.size,
-                    lastModified: file.lastModified ?? 0,
-                });
-            }
+            await pushIfArchive(name, handle);
         }
     }
 
@@ -670,19 +1201,27 @@ export async function listOpfsPmtiles(): Promise<OpfsPmtilesEntry[]> {
 }
 
 /**
- * Deletes a `.pmtiles` archive from device-local OPFS storage.
+ * Deletes a `.pmtiles` archive from device-local OPFS storage and evicts any
+ * cached protocol/reader entry for `opfs://<safeName>`.
  *
  * @param name Archive filename or `opfs://<filename>` URI to remove.
+ * @param dirOverride Optional OPFS directory provider injected for unit tests.
  * @returns Promise resolving to `true` if deleted, or `false` if OPFS is unsupported or file was absent.
  */
-export async function deleteOpfsPmtiles(name: string): Promise<boolean> {
-    if (!isOpfsSupported()) {
+export async function deleteOpfsPmtiles(
+    name: string,
+    dirOverride?: () => Promise<OpfsDirectoryHandleLike>,
+): Promise<boolean> {
+    if (!dirOverride && !isOpfsSupported()) {
         return false;
     }
     const safeName = sanitizeOpfsFileName(name);
-    const dir = await getOpfsPmtilesDirectory();
+    const dir = dirOverride
+        ? await dirOverride()
+        : await getOpfsPmtilesDirectory();
     try {
         await dir.removeEntry(safeName);
+        evictPMTilesArchiveCache(`${OPFS_PREFIX}${safeName}`);
         return true;
     } catch {
         return false;
@@ -799,7 +1338,7 @@ export class VaultMemoryPMTilesSource implements Source {
             this.cachedBytes = bytes;
             this.loadPromise = null;
             return bytes;
-        })().catch((err) => {
+        })().catch((err: unknown) => {
             this.loadPromise = null;
             throw err;
         });
@@ -808,19 +1347,57 @@ export class VaultMemoryPMTilesSource implements Source {
     }
 }
 
+interface RegisteredGlyphRoot {
+    rawPath: string;
+    vaultBasePath: string;
+}
+
 /**
- * Manages singleton `pmtiles://` and `mv-asset://` MapLibre GL protocols and
- * tracks open archive handles for clean disposal on plugin unload.
+ * Extracts the archive key from a MapLibre `pmtiles://` tile or TileJSON request URL.
+ *
+ * Strips the leading `pmtiles://` prefix and any trailing `/{z}/{x}/{y}` tile coordinates.
+ *
+ * @param url Full `pmtiles://...` request URL.
+ * @returns Archive key registered in `PMTilesProtocolRegistry`.
  */
-class VectorProtocolRegistry {
+export function extractPMTilesArchiveKeyFromUrl(url: string): string {
+    const withoutScheme = url.replace(/^pmtiles:\/\//i, '');
+    return withoutScheme.replace(/\/\d+\/\d+\/\d+$/, '');
+}
+
+/**
+ * Manages singleton `pmtiles://` and `mv-asset://` MapLibre GL protocols,
+ * per-source local glyph root containment, strict archive-key allowlisting, and
+ * clean disposal of all open file handles on plugin unload.
+ */
+export class VectorProtocolRegistry {
     private protocol: Protocol | null = null;
     private protocolsRegistered = false;
     private desktopSources = new Map<string, ElectronFsPMTilesSource>();
+    private opfsSources = new Map<string, OpfsPMTilesSource>();
     private vaultMemorySources = new Map<string, VaultMemoryPMTilesSource>();
     private registeredArchives = new Map<string, PMTiles>();
-    private localGlyphsBasePath = '';
+    private registeredRemoteOnlineKeys = new Set<string>();
+    private glyphRoots = new Map<string, RegisteredGlyphRoot>();
+    private glyphPathToRootId = new Map<string, string>();
+    private nextGlyphRootSeq = 1;
     private vaultAdapter: VaultAdapterLike | null = null;
     private vaultBasePath = '';
+    private readonly fsPromisesOverride?: FsPromisesLike;
+    private readonly pathOverride?: NodePathLike;
+
+    /**
+     * Constructs a `VectorProtocolRegistry` (with optional fs/path overrides for unit testing).
+     *
+     * @param overrides Optional desktop `fs/promises` and `path` mocks used in tests.
+     */
+    constructor(overrides?: {
+        fsPromises?: FsPromisesLike;
+        pathMod?: NodePathLike;
+    }) {
+        this.fsPromisesOverride = overrides?.fsPromises;
+        this.pathOverride = overrides?.pathMod;
+    }
 
     /**
      * Idempotently registers the singleton `pmtiles` and `mv-asset` protocols
@@ -831,14 +1408,9 @@ class VectorProtocolRegistry {
             return;
         }
         this.protocol = new Protocol();
-        maplibregl.addProtocol('pmtiles', (params, abortController) => {
-            if (!this.protocol) {
-                return Promise.reject(
-                    new Error('PMTiles protocol has been disposed'),
-                );
-            }
-            return this.protocol.tilev4(params, abortController);
-        });
+        maplibregl.addProtocol('pmtiles', (params, abortController) =>
+            this.handlePMTilesRequest(params, abortController),
+        );
         maplibregl.addProtocol('mv-asset', (params, abortController) =>
             this.handleMvAssetRequest(params.url, abortController),
         );
@@ -846,17 +1418,36 @@ class VectorProtocolRegistry {
     }
 
     /**
-     * Updates the local filesystem or vault folder used to serve
-     * `mv-asset://fonts/{fontstack}/{range}.pbf` glyph ranges.
+     * Registers a per-source local glyph directory and returns an opaque
+     * `rootId` encoded into `mv-asset://fonts/<rootId>/{fontstack}/{range}.pbf`.
      *
-     * @param glyphsPath Local directory path (desktop absolute/`~` or vault-relative), or `''` to disable.
+     * Multiple open maps with different `localGlyphsPath` settings (or TinySDF
+     * vs local PBF) stay completely isolated.
+     *
+     * @param glyphsPath Local desktop or vault folder containing PBF font ranges.
      * @param app Optional Obsidian `App` providing vault adapter access.
+     * @returns Opaque `rootId` string, or `''` if `glyphsPath` is empty.
      */
-    configureLocalGlyphs(glyphsPath: string, app?: App): void {
-        this.localGlyphsBasePath = glyphsPath.trim();
+    registerLocalGlyphRoot(glyphsPath: string, app?: App): string {
         if (app?.vault?.adapter) {
             this.captureVaultAdapter(app);
         }
+        const trimmed = glyphsPath.trim();
+        if (!trimmed) {
+            return '';
+        }
+        const dedupKey = `${this.vaultBasePath}|${trimmed}`;
+        const existingId = this.glyphPathToRootId.get(dedupKey);
+        if (existingId) {
+            return existingId;
+        }
+        const rootId = `r${this.nextGlyphRootSeq++}`;
+        this.glyphRoots.set(rootId, {
+            rawPath: trimmed,
+            vaultBasePath: this.vaultBasePath,
+        });
+        this.glyphPathToRootId.set(dedupKey, rootId);
+        return rootId;
     }
 
     /**
@@ -893,18 +1484,27 @@ class VectorProtocolRegistry {
                     `[Map View Offline Guard] Blocked remote PMTiles URL in offline-only mode: ${trimmed}`,
                 );
             }
+            this.registeredRemoteOnlineKeys.add(trimmed);
             return `pmtiles://${trimmed}`;
         }
 
         let source: Source;
-        if (trimmed.toLowerCase().startsWith(OPFS_PREFIX)) {
-            source = new OpfsPMTilesSource(trimmed);
+        if (/^opfs:\/\//i.test(trimmed)) {
+            const safeName = sanitizeOpfsFileName(trimmed);
+            const canonicalKey = `${OPFS_PREFIX}${safeName}`;
+            let opfsSource = this.opfsSources.get(canonicalKey);
+            if (!opfsSource) {
+                opfsSource = new OpfsPMTilesSource(canonicalKey);
+                this.opfsSources.set(canonicalKey, opfsSource);
+            }
+            source = opfsSource;
         } else if (Platform.isDesktopApp) {
             const resolved = resolveDesktopPath(trimmed, this.vaultBasePath);
             let desktopSource = this.desktopSources.get(resolved);
             if (!desktopSource) {
                 desktopSource = new ElectronFsPMTilesSource(trimmed, {
                     vaultBasePath: this.vaultBasePath,
+                    fsPromises: this.fsPromisesOverride,
                 });
                 this.desktopSources.set(resolved, desktopSource);
             }
@@ -937,8 +1537,130 @@ class VectorProtocolRegistry {
     }
 
     /**
+     * Evicts a cached OPFS or local archive entry (for example after overwriting
+     * or deleting an OPFS `.pmtiles` file) so subsequent reads see fresh data.
+     *
+     * @param archiveKey Canonical archive key (e.g. `opfs://highveld.pmtiles`).
+     */
+    evictArchive(archiveKey: string): void {
+        const opfs = this.opfsSources.get(archiveKey);
+        if (opfs) {
+            opfs.invalidateCache();
+            this.opfsSources.delete(archiveKey);
+        }
+        this.registeredArchives.delete(archiveKey);
+        this.registeredRemoteOnlineKeys.delete(archiveKey);
+        this.protocol?.tiles.delete(archiveKey);
+    }
+
+    /**
+     * Handles a `pmtiles://` protocol request, strictly refusing any
+     * unregistered archive key so `pmtiles.Protocol` can NEVER silently spawn a
+     * network `FetchSource` for an unknown key.
+     *
+     * @param params MapLibre `RequestParameters` for a `pmtiles://` URL.
+     * @param abortController Abort controller for the tile request.
+     * @returns Promise resolving to the tile or TileJSON resource response.
+     * @throws When the protocol is disposed or the archive key was not explicitly registered.
+     */
+    handlePMTilesRequest(
+        params: { url: string },
+        abortController: AbortController,
+    ): Promise<{ data: unknown; cacheControl?: string; expires?: string }> {
+        if (!this.protocol) {
+            return Promise.reject(
+                new Error('PMTiles protocol has been disposed'),
+            );
+        }
+        const archiveKey = extractPMTilesArchiveKeyFromUrl(params.url);
+        if (
+            !this.registeredArchives.has(archiveKey) &&
+            !this.registeredRemoteOnlineKeys.has(archiveKey)
+        ) {
+            return Promise.reject(
+                new Error(
+                    `[Map View Offline Guard] Refused unregistered PMTiles archive key: ${archiveKey}`,
+                ),
+            );
+        }
+        return this.protocol.tilev4(params, abortController);
+    }
+
+    /**
+     * Handles an `mv-asset://fonts/<rootId>/<fontstack>/<range>.pbf` glyph
+     * request with strict path containment and desktop `realpath` symlink checks.
+     *
+     * @param url Request URL starting with `mv-asset://fonts/`.
+     * @param abortController Abort controller for the request.
+     * @returns Promise resolving to the raw PBF `ArrayBuffer`.
+     * @throws When the URL fails validation, the root ID is unknown, containment fails, or reading fails.
+     */
+    async handleMvAssetRequest(
+        url: string,
+        abortController: AbortController,
+    ): Promise<{ data: ArrayBuffer }> {
+        throwIfAborted(abortController.signal);
+        const { rootId, fontstack, rangeFile } =
+            parseAndValidateMvAssetGlyphUrl(url);
+        const root = this.glyphRoots.get(rootId);
+        if (!root) {
+            throw new Error(`Unknown mv-asset glyph root ID: ${rootId}`);
+        }
+
+        if (Platform.isDesktopApp) {
+            const fsMod = this.fsPromisesOverride ?? loadDesktopFsPromises();
+            const pathMod = this.pathOverride ?? loadDesktopPath();
+            if (!fsMod || !pathMod) {
+                throw new Error(
+                    'Desktop fs/path unavailable for mv-asset glyphs',
+                );
+            }
+            const baseDir = resolveDesktopPath(
+                root.rawPath,
+                root.vaultBasePath,
+            );
+            const fullPath = pathMod.resolve(baseDir, fontstack, rangeFile);
+            const rel = pathMod.relative(baseDir, fullPath);
+            if (!rel || rel.startsWith('..') || pathMod.isAbsolute(rel)) {
+                throw new Error(
+                    `Rejected mv-asset glyph path escaping root directory: ${url}`,
+                );
+            }
+
+            if (typeof fsMod.realpath === 'function') {
+                const realBase = await fsMod.realpath(baseDir);
+                const realTarget = await fsMod.realpath(fullPath);
+                const realRel = pathMod.relative(realBase, realTarget);
+                if (
+                    !realRel ||
+                    realRel.startsWith('..') ||
+                    pathMod.isAbsolute(realRel)
+                ) {
+                    throw new Error(
+                        `Rejected mv-asset symlink escaping glyph root directory: ${url}`,
+                    );
+                }
+            }
+
+            const buf = await fsMod.readFile(fullPath);
+            throwIfAborted(abortController.signal);
+            const copy = new Uint8Array(buf.byteLength);
+            copy.set(buf);
+            return { data: copy.buffer };
+        }
+
+        if (!this.vaultAdapter) {
+            throw new Error('Vault adapter unavailable for mv-asset glyphs');
+        }
+        const vaultFullPath = `${root.rawPath.replace(/\/+$/, '')}/${fontstack}/${rangeFile}`;
+        const data = await this.vaultAdapter.readBinary(vaultFullPath);
+        throwIfAborted(abortController.signal);
+        return { data };
+    }
+
+    /**
      * Unregisters `pmtiles` and `mv-asset` protocols, closes all pooled desktop
-     * `FileHandle`s, and frees mobile in-memory archive caches.
+     * `FileHandle`s, clears glyph roots, and frees mobile archive caches.
      *
      * @returns Promise resolving once all open handles have been closed.
      */
@@ -958,12 +1680,20 @@ class VectorProtocolRegistry {
         }
         this.protocol = null;
         this.registeredArchives.clear();
+        this.registeredRemoteOnlineKeys.clear();
+        this.glyphRoots.clear();
+        this.glyphPathToRootId.clear();
 
         const closing: Promise<void>[] = [];
         for (const source of this.desktopSources.values()) {
             closing.push(source.close());
         }
         this.desktopSources.clear();
+
+        for (const opfs of this.opfsSources.values()) {
+            opfs.invalidateCache();
+        }
+        this.opfsSources.clear();
 
         for (const mem of this.vaultMemorySources.values()) {
             mem.dispose();
@@ -983,52 +1713,6 @@ class VectorProtocolRegistry {
             }
         }
     }
-
-    private async handleMvAssetRequest(
-        url: string,
-        abortController: AbortController,
-    ): Promise<{ data: ArrayBuffer }> {
-        throwIfAborted(abortController.signal);
-        const prefix = 'mv-asset://fonts/';
-        if (!url.startsWith(prefix) || !this.localGlyphsBasePath) {
-            throw new Error(`Unsupported or unconfigured mv-asset URL: ${url}`);
-        }
-
-        const rawRel = decodeURIComponent(url.slice(prefix.length));
-        const segments = rawRel.split('/').filter((s) => s.length > 0);
-        if (
-            segments.length === 0 ||
-            segments.some((s) => s === '.' || s === '..' || s.includes('\\'))
-        ) {
-            throw new Error(`Rejected unsafe mv-asset glyph path: ${rawRel}`);
-        }
-        const safeRel = segments.join('/');
-
-        if (Platform.isDesktopApp) {
-            const fsMod = loadDesktopFsPromises();
-            if (!fsMod) {
-                throw new Error('Desktop fs unavailable for mv-asset glyphs');
-            }
-            const base = resolveDesktopPath(
-                this.localGlyphsBasePath,
-                this.vaultBasePath,
-            );
-            const fullPath = resolveDesktopPath(safeRel, base);
-            const buf = await fsMod.readFile(fullPath);
-            throwIfAborted(abortController.signal);
-            const copy = new Uint8Array(buf.byteLength);
-            copy.set(buf);
-            return { data: copy.buffer };
-        }
-
-        if (!this.vaultAdapter) {
-            throw new Error('Vault adapter unavailable for mv-asset glyphs');
-        }
-        const vaultFullPath = `${this.localGlyphsBasePath.replace(/\/+$/, '')}/${safeRel}`;
-        const data = await this.vaultAdapter.readBinary(vaultFullPath);
-        throwIfAborted(abortController.signal);
-        return { data };
-    }
 }
 
 const sharedRegistry = new VectorProtocolRegistry();
@@ -1041,13 +1725,23 @@ export function ensureVectorProtocolsRegistered(): void {
 }
 
 /**
- * Configures the local glyph directory used by `mv-asset://fonts/{fontstack}/{range}.pbf`.
+ * Registers a per-source local glyph root directory and returns its MapLibre
+ * `mv-asset://fonts/<rootId>/{fontstack}/{range}.pbf` URL template (or `undefined`
+ * when `glyphsPath` is empty so MapLibre v5 uses built-in `TinySDF`).
  *
  * @param glyphsPath Local desktop or vault path containing PBF font ranges, or `''` for TinySDF.
  * @param app Optional Obsidian `App` instance.
+ * @returns Per-source `mv-asset://` glyph URL template, or `undefined` if unset.
  */
-export function setLocalGlyphsBasePath(glyphsPath: string, app?: App): void {
-    sharedRegistry.configureLocalGlyphs(glyphsPath, app);
+export function registerLocalGlyphRootTemplate(
+    glyphsPath: string,
+    app?: App,
+): string | undefined {
+    const rootId = sharedRegistry.registerLocalGlyphRoot(glyphsPath, app);
+    if (!rootId) {
+        return undefined;
+    }
+    return `mv-asset://fonts/${rootId}/{fontstack}/{range}.pbf`;
 }
 
 /**
@@ -1065,6 +1759,16 @@ export function registerPMTilesArchive(
     offlineOnly: boolean = true,
 ): string {
     return sharedRegistry.registerArchive(rawPath, app, offlineOnly);
+}
+
+/**
+ * Evicts any cached PMTiles archive handle/reader for `archiveKey` from the
+ * singleton registry (invoked automatically when OPFS files are overwritten or deleted).
+ *
+ * @param archiveKey Canonical archive key (e.g. `opfs://highveld.pmtiles`).
+ */
+export function evictPMTilesArchiveCache(archiveKey: string): void {
+    sharedRegistry.evictArchive(archiveKey);
 }
 
 /**

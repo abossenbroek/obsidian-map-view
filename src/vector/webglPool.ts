@@ -7,8 +7,8 @@
  *
  * Uses `IntersectionObserver` to lazily mount embedded maps as they approach
  * the viewport and evicts least-recently-used contexts (preferring off-screen
- * embeds first) by instructing each client to snapshot its canvas to a static
- * `<img>` placeholder before releasing its WebGL context.
+ * or hidden-tab maps first) by instructing each client to snapshot its canvas
+ * to a lightweight `<img>` placeholder before releasing its WebGL context.
  */
 
 import { Platform } from 'obsidian';
@@ -32,12 +32,16 @@ export interface WebGLPoolClient {
     /** Mounts (or re-hydrates) the live MapLibre GL WebGL context. */
     mountWebGL(): void;
     /**
-     * Captures a static canvas PNG snapshot (if available), displays the
-     * lightweight `<img>` placeholder, and calls `glMap.remove()` to free WebGL.
+     * Releases the WebGL context (`glMap.remove()`), optionally capturing a
+     * static canvas PNG snapshot into the client's `<img>` placeholder first.
      *
-     * @returns Captured snapshot data URL, or `null` if no snapshot was produced.
+     * Pass `captureSnapshot = false` during plugin unload (`disposeAll`) to
+     * skip unnecessary GPU readbacks.
+     *
+     * @param captureSnapshot Whether to capture a PNG snapshot before removing WebGL (default `true`).
+     * @returns Captured snapshot data URL, or `null` when skipped or unavailable.
      */
-    evictWebGL(): string | null;
+    evictWebGL(captureSnapshot?: boolean): string | null;
     /** Returns `true` when this client currently owns a live WebGL context. */
     isWebGLActive(): boolean;
 }
@@ -59,6 +63,37 @@ interface PoolEntry {
 }
 
 /**
+ * Checks whether an attached container element belongs to a hidden document or
+ * display-none background tab (`offsetParent === null` when attached to body).
+ *
+ * @param el Container element returned by a pool client.
+ * @returns `true` if the element appears hidden in a backgrounded/collapsed tab.
+ */
+function isElementHiddenInTab(el: HTMLElement | null): boolean {
+    if (!el) return false;
+    const ownerDoc = el.ownerDocument;
+    if (ownerDoc?.hidden) {
+        return true;
+    }
+    if (el.isConnected && el.style?.display === 'none') {
+        return true;
+    }
+    // Note: in real browsers/Electron, backgrounded Obsidian tabs have display:none -> offsetParent === null.
+    // Guard against JSDOM (where offsetParent is always null) by checking whether layout metrics exist.
+    if (
+        el.isConnected &&
+        el.offsetParent === null &&
+        el.getBoundingClientRect().width === 0 &&
+        el.getBoundingClientRect().height === 0 &&
+        ownerDoc?.body &&
+        ownerDoc.body.offsetWidth > 0
+    ) {
+        return true;
+    }
+    return false;
+}
+
+/**
  * Bounded LRU pool coordinating live MapLibre GL WebGL contexts with optional
  * `IntersectionObserver` lazy hydration for embedded maps.
  */
@@ -69,7 +104,6 @@ export class WebGLContextPool {
     private readonly elementToId = new WeakMap<Element, string>();
     private activeOrder: string[] = [];
     private observer: IntersectionObserver | null = null;
-    private lastSnapshots = new Map<string, string>();
 
     /**
      * Creates a new `WebGLContextPool`.
@@ -126,16 +160,6 @@ export class WebGLContextPool {
     }
 
     /**
-     * Returns the last captured snapshot data URL for an evicted client, if any.
-     *
-     * @param clientId Client identifier to look up.
-     * @returns Captured PNG data URL, or `undefined`.
-     */
-    getLastSnapshot(clientId: string): string | undefined {
-        return this.lastSnapshots.get(clientId);
-    }
-
-    /**
      * Registers an embedded client with `IntersectionObserver` so it mounts
      * lazily once it scrolls near the viewport. Falls back to immediate
      * {@link acquire} when `IntersectionObserver` is unavailable or no element exists.
@@ -163,7 +187,7 @@ export class WebGLContextPool {
 
     /**
      * Acquires an active WebGL slot for `client`, evicting the least-recently-used
-     * inactive/off-screen client first if the pool is at capacity.
+     * off-screen/hidden client first if the pool is at capacity.
      *
      * @param client Pool client requesting a live WebGL context.
      */
@@ -194,7 +218,7 @@ export class WebGLContextPool {
             if (!victimId) {
                 break;
             }
-            this.evictById(victimId);
+            this.evictById(victimId, true);
         }
 
         this.activeOrder.push(client.id);
@@ -236,7 +260,7 @@ export class WebGLContextPool {
         if (!entry) return;
         entry.visible = false;
         if (evictNow && this.activeOrder.includes(clientId)) {
-            this.evictById(clientId);
+            this.evictById(clientId, true);
         }
     }
 
@@ -252,24 +276,23 @@ export class WebGLContextPool {
             this.observer?.unobserve(entry.observedEl);
         }
         this.entries.delete(clientId);
-        this.lastSnapshots.delete(clientId);
         this.activeOrder = this.activeOrder.filter((id) => id !== clientId);
     }
 
     /**
-     * Evicts every active WebGL client, disconnects the `IntersectionObserver`,
-     * and resets all pool state (invoked on plugin `onunload()`).
+     * Evicts every active WebGL client WITHOUT capturing GPU snapshots,
+     * disconnects the `IntersectionObserver`, and resets all pool state
+     * (invoked on plugin `onunload()`).
      */
     disposeAll(): void {
         const activeIds = [...this.activeOrder];
         for (const id of activeIds) {
-            this.evictById(id);
+            this.evictById(id, false);
         }
         this.observer?.disconnect();
         this.observer = null;
         this.entries.clear();
         this.activeOrder = [];
-        this.lastSnapshots.clear();
     }
 
     private ensureObserver(): IntersectionObserver {
@@ -305,15 +328,19 @@ export class WebGLContextPool {
     }
 
     private pickEvictionCandidate(excludeId: string): string | null {
-        // Prefer evicting the oldest off-screen active client first.
+        // 1. Prefer evicting the oldest off-screen or backgrounded/hidden-tab active client first.
         for (const id of this.activeOrder) {
             if (id === excludeId) continue;
             const entry = this.entries.get(id);
-            if (entry && !entry.visible) {
+            if (
+                entry &&
+                (!entry.visible ||
+                    isElementHiddenInTab(entry.client.getContainerElement()))
+            ) {
                 return id;
             }
         }
-        // Otherwise evict the oldest active embedded client before full-page views.
+        // 2. Otherwise evict the oldest active embedded client before visible full-page views.
         for (const id of this.activeOrder) {
             if (id === excludeId) continue;
             const entry = this.entries.get(id);
@@ -321,7 +348,7 @@ export class WebGLContextPool {
                 return id;
             }
         }
-        // Fallback: evict the overall least-recently-used active client.
+        // 3. Fallback: evict the overall least-recently-used active client.
         for (const id of this.activeOrder) {
             if (id !== excludeId) {
                 return id;
@@ -330,15 +357,12 @@ export class WebGLContextPool {
         return null;
     }
 
-    private evictById(clientId: string): void {
+    private evictById(clientId: string, captureSnapshot: boolean): void {
         this.activeOrder = this.activeOrder.filter((id) => id !== clientId);
         const entry = this.entries.get(clientId);
         if (!entry) return;
         try {
-            const snapshot = entry.client.evictWebGL();
-            if (snapshot) {
-                this.lastSnapshots.set(clientId, snapshot);
-            }
+            entry.client.evictWebGL(captureSnapshot);
         } catch (err) {
             console.warn(
                 `Map View: error evicting WebGL context "${clientId}"`,

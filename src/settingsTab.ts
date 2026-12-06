@@ -39,6 +39,7 @@ import {
     deleteOpfsPmtiles,
     importPmtilesToOpfs,
     isOpfsSupported,
+    isOpfsWriteSupported,
     listOpfsPmtiles,
 } from 'src/vector/pmtilesSource';
 import DisplayRules from './components/DisplayRules.svelte';
@@ -1159,7 +1160,10 @@ export class SettingsTab extends PluginSettingTab {
             type: 'file',
             cls: 'mv-opfs-file-input',
         });
-        opfsFileInput.accept = '.pmtiles';
+        // On iOS Safari/WKWebView, `.pmtiles` is an unregistered UTI and setting `accept=".pmtiles"` greys files out.
+        if (!Platform.isMobileApp) {
+            opfsFileInput.accept = '.pmtiles';
+        }
         opfsFileInput.addEventListener('change', () => {
             const file = opfsFileInput.files?.[0];
             opfsFileInput.value = '';
@@ -1209,16 +1213,17 @@ export class SettingsTab extends PluginSettingTab {
             })();
         });
 
+        const opfsCanWrite = isOpfsWriteSupported();
         new Setting(containerEl)
             .setName('Import .pmtiles to device storage (OPFS)')
             .setDesc(
-                isOpfsSupported()
+                opfsCanWrite
                     ? 'Copy a .pmtiles archive into local Origin Private File System storage (excluded from Obsidian Sync; works on iOS, Android, and Desktop).'
-                    : 'OPFS is not supported in this browser/WebView.',
+                    : 'OPFS writing is not supported in this browser/WebView.',
             )
             .addButton((btn) => {
                 btn.setButtonText('Import .pmtiles...')
-                    .setDisabled(!isOpfsSupported())
+                    .setDisabled(!opfsCanWrite)
                     .onClick(() => {
                         opfsFileInput.click();
                     });
@@ -1461,6 +1466,8 @@ export class SettingsTab extends PluginSettingTab {
                             if (nextType === 'pmtiles') {
                                 setting.offlineOnly = true;
                                 setting.vectorFlavor ??= 'light';
+                            } else {
+                                setting.offlineOnly = false;
                             }
                             this.refreshPluginOnHide = true;
                             await this.plugin.saveSettings();
@@ -1548,6 +1555,9 @@ export class SettingsTab extends PluginSettingTab {
             if (sourceType === 'pmtiles') {
                 const row3 = new Setting(card)
                     .setName('Offline PMTiles options')
+                    .setDesc(
+                        'Protomaps flavor, optional local PBF glyphs dir (leave empty for TinySDF), and offline-only firewall (always on for local files).',
+                    )
                     .addDropdown((component) => {
                         component
                             .addOption('light', 'Flavor: Light')
@@ -1578,7 +1588,7 @@ export class SettingsTab extends PluginSettingTab {
                     .addToggle((toggle) => {
                         toggle
                             .setTooltip(
-                                'Block all outbound HTTP(S) requests in offline-only mode',
+                                'Offline-only firewall: block all outbound remote requests',
                             )
                             .setValue(setting.offlineOnly ?? true)
                             .onChange(async (val) => {

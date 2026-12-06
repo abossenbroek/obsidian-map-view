@@ -100,6 +100,7 @@ import { TagSuggest } from 'src/tagSuggest';
 import { UrlConvertor } from 'src/urlConvertor';
 import * as utils from 'src/utils';
 import { disposeVectorProtocols } from 'src/vector/pmtilesSource';
+import { clearRemoteStyleCache } from 'src/vector/vectorStyleBuilder';
 import { disposeSharedWebGLContextPool } from 'src/vector/webglPool';
 import TextBoxDialog from './components/TextBoxDialog.svelte';
 
@@ -1254,6 +1255,7 @@ export default class MapViewPlugin extends Plugin {
         }
         this.allMapContainers = [];
         disposeSharedWebGLContextPool();
+        clearRemoteStyleCache();
         void disposeVectorProtocols();
         cleanupRealTimeLocation();
         if (this.settings.handlePathEmbeds) {
@@ -2243,12 +2245,27 @@ export default class MapViewPlugin extends Plugin {
     }
 
     /**
-     * Triggers `refreshMap()` on every tracked `MapContainer` instance (e.g.
+     * Triggers `refreshMap()` on every tracked open `MapContainer` instance (e.g.
      * after settings changes that affect tiles, clustering, or display rules).
      */
     public refreshAllMapViews() {
         for (const mapContainer of this.allMapContainers) {
-            void mapContainer.refreshMap();
+            if (mapContainer.isOpen) {
+                void mapContainer.refreshMap();
+            }
+        }
+    }
+
+    /**
+     * Propagates global `settings.chosenMapMode` (`auto`/`light`/`dark`) updates
+     * to every open `MapContainer`, swapping vector styles live without rebuilding
+     * Leaflet and refreshing raster layers as needed.
+     */
+    public notifyMapModeChangeAllViews() {
+        for (const mapContainer of this.allMapContainers) {
+            if (mapContainer.isOpen) {
+                mapContainer.onMapModeChange();
+            }
         }
     }
 

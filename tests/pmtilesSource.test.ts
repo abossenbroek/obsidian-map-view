@@ -1,25 +1,152 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { App } from 'obsidian';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+    deleteOpfsPmtiles,
     ElectronFsPMTilesSource,
+    type FsFileHandleLike,
+    type FsPromisesLike,
+    importPmtilesToOpfs,
+    listOpfsPmtiles,
     MAX_VAULT_MEMORY_PMTILES_BYTES,
     OPFS_PREFIX,
+    type OpfsDirectoryHandleLike,
+    type OpfsFileHandleLike,
     OpfsPMTilesSource,
+    parseAndValidateMvAssetGlyphUrl,
+    PMTILES_HEADER_MIN_BYTES,
     resolveDesktopPath,
     sanitizeOpfsFileName,
     type VaultAdapterLike,
     VaultMemoryPMTilesSource,
+    VectorProtocolRegistry,
 } from '../src/vector/pmtilesSource';
 
-describe('ElectronFsPMTilesSource (Desktop O(1)-RAM byte-range reader)', () => {
-    const tmpFiles: string[] = [];
+function makeValidPmtilesBlob(
+    totalBytes: number = 512,
+    fillByte: number = 7,
+): File {
+    const bytes = new Uint8Array(
+        Math.max(PMTILES_HEADER_MIN_BYTES, totalBytes),
+    );
+    const magic = new TextEncoder().encode('PMTiles');
+    bytes.set(magic, 0);
+    bytes[7] = 3;
+    for (let i = 8; i < bytes.length; i++) {
+        bytes[i] = (i + fillByte) & 0xff;
+    }
+    const blob = new Blob([bytes], { type: 'application/octet-stream' });
+    Object.defineProperty(blob, 'name', { value: 'highveld.pmtiles' });
+    return blob as unknown as File;
+}
+
+function makeInMemoryOpfsDir(supportsWritable: boolean = true) {
+    const files = new Map<string, Uint8Array>();
+
+    const makeFileHandle = (name: string): OpfsFileHandleLike => {
+        const handle: OpfsFileHandleLike = {
+            kind: 'file',
+            name,
+            async getFile() {
+                const bytes = files.get(name) ?? new Uint8Array(0);
+                const fakeFile = {
+                    name,
+                    size: bytes.byteLength,
+                    lastModified: 1700000000000,
+                    slice(start: number, end: number) {
+                        const sub = bytes.slice(start, end);
+                        return {
+                            async arrayBuffer() {
+                                return sub.buffer.slice(
+                                    sub.byteOffset,
+                                    sub.byteOffset + sub.byteLength,
+                                );
+                            },
+                        };
+                    },
+                };
+                return fakeFile as unknown as File;
+            },
+        };
+        if (supportsWritable) {
+            handle.createWritable = async () => {
+                const chunks: Uint8Array[] = [];
+                let aborted = false;
+                return {
+                    async write(data: Uint8Array | ArrayBuffer | Blob) {
+                        if (data instanceof Uint8Array) {
+                            chunks.push(new Uint8Array(data));
+                        } else if (data instanceof ArrayBuffer) {
+                            chunks.push(new Uint8Array(data));
+                        } else {
+                            chunks.push(
+                                new Uint8Array(await data.arrayBuffer()),
+                            );
+                        }
+                    },
+                    async abort() {
+                        aborted = true;
+                        chunks.length = 0;
+                    },
+                    async close() {
+                        if (aborted) return;
+                        const total = chunks.reduce(
+                            (sum, c) => sum + c.byteLength,
+                            0,
+                        );
+                        const merged = new Uint8Array(total);
+                        let pos = 0;
+                        for (const c of chunks) {
+                            merged.set(c, pos);
+                            pos += c.byteLength;
+                        }
+                        files.set(name, merged);
+                    },
+                };
+            };
+        }
+        return handle;
+    };
+
+    const dir: OpfsDirectoryHandleLike = {
+        kind: 'directory',
+        name: 'obsidian-map-view-pmtiles',
+        async getDirectoryHandle() {
+            return dir;
+        },
+        async getFileHandle(name: string, opts?: { create?: boolean }) {
+            if (!files.has(name)) {
+                if (!opts?.create) {
+                    throw new Error(`NotFoundError: ${name}`);
+                }
+                files.set(name, new Uint8Array(0));
+            }
+            return makeFileHandle(name);
+        },
+        async removeEntry(name: string) {
+            if (!files.delete(name)) {
+                throw new Error(`NotFoundError: ${name}`);
+            }
+        },
+        async *values() {
+            for (const name of files.keys()) {
+                yield makeFileHandle(name);
+            }
+        },
+    };
+
+    return { dir, files };
+}
+
+describe('ElectronFsPMTilesSource (Desktop O(1)-RAM reader & concurrency guards)', () => {
+    const tmpPaths: string[] = [];
 
     afterEach(() => {
-        for (const f of tmpFiles.splice(0)) {
-            if (fs.existsSync(f)) {
-                fs.unlinkSync(f);
+        for (const p of tmpPaths.splice(0)) {
+            if (fs.existsSync(p)) {
+                fs.rmSync(p, { recursive: true, force: true });
             }
         }
     });
@@ -30,7 +157,6 @@ describe('ElectronFsPMTilesSource (Desktop O(1)-RAM byte-range reader)', () => {
             `mv-pmtiles-test-${process.pid}-${Date.now()}.pmtiles`,
         );
         const payload = new Uint8Array(4096);
-        // Synthetic PMTiles v3 magic header ("PMTiles" + version 3)
         const magic = new TextEncoder().encode('PMTiles');
         payload.set(magic, 0);
         payload[7] = 3;
@@ -38,30 +164,15 @@ describe('ElectronFsPMTilesSource (Desktop O(1)-RAM byte-range reader)', () => {
             payload[i] = i % 251;
         }
         fs.writeFileSync(tmpPath, payload);
-        tmpFiles.push(tmpPath);
+        tmpPaths.push(tmpPath);
 
         const source = new ElectronFsPMTilesSource(tmpPath, {
-            fsPromises: fs.promises as unknown as {
-                open: (
-                    filePath: string,
-                    flags: string,
-                ) => Promise<{
-                    read: (
-                        buffer: Uint8Array,
-                        offset: number,
-                        length: number,
-                        position: number,
-                    ) => Promise<{ bytesRead: number; buffer: Uint8Array }>;
-                    close: () => Promise<void>;
-                }>;
-                readFile: (filePath: string) => Promise<Uint8Array>;
-            },
+            fsPromises: fs.promises as unknown as FsPromisesLike,
             idleCloseMs: 5000,
         });
 
         expect(source.getKey()).toContain(tmpPath);
 
-        // Read header slice [0, 8)
         const headerRes = await source.getBytes(0, 8);
         const headerBytes = new Uint8Array(headerRes.data);
         expect(headerBytes.byteLength).toBe(8);
@@ -70,7 +181,6 @@ describe('ElectronFsPMTilesSource (Desktop O(1)-RAM byte-range reader)', () => {
         );
         expect(headerBytes[7]).toBe(3);
 
-        // Read arbitrary middle slice [1024, 1024 + 64)
         const midRes = await source.getBytes(1024, 64);
         const midBytes = new Uint8Array(midRes.data);
         expect(midBytes.byteLength).toBe(64);
@@ -78,14 +188,106 @@ describe('ElectronFsPMTilesSource (Desktop O(1)-RAM byte-range reader)', () => {
             expect(midBytes[i]).toBe((1024 + i) % 251);
         }
 
-        // Read truncated slice past EOF [4080, 4080 + 100) -> 16 bytes
         const eofRes = await source.getBytes(4080, 100);
         expect(new Uint8Array(eofRes.data).byteLength).toBe(16);
 
         await source.close();
     });
 
-    it('expands leading ~ and resolves vault-relative paths cleanly', () => {
+    it('defers idle close while a slow read is in flight (prevents EBADF)', async () => {
+        let closed = false;
+        let finishSlowRead: (() => void) | null = null;
+        const closeFn = vi.fn(async () => {
+            closed = true;
+        });
+        const mockHandle: FsFileHandleLike = {
+            read: vi.fn(async (buf: Uint8Array, _off: number, len: number) => {
+                await new Promise<void>((resolve) => {
+                    finishSlowRead = resolve;
+                });
+                if (closed) {
+                    throw new Error('EBADF: handle closed during read');
+                }
+                buf.fill(42, 0, len);
+                return { bytesRead: len, buffer: buf };
+            }),
+            close: closeFn,
+        };
+        const fsMock: FsPromisesLike = {
+            open: vi.fn().mockResolvedValue(mockHandle),
+            readFile: vi.fn(),
+        };
+
+        const source = new ElectronFsPMTilesSource('/maps/test.pmtiles', {
+            fsPromises: fsMock,
+            idleCloseMs: 50,
+        });
+
+        const readPromise = source.getBytes(0, 16);
+        // Wait longer than idleCloseMs while read is still in flight
+        await new Promise((r) => setTimeout(r, 90));
+        expect(closeFn).not.toHaveBeenCalled();
+
+        finishSlowRead?.();
+        const result = await readPromise;
+        expect(new Uint8Array(result.data)[0]).toBe(42);
+
+        // After in-flight reads drain, idle timer closes the handle
+        await new Promise((r) => setTimeout(r, 90));
+        expect(closeFn).toHaveBeenCalledTimes(1);
+    });
+
+    it('disposes stale handle when close() races with an in-flight fs.promises.open()', async () => {
+        let resolveOpen: ((fh: FsFileHandleLike) => void) | null = null;
+        const staleHandleClose = vi.fn().mockResolvedValue(undefined);
+        const staleHandle: FsFileHandleLike = {
+            read: vi.fn(),
+            close: staleHandleClose,
+        };
+        const freshHandle: FsFileHandleLike = {
+            read: vi.fn(async (buf: Uint8Array, _off: number, len: number) => {
+                buf.fill(99, 0, len);
+                return { bytesRead: len, buffer: buf };
+            }),
+            close: vi.fn().mockResolvedValue(undefined),
+        };
+        let openCallCount = 0;
+        const fsMock: FsPromisesLike = {
+            open: vi.fn(() => {
+                openCallCount++;
+                if (openCallCount === 1) {
+                    return new Promise<FsFileHandleLike>((resolve) => {
+                        resolveOpen = resolve;
+                    });
+                }
+                return Promise.resolve(freshHandle);
+            }),
+            readFile: vi.fn(),
+        };
+
+        const source = new ElectronFsPMTilesSource('/maps/race.pmtiles', {
+            fsPromises: fsMock,
+            idleCloseMs: 5000,
+        });
+
+        const racingRead = source.getBytes(0, 8);
+        const closePromise = source.close();
+
+        // Resolve the first open AFTER close() incremented closeEpoch
+        resolveOpen?.(staleHandle);
+        await expect(racingRead).rejects.toThrow(/closed while opening/i);
+        await closePromise;
+        expect(staleHandleClose).toHaveBeenCalled();
+
+        // Subsequent read opens a clean fresh handle instead of reusing the closed handle
+        const okRes = await source.getBytes(0, 4);
+        expect(Array.from(new Uint8Array(okRes.data))).toEqual([
+            99, 99, 99, 99,
+        ]);
+        await source.close();
+    });
+
+    it('expands leading ~ and resolves vault-relative and Windows paths cleanly', () => {
         expect(
             resolveDesktopPath(
                 '~/Maps/highveld.pmtiles',
@@ -108,67 +310,285 @@ describe('ElectronFsPMTilesSource (Desktop O(1)-RAM byte-range reader)', () => {
     });
 });
 
-describe('OpfsPMTilesSource (Mobile/Desktop OPFS O(1)-RAM reader)', () => {
-    it('sanitizes filenames and rejects path traversal attempts', () => {
+describe('mv-asset:// Path Traversal Containment & Per-Source Glyph Root Isolation', () => {
+    const tmpDirs: string[] = [];
+
+    afterEach(() => {
+        for (const d of tmpDirs.splice(0)) {
+            if (fs.existsSync(d)) {
+                fs.rmSync(d, { recursive: true, force: true });
+            }
+        }
+    });
+
+    it('rejects every path traversal, tilde, drive-letter, null-byte, malformed-% and non-PBF URL', () => {
+        const malicious = [
+            'mv-asset://fonts/r1/~/0-255.pbf',
+            'mv-asset://fonts/r1/../0-255.pbf',
+            'mv-asset://fonts/r1/%2e%2e/0-255.pbf',
+            'mv-asset://fonts/r1/C:/0-255.pbf',
+            'mv-asset://fonts/r1/Noto%00Sans/0-255.pbf',
+            'mv-asset://fonts/r1/Noto%20Sans/passwd.txt',
+            'mv-asset://fonts/r1/Noto%20Sans/0-255.pbf/extra',
+            'mv-asset://fonts/r1/%ZZ/0-255.pbf',
+            'mv-asset://fonts/r1/Noto%20Sans/..%2f0-255.pbf',
+            'mv-asset://fonts/r1/Noto%20Sans/0-255.pbf%00',
+            'mv-asset://sprites/light',
+        ];
+        for (const bad of malicious) {
+            expect(() => parseAndValidateMvAssetGlyphUrl(bad)).toThrow();
+        }
+
+        expect(
+            parseAndValidateMvAssetGlyphUrl(
+                'mv-asset://fonts/r1/Noto%20Sans%20Regular/0-255.pbf',
+            ),
+        ).toEqual({
+            rootId: 'r1',
+            fontstack: 'Noto Sans Regular',
+            rangeFile: '0-255.pbf',
+        });
+    });
+
+    it('isolates two concurrent glyph roots and blocks symlink escapes via realpath()', async () => {
+        const baseTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mv-glyphs-'));
+        tmpDirs.push(baseTmp);
+
+        const rootA = path.join(baseTmp, 'rootA');
+        const rootB = path.join(baseTmp, 'rootB');
+        const secretDir = path.join(baseTmp, 'secret');
+        fs.mkdirSync(path.join(rootA, 'Noto Sans'), { recursive: true });
+        fs.mkdirSync(path.join(rootB, 'Noto Sans'), { recursive: true });
+        fs.mkdirSync(secretDir, { recursive: true });
+
+        fs.writeFileSync(
+            path.join(rootA, 'Noto Sans', '0-255.pbf'),
+            new Uint8Array([1, 2, 3]),
+        );
+        fs.writeFileSync(
+            path.join(rootB, 'Noto Sans', '0-255.pbf'),
+            new Uint8Array([4, 5, 6, 7]),
+        );
+        const secretFile = path.join(secretDir, '0-255.pbf');
+        fs.writeFileSync(secretFile, new Uint8Array([9, 9, 9]));
+        fs.symlinkSync(
+            secretFile,
+            path.join(rootA, 'Noto Sans', '256-511.pbf'),
+        );
+
+        const registry = new VectorProtocolRegistry({
+            fsPromises: fs.promises as unknown as FsPromisesLike,
+            pathMod: path,
+        });
+        const idA = registry.registerLocalGlyphRoot(rootA);
+        const idB = registry.registerLocalGlyphRoot(rootB);
+        expect(idA).not.toBe(idB);
+        expect(registry.registerLocalGlyphRoot('')).toBe('');
+
+        const ac = new AbortController();
+        const resA = await registry.handleMvAssetRequest(
+            `mv-asset://fonts/${idA}/Noto%20Sans/0-255.pbf`,
+            ac,
+        );
+        const resB = await registry.handleMvAssetRequest(
+            `mv-asset://fonts/${idB}/Noto%20Sans/0-255.pbf`,
+            ac,
+        );
+        expect(Array.from(new Uint8Array(resA.data))).toEqual([1, 2, 3]);
+        expect(Array.from(new Uint8Array(resB.data))).toEqual([4, 5, 6, 7]);
+
+        // Symlink pointing outside rootA MUST be rejected by realpath containment check
+        await expect(
+            registry.handleMvAssetRequest(
+                `mv-asset://fonts/${idA}/Noto%20Sans/256-511.pbf`,
+                ac,
+            ),
+        ).rejects.toThrow(/symlink escaping/i);
+
+        await registry.dispose();
+    });
+});
+
+describe('VectorProtocolRegistry archive registration & unregistered-key refusal', () => {
+    it('blocks remote http(s) PMTiles in offline mode and refuses unregistered keys in protocol handler', async () => {
+        const registry = new VectorProtocolRegistry();
+        const app = new App();
+
+        expect(() =>
+            registry.registerArchive(
+                'https://build.protomaps.com/20261205.pmtiles',
+                app,
+                true,
+            ),
+        ).toThrow(/Offline Guard/i);
+
+        const registeredUrl = registry.registerArchive(
+            'opfs://highveld.pmtiles',
+            app,
+            true,
+        );
+        expect(registeredUrl).toBe('pmtiles://opfs://highveld.pmtiles');
+
+        // Unregistered key MUST be rejected instead of falling back to network FetchSource
+        await expect(
+            registry.handlePMTilesRequest(
+                { url: 'pmtiles://https://evil.example/leak.pmtiles/0/0/0' },
+                new AbortController(),
+            ),
+        ).rejects.toThrow(/unregistered PMTiles archive key/i);
+
+        await registry.dispose();
+    });
+});
+
+describe('OPFS PMTiles Reader, Atomic Import, Worker Fallback & Cache Eviction', () => {
+    it('sanitizes OPFS filenames case-insensitively and rejects whitespace/traversal', () => {
         expect(sanitizeOpfsFileName('opfs://highveld-2026.pmtiles')).toBe(
             'highveld-2026.pmtiles',
         );
+        expect(sanitizeOpfsFileName('OPFS://Highveld.pmtiles')).toBe(
+            'Highveld.pmtiles',
+        );
         expect(sanitizeOpfsFileName('secunda.pmtiles')).toBe('secunda.pmtiles');
+        expect(() => sanitizeOpfsFileName('opfs://   ')).toThrow();
         expect(() => sanitizeOpfsFileName('../escape.pmtiles')).toThrow();
         expect(() => sanitizeOpfsFileName('dir/nested.pmtiles')).toThrow();
+        expect(() => sanitizeOpfsFileName('C:drive.pmtiles')).toThrow();
         expect(() => sanitizeOpfsFileName('')).toThrow();
     });
 
-    it('streams exact byte slices via OPFS File.slice().arrayBuffer()', async () => {
-        const data = new Uint8Array(512);
-        for (let i = 0; i < data.length; i++) {
-            data[i] = (i * 7) & 0xff;
-        }
-        const mockFile = {
-            name: 'highveld.pmtiles',
-            size: data.byteLength,
-            lastModified: 1700000000000,
-            slice(start: number, end: number) {
-                const sub = data.slice(start, end);
+    it('caches File handle across OPFS byte-range reads and refreshes after invalidateCache()', async () => {
+        const { dir, files } = makeInMemoryOpfsDir(true);
+        const bytes = new Uint8Array(512);
+        for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 7) & 0xff;
+        files.set('highveld.pmtiles', bytes);
+
+        const getFileHandleSpy = vi.spyOn(dir, 'getFileHandle');
+        const source = new OpfsPMTilesSource(
+            `${OPFS_PREFIX}highveld.pmtiles`,
+            async () => dir,
+        );
+
+        const r1 = await source.getBytes(100, 32);
+        const r2 = await source.getBytes(200, 16);
+        expect(new Uint8Array(r1.data)[0]).toBe((100 * 7) & 0xff);
+        expect(new Uint8Array(r2.data)[0]).toBe((200 * 7) & 0xff);
+        // Cached File handle avoided re-opening OPFS on second read
+        expect(getFileHandleSpy).toHaveBeenCalledTimes(1);
+
+        source.invalidateCache();
+        await source.getBytes(0, 8);
+        expect(getFileHandleSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('validates PMTiles magic header and storage quota before touching OPFS', async () => {
+        const { dir, files } = makeInMemoryOpfsDir(true);
+        const bogus = new Blob([new Uint8Array(256).fill(0x41)]);
+
+        await expect(
+            importPmtilesToOpfs(bogus, 'not-pmtiles.pmtiles', {
+                dirOverride: async () => dir,
+                supportsCreateWritable: true,
+            }),
+        ).rejects.toThrow(/magic header/i);
+        expect(files.size).toBe(0);
+
+        const valid = makeValidPmtilesBlob(1024);
+        await expect(
+            importPmtilesToOpfs(valid, 'too-big.pmtiles', {
+                dirOverride: async () => dir,
+                supportsCreateWritable: true,
+                estimateStorage: async () => ({ quota: 2000, usage: 1500 }),
+            }),
+        ).rejects.toThrow(/Insufficient device offline storage/i);
+        expect(files.size).toBe(0);
+    });
+
+    it('imports via createWritable, lists, deletes, and aborts cleanly on error without corrupting existing archive', async () => {
+        const { dir, files } = makeInMemoryOpfsDir(true);
+        const original = makeValidPmtilesBlob(256, 11);
+
+        const imported = await importPmtilesToOpfs(original, 'site.pmtiles', {
+            dirOverride: async () => dir,
+            supportsCreateWritable: true,
+        });
+        expect(imported).toEqual({
+            name: 'site.pmtiles',
+            uri: 'opfs://site.pmtiles',
+            sizeBytes: 256,
+        });
+
+        // Verify listOpfsPmtiles excludes .part staging files
+        files.set('site.pmtiles.part', new Uint8Array(10));
+        const listed = await listOpfsPmtiles(async () => dir);
+        expect(listed.map((e) => e.name)).toEqual(['site.pmtiles']);
+
+        // Simulate write failure overwriting existing site.pmtiles -> abort() preserves original bytes!
+        const origBytesSnapshot = new Uint8Array(files.get('site.pmtiles')!);
+        const failingDir: OpfsDirectoryHandleLike = {
+            ...dir,
+            async getFileHandle(name: string, opts?: { create?: boolean }) {
+                const base = await dir.getFileHandle(name, opts);
                 return {
-                    async arrayBuffer() {
-                        return sub.buffer.slice(
-                            sub.byteOffset,
-                            sub.byteOffset + sub.byteLength,
-                        );
+                    ...base,
+                    async createWritable() {
+                        return {
+                            write: vi
+                                .fn()
+                                .mockRejectedValue(new Error('disk full')),
+                            abort: vi.fn().mockResolvedValue(undefined),
+                            close: vi.fn(),
+                        };
                     },
                 };
             },
-        } as unknown as File;
-
-        const getFileHandle = vi.fn().mockResolvedValue({
-            kind: 'file',
-            name: 'highveld.pmtiles',
-            getFile: vi.fn().mockResolvedValue(mockFile),
-        });
-
-        const source = new OpfsPMTilesSource(
-            `${OPFS_PREFIX}highveld.pmtiles`,
-            async () =>
-                ({
-                    kind: 'directory',
-                    name: 'obsidian-map-view-pmtiles',
-                    getDirectoryHandle: vi.fn(),
-                    getFileHandle,
-                    removeEntry: vi.fn(),
-                }) as any,
+        };
+        await expect(
+            importPmtilesToOpfs(makeValidPmtilesBlob(256, 99), 'site.pmtiles', {
+                dirOverride: async () => failingDir,
+                supportsCreateWritable: true,
+            }),
+        ).rejects.toThrow(/disk full/i);
+        expect(Array.from(files.get('site.pmtiles')!)).toEqual(
+            Array.from(origBytesSnapshot),
         );
 
-        expect(source.getKey()).toBe('opfs://highveld.pmtiles');
-        const range = await source.getBytes(100, 32);
-        const bytes = new Uint8Array(range.data);
-        expect(bytes.byteLength).toBe(32);
-        for (let i = 0; i < 32; i++) {
-            expect(bytes[i]).toBe(((100 + i) * 7) & 0xff);
-        }
-        expect(getFileHandle).toHaveBeenCalledWith('highveld.pmtiles', {
-            create: false,
+        // Delete removes entry cleanly
+        const deleted = await deleteOpfsPmtiles(
+            'opfs://site.pmtiles',
+            async () => dir,
+        );
+        expect(deleted).toBe(true);
+        expect(files.has('site.pmtiles')).toBe(false);
+    });
+
+    it('uses Dedicated Worker createSyncAccessHandle fallback without leaving a 0-byte ghost file when createWritable is absent', async () => {
+        const { dir, files } = makeInMemoryOpfsDir(false);
+        const valid = makeValidPmtilesBlob(300);
+        const workerRunner = vi.fn(async (blob: Blob, safeName: string) => {
+            files.set(safeName, new Uint8Array(await blob.arrayBuffer()));
         });
+
+        const res = await importPmtilesToOpfs(valid, 'ios-field.pmtiles', {
+            dirOverride: async () => dir,
+            supportsCreateWritable: false,
+            workerImportRunner: workerRunner,
+        });
+        expect(workerRunner).toHaveBeenCalledTimes(1);
+        expect(res.uri).toBe('opfs://ios-field.pmtiles');
+        expect(files.get('ios-field.pmtiles')?.byteLength).toBe(300);
+
+        // If the worker fails on a new file, ZERO ghost file exists in OPFS
+        await expect(
+            importPmtilesToOpfs(valid, 'failed-ios.pmtiles', {
+                dirOverride: async () => dir,
+                supportsCreateWritable: false,
+                workerImportRunner: async () => {
+                    throw new Error('sync access failed');
+                },
+            }),
+        ).rejects.toThrow(/sync access failed/i);
+        expect(files.has('failed-ios.pmtiles')).toBe(false);
     });
 });
 
@@ -189,7 +609,6 @@ describe('VaultMemoryPMTilesSource (<= 32 MiB mobile fallback cap)', () => {
             30, 40, 50, 60,
         ]);
 
-        // Second read reuses cached Uint8Array (readBinary called only once)
         const slice2 = await source.getBytes(0, 2);
         expect(Array.from(new Uint8Array(slice2.data))).toEqual([10, 20]);
         expect(adapter.readBinary).toHaveBeenCalledTimes(1);

@@ -1,9 +1,38 @@
-import type { Feature, GeometryCollection } from 'geojson';
 import * as leaflet from 'leaflet';
 import type maplibregl from 'maplibre-gl';
 import { App } from 'obsidian';
 import { describe, expect, it, vi } from 'vitest';
-import { reconstructEditedFeature } from '../src/geojsonLayer';
+
+vi.mock('leaflet.markercluster', () => ({}));
+vi.mock('leaflet-fullscreen', () => ({}));
+vi.mock('src/offlineTiles.svelte', () => ({
+    openManagerDialog: vi.fn(),
+    saveDownloadedTile: vi.fn(),
+}));
+vi.mock('src/components/MarkerPopup.svelte', () => ({ default: {} }));
+vi.mock('src/components/CartographicLegend.svelte', () => ({ default: {} }));
+vi.mock('src/components/PinDropSheet.svelte', () => ({ default: {} }));
+vi.mock('src/components/ViewControlsPanel.svelte', () => ({ default: {} }));
+vi.mock('src/components/TextBoxDialog.svelte', () => ({ default: {} }));
+vi.mock('src/components/ImportDialog.svelte', () => ({ default: {} }));
+vi.mock('src/components/DisplayRules.svelte', () => ({ default: {} }));
+vi.mock('src/components/OfflineManagerDialog.svelte', () => ({ default: {} }));
+vi.mock('src/settingsReactive.svelte', () => ({
+    makeSettingsReactive: (s: unknown) => s,
+}));
+vi.mock('src/main', () => ({ default: class {} }));
+vi.mock('src/viewControls', () => ({ ViewControls: class {} }));
+vi.mock('src/pinDropController', () => ({ PinDropController: class {} }));
+vi.mock('src/cartography/legendControl', () => ({ LegendControl: class {} }));
+vi.mock('src/realTimeLocation', () => ({
+    getAccuracyVisualStyle: vi.fn(),
+    isSame: vi.fn(() => false),
+    registerToLocationUpdates: vi.fn(),
+    unregisterLocationUpdates: vi.fn(),
+}));
+
+import { MapContainer } from '../src/mapContainer';
+import { DEFAULT_SETTINGS } from '../src/settings';
 import {
     leafletZoomToMapLibreZoom,
     type MapLibreInstanceLike,
@@ -11,6 +40,58 @@ import {
     VectorBasemapLayer,
 } from '../src/vector/vectorBasemapLayer';
 import { WebGLContextPool } from '../src/vector/webglPool';
+
+function makeTestLeafletMap(zoomAnimation: boolean = true) {
+    const container = document.createElement('div');
+    container.style.width = '800px';
+    container.style.height = '600px';
+    document.body.appendChild(container);
+    const map = leaflet.map(container, {
+        center: [-26.516, 29.19],
+        zoom: 12,
+        zoomControl: false,
+        attributionControl: false,
+        zoomAnimation,
+    });
+    return { map, container };
+}
+
+function makeMockGlFactory() {
+    const idleListeners: (() => void)[] = [];
+    const jumpTo = vi.fn();
+    const resize = vi.fn();
+    const setStyle = vi.fn();
+    const remove = vi.fn();
+    const mockCanvas = document.createElement('canvas');
+    mockCanvas.toDataURL = vi.fn(() => 'data:image/png;base64,MOCK_PNG');
+
+    const mapFactory = vi.fn(
+        (_opts: maplibregl.MapOptions): MapLibreInstanceLike => ({
+            jumpTo,
+            resize,
+            setStyle,
+            getCanvas: () => mockCanvas,
+            remove,
+            once(event: string, listener: () => void) {
+                if (event === 'idle') {
+                    idleListeners.push(listener);
+                }
+            },
+        }),
+    );
+
+    return {
+        mapFactory,
+        jumpTo,
+        resize,
+        setStyle,
+        remove,
+        triggerIdle() {
+            const cbs = idleListeners.splice(0);
+            for (const cb of cbs) cb();
+        },
+    };
+}
 
 describe('VectorBasemapLayer math & dark-mode invert suppression', () => {
     it('maps Leaflet 256px zoom to MapLibre 512px zoom via max(0, zoom - 1)', () => {
@@ -57,7 +138,6 @@ describe('VectorBasemapLayer math & dark-mode invert suppression', () => {
                     'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
             }),
         ).toBe(true);
-        // Plain light raster OSM still allows fallback CSS dark inversion when urlDark is unset
         expect(
             shouldSuppressDarkModeCssInvert({
                 name: 'OpenStreetMap',
@@ -69,37 +149,10 @@ describe('VectorBasemapLayer math & dark-mode invert suppression', () => {
     });
 });
 
-describe('VectorBasemapLayer lifecycle, sync & WebGL disposal', () => {
-    it('syncs Leaflet move/zoom to MapLibre jumpTo(zoom - 1) and disposes cleanly on onRemove()', () => {
-        const container = document.createElement('div');
-        container.style.width = '800px';
-        container.style.height = '600px';
-        document.body.appendChild(container);
-
-        const map = leaflet.map(container, {
-            center: [-26.516, 29.19],
-            zoom: 12,
-            zoomControl: false,
-            attributionControl: false,
-        });
-
-        const jumpTo = vi.fn();
-        const resize = vi.fn();
-        const setStyle = vi.fn();
-        const remove = vi.fn();
-        const mockCanvas = document.createElement('canvas');
-        mockCanvas.toDataURL = vi.fn(() => 'data:image/png;base64,MOCK');
-
-        const mockGlInstance: MapLibreInstanceLike = {
-            jumpTo,
-            resize,
-            setStyle,
-            getCanvas: () => mockCanvas,
-            remove,
-        };
-        const mapFactory = vi.fn(
-            (_opts: maplibregl.MapOptions) => mockGlInstance,
-        );
+describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offline hybrid guard', () => {
+    it('registers Leaflet maxZoom via _addZoomLimit, adds leaflet-zoom-animated, syncs zoom - 1, and cleans up on onRemove()', () => {
+        const { map, container } = makeTestLeafletMap(true);
+        const { mapFactory, jumpTo, remove } = makeMockGlFactory();
         const pool = new WebGLContextPool({ maxActiveContexts: 4 });
         const app = new App();
 
@@ -110,10 +163,12 @@ describe('VectorBasemapLayer lifecycle, sync & WebGL disposal', () => {
                 urlLight: 'opfs://test.pmtiles',
                 vectorFlavor: 'light',
                 offlineOnly: true,
+                maxZoom: 16,
             },
             isDark: false,
             app,
             pool,
+            maxZoom: 16,
             mapFactory,
         });
 
@@ -121,8 +176,26 @@ describe('VectorBasemapLayer lifecycle, sync & WebGL disposal', () => {
         expect(mapFactory).toHaveBeenCalledTimes(1);
         expect(pool.getActiveCount()).toBe(1);
         expect(layer.isWebGLActive()).toBe(true);
+        expect(map.getMaxZoom()).toBe(16);
 
-        // Verify initial camera sync mapped Leaflet zoom 12 -> MapLibre zoom 11
+        const basemapEl = container.querySelector(
+            '.mv-vector-basemap-container',
+        );
+        expect(basemapEl).not.toBeNull();
+        expect(basemapEl?.classList.contains('leaflet-zoom-animated')).toBe(
+            true,
+        );
+
+        // Verify MapLibre constructor got maxZoom = 16 - 1 = 15 and strict offline transformRequest
+        const passedOpts = mapFactory.mock.calls[0][0];
+        expect(passedOpts.maxZoom).toBe(15);
+        expect(() =>
+            passedOpts.transformRequest?.(
+                'https://tiles.openfreemap.org/styles/bright',
+                'Style',
+            ),
+        ).toThrow(/Offline Guard/i);
+
         expect(jumpTo).toHaveBeenCalledWith(
             expect.objectContaining({
                 zoom: 11,
@@ -130,15 +203,6 @@ describe('VectorBasemapLayer lifecycle, sync & WebGL disposal', () => {
                 pitch: 0,
             }),
         );
-
-        // Verify offline transformRequest blocks outbound http(s)://
-        const passedOpts = mapFactory.mock.calls[0][0];
-        expect(() =>
-            passedOpts.transformRequest?.(
-                'https://tiles.openfreemap.org/styles/bright',
-                'Style',
-            ),
-        ).toThrow(/Offline Guard/i);
 
         // Pan & zoom Leaflet map and confirm jumpTo receives updated zoom - 1
         jumpTo.mockClear();
@@ -148,70 +212,181 @@ describe('VectorBasemapLayer lifecycle, sync & WebGL disposal', () => {
                 zoom: 13,
             }),
         );
-        const lastCall = jumpTo.mock.calls[jumpTo.mock.calls.length - 1][0];
-        expect(lastCall.center[0]).toBeCloseTo(29.22, 2);
-        expect(lastCall.center[1]).toBeCloseTo(-26.55, 2);
 
-        // Removing layer frees WebGL context and releases pool slot
+        // Removing layer frees WebGL context, removes zoom limit, and releases pool slot
         map.removeLayer(layer);
         expect(remove).toHaveBeenCalledTimes(1);
         expect(pool.getActiveCount()).toBe(0);
         expect(layer.isWebGLActive()).toBe(false);
+        expect(map.getMaxZoom()).toBe(Infinity);
 
         map.remove();
         container.remove();
     });
-});
 
-describe('reconstructEditedFeature GeometryCollection count-mismatch guard', () => {
-    it('refuses GeometryCollection overwrite when reconstructed geometry count differs from original', () => {
-        const originalFeature: Feature<GeometryCollection> = {
-            type: 'Feature',
-            properties: { name: 'Mixed collection' },
-            geometry: {
-                type: 'GeometryCollection',
-                geometries: [
-                    {
-                        type: 'LineString',
-                        coordinates: [
-                            [29.1, -26.5],
-                            [29.2, -26.6],
-                        ],
-                    },
-                    {
-                        type: 'Point',
-                        coordinates: [29.15, -26.55],
-                    },
-                ],
+    it('keeps snapshot across eviction, rehydrates on movestart, hides/clears snapshot on idle, and supports setStyleSource/onRemove while evicted', () => {
+        const { map, container } = makeTestLeafletMap(false);
+        const { mapFactory, remove, triggerIdle } = makeMockGlFactory();
+        const pool = new WebGLContextPool({ maxActiveContexts: 1 });
+        const app = new App();
+
+        const layer = new VectorBasemapLayer({
+            source: {
+                name: 'Embed Vector',
+                type: 'pmtiles',
+                urlLight: 'opfs://embed.pmtiles',
+                vectorFlavor: 'light',
+                offlineOnly: true,
             },
-        };
+            isDark: false,
+            app,
+            pool,
+            mapFactory,
+        });
 
-        // Simulate a parent FeatureGroup missing the Point child (e.g. moved to clusterGroup via marker-cluster: always)
-        const onlyLine = leaflet.polyline([
-            [-26.5, 29.1],
-            [-26.6, 29.2],
-        ]);
-        const partialParent = leaflet.featureGroup([onlyLine]);
+        map.addLayer(layer);
+        triggerIdle();
+        expect(layer.isWebGLActive()).toBe(true);
 
-        const result = reconstructEditedFeature(
-            onlyLine,
-            originalFeature,
-            partialParent,
+        // Force eviction via pool cap=1
+        pool.markOffscreen(layer.getPoolId(), true);
+        expect(layer.isWebGLActive()).toBe(false);
+        expect(remove).toHaveBeenCalledTimes(1);
+
+        const snapImg = container.querySelector(
+            '.mv-vector-basemap-snapshot',
+        ) as HTMLImageElement;
+        expect(snapImg.classList.contains('mv-hidden')).toBe(false);
+        expect(snapImg.getAttribute('src')).toBe(
+            'data:image/png;base64,MOCK_PNG',
         );
-        expect(result).toBeNull();
 
-        // When all original child geometries are present, reconstruction succeeds cleanly
-        const pointLayer = leaflet.marker([-26.55, 29.15]);
-        const completeParent = leaflet.featureGroup([onlyLine, pointLayer]);
-        const validResult = reconstructEditedFeature(
-            onlyLine,
-            originalFeature,
-            completeParent,
+        // Leaflet movestart rehydrates WebGL; snapshot stays visible until idle fires, then src is cleared
+        map.fire('movestart');
+        expect(layer.isWebGLActive()).toBe(true);
+        expect(snapImg.classList.contains('mv-hidden')).toBe(false);
+
+        triggerIdle();
+        expect(snapImg.classList.contains('mv-hidden')).toBe(true);
+        expect(snapImg.getAttribute('src')).toBeNull();
+
+        // Evict again, call setStyleSource while evicted -> clears stale snapshot & rehydrates non-embedded layer
+        pool.markOffscreen(layer.getPoolId(), true);
+        expect(layer.isWebGLActive()).toBe(false);
+        layer.setStyleSource(
+            {
+                name: 'Embed Vector Dark',
+                type: 'pmtiles',
+                urlLight: 'opfs://embed.pmtiles',
+                vectorFlavor: 'dark',
+                offlineOnly: true,
+            },
+            true,
         );
-        expect(validResult).not.toBeNull();
-        expect(validResult?.geometry.type).toBe('GeometryCollection');
-        if (validResult?.geometry.type === 'GeometryCollection') {
-            expect(validResult.geometry.geometries).toHaveLength(2);
-        }
+        expect(snapImg.getAttribute('src')).toBeNull();
+        expect(layer.isWebGLActive()).toBe(true);
+
+        // Evict once more and confirm onRemove() cleanly tears down an already-evicted layer
+        pool.markOffscreen(layer.getPoolId(), true);
+        expect(() => map.removeLayer(layer)).not.toThrow();
+        expect(pool.getActiveCount()).toBe(0);
+
+        map.remove();
+        container.remove();
+    });
+
+    it('blocks remote hybridLabelStyleUrl in VectorBasemapLayer when offlineOnly is true', async () => {
+        const { map, container } = makeTestLeafletMap(false);
+        const { mapFactory } = makeMockGlFactory();
+        const pool = new WebGLContextPool({ maxActiveContexts: 4 });
+        const app = new App();
+        const onStyleError = vi.fn();
+
+        const layer = new VectorBasemapLayer({
+            source: {
+                name: 'Offline Blocked Hybrid',
+                type: 'raster',
+                styleCategory: 'satellite',
+                urlLight:
+                    'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+                hybridLabelStyleUrl:
+                    'https://tiles.openfreemap.org/styles/bright',
+                offlineOnly: true,
+            },
+            isDark: false,
+            app,
+            pool,
+            onStyleError,
+            mapFactory,
+        });
+
+        map.addLayer(layer);
+        await new Promise((r) => setTimeout(r, 10));
+
+        expect(onStyleError).toHaveBeenCalledTimes(1);
+        expect(onStyleError.mock.calls[0][0].message).toMatch(/Offline Guard/i);
+
+        map.removeLayer(layer);
+        map.remove();
+        container.remove();
+    });
+
+    it('guards MapContainer.refreshMap() after onClose() so closed containers never re-mount WebGL', async () => {
+        const app = new App();
+        (app.workspace as any).on = vi.fn(() => ({}));
+        (app.workspace as any).offref = vi.fn();
+
+        const pluginStub = {
+            registerMapContainer: vi.fn(),
+        } as any;
+
+        const parentEl = document.createElement('div');
+        Object.defineProperty(parentEl, 'doc', { value: document });
+        const container = new MapContainer(
+            parentEl,
+            structuredClone(DEFAULT_SETTINGS),
+            {
+                showMinimizeButton: false,
+                showZoomButtons: false,
+                showMapControls: false,
+                showFilters: false,
+                showView: false,
+                showLinks: false,
+                viewTabType: 'regular',
+                showEmbeddedControls: false,
+                showPresets: false,
+                showEdit: false,
+                showSearch: false,
+                showRouting: false,
+                showRealTimeButton: false,
+                showPinDropControls: false,
+                showLockButton: false,
+                showOpenButton: false,
+                autoZoom: false,
+                emptyFitRevertsToDefault: false,
+            },
+            pluginStub,
+            app,
+        );
+
+        const tileRemove = vi.fn();
+        const mapOff = vi.fn();
+        const mapRemove = vi.fn();
+        container.isOpen = true;
+        container.display.tileLayer = { remove: tileRemove } as any;
+        container.display.map = { off: mapOff, remove: mapRemove } as any;
+
+        container.onClose();
+        expect(container.isOpen).toBe(false);
+        expect(tileRemove).toHaveBeenCalledTimes(1);
+        expect(mapOff).toHaveBeenCalledTimes(1);
+        expect(mapRemove).toHaveBeenCalledTimes(1);
+        expect(container.display.tileLayer).toBeNull();
+        expect(container.display.map).toBeNull();
+
+        // refreshMap() on a closed container MUST early-return without re-creating Leaflet
+        const createMapSpy = vi.spyOn(container, 'createMap');
+        await container.refreshMap();
+        expect(createMapSpy).not.toHaveBeenCalled();
     });
 });

@@ -406,7 +406,7 @@
 
     async function onMapModeDropdownChange() {
         await plugin.saveSettings();
-        view.onMapModeChange();
+        plugin.notifyMapModeChangeAllViews();
     }
 
     // Return true if the two states are identical except their query field

@@ -14,13 +14,13 @@ No Mapbox v2+ proprietary code, no CartoDB URLs, and **no API keys** are require
 
 Use the quick-switcher pills (**Light | Dark | Topo | Height | Satellite**) in the **View** panel (or select any entry from the Map Source dropdown). Clicking the already-active category cycles through variants in that category while keeping existing numeric `chosenMapSource` codeblock indices (`0 = OpenStreetMap`) intact.
 
-| Category      | Built-in Presets                                                                  | Notes                                                                                                                                                             |
-| :------------ | :-------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Light**     | **OpenFreeMap Bright (FOSS Vector)**, OpenStreetMap (Raster)                      | Crisp vector streets & labels; automatically switches to OpenFreeMap Dark in dark mode.                                                                           |
-| **Dark**      | **OpenFreeMap Dark (FOSS Vector)**, **VersaTiles Eclipse (FOSS Vector)**          | Native WebGL dark basemaps with **zero CSS `invert()` hack**.                                                                                                     |
-| **Topo**      | **OpenFreeMap Liberty (FOSS Vector Topo)**, OpenTopoMap (Raster), Esri World Topo | Detailed OSM topographic vector and raster styles.                                                                                                                |
-| **Height**    | **Terrain Relief & Elevation (Height)**                                           | Shaded terrain relief paired with transparent FOSS vector roads & place labels (plus optional `contourDemPath` hook for future offline Terrarium DEM `.pmtiles`). |
-| **Satellite** | **Satellite + FOSS Vector Labels (Hybrid)**, Esri World Imagery                   | Aerial imagery with crisp transparent FOSS vector road/town labels layered on top (or pure imagery without labels).                                               |
+| Category      | Built-in Presets                                                             | Notes                                                                                                            |
+| :------------ | :--------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------- |
+| **Light**     | **OpenFreeMap Bright (Vector Light)**, OpenStreetMap (Raster)                | Crisp 100% FOSS vector streets & labels; stays light even in Obsidian Dark Mode so Light and Dark stay distinct. |
+| **Dark**      | **OpenFreeMap Dark (Vector Dark)**, **VersaTiles Eclipse (Vector Dark)**     | Native 100% FOSS WebGL dark basemaps with **zero CSS `invert()` hack**.                                          |
+| **Topo**      | **OpenFreeMap Liberty (Vector Topo)**, OpenTopoMap (Raster), Esri World Topo | Detailed OSM topographic vector and raster styles; stays visually distinct in both light and dark themes.        |
+| **Height**    | **Terrain Relief (Esri Hillshade + FOSS Labels)**                            | Esri World Shaded Relief imagery paired with transparent FOSS OpenFreeMap road & place labels.                   |
+| **Satellite** | **Satellite Imagery (Esri + FOSS Labels)**, Esri World Imagery               | Esri World Imagery aerial tiles with crisp transparent FOSS OpenFreeMap road/town labels layered on top.         |
 
 ---
 
@@ -32,8 +32,8 @@ A single `.pmtiles` file bundles an entire zoom pyramid (`z0`–`z15`) of vector
 
 When a `TileSource` has `type: "pmtiles"` (or `offlineOnly: true`):
 
-1. **Network Firewall**: `transformRequest` hard-blocks every `http://`, `https://`, and protocol-relative `//` URL.
-2. **Zero-CDN Labels (`TinySDF`)**: Leaving **Local glyphs dir** empty lets MapLibre GL v5 synthesize all Unicode labels locally using system fonts (English, Afrikaans, Dutch, German, isiZulu diacritics, etc.). You may optionally point **Local glyphs dir** to a local folder of SIL-OFL Noto Sans `.pbf` ranges served via `mv-asset://fonts/{fontstack}/{range}.pbf`.
+1. **Strict Allowlist Network Firewall**: `transformRequest` permits ONLY `pmtiles://desktop-fs://...`, `pmtiles://opfs://...`, `pmtiles://vault-mem://...`, `mv-asset://...`, `data:`, and `blob:` URLs — hard-blocking every remote or relative network URL.
+2. **Zero-CDN Labels (`TinySDF`)**: Leaving **Local glyphs dir** empty lets MapLibre GL v5 synthesize all Unicode labels locally using system fonts (English, Afrikaans, Dutch, German, isiZulu diacritics, etc.). You may optionally point **Local glyphs dir** to a local folder of SIL-OFL Noto Sans `.pbf` ranges served via per-source isolated `mv-asset://fonts/<rootId>/{fontstack}/{range}.pbf` URLs.
 3. **Native Light/Dark Flavors**: `@protomaps/basemaps` generates `light`, `dark`, `grayscale`, `white`, and `black` styles in memory and automatically swaps `light` ↔ `dark` and `white` ↔ `black` when Obsidian switches themes.
 
 ### Desktop Setup (`~/Maps/*.pmtiles`)
@@ -50,8 +50,8 @@ On mobile devices (where Node `fs` is unavailable and WebViews limit heap RAM):
 
 1. Transfer the `.pmtiles` archive to your phone (AirDrop, Files app, or USB).
 2. Open **Settings → Map View → Offline Vector Basemaps (PMTiles)**.
-3. Tap **Import .pmtiles...** to copy the archive into device-local **Origin Private File System (OPFS)** storage (`opfs://<filename>.pmtiles`).
-4. Map View reads tiles via `File.slice().arrayBuffer()` in O(1) RAM (avoiding iOS WKWebView OOM kills and Capacitor HTTP `206` range bugs) and automatically excludes OPFS storage from Obsidian Sync.
+3. Tap **Import .pmtiles...** to copy the archive into device-local **Origin Private File System (OPFS)** storage (`opfs://<filename>.pmtiles`). Map View validates the PMTiles magic header and storage quota upfront, writes atomically via `createWritable()` or an inline Dedicated Web Worker (`createSyncAccessHandle()`) on iOS Safari / WKWebView, and automatically excludes OPFS storage from Obsidian Sync.
+4. Map View reads tiles via `File.slice().arrayBuffer()` in O(1) RAM (avoiding iOS WKWebView OOM kills and Capacitor HTTP `206` range bugs).
 
 > Small single-site vault extracts (`≤ 32 MiB`) can also be referenced directly by vault-relative path on mobile; archives larger than `32 MiB` automatically direct you to one-tap OPFS import.
 
