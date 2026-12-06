@@ -765,9 +765,12 @@ export async function validatePmtilesMagicHeader(file: Blob): Promise<void> {
  *
  * Uses `await` on all `FileSystemSyncAccessHandle` operations for compatibility
  * with older async iOS 15.2-16.3 WebKit implementations as well as synchronous
- * modern WebKit/Chromium handles. Writes into `<targetName>.part` first, then
- * atomically renames via `partHandle.move()` where supported or falls back to
- * a staged copy into `<targetName>`, preserving any pre-existing archive on error.
+ * modern WebKit/Chromium handles. Writes into `<targetName>.part` first:
+ * pre-existing archives are preserved atomically when `FileSystemFileHandle.move()`
+ * succeeds or if failure occurs during `.part` staging before copying begins;
+ * when `move()` is unavailable, the staged copy fallback truncates the target
+ * before copying and cannot guarantee atomicity on mid-copy quota/I/O failures
+ * (newly created targets are deleted on error).
  *
  * @returns Plain ES5-compatible worker script string (zero Node APIs, zero regex lookbehinds).
  */
@@ -1652,32 +1655,46 @@ export class VectorProtocolRegistry {
      * unregistered archive key so `pmtiles.Protocol` can NEVER silently spawn a
      * network `FetchSource` for an unknown key.
      *
+     * On non-abort I/O or header errors (e.g. transiently unmounted desktop
+     * volume or unreadable vault archive), evicts the failed archive entry so
+     * `pmtiles`'s cached rejected header promise clears and subsequent retries
+     * recover cleanly.
+     *
      * @param params MapLibre `RequestParameters` for a `pmtiles://` URL.
      * @param abortController Abort controller for the tile request.
      * @returns Promise resolving to the tile or TileJSON resource response.
-     * @throws When the protocol is disposed or the archive key was not explicitly registered.
+     * @throws When the protocol is disposed, the archive key was not registered, or reading fails.
      */
-    handlePMTilesRequest(
-        params: { url: string },
+    async handlePMTilesRequest(
+        params: {
+            url: string;
+            type?: 'string' | 'json' | 'arrayBuffer' | 'image';
+        },
         abortController: AbortController,
     ): Promise<{ data: unknown; cacheControl?: string; expires?: string }> {
         if (!this.protocol) {
-            return Promise.reject(
-                new Error('PMTiles protocol has been disposed'),
-            );
+            throw new Error('PMTiles protocol has been disposed');
         }
         const archiveKey = extractPMTilesArchiveKeyFromUrl(params.url);
         if (
             !this.registeredArchives.has(archiveKey) &&
             !this.registeredRemoteOnlineKeys.has(archiveKey)
         ) {
-            return Promise.reject(
-                new Error(
-                    `[Map View Offline Guard] Refused unregistered PMTiles archive key: ${archiveKey}`,
-                ),
+            throw new Error(
+                `[Map View Offline Guard] Refused unregistered PMTiles archive key: ${archiveKey}`,
             );
         }
-        return this.protocol.tilev4(params, abortController);
+        try {
+            return await this.protocol.tilev4(params, abortController);
+        } catch (err: unknown) {
+            const isAbort =
+                abortController.signal.aborted ||
+                (err instanceof Error && err.name === 'AbortError');
+            if (!isAbort) {
+                await this.evictArchive(archiveKey);
+            }
+            throw err;
+        }
     }
 
     /**

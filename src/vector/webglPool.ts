@@ -160,6 +160,17 @@ export class WebGLContextPool {
     }
 
     /**
+     * Checks whether `clientId` is currently marked visible by the pool (e.g.
+     * intersecting the viewport via `IntersectionObserver`).
+     *
+     * @param clientId Client identifier to check.
+     * @returns `true` if registered and currently visible; `false` otherwise.
+     */
+    isVisible(clientId: string): boolean {
+        return this.entries.get(clientId)?.visible ?? false;
+    }
+
+    /**
      * Registers an embedded client with `IntersectionObserver` so it mounts
      * lazily once it scrolls near the viewport. Falls back to immediate
      * {@link acquire} when `IntersectionObserver` is unavailable or no element exists.

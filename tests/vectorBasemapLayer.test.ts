@@ -482,27 +482,86 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
         pool.touch(embedLayer.getPoolId());
         expect(embedLayer.isWebGLActive()).toBe(true);
 
-        // Evict and fire resize -> must rehydrate cleanly
+        // Evict off-screen embed (visible: false) -> resize MUST NOT rehydrate an off-screen embed
         pool.markOffscreen(embedLayer.getPoolId(), true);
         expect(embedLayer.isWebGLActive()).toBe(false);
+        expect(pool.isVisible(embedLayer.getPoolId())).toBe(false);
         map.fire('resize');
-        expect(embedLayer.isWebGLActive()).toBe(true);
-
-        // Evict again and call setStyleSource on visible embed -> must rehydrate cleanly
-        pool.markOffscreen(embedLayer.getPoolId(), true);
         expect(embedLayer.isWebGLActive()).toBe(false);
-        embedLayer.setStyleSource(
-            {
-                name: 'Embedded Vector Dark',
+
+        // Re-touch to make visible again, then evict by LRU cap while still visible -> resize & setStyleSource DO rehydrate
+        pool.touch(embedLayer.getPoolId());
+        expect(embedLayer.isWebGLActive()).toBe(true);
+        const capPool = new WebGLContextPool({ maxActiveContexts: 1 });
+        const { mapFactory: embedFactory2 } = makeMockGlFactory();
+        const visibleEmbed = new VectorBasemapLayer({
+            source: {
+                name: 'Visible Embed',
                 type: 'pmtiles',
-                urlLight: 'opfs://embed.pmtiles',
+                urlLight: 'opfs://vis-embed.pmtiles',
+                offlineOnly: true,
+            },
+            isDark: false,
+            app,
+            pool: capPool,
+            isEmbedded: true,
+            mapFactory: embedFactory2,
+        });
+        map.addLayer(visibleEmbed);
+        capPool.touch(visibleEmbed.getPoolId());
+        expect(visibleEmbed.isWebGLActive()).toBe(true);
+        // Evict via another client acquiring the single slot (visibleEmbed stays visible: true!)
+        capPool.acquire({
+            id: 'other-client',
+            getContainerElement: () => null,
+            mountWebGL: vi.fn(),
+            evictWebGL: () => null,
+            isWebGLActive: () => true,
+        });
+        expect(visibleEmbed.isWebGLActive()).toBe(false);
+        expect(capPool.isVisible(visibleEmbed.getPoolId())).toBe(true);
+        // Resize rehydrates visible evicted embed
+        map.fire('resize');
+        expect(visibleEmbed.isWebGLActive()).toBe(true);
+
+        // Evict again via other client and call setStyleSource on visible embed -> rehydrates cleanly
+        capPool.touch('other-client');
+        expect(visibleEmbed.isWebGLActive()).toBe(false);
+        visibleEmbed.setStyleSource(
+            {
+                name: 'Visible Embed Dark',
+                type: 'pmtiles',
+                urlLight: 'opfs://vis-embed.pmtiles',
                 vectorFlavor: 'dark',
                 offlineOnly: true,
             },
             true,
         );
-        expect(embedLayer.isWebGLActive()).toBe(true);
+        expect(visibleEmbed.isWebGLActive()).toBe(true);
 
+        // Main view (isEmbedded: false) rehydrates on resize after eviction
+        const { mapFactory: mainFactory } = makeMockGlFactory();
+        const mainLayer = new VectorBasemapLayer({
+            source: {
+                name: 'Main View Vector',
+                type: 'pmtiles',
+                urlLight: 'opfs://main.pmtiles',
+                offlineOnly: true,
+            },
+            isDark: false,
+            app,
+            pool,
+            isEmbedded: false,
+            mapFactory: mainFactory,
+        });
+        map.addLayer(mainLayer);
+        pool.markOffscreen(mainLayer.getPoolId(), true);
+        expect(mainLayer.isWebGLActive()).toBe(false);
+        map.fire('resize');
+        expect(mainLayer.isWebGLActive()).toBe(true);
+
+        map.removeLayer(mainLayer);
+        map.removeLayer(visibleEmbed);
         map.removeLayer(embedLayer);
         map.remove();
         container.remove();

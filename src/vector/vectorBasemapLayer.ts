@@ -69,6 +69,7 @@ export interface MapLibreInstanceLike {
     getCanvas(): HTMLCanvasElement;
     remove(): void;
     once?(event: string, listener: () => void): unknown;
+    on?(event: string, listener: (ev: { error?: Error }) => void): unknown;
 }
 
 /**
@@ -167,6 +168,7 @@ export class VectorBasemapLayer extends leaflet.Layer {
     private snapshotImgEl: HTMLImageElement | null = null;
     private glMap: MapLibreInstanceLike | null = null;
     private styleGeneration = 0;
+    private lastReportedErrorGen = -1;
     private lastWidth = 0;
     private lastHeight = 0;
     private animatingZoom = false;
@@ -397,8 +399,8 @@ export class VectorBasemapLayer extends leaflet.Layer {
         if (this.glMap) {
             void this.applyResolvedStyle(this.glMap);
         } else if (
-            this.isContainerVisiblySized() ||
-            !this.layerOptions.isEmbedded
+            !this.layerOptions.isEmbedded ||
+            (this.pool.isVisible(this.poolId) && this.isContainerVisiblySized())
         ) {
             this.pool.touch(this.poolId);
         }
@@ -530,6 +532,24 @@ export class VectorBasemapLayer extends leaflet.Layer {
                 });
             } else {
                 this.hideAndClearSnapshot();
+            }
+            if (typeof instance.on === 'function') {
+                instance.on('error', (ev) => {
+                    if (
+                        this.glMap !== instance ||
+                        !ev?.error ||
+                        this.lastReportedErrorGen === this.styleGeneration
+                    ) {
+                        return;
+                    }
+                    const msg = ev.error.message ?? '';
+                    if (
+                        /Offline Guard|PMTiles|ENOENT|NotFoundError/i.test(msg)
+                    ) {
+                        this.lastReportedErrorGen = this.styleGeneration;
+                        this.layerOptions.onStyleError?.(ev.error);
+                    }
+                });
             }
             this.syncPosition();
             void this.applyResolvedStyle(instance);
@@ -724,7 +744,11 @@ export class VectorBasemapLayer extends leaflet.Layer {
     };
 
     private readonly handleResize = (): void => {
-        if (!this.glMap && this.isContainerVisiblySized()) {
+        if (
+            !this.glMap &&
+            this.isContainerVisiblySized() &&
+            (!this.layerOptions.isEmbedded || this.pool.isVisible(this.poolId))
+        ) {
             this.tryRehydrateIfAllowed();
             return;
         }

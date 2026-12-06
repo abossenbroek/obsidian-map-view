@@ -509,6 +509,130 @@ describe('VectorProtocolRegistry archive registration, overwrite refresh & unreg
 
         await registry.dispose();
     });
+
+    it('evicts failed desktop and vault-memory archives on async read error and recovers on re-registration', async () => {
+        // 1. Desktop archive: first open fails (ENOENT / unmounted drive), evicts rejected PMTiles header cache, then succeeds after re-registration
+        let desktopShouldFail = true;
+        const desktopClose = vi.fn().mockResolvedValue(undefined);
+        const desktopFs: FsPromisesLike = {
+            open: vi.fn(async () => {
+                if (desktopShouldFail) {
+                    throw new Error('ENOENT: volume unmounted');
+                }
+                return {
+                    read: vi.fn(
+                        async (buf: Uint8Array, _off: number, len: number) => {
+                            buf.fill(0, 0, len);
+                            return { bytesRead: len, buffer: buf };
+                        },
+                    ),
+                    close: desktopClose,
+                };
+            }),
+            readFile: vi.fn(),
+        };
+        const desktopRegistry = new VectorProtocolRegistry({
+            fsPromises: desktopFs,
+            pathMod: path,
+        });
+        const app = new App();
+        const desktopUrl = desktopRegistry.registerArchive(
+            '/Volumes/FieldDrive/highveld.pmtiles',
+            app,
+            true,
+        );
+
+        await expect(
+            desktopRegistry.handlePMTilesRequest(
+                { url: desktopUrl, type: 'json' },
+                new AbortController(),
+            ),
+        ).rejects.toThrow(/ENOENT/i);
+
+        // Archive was evicted automatically after the non-abort failure
+        await expect(
+            desktopRegistry.handlePMTilesRequest(
+                { url: desktopUrl, type: 'json' },
+                new AbortController(),
+            ),
+        ).rejects.toThrow(/unregistered PMTiles archive key/i);
+
+        // Once the drive remounts and archive is re-registered, a fresh open() is attempted (not stuck on stale rejected promise!)
+        desktopShouldFail = false;
+        desktopRegistry.registerArchive(
+            '/Volumes/FieldDrive/highveld.pmtiles',
+            app,
+            true,
+        );
+        await expect(
+            desktopRegistry.handlePMTilesRequest(
+                { url: desktopUrl, type: 'json' },
+                new AbortController(),
+            ),
+        ).rejects.not.toThrow(/ENOENT/i);
+        expect(desktopFs.open).toHaveBeenCalledTimes(2);
+        await desktopRegistry.dispose();
+
+        // 2. Vault-memory archive (mobile path): fails first, evicts, then recovers cleanly
+        const { Platform } = await import('obsidian');
+        const origDesktop = Platform.isDesktopApp;
+        (Platform as { isDesktopApp: boolean }).isDesktopApp = false;
+        try {
+            let vaultShouldFail = true;
+            const mobileApp = new App();
+            mobileApp.vault = {
+                adapter: {
+                    stat: vi.fn(async () =>
+                        vaultShouldFail
+                            ? null
+                            : {
+                                  type: 'file' as const,
+                                  ctime: 0,
+                                  mtime: 0,
+                                  size: 256,
+                              },
+                    ),
+                    readBinary: vi.fn(async () => new Uint8Array(256).buffer),
+                },
+            } as any;
+            const mobileRegistry = new VectorProtocolRegistry();
+            const vaultUrl = mobileRegistry.registerArchive(
+                '_maps/site.pmtiles',
+                mobileApp,
+                true,
+            );
+            await expect(
+                mobileRegistry.handlePMTilesRequest(
+                    { url: vaultUrl, type: 'json' },
+                    new AbortController(),
+                ),
+            ).rejects.toThrow(/not found in vault/i);
+
+            // Evicted after failure -> unregistered until re-registered
+            await expect(
+                mobileRegistry.handlePMTilesRequest(
+                    { url: vaultUrl, type: 'json' },
+                    new AbortController(),
+                ),
+            ).rejects.toThrow(/unregistered PMTiles archive key/i);
+
+            vaultShouldFail = false;
+            mobileRegistry.registerArchive(
+                '_maps/site.pmtiles',
+                mobileApp,
+                true,
+            );
+            await expect(
+                mobileRegistry.handlePMTilesRequest(
+                    { url: vaultUrl, type: 'json' },
+                    new AbortController(),
+                ),
+            ).rejects.not.toThrow(/not found in vault/i);
+            await mobileRegistry.dispose();
+        } finally {
+            (Platform as { isDesktopApp: boolean }).isDesktopApp = origDesktop;
+        }
+    });
 });
 
 describe('OPFS PMTiles Reader, Atomic Import, Worker Fallback & Cache Eviction', () => {
@@ -837,6 +961,33 @@ describe('OPFS PMTiles Reader, Atomic Import, Worker Fallback & Cache Eviction',
         expect(failedNewRun.result.ok).toBe(false);
         expect(failedNewRun.store.has('broken-new.pmtiles')).toBe(false);
         expect(failedNewRun.store.has('broken-new.pmtiles.part')).toBe(false);
+
+        // 4. Staging failure when existedBefore: true preserves the pre-existing archive untouched
+        const existingBytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+        const failingBlob = {
+            size: 512,
+            slice() {
+                return {
+                    async arrayBuffer() {
+                        throw new Error('staging slice read error');
+                    },
+                };
+            },
+        } as unknown as Blob;
+        const failedExistingRun = await runWorkerScript({
+            supportsMove: false,
+            existedBefore: true,
+            initialFiles: { 'keep-existing.pmtiles': existingBytes },
+            blob: failingBlob,
+            targetName: 'keep-existing.pmtiles',
+        });
+        expect(failedExistingRun.result.ok).toBe(false);
+        expect(
+            Array.from(failedExistingRun.store.get('keep-existing.pmtiles')!),
+        ).toEqual(Array.from(existingBytes));
+        expect(failedExistingRun.store.has('keep-existing.pmtiles.part')).toBe(
+            false,
+        );
     });
 });
 
