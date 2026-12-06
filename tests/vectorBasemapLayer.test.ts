@@ -1,7 +1,7 @@
 import * as leaflet from 'leaflet';
 import type maplibregl from 'maplibre-gl';
 import type { ResourceType } from 'maplibre-gl';
-import { App } from 'obsidian';
+import { App, TFile, WorkspaceLeaf } from 'obsidian';
 import { describe, expect, it, vi } from 'vitest';
 
 const {
@@ -67,9 +67,11 @@ vi.mock('src/realTimeLocation', () => ({
     unregisterLocationUpdates: vi.fn(),
 }));
 
+import { BaseMapView } from '../src/baseMapView';
 import { EmbeddedMap } from '../src/embeddedMap';
 import { MapContainer } from '../src/mapContainer';
 import { DEFAULT_SETTINGS } from '../src/settings';
+import * as utils from '../src/utils';
 import {
     leafletZoomToMapLibreZoom,
     type MapLibreInstanceLike,
@@ -677,60 +679,65 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
         const warnSpy = vi
             .spyOn(console, 'warn')
             .mockImplementation(() => undefined);
-        noticeSpy.mockClear();
-        const layerFallback = new VectorBasemapLayer({
-            source: {
-                name: 'Offline Fallback Notice',
-                type: 'pmtiles',
-                urlLight: 'opfs://fallback.pmtiles',
-                offlineOnly: true,
-            },
-            isDark: false,
-            app,
-            pool,
-            mapFactory: f2,
-        });
-        map.addLayer(layerFallback);
+        try {
+            noticeSpy.mockClear();
+            const layerFallback = new VectorBasemapLayer({
+                source: {
+                    name: 'Offline Fallback Notice',
+                    type: 'pmtiles',
+                    urlLight: 'opfs://fallback.pmtiles',
+                    offlineOnly: true,
+                },
+                isDark: false,
+                app,
+                pool,
+                mapFactory: f2,
+            });
+            map.addLayer(layerFallback);
 
-        triggerError2(new Error('PMTiles header read failed'));
-        triggerError2(new Error('PMTiles header read failed again'));
-        expect(warnSpy).toHaveBeenCalledTimes(1);
-        expect(warnSpy.mock.calls[0][1]).toMatch(/PMTiles header read failed/i);
-        expect(noticeSpy).toHaveBeenCalledTimes(1);
-        expect(noticeSpy.mock.calls[0][0]).toMatch(
-            /Offline Fallback Notice.*PMTiles header read failed/i,
-        );
-        map.removeLayer(layerFallback);
+            triggerError2(new Error('PMTiles header read failed'));
+            triggerError2(new Error('PMTiles header read failed again'));
+            expect(warnSpy).toHaveBeenCalledTimes(1);
+            expect(warnSpy.mock.calls[0][1]).toMatch(
+                /PMTiles header read failed/i,
+            );
+            expect(noticeSpy).toHaveBeenCalledTimes(1);
+            expect(noticeSpy.mock.calls[0][0]).toMatch(
+                /Offline Fallback Notice.*PMTiles header read failed/i,
+            );
+            map.removeLayer(layerFallback);
 
-        // 3. Without onStyleError & ignoreErrors: true: logs console.warn once, NEVER fires Notice
-        const { mapFactory: f3, triggerError: triggerError3 } =
-            makeMockGlFactory();
-        warnSpy.mockClear();
-        noticeSpy.mockClear();
-        const layerIgnored = new VectorBasemapLayer({
-            source: {
-                name: 'Offline Silent Source',
-                type: 'pmtiles',
-                urlLight: 'opfs://silent.pmtiles',
-                offlineOnly: true,
-                ignoreErrors: true,
-            },
-            isDark: false,
-            app,
-            pool,
-            mapFactory: f3,
-        });
-        map.addLayer(layerIgnored);
+            // 3. Without onStyleError & ignoreErrors: true: logs console.warn once, NEVER fires Notice
+            const { mapFactory: f3, triggerError: triggerError3 } =
+                makeMockGlFactory();
+            warnSpy.mockClear();
+            noticeSpy.mockClear();
+            const layerIgnored = new VectorBasemapLayer({
+                source: {
+                    name: 'Offline Silent Source',
+                    type: 'pmtiles',
+                    urlLight: 'opfs://silent.pmtiles',
+                    offlineOnly: true,
+                    ignoreErrors: true,
+                },
+                isDark: false,
+                app,
+                pool,
+                mapFactory: f3,
+            });
+            map.addLayer(layerIgnored);
 
-        triggerError3(new Error('PMTiles ENOENT silent'));
-        triggerError3(new Error('PMTiles ENOENT silent dup'));
-        expect(warnSpy).toHaveBeenCalledTimes(1);
-        expect(noticeSpy).not.toHaveBeenCalled();
+            triggerError3(new Error('PMTiles ENOENT silent'));
+            triggerError3(new Error('PMTiles ENOENT silent dup'));
+            expect(warnSpy).toHaveBeenCalledTimes(1);
+            expect(noticeSpy).not.toHaveBeenCalled();
 
-        warnSpy.mockRestore();
-        map.removeLayer(layerIgnored);
-        map.remove();
-        container.remove();
+            map.removeLayer(layerIgnored);
+        } finally {
+            warnSpy.mockRestore();
+            map.remove();
+            container.remove();
+        }
     });
 
     it('guards MapContainer.internalSetViewState(), applyLock(), addZoomButtons(), and updateTileLayerByState() when onClose() fires mid-flight', async () => {
@@ -742,7 +749,7 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
             registerMapContainer: vi.fn(),
         } as any;
 
-        const attachObsidianDomHelpers = (el: HTMLElement): HTMLElement => {
+        const attachObsidianDomHelpers = <T extends HTMLElement>(el: T): T => {
             const anyEl = el as any;
             anyEl.doc = document;
             anyEl.addClass = (cls: string) => {
@@ -963,6 +970,28 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
         expect(refreshMarkersSpy).not.toHaveBeenCalled();
         expect(c3.updateControlsToState).not.toHaveBeenCalled();
 
+        // 5b. refreshMap() aborts cleanly if onClose() fires mid-updateMarkersToState() after createMap() succeeds
+        const c3b = makeContainer();
+        vi.spyOn(c3b.container, 'createMap').mockImplementation(async () => {
+            c3b.container.display.map = {
+                off: vi.fn(),
+                remove: vi.fn(),
+            } as any;
+        });
+        let resolveRefreshMarkers!: () => void;
+        vi.spyOn(c3b.container, 'updateMarkersToState').mockImplementation(
+            () =>
+                new Promise<void>((resolve) => {
+                    resolveRefreshMarkers = resolve;
+                }),
+        );
+        const inFlightRefresh2 = c3b.container.refreshMap();
+        await Promise.resolve();
+        c3b.container.onClose();
+        resolveRefreshMarkers();
+        await expect(inFlightRefresh2).resolves.toBeUndefined();
+        expect(c3b.updateControlsToState).not.toHaveBeenCalled();
+
         // 6. onOpen() aborts cleanly without registering GPS listeners if onClose() fires during createMap()
         const c4 = makeContainer();
         (c4.container as unknown as { _isOpen: boolean })._isOpen = false;
@@ -983,7 +1012,7 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
         expect(registerToLocationUpdatesMock).not.toHaveBeenCalled();
         expect(c4.container.display.popupDiv).toBeUndefined();
 
-        // 7. createTileLayer() async hasTile().then() ignores late completion after onClose() with cacheAllTiles: true
+        // 7. createTileLayer() async hasTile().then() ignores late completion after onClose(), after layer swap, and swallows rejections
         const c5 = makeContainer();
         c5.container.settings.cacheAllTiles = true;
         saveDownloadedTileMock.mockClear();
@@ -1008,8 +1037,47 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
         resolveHasTile(false);
         await new Promise((r) => setTimeout(r, 0));
         expect(saveDownloadedTileMock).not.toHaveBeenCalled();
+        expect(tileEl.classList.contains('mv-online')).toBe(false);
+        expect(tileEl.classList.contains('mv-offline')).toBe(false);
 
-        // 8. EmbeddedMap.open() refuses to open or leak ResizeObserver if close() fires before or during open()
+        // 7b. createTileLayer() ignores late completion after tileLayer is swapped while map stays open, and swallows IDB rejections
+        const c5b = makeContainer();
+        c5b.container.settings.cacheAllTiles = true;
+        let resolveSwappedHasTile!: (val: boolean) => void;
+        hasTileMock.mockImplementationOnce(
+            () =>
+                new Promise<boolean>((resolve) => {
+                    resolveSwappedHasTile = resolve;
+                }),
+        );
+        const oldTileLayer = c5b.container.createTileLayer(
+            'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+            {},
+        );
+        c5b.container.display.tileLayer = oldTileLayer;
+        const swappedTileEl = oldTileLayer.createTile(
+            { x: 2, y: 3, z: 4 } as leaflet.Coords,
+            vi.fn(),
+        );
+        c5b.container.display.tileLayer = { remove: vi.fn() } as any;
+        resolveSwappedHasTile(false);
+        await new Promise((r) => setTimeout(r, 0));
+        expect(saveDownloadedTileMock).not.toHaveBeenCalled();
+        expect(swappedTileEl.classList.contains('mv-online')).toBe(false);
+
+        hasTileMock.mockRejectedValueOnce(new Error('IDB transaction aborted'));
+        const rejectingTileLayer = c5b.container.createTileLayer(
+            'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+            {},
+        );
+        c5b.container.display.tileLayer = rejectingTileLayer;
+        rejectingTileLayer.createTile(
+            { x: 3, y: 4, z: 5 } as leaflet.Coords,
+            vi.fn(),
+        );
+        await new Promise((r) => setTimeout(r, 0));
+
+        // 8. EmbeddedMap.open() refuses to open or leak ResizeObserver if close() or external mapContainer.onClose() fires before/during open()
         const roObserve = vi.fn();
         const roDisconnect = vi.fn();
         const resizeObserverCtor = vi.fn(function (this: any) {
@@ -1025,17 +1093,20 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
                     app,
                     registerMapContainer: vi.fn(),
                 } as any;
-                return new EmbeddedMap(
+                return {
                     el,
-                    null,
-                    app,
-                    structuredClone(DEFAULT_SETTINGS),
-                    embedPlugin,
-                );
+                    embed: new EmbeddedMap(
+                        el,
+                        null,
+                        app,
+                        structuredClone(DEFAULT_SETTINGS),
+                        embedPlugin,
+                    ),
+                };
             };
 
             // 8a. close() called BEFORE open() -> never calls onOpen() or constructs ResizeObserver
-            const embedBefore = makeEmbed();
+            const { embed: embedBefore } = makeEmbed();
             const onOpenSpyBefore = vi
                 .spyOn(embedBefore.mapContainer, 'onOpen')
                 .mockResolvedValue(undefined);
@@ -1047,7 +1118,7 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
             expect(resizeObserverCtor).not.toHaveBeenCalled();
 
             // 8b. close() called MID-FLIGHT during mapContainer.onOpen() -> never leaks ResizeObserver
-            const embedDuringOpen = makeEmbed();
+            const { embed: embedDuringOpen } = makeEmbed();
             let resolveEmbedOnOpen!: () => void;
             vi.spyOn(embedDuringOpen.mapContainer, 'onOpen').mockImplementation(
                 () =>
@@ -1065,7 +1136,7 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
             expect(roObserve).not.toHaveBeenCalled();
 
             // 8c. close() called MID-FLIGHT during highLevelSetViewStateAsync() -> disconnects ResizeObserver and never applies late height/onResize
-            const embedDuringSetState = makeEmbed();
+            const { el: el8c, embed: embedDuringSetState } = makeEmbed();
             vi.spyOn(
                 embedDuringSetState.mapContainer,
                 'onOpen',
@@ -1105,8 +1176,153 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
             await openPromise2;
             expect(roDisconnect).toHaveBeenCalledTimes(1);
             expect(onResizeSpy).not.toHaveBeenCalled();
+            expect(el8c.style.height).toBe('');
+
+            // 8d. External mapContainer.onClose() (e.g. plugin.onunload()) mid-highLevelSetViewStateAsync() STILL disconnects ResizeObserver without leaking
+            roDisconnect.mockClear();
+            const { el: el8d, embed: embedExternalClose } = makeEmbed();
+            vi.spyOn(
+                embedExternalClose.mapContainer,
+                'onOpen',
+            ).mockImplementation(async () => {
+                (
+                    embedExternalClose.mapContainer as unknown as {
+                        _isOpen: boolean;
+                    }
+                )._isOpen = true;
+                embedExternalClose.mapContainer.display.mapDiv =
+                    document.createElement('div');
+                embedExternalClose.mapContainer.display.map = {
+                    off: vi.fn(),
+                    remove: vi.fn(),
+                } as any;
+            });
+            let resolveExternalSetState!: () => void;
+            vi.spyOn(
+                embedExternalClose.mapContainer,
+                'highLevelSetViewStateAsync',
+            ).mockImplementation(
+                () =>
+                    new Promise<any>((resolve) => {
+                        resolveExternalSetState = () => resolve(null);
+                    }),
+            );
+            const onResizeSpy2 = vi.spyOn(embedExternalClose, 'onResize');
+            const openPromise3 = embedExternalClose.open({
+                ...structuredClone(
+                    embedExternalClose.mapContainer.defaultState,
+                ),
+                embeddedHeight: 360,
+            });
+            await Promise.resolve();
+            embedExternalClose.mapContainer.onClose();
+            resolveExternalSetState();
+            await openPromise3;
+            expect(roDisconnect).toHaveBeenCalledTimes(1);
+            expect(onResizeSpy2).not.toHaveBeenCalled();
+            expect(el8d.style.height).toBe('');
         } finally {
             vi.unstubAllGlobals();
         }
+
+        // 9. checkStaleMarkerPopup() aborts cleanly when onClose() fires mid-getMousePosition()
+        const c6 = makeContainer();
+        c6.container.display.mapDiv = attachObsidianDomHelpers(
+            document.createElement('div'),
+        );
+        const popupDiv = attachObsidianDomHelpers(
+            document.createElement('div'),
+        );
+        (popupDiv as any).hasClass = (cls: string) =>
+            popupDiv.classList.contains(cls);
+        popupDiv.classList.add('visible');
+        c6.container.display.popupDiv = popupDiv;
+        c6.container.display.popupElement = leaflet.marker([-26.5, 29.2]);
+        const closePopupSpy = vi.spyOn(
+            c6.container as unknown as {
+                closeMarkerPopup: (immediately: boolean) => void;
+            },
+            'closeMarkerPopup',
+        );
+        let resolveMouse!: (pos: { x: number; y: number }) => void;
+        const mouseSpy = vi.spyOn(utils, 'getMousePosition').mockImplementation(
+            () =>
+                new Promise<{ x: number; y: number }>((resolve) => {
+                    resolveMouse = resolve;
+                }),
+        );
+        try {
+            const staleCheck = (
+                c6.container as unknown as {
+                    checkStaleMarkerPopup: () => Promise<void>;
+                }
+            ).checkStaleMarkerPopup();
+            c6.container.onClose();
+            closePopupSpy.mockClear();
+            resolveMouse({ x: 9999, y: 9999 });
+            await expect(staleCheck).resolves.toBeUndefined();
+            expect(closePopupSpy).not.toHaveBeenCalled();
+        } finally {
+            mouseSpy.mockRestore();
+        }
+
+        // 10. BaseMapView.shouldSaveToHistory() & onFileOpen() guard against unopened/closed/null-map states
+        const leaf = new WorkspaceLeaf();
+        const baseApp = new App();
+        (baseApp.workspace as any).on = vi.fn(() => ({}));
+        (baseApp.workspace as any).offref = vi.fn();
+        (leaf as any).app = baseApp;
+        class TestBaseMapView extends BaseMapView {
+            getViewType() {
+                return 'test-map-view';
+            }
+            getDisplayText() {
+                return 'Test Map View';
+            }
+        }
+        const baseView = new TestBaseMapView(
+            leaf,
+            structuredClone(DEFAULT_SETTINGS),
+            {
+                showMinimizeButton: false,
+                showZoomButtons: false,
+                showMapControls: false,
+                showFilters: false,
+                showView: false,
+                showLinks: false,
+                viewTabType: 'regular',
+                showEmbeddedControls: false,
+                showPresets: false,
+                showEdit: false,
+                showSearch: false,
+                showRouting: false,
+                showRealTimeButton: false,
+                showPinDropControls: false,
+                showLockButton: false,
+                showOpenButton: false,
+                autoZoom: false,
+                emptyFitRevertsToDefault: false,
+            },
+            { app: baseApp, registerMapContainer: vi.fn() } as any,
+        );
+        baseView.app = baseApp;
+        const setViewSpy = vi.spyOn(
+            baseView.mapContainer,
+            'internalSetViewState',
+        );
+        const mockFile = new TFile();
+        mockFile.path = 'notes/test.md';
+        // Before onOpen(): state is undefined, isOpen is false -> onFileOpen() must not throw
+        await expect(baseView.onFileOpen(mockFile)).resolves.toBeUndefined();
+        expect(setViewSpy).not.toHaveBeenCalled();
+        // shouldSaveToHistory() with display.map === null and lastSavedState.mapCenter set -> must not throw
+        (baseView as unknown as { lastSavedState: unknown }).lastSavedState =
+            structuredClone(baseView.mapContainer.defaultState);
+        baseView.mapContainer.display.map = null;
+        expect(() =>
+            baseView.shouldSaveToHistory(
+                structuredClone(baseView.mapContainer.defaultState),
+            ),
+        ).not.toThrow();
     });
 });

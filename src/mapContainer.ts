@@ -3198,7 +3198,7 @@ export class MapContainer {
      * `mv-fade-edge-shown`) from the map, markers/clusters, and edge polylines.
      */
     endHoverHighlight() {
-        this.display.mapDiv.removeClass('mv-fade-active');
+        this.display.mapDiv?.removeClass('mv-fade-active');
         for (const marker of this.display.layers.layers) {
             const geoLayer = this.getGeoLayer(marker);
             if (geoLayer && geoLayer instanceof leaflet.Marker) {
@@ -3250,26 +3250,28 @@ export class MapContainer {
             element.style.width = tileSize.x + 1 + 'px';
             element.style.height = tileSize.y + 1 + 'px';
             const key = tileLayer._getStorageKey(coords);
-            void hasTile(key).then((availableOffline) => {
-                if (
-                    !this._isOpen ||
-                    !this.display.map ||
-                    this.display.tileLayer !== tileLayer
-                )
-                    return;
-                if (availableOffline) element.classList.add('mv-offline');
-                else {
-                    element.classList.add('mv-online');
-                    if (this.settings.cacheAllTiles)
-                        void offlineTiles.saveDownloadedTile(
-                            element as HTMLImageElement,
-                            tileLayer,
-                            coords,
-                            this.display.map.getZoom(),
-                            this.display.offlineHelperCanvas,
-                        );
-                }
-            });
+            void hasTile(key)
+                .then((availableOffline) => {
+                    if (
+                        !this._isOpen ||
+                        !this.display.map ||
+                        this.display.tileLayer !== tileLayer
+                    )
+                        return;
+                    if (availableOffline) element.classList.add('mv-offline');
+                    else {
+                        element.classList.add('mv-online');
+                        if (this.settings.cacheAllTiles)
+                            void offlineTiles.saveDownloadedTile(
+                                element as HTMLImageElement,
+                                tileLayer,
+                                coords,
+                                this.display.map.getZoom(),
+                                this.display.offlineHelperCanvas,
+                            );
+                    }
+                })
+                .catch((): void => undefined);
             return element;
         };
         return tileLayer;

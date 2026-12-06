@@ -730,6 +730,9 @@ describe('VectorProtocolRegistry archive registration, overwrite refresh & unreg
             );
 
             // 4. Aborted AbortController paired with a real non-abort network header failure STILL evicts the poisoned cache entry
+            const poisonedEntry = { marker: 'poisoned-remote-instance' };
+            internals.protocol.tiles.set(archiveKey, poisonedEntry);
+            deleteSpy.mockClear();
             const abortedNetworkCtrl = new AbortController();
             abortedNetworkCtrl.abort();
             vi.spyOn(internals.protocol, 'tilev4').mockRejectedValueOnce(
@@ -747,7 +750,7 @@ describe('VectorProtocolRegistry archive registration, overwrite refresh & unreg
                 true,
             );
 
-            // 5. Slow rejection from an older instance MUST NOT evict a newer healthy instance in Protocol.tiles
+            // 5. Slow rejection from an older instance (or an unobserved undefined failedInstance) MUST NOT evict a newer healthy instance
             const oldInstance = { marker: 'old-instance' };
             const freshInstance = { marker: 'fresh-healthy-instance' };
             internals.protocol.tiles.set(archiveKey, oldInstance);
@@ -770,6 +773,141 @@ describe('VectorProtocolRegistry archive registration, overwrite refresh & unreg
             expect(internals.protocol.tiles.get(archiveKey)).toBe(
                 freshInstance,
             );
+
+            // 5b. Unobserved failedInstance (empty tiles map at invocation) MUST NOT evict a newer healthy instance inserted concurrently
+            internals.protocol.tiles.delete(archiveKey);
+            deleteSpy.mockClear();
+            let rejectUnobserved!: (err: Error) => void;
+            vi.spyOn(internals.protocol, 'tilev4').mockImplementationOnce(
+                () =>
+                    new Promise((_resolve, reject) => {
+                        rejectUnobserved = reject;
+                    }),
+            );
+            const unobservedReq = registry.handlePMTilesRequest(
+                { url: remoteUrl, type: 'json' },
+                new AbortController(),
+            );
+            internals.protocol.tiles.set(archiveKey, freshInstance);
+            rejectUnobserved(new Error('Early failure before cache write'));
+            await expect(unobservedReq).rejects.toThrow(
+                /Early failure before cache write/i,
+            );
+            expect(deleteSpy).not.toHaveBeenCalled();
+            expect(internals.protocol.tiles.get(archiveKey)).toBe(
+                freshInstance,
+            );
+
+            // 6. Custom non-Error abort reason AND cross-realm/WebKit non-Error { name: 'AbortError' } MUST NOT evict cached remote entry
+            deleteSpy.mockClear();
+            const customAbortCtrl = new AbortController();
+            customAbortCtrl.abort('user-cancelled');
+            vi.spyOn(internals.protocol, 'tilev4').mockRejectedValueOnce(
+                'user-cancelled',
+            );
+            await expect(
+                registry.handlePMTilesRequest(
+                    { url: `${remoteUrl}/10/512/341` },
+                    customAbortCtrl,
+                ),
+            ).rejects.toBe('user-cancelled');
+            expect(deleteSpy).not.toHaveBeenCalled();
+            expect(internals.protocol.tiles.get(archiveKey)).toBe(
+                freshInstance,
+            );
+
+            const crossRealmAbortCtrl = new AbortController();
+            crossRealmAbortCtrl.abort();
+            const crossRealmDomEx = Object.create(null);
+            crossRealmDomEx.name = 'AbortError';
+            vi.spyOn(internals.protocol, 'tilev4').mockRejectedValueOnce(
+                crossRealmDomEx,
+            );
+            await expect(
+                registry.handlePMTilesRequest(
+                    { url: `${remoteUrl}/10/512/342` },
+                    crossRealmAbortCtrl,
+                ),
+            ).rejects.toBe(crossRealmDomEx);
+            expect(deleteSpy).not.toHaveBeenCalled();
+            expect(internals.protocol.tiles.get(archiveKey)).toBe(
+                freshInstance,
+            );
+
+            // 7. Local archive stale-instance guard & non-abort failure with aborted signal
+            const localUrl = registry.registerArchive(
+                'opfs://local-guard.pmtiles',
+                app,
+                true,
+            );
+            const localKey = 'opfs://local-guard.pmtiles';
+            const resetSpy = vi.spyOn(
+                registry,
+                'resetLocalArchiveCacheInPlace',
+            );
+            // 7a. Stale rejection after local instance was already replaced does NOT reset again
+            let rejectLocalStale!: (err: Error) => void;
+            vi.spyOn(internals.protocol, 'tilev4').mockImplementationOnce(
+                () =>
+                    new Promise((_resolve, reject) => {
+                        rejectLocalStale = reject;
+                    }),
+            );
+            const localStaleReq = registry.handlePMTilesRequest(
+                { url: localUrl, type: 'json' },
+                new AbortController(),
+            );
+            registry.resetLocalArchiveCacheInPlace(localKey);
+            resetSpy.mockClear();
+            rejectLocalStale(new Error('Stale local read error'));
+            await expect(localStaleReq).rejects.toThrow(
+                /Stale local read error/i,
+            );
+            expect(resetSpy).not.toHaveBeenCalled();
+
+            // 7b. Aborted signal + non-abort local I/O error STILL resets poisoned local archive cache
+            const localAbortedCtrl = new AbortController();
+            localAbortedCtrl.abort();
+            vi.spyOn(internals.protocol, 'tilev4').mockRejectedValueOnce(
+                new Error('NotFoundError: OPFS file removed'),
+            );
+            await expect(
+                registry.handlePMTilesRequest(
+                    { url: localUrl, type: 'json' },
+                    localAbortedCtrl,
+                ),
+            ).rejects.toThrow(/NotFoundError/i);
+            expect(resetSpy).toHaveBeenCalledWith(localKey);
+
+            // 8. Concurrent dispose() + re-register: late failure from old protocol NEVER evicts new protocol's entry
+            internals.protocol.tiles.set(archiveKey, freshInstance);
+            let rejectPreDispose!: (err: Error) => void;
+            vi.spyOn(internals.protocol, 'tilev4').mockImplementationOnce(
+                () =>
+                    new Promise((_resolve, reject) => {
+                        rejectPreDispose = reject;
+                    }),
+            );
+            const preDisposeReq = registry.handlePMTilesRequest(
+                { url: remoteUrl, type: 'json' },
+                new AbortController(),
+            );
+            await registry.dispose();
+            registry.registerArchive(archiveKey, app, false);
+            const newProtocol = (
+                registry as unknown as {
+                    protocol: { tiles: Map<string, unknown> };
+                }
+            ).protocol;
+            const postDisposeHealthy = { marker: 'new-protocol-healthy' };
+            newProtocol.tiles.set(archiveKey, postDisposeHealthy);
+            const newDeleteSpy = vi.spyOn(newProtocol.tiles, 'delete');
+            rejectPreDispose(new Error('Late error from disposed protocol'));
+            await expect(preDisposeReq).rejects.toThrow(
+                /Late error from disposed protocol/i,
+            );
+            expect(newDeleteSpy).not.toHaveBeenCalled();
+            expect(newProtocol.tiles.get(archiveKey)).toBe(postDisposeHealthy);
         } finally {
             vi.unstubAllGlobals();
             await registry.dispose();

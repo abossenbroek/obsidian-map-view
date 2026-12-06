@@ -205,6 +205,7 @@ export class EmbeddedMap {
             !this.mapContainer.display.map
         )
             return;
+        this.resizeObserver?.disconnect();
         this.resizeObserver = new ResizeObserver(() => {
             this.onResize();
         });
@@ -214,8 +215,11 @@ export class EmbeddedMap {
             this.closed ||
             !this.mapContainer.isOpen ||
             !this.mapContainer.display.map
-        )
+        ) {
+            this.resizeObserver?.disconnect();
+            this.resizeObserver = null;
             return;
+        }
         if (state.embeddedHeight && state.embeddedHeight > 0)
             this.parentEl.style.height = `${state.embeddedHeight}px`;
         this.settings.mapControlsSections.viewDisplayed = false;
@@ -252,6 +256,7 @@ export class EmbeddedMap {
      * away during pin placement or editing.
      */
     onResize() {
+        if (this.closed || !this.mapContainer.isOpen) return;
         if (this.mapContainer.display.mapDiv && this.mapContainer.display.map) {
             this.mapContainer.display.map.invalidateSize();
             const mapSize = this.mapContainer.display.map.getSize();

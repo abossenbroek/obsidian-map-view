@@ -1731,25 +1731,24 @@ export class VectorProtocolRegistry {
             failedInstance = activeProtocol.tiles.get(archiveKey);
             return await pending;
         } catch (err: unknown) {
+            const isAbortErrorName =
+                typeof err === 'object' &&
+                err !== null &&
+                (err as { name?: unknown }).name === 'AbortError';
             const isAbort =
-                (err instanceof Error && err.name === 'AbortError') ||
+                isAbortErrorName ||
                 (abortController.signal.aborted &&
                     err === abortController.signal.reason);
-            if (!isAbort && this.protocol === activeProtocol) {
+            if (
+                !isAbort &&
+                this.protocol === activeProtocol &&
+                failedInstance !== undefined &&
+                activeProtocol.tiles.get(archiveKey) === failedInstance
+            ) {
                 if (this.registeredArchives.has(archiveKey)) {
-                    if (
-                        !failedInstance ||
-                        activeProtocol.tiles.get(archiveKey) === failedInstance
-                    ) {
-                        this.resetLocalArchiveCacheInPlace(archiveKey);
-                    }
+                    this.resetLocalArchiveCacheInPlace(archiveKey);
                 } else if (this.registeredRemoteOnlineKeys.has(archiveKey)) {
-                    if (
-                        !failedInstance ||
-                        activeProtocol.tiles.get(archiveKey) === failedInstance
-                    ) {
-                        activeProtocol.tiles.delete(archiveKey);
-                    }
+                    activeProtocol.tiles.delete(archiveKey);
                 }
             }
             throw err;
