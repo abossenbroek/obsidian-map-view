@@ -30,7 +30,7 @@ export const CARTOGRAPHY_PANE_ZINDEX: Record<string, number> = {
     [CARTOGRAPHY_PANES.POLYGONS]: 410,
     [CARTOGRAPHY_PANES.FOV]: 420,
     [CARTOGRAPHY_PANES.LINES]: 430,
-    [CARTOGRAPHY_PANES.GEOJSON_POINTS]: 440,
+    [CARTOGRAPHY_PANES.GEOJSON_POINTS]: 550,
 };
 
 /** Supported SVG fill pattern types for polygon hatching and stippling. */
@@ -372,6 +372,39 @@ export function escapeSvgText(text: string): string {
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#39;');
+}
+
+/**
+ * Validate a candidate Google Maps URL from untrusted GeoJSON `properties.google_maps_url`.
+ * Strictly requires `https:` and an allowlisted Google Maps host/path (`maps.google.com`,
+ * `www.google.com/maps...`, `maps.app.goo.gl`, or `goo.gl/maps...`).
+ * @param raw Candidate URL property value.
+ * @returns Sanitized HTTPS Google Maps URL string, or `''` if rejected.
+ */
+export function sanitizeGoogleMapsUrl(raw: unknown): string {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol !== 'https:') return '';
+        const host = parsed.hostname.toLowerCase();
+        const pathname = parsed.pathname.toLowerCase();
+        if (host === 'maps.google.com' || host === 'maps.app.goo.gl') {
+            return parsed.href;
+        }
+        if (
+            (host === 'www.google.com' ||
+                host === 'google.com' ||
+                host === 'goo.gl') &&
+            (pathname === '/maps' || pathname.startsWith('/maps/'))
+        ) {
+            return parsed.href;
+        }
+        return '';
+    } catch {
+        return '';
+    }
 }
 
 /**
@@ -865,7 +898,7 @@ export function buildGeometricShapeSvg(
     const size = Math.round(clampNumber(sizePx, 8, 48, 22));
     const safeSymbol =
         symbol && !symbol.startsWith('fa-') && !symbol.startsWith('lucide:')
-            ? escapeSvgText(symbol.slice(0, 2))
+            ? escapeSvgText(Array.from(symbol).slice(0, 2).join(''))
             : '';
 
     let shapeBody = '';
@@ -955,9 +988,15 @@ export function createGeoJsonPointLayer(
         };
         if (resolved.markerSymbol.startsWith('fa-')) {
             pinSpec.icon = resolved.markerSymbol;
-        } else if (resolved.markerSymbol.length > 0) {
-            pinSpec.icon = 'fa-number';
-            pinSpec.number = resolved.markerSymbol.slice(0, 3);
+        } else if (
+            resolved.markerSymbol.length > 0 &&
+            !resolved.markerSymbol.startsWith('lucide:')
+        ) {
+            // Render short text/numbers/emoji directly via markerIcons.isText()
+            // using Array.from() so UTF-16 surrogate pairs (e.g. '🏭') are never split.
+            pinSpec.icon = Array.from(resolved.markerSymbol)
+                .slice(0, 2)
+                .join('');
         }
         icon = getIconFromOptions(pinSpec, [], iconFactory);
     } else {

@@ -461,7 +461,7 @@ div.map-view-highlight.marker-cluster {
     left: 8px;
     right: 8px;
     bottom: 8px;
-    z-index: 800;
+    z-index: 1050;
     pointer-events: none;
     display: flex;
     justify-content: center;
@@ -723,7 +723,7 @@ div.map-view-highlight.marker-cluster {
 }
 
 .leaflet-mv-geojson-points-pane {
-    z-index: 440;
+    z-index: 550;
 }
 
 .mv-geojson-shape-icon,

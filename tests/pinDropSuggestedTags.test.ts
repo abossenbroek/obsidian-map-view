@@ -70,13 +70,15 @@ describe('PinDrop quick-tag suggestion priority (zero unrelated vault tag leakag
         ]);
     });
 
-    it('never truncates active pin tags even when active tags exceed maxSuggestions', () => {
+    it('never truncates active pin tags even when active tags exceed maxSuggestions or 48 chars', () => {
+        const veryLongTag =
+            '#very-long-active-pin-tag-that-exceeds-forty-eight-characters-easily';
         const tags = buildSuggestedTags({
-            activeTags: ['#a', '#b', '#c', '#d'],
+            activeTags: [veryLongTag, '#a', '#b', '#c', '#d'],
             configuredQuickTags: ['#e'],
             maxSuggestions: 3,
         });
-        expect(tags).toEqual(['#a', '#b', '#c', '#d']);
+        expect(tags).toEqual([veryLongTag, '#a', '#b', '#c', '#d']);
     });
 
     it('falls back cleanly to DEFAULT_QUICK_TAGS when no configured, contextual, or rule tags exist', () => {

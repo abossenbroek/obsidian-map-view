@@ -48,6 +48,16 @@ describe('svgPatterns', () => {
         } as unknown as leaflet.Map;
 
         const registry = new SvgPatternRegistry(7);
+        // Unattached registry must return null per TSDoc contract
+        expect(
+            registry.registerPattern({
+                pattern: 'crosshatch',
+                color: '#0284c7',
+                opacity: 0.5,
+                spacing: 12,
+            }),
+        ).toBeNull();
+
         registry.attachToMap(fakeMap);
 
         const url1 = registry.registerPattern({

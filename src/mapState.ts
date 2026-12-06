@@ -74,18 +74,53 @@ export type MapState = {
 export type LegacyMapState = MapState & { tags: string[] };
 
 /**
- * Creates a shallow copy of a `MapState` object.
+ * Creates a shallow copy of a `MapState` object while unwrapping any reactive
+ * proxies on `hiddenLayers` and `layerOpacities`.
  *
  * @param state Source map state to copy.
  * @returns Shallow clone of `state`.
  */
 export function copyState(state: MapState): MapState {
-    return Object.assign({}, state);
+    const copy = Object.assign({}, state);
+    if (Array.isArray(state.hiddenLayers)) {
+        copy.hiddenLayers = Array.from(state.hiddenLayers);
+    }
+    if (state.layerOpacities && typeof state.layerOpacities === 'object') {
+        copy.layerOpacities = Object.fromEntries(
+            Object.entries(state.layerOpacities),
+        );
+    }
+    return copy;
+}
+
+/**
+ * Proxy-safe deep clone of a `MapState` (safe for Svelte 5 `$state` proxies where
+ * `structuredClone()` would otherwise throw `DataCloneError`).
+ *
+ * @param state Source map state to clone.
+ * @returns Plain, detached deep clone of `state`.
+ */
+export function cloneMapState(state: MapState): MapState {
+    const cloned: MapState = {
+        ...state,
+        mapCenter: state.mapCenter
+            ? new leaflet.LatLng(state.mapCenter.lat, state.mapCenter.lng)
+            : state.mapCenter,
+    };
+    if (Array.isArray(state.hiddenLayers)) {
+        cloned.hiddenLayers = Array.from(state.hiddenLayers);
+    }
+    if (state.layerOpacities && typeof state.layerOpacities === 'object') {
+        cloned.layerOpacities = Object.fromEntries(
+            Object.entries(state.layerOpacities),
+        );
+    }
+    return cloned;
 }
 
 /**
  * Merges a partial state update onto a base `MapState`, ignoring any `null` or
- * `undefined` properties in `state2`, and returns a deep clone via `structuredClone`.
+ * `undefined` properties in `state2`, and returns a proxy-safe deep clone via {@link cloneMapState}.
  *
  * @param state1 Base state providing fallback values.
  * @param state2 Partial overrides whose non-nullish properties replace those in `state1`.
@@ -100,7 +135,7 @@ export function mergeStates(
     const clearedState = Object.fromEntries(
         Object.entries(state2).filter(([_, value]) => value != null),
     );
-    return structuredClone({ ...state1, ...clearedState });
+    return cloneMapState({ ...state1, ...clearedState });
 }
 
 const xor = (a: unknown, b: unknown): boolean => Boolean(a) !== Boolean(b);

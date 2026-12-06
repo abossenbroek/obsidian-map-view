@@ -15,6 +15,7 @@
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { builtinModules } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -33,23 +34,9 @@ const ALLOWED_EXTERNALS = new Set([
     'codemirror',
 ]);
 
-const FORBIDDEN_NODE_BUILTINS = new Set([
-    'fs',
-    'fs/promises',
-    'path',
-    'os',
-    'child_process',
-    'crypto',
-    'http',
-    'https',
-    'node:fs',
-    'node:fs/promises',
-    'node:path',
-    'node:os',
-    'node:child_process',
-    'node:crypto',
-    'node:http',
-    'node:https',
+const NODE_BUILTINS = new Set([
+    ...builtinModules,
+    ...builtinModules.map((m) => (m.startsWith('node:') ? m : `node:${m}`)),
 ]);
 
 /**
@@ -68,90 +55,92 @@ function checkManifest() {
 }
 
 /**
- * Scan the built bundle using the TypeScript lexical scanner for regex lookbehinds
- * and forbidden Node-only `require(...)` calls.
+ * Walk the TypeScript JS AST of `dist/main.js` to detect:
+ * 1. Regex lookbehinds (`(?<=` / `(?<!`) in regex literals AND static `RegExp(...)` / `new RegExp(...)` calls.
+ * 2. Bare `require(<string>)` calls referencing any module outside `ALLOWED_EXTERNALS` (including all Node builtins).
+ * 3. Any guarded property-access `*.require(<node-builtin>)` calls (reported for visibility).
  * @param {string} source Bundle JavaScript source text.
- * @returns {{ lookbehinds: string[]; nodeRequires: string[] }} Detected violations.
+ * @returns {{ lookbehinds: string[]; disallowedRequires: string[]; guardedPropertyRequires: string[] }} Detected findings.
  */
-function scanBundleTokens(source) {
-    const lookbehinds = [];
-    const nodeRequires = [];
-    const scanner = ts.createScanner(
-        ts.ScriptTarget.ES2022,
-        true,
-        ts.LanguageVariant.Standard,
+function scanBundleAst(source) {
+    const sf = ts.createSourceFile(
+        BUNDLE_PATH,
         source,
+        ts.ScriptTarget.Latest,
+        false,
+        ts.ScriptKind.JS,
     );
+    const lookbehinds = [];
+    const disallowedRequires = [];
+    const guardedPropertyRequires = [];
 
-    let prevToken = ts.SyntaxKind.Unknown;
-    let prevText = '';
-    let prevPrevText = '';
-
-    let token = scanner.scan();
-    while (token !== ts.SyntaxKind.EndOfFileToken) {
+    /**
+     * Extract a static string literal text when `expr` is a plain string or no-substitution template literal.
+     * @param {ts.Expression | undefined} expr Candidate expression node.
+     * @returns {string | null} Literal string text or `null`.
+     */
+    function getStaticString(expr) {
+        if (!expr) return null;
         if (
-            token === ts.SyntaxKind.SlashToken ||
-            token === ts.SyntaxKind.SlashEqualsToken
+            ts.isStringLiteral(expr) ||
+            ts.isNoSubstitutionTemplateLiteral(expr)
         ) {
-            const canStartRegex =
-                prevToken === ts.SyntaxKind.Unknown ||
-                prevToken === ts.SyntaxKind.OpenParenToken ||
-                prevToken === ts.SyntaxKind.OpenBracketToken ||
-                prevToken === ts.SyntaxKind.OpenBraceToken ||
-                prevToken === ts.SyntaxKind.CommaToken ||
-                prevToken === ts.SyntaxKind.SemicolonToken ||
-                prevToken === ts.SyntaxKind.ColonToken ||
-                prevToken === ts.SyntaxKind.QuestionToken ||
-                prevToken === ts.SyntaxKind.EqualsToken ||
-                prevToken === ts.SyntaxKind.ExclamationToken ||
-                prevToken === ts.SyntaxKind.AmpersandAmpersandToken ||
-                prevToken === ts.SyntaxKind.BarBarToken ||
-                prevToken === ts.SyntaxKind.QuestionQuestionToken ||
-                prevToken === ts.SyntaxKind.ReturnKeyword ||
-                prevToken === ts.SyntaxKind.CaseKeyword ||
-                prevToken === ts.SyntaxKind.ThrowKeyword ||
-                prevToken === ts.SyntaxKind.InKeyword ||
-                prevToken === ts.SyntaxKind.OfKeyword ||
-                prevToken === ts.SyntaxKind.TypeOfKeyword ||
-                prevToken === ts.SyntaxKind.VoidKeyword ||
-                prevToken === ts.SyntaxKind.DeleteKeyword ||
-                prevToken === ts.SyntaxKind.NewKeyword ||
-                prevToken === ts.SyntaxKind.EqualsGreaterThanToken;
-            if (canStartRegex) {
-                const reToken = scanner.reScanSlashToken();
-                if (reToken === ts.SyntaxKind.RegularExpressionLiteral) {
-                    const reText = scanner.getTokenText();
-                    if (reText.includes('(?<=') || reText.includes('(?<!')) {
-                        lookbehinds.push(reText.slice(0, 80));
+            return expr.text;
+        }
+        return null;
+    }
+
+    /**
+     * Recursively inspect every AST node in the bundle.
+     * @param {ts.Node} node Current TypeScript AST node.
+     */
+    function visit(node) {
+        if (ts.isRegularExpressionLiteral(node)) {
+            const raw = node.getText(sf);
+            if (raw.includes('(?<=') || raw.includes('(?<!')) {
+                lookbehinds.push(raw.slice(0, 80));
+            }
+        } else if (ts.isNewExpression(node) || ts.isCallExpression(node)) {
+            const callee = node.expression;
+            const args = node.arguments ?? [];
+
+            if (ts.isIdentifier(callee) && callee.text === 'RegExp') {
+                const pattern = getStaticString(args[0]);
+                if (
+                    pattern &&
+                    (pattern.includes('(?<=') || pattern.includes('(?<!'))
+                ) {
+                    lookbehinds.push(
+                        `RegExp(${JSON.stringify(pattern.slice(0, 60))})`,
+                    );
+                }
+            }
+
+            if (ts.isCallExpression(node)) {
+                if (ts.isIdentifier(callee) && callee.text === 'require') {
+                    const spec = getStaticString(args[0]);
+                    if (spec && !ALLOWED_EXTERNALS.has(spec)) {
+                        disallowedRequires.push(spec);
                     }
-                    prevPrevText = prevText;
-                    prevText = reText;
-                    prevToken = reToken;
-                    token = scanner.scan();
-                    continue;
+                } else if (
+                    ts.isPropertyAccessExpression(callee) &&
+                    callee.name.text === 'require'
+                ) {
+                    const spec = getStaticString(args[0]);
+                    if (
+                        spec &&
+                        (NODE_BUILTINS.has(spec) || spec.startsWith('node:'))
+                    ) {
+                        guardedPropertyRequires.push(spec);
+                    }
                 }
             }
         }
-
-        const text = scanner.getTokenText();
-        if (
-            token === ts.SyntaxKind.StringLiteral &&
-            prevToken === ts.SyntaxKind.OpenParenToken &&
-            prevPrevText === 'require'
-        ) {
-            const spec = scanner.getTokenValue();
-            if (FORBIDDEN_NODE_BUILTINS.has(spec)) {
-                nodeRequires.push(spec);
-            }
-        }
-
-        prevPrevText = prevText;
-        prevText = text;
-        prevToken = token;
-        token = scanner.scan();
+        ts.forEachChild(node, visit);
     }
 
-    return { lookbehinds, nodeRequires };
+    visit(sf);
+    return { lookbehinds, disallowedRequires, guardedPropertyRequires };
 }
 
 /**
@@ -501,15 +490,16 @@ function main() {
     const sizeBytes = Buffer.byteLength(bundleSource, 'utf8');
     const sizeMb = (sizeBytes / (1024 * 1024)).toFixed(2);
 
-    const { lookbehinds, nodeRequires } = scanBundleTokens(bundleSource);
+    const { lookbehinds, disallowedRequires, guardedPropertyRequires } =
+        scanBundleAst(bundleSource);
     if (lookbehinds.length > 0) {
         errors.push(
             `Found ${lookbehinds.length} regex lookbehind(s) incompatible with iOS < 16.4: ${lookbehinds.slice(0, 5).join(', ')}`,
         );
     }
-    if (nodeRequires.length > 0) {
+    if (disallowedRequires.length > 0) {
         errors.push(
-            `Found forbidden Node-only require() call(s): ${[...new Set(nodeRequires)].join(', ')}`,
+            `Found disallowed require() call(s) outside allowed externals: ${[...new Set(disallowedRequires)].join(', ')}`,
         );
     }
 
@@ -538,8 +528,12 @@ function main() {
         process.exit(1);
     }
 
+    const guardedInfo =
+        guardedPropertyRequires.length > 0
+            ? `, guardedPropRequires=[${[...new Set(guardedPropertyRequires)].join(', ')}]`
+            : '';
     console.log(
-        `iOS compatibility check PASSED (dist/main.js: ${sizeMb} MB / ${sizeBytes} bytes, 0 lookbehinds, 0 Node requires, externals=[${[...ALLOWED_EXTERNALS].join(', ')}], vm=ok, jsc=${jscRan ? 'ok' : 'skipped'})`,
+        `iOS compatibility check PASSED (dist/main.js: ${sizeMb} MB / ${sizeBytes} bytes, 0 lookbehinds, 0 disallowed requires${guardedInfo}, externals=[${[...ALLOWED_EXTERNALS].join(', ')}], vm=ok, jsc=${jscRan ? 'ok' : 'skipped'})`,
     );
 }
 

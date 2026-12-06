@@ -141,7 +141,7 @@ export function buildSuggestedTags(sources: SuggestedTagSources): string[] {
         const trimmed = raw?.trim();
         if (!trimmed) return;
         const norm = trimmed.startsWith('#') ? trimmed : `#${trimmed}`;
-        if (norm.length <= 1 || norm.length > 48) return;
+        if (norm.length <= 1 || (!allowOverCap && norm.length > 48)) return;
         const key = norm.toLowerCase();
         if (seen.has(key)) return;
         if (!allowOverCap && result.length >= maxCount) return;
@@ -1453,8 +1453,10 @@ export class PinDropController {
     }
 
     /**
-     * Collect contextual tags from other pins in the active target note and the active map view query.
-     * Prefers inline pin tags on the current note before broader map-view marker tags.
+     * Collect contextual inline pin tags from other pins in the active target note, and
+     * (only when an explicit map filter query is active) from inline pins matching that query.
+     * Deliberately reads strictly `layer.inlineTags` (never whole-note frontmatter/body `layer.tags`)
+     * so unrelated note tags like `#clippings` never pollute quick-tag chips.
      * @returns Ordered candidate tag list (may contain duplicates; deduplicated by `buildSuggestedTags`).
      */
     private collectContextualPinTags(): string[] {
@@ -1464,25 +1466,25 @@ export class PinDropController {
             for (const layer of this.plugin.layerCache.layers) {
                 if (
                     layer instanceof FileMarker &&
-                    layer.file?.path === targetPath
+                    layer.file?.path === targetPath &&
+                    layer.inlineTags?.length > 0
                 ) {
-                    const sourceTags =
-                        layer.inlineTags && layer.inlineTags.length > 0
-                            ? layer.inlineTags
-                            : layer.tags;
-                    for (const t of sourceTags) contextual.push(t);
+                    for (const t of layer.inlineTags) contextual.push(t);
                 }
             }
         }
+        const hasActiveQuery = Boolean(
+            this.mapContainer.state?.query &&
+            this.mapContainer.state.query.trim().length > 0,
+        );
         const activeLayers = this.mapContainer.display?.layers?.layers;
-        if (activeLayers) {
+        if (hasActiveQuery && activeLayers) {
             for (const layer of activeLayers) {
-                if (layer instanceof FileMarker) {
-                    const sourceTags =
-                        layer.inlineTags && layer.inlineTags.length > 0
-                            ? layer.inlineTags
-                            : layer.tags;
-                    for (const t of sourceTags) contextual.push(t);
+                if (
+                    layer instanceof FileMarker &&
+                    layer.inlineTags?.length > 0
+                ) {
+                    for (const t of layer.inlineTags) contextual.push(t);
                 }
             }
         }

@@ -328,6 +328,11 @@ export const DEFAULT_SETTINGS: PluginSettings = {
         linkColor: 'red',
         markerLabels: 'off',
         editMode: false,
+        hiddenLayers: [],
+        layerOpacities: {},
+        hideGeoJsonPoints: false,
+        showLegend: false,
+        showCameraFovs: false,
     },
     savedStates: [],
     displayRules: [

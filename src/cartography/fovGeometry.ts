@@ -19,7 +19,7 @@ import {
 } from 'src/cartography/geojsonStyleResolver';
 import { sanitizeCssColor } from 'src/markerIcons';
 
-/** Mean WGS84 volumetric Earth radius in kilometers. */
+/** IUGG mean spherical Earth radius in kilometers (`6371.0088 km`). */
 export const EARTH_RADIUS_KM = 6371.0088;
 
 /** Supported camera sensor/film format identifiers. */
@@ -67,7 +67,9 @@ export interface CameraFovSpec {
     cameraFormat: CameraFormat;
     /** Optional focal length in millimeters (e.g., `90`, `150`, `300`, `600`, `800`, `1200`). */
     focalLengthMm?: number;
-    /** Optional concentric range ring radii in kilometers. */
+    /** Whether `fovAngleDeg` was derived from (or consistent with) `focalLengthMm`, controlling badge display. */
+    showFocalLengthOnBadge?: boolean;
+    /** Optional concentric range ring radii in kilometers (capped at 8 rings). */
     rangeRadiiKm?: number[];
     /** Optional accent CSS color for wedge fill and sightline stroke. */
     color?: string;
@@ -207,7 +209,15 @@ export function geodesicDistanceAndBearing(
         Math.cos(phi1) * Math.sin(phi2) -
         Math.sin(phi1) * Math.cos(phi2) * Math.cos(dLambda);
     const bearingDeg = normalizeBearingDeg(Math.atan2(y, x) * RAD_TO_DEG);
-    const backAzimuthDeg = normalizeBearingDeg(bearingDeg + 180);
+
+    // True spherical reverse initial bearing from (lat2, lng2) back to (lat1, lng1)
+    const revY = Math.sin(-dLambda) * Math.cos(phi1);
+    const revX =
+        Math.cos(phi2) * Math.sin(phi1) -
+        Math.sin(phi2) * Math.cos(phi1) * Math.cos(-dLambda);
+    const backAzimuthDeg = normalizeBearingDeg(
+        Math.atan2(revY, revX) * RAD_TO_DEG,
+    );
 
     return { distanceKm, bearingDeg, backAzimuthDeg };
 }
@@ -274,12 +284,12 @@ export function buildRangeRingPoints(
 
 /**
  * Build an RFC 7946 GeoJSON `Feature<Polygon>` representing a geodesic FOV wedge,
- * pre-populated with Simplestyle + optical metadata properties for vault storage.
+ * wound counter-clockwise (CCW) per RFC 7946 §3.1.6 and pre-populated with Simplestyle + optical metadata.
  * @param originLat Camera tripod latitude.
  * @param originLng Camera tripod longitude.
  * @param spec Resolved camera FOV parameters.
  * @param extraProps Optional additional properties (such as `stroke`, `fill-pattern`, `name`).
- * @returns Standard RFC 7946 GeoJSON Polygon feature.
+ * @returns Standard RFC 7946 GeoJSON Polygon feature with CCW exterior ring winding.
  */
 export function buildFovWedgeGeoJsonFeature(
     originLat: number,
@@ -287,7 +297,9 @@ export function buildFovWedgeGeoJsonFeature(
     spec: CameraFovSpec,
     extraProps: Record<string, unknown> = {},
 ): Feature<Polygon> {
-    const ring = buildFovWedgePoints(
+    // buildFovWedgePoints sweeps clockwise in compass azimuth; reversing produces
+    // an RFC 7946 counter-clockwise (right-hand rule) exterior ring in [lng, lat].
+    const cwRing = buildFovWedgePoints(
         originLat,
         originLng,
         spec.bearingDeg,
@@ -295,7 +307,8 @@ export function buildFovWedgeGeoJsonFeature(
         spec.rangeKm,
         24,
     );
-    const coords = ring.map((pt) => [
+    const ccwRing = [...cwRing].reverse();
+    const coords = ccwRing.map((pt) => [
         Number(pt.lng.toFixed(6)),
         Number(pt.lat.toFixed(6)),
     ]);
@@ -387,8 +400,7 @@ export function extractFovSpecFromProperties(
         parseFirstNumber(props['fov-bearing-deg']) ??
         parseFirstNumber(props.bearing_to_secunda_deg) ??
         parseFirstNumber(props.bearing_to_b2_deg) ??
-        parseFirstNumber(props.bearing_to_grootdraai_wall_deg) ??
-        parseFirstNumber(props.bearing);
+        parseFirstNumber(props.bearing_to_grootdraai_wall_deg);
     if (bearing === null) return null;
 
     const has4x5Fields =
@@ -413,12 +425,23 @@ export function extractFovSpecFromProperties(
         parseFirstNumber(props.primary_lens_4x5_fov_deg) ??
         parseFirstNumber(props.fov_deg);
 
-    const fovAngleDeg =
-        explicitFov !== null && explicitFov > 0 && explicitFov < 175
-            ? explicitFov
-            : focalLengthMm && focalLengthMm > 0
-              ? computeHorizontalFovDeg(cameraFormat, focalLengthMm)
-              : computeHorizontalFovDeg(cameraFormat, 150);
+    const hasExplicitFov =
+        explicitFov !== null && explicitFov > 0 && explicitFov < 175;
+    const fovAngleDeg = hasExplicitFov
+        ? explicitFov
+        : focalLengthMm && focalLengthMm > 0
+          ? computeHorizontalFovDeg(cameraFormat, focalLengthMm)
+          : computeHorizontalFovDeg(cameraFormat, 150);
+
+    const showFocalLengthOnBadge = Boolean(
+        focalLengthMm &&
+        focalLengthMm > 0 &&
+        (!hasExplicitFov ||
+            Math.abs(
+                computeHorizontalFovDeg(cameraFormat, focalLengthMm) -
+                    fovAngleDeg,
+            ) < 1.5),
+    );
 
     const rangeKm =
         parseFirstNumber(props.fov_range_km) ??
@@ -433,7 +456,8 @@ export function extractFovSpecFromProperties(
     if (Array.isArray(rawRadii)) {
         const nums = rawRadii
             .map((r) => parseFirstNumber(r))
-            .filter((r): r is number => r !== null && r > 0);
+            .filter((r): r is number => r !== null && r > 0)
+            .slice(0, 8);
         if (nums.length > 0) rangeRadiiKm = nums;
     }
 
@@ -450,6 +474,7 @@ export function extractFovSpecFromProperties(
         rangeKm: clampNumber(rangeKm, 0.2, 400, 12),
         cameraFormat,
         focalLengthMm,
+        showFocalLengthOnBadge,
         rangeRadiiKm,
         color,
     };
@@ -474,6 +499,12 @@ export function createFovOverlayGroup(
     const group = leaflet.layerGroup();
     const color = sanitizeCssColor(spec.color) || '#d97706';
 
+    const markPmIgnore = <T extends leaflet.Layer>(l: T): T => {
+        (l.options as leaflet.LayerOptions & { pmIgnore?: boolean }).pmIgnore =
+            true;
+        return l;
+    };
+
     // 1. FOV cone sector polygon
     const wedgePts = buildFovWedgePoints(
         origin.lat,
@@ -484,15 +515,17 @@ export function createFovOverlayGroup(
         24,
     );
     const wedgeLatLngs = wedgePts.map((pt) => leaflet.latLng(pt.lat, pt.lng));
-    const cone = leaflet.polygon(wedgeLatLngs, {
-        color,
-        weight: 1.4,
-        opacity: 0.7,
-        fillColor: color,
-        fillOpacity: 0.14,
-        interactive: false,
-        pane: CARTOGRAPHY_PANES.FOV,
-    });
+    const cone = markPmIgnore(
+        leaflet.polygon(wedgeLatLngs, {
+            color,
+            weight: 1.4,
+            opacity: 0.7,
+            fillColor: color,
+            fillOpacity: 0.14,
+            interactive: false,
+            pane: CARTOGRAPHY_PANES.FOV,
+        }),
+    );
     group.addLayer(cone);
 
     // 2. Centerline sightline ray
@@ -502,38 +535,39 @@ export function createFovOverlayGroup(
         spec.bearingDeg,
         spec.rangeKm,
     );
-    const centerline = leaflet.polyline(
-        [origin, leaflet.latLng(tip.lat, tip.lng)],
-        {
+    const centerline = markPmIgnore(
+        leaflet.polyline([origin, leaflet.latLng(tip.lat, tip.lng)], {
             color,
             weight: 1.4,
             opacity: 0.85,
             dashArray: '6 4',
             interactive: false,
             pane: CARTOGRAPHY_PANES.LINES,
-        },
+        }),
     );
     group.addLayer(centerline);
 
-    // 3. Optional range rings
+    // 3. Optional range rings (capped at 8)
     if (spec.rangeRadiiKm && spec.rangeRadiiKm.length > 0) {
-        for (const radius of spec.rangeRadiiKm) {
+        for (const radius of spec.rangeRadiiKm.slice(0, 8)) {
             const ringPts = buildRangeRingPoints(
                 origin.lat,
                 origin.lng,
                 radius,
                 64,
             );
-            const ring = leaflet.polyline(
-                ringPts.map((pt) => leaflet.latLng(pt.lat, pt.lng)),
-                {
-                    color,
-                    weight: 1,
-                    opacity: 0.45,
-                    dashArray: '3 5',
-                    interactive: false,
-                    pane: CARTOGRAPHY_PANES.FOV,
-                },
+            const ring = markPmIgnore(
+                leaflet.polyline(
+                    ringPts.map((pt) => leaflet.latLng(pt.lat, pt.lng)),
+                    {
+                        color,
+                        weight: 1,
+                        opacity: 0.45,
+                        dashArray: '3 5',
+                        interactive: false,
+                        pane: CARTOGRAPHY_PANES.FOV,
+                    },
+                ),
             );
             group.addLayer(ring);
         }
@@ -550,7 +584,9 @@ export function createFovOverlayGroup(
         const bearingText = `${Math.round(normalizeBearingDeg(spec.bearingDeg))
             .toString()
             .padStart(3, '0')}°`;
-        const lensPart = spec.focalLengthMm
+        const showFocal =
+            spec.focalLengthMm && spec.showFocalLengthOnBadge !== false;
+        const lensPart = showFocal
             ? ` · ${spec.cameraFormat} ${Math.round(spec.focalLengthMm)}mm`
             : ` · ${spec.fovAngleDeg.toFixed(1)}°`;
         const frameWidth = computeFrameWidthKm(spec.rangeKm, spec.fovAngleDeg);
@@ -562,11 +598,13 @@ export function createFovOverlayGroup(
             className: 'mv-edge-label-icon',
             iconSize: undefined,
         });
-        const badge = leaflet.marker(leaflet.latLng(mid.lat, mid.lng), {
-            icon: badgeIcon,
-            interactive: false,
-            pane: CARTOGRAPHY_PANES.LINES,
-        });
+        const badge = markPmIgnore(
+            leaflet.marker(leaflet.latLng(mid.lat, mid.lng), {
+                icon: badgeIcon,
+                interactive: false,
+                pane: CARTOGRAPHY_PANES.LINES,
+            }),
+        );
         group.addLayer(badge);
     }
 

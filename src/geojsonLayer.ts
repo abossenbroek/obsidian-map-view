@@ -15,6 +15,7 @@ import {
     type FeatureCollection,
     type GeoJSON,
     type Geometry,
+    type Position,
 } from 'geojson';
 import { App, Notice, TFile } from 'obsidian';
 
@@ -23,6 +24,7 @@ import {
     extractFeatureDescription,
     extractFeatureTitle,
     type ResolvedFeatureStyle,
+    sanitizeGoogleMapsUrl,
 } from 'src/cartography/geojsonStyleResolver';
 import type MapViewPlugin from 'src/main';
 import * as regex from 'src/regex';
@@ -43,7 +45,7 @@ export const GEOJSON_EVERYTHING = GEOJSON_FILE_FILTER.concat(['md']);
 
 /**
  * Geographic vector layer representing a GeoJSON path, polygon, or feature collection.
- * Embedded point features within the GeoJSON are surfaced separately at render time as {@link FloatingMarker} instances.
+ * Individual features within the GeoJSON are surfaced at interaction time via {@link GeoJsonFeatureHandle} instances.
  */
 export class GeoJsonLayer extends BaseGeoLayer {
     /** Per-`MapContainer` Leaflet GeoJSON layers keyed by container numeric ID. */
@@ -81,25 +83,34 @@ export class GeoJsonLayer extends BaseGeoLayer {
     }
 
     /**
-     * Extract the southwest and northeast corners from the first bounded Leaflet layer in {@link geoLayers}.
+     * Extract the southwest and northeast corners from the Leaflet layer for `mapContainerId`
+     * (or the first bounded Leaflet layer in {@link geoLayers} when `mapContainerId` is omitted).
+     * @param mapContainerId Optional `MapContainer.containerId` to resolve container-specific visibility/bounds.
      * @returns A two-element `[southWest, northEast]` coordinate array when valid bounds exist, or an empty array otherwise.
      */
-    getBounds(): leaflet.LatLng[] {
-        if (this.geoLayers && this.geoLayers.size > 0) {
-            for (const firstLayer of this.geoLayers.values()) {
-                if (
-                    firstLayer &&
-                    'getBounds' in firstLayer &&
-                    typeof firstLayer.getBounds === 'function'
-                ) {
-                    const bounds = (
-                        firstLayer as leaflet.FeatureGroup
-                    ).getBounds();
-                    if (bounds?.isValid()) {
-                        return [bounds.getSouthWest(), bounds.getNorthEast()];
-                    }
+    getBounds(mapContainerId?: number): leaflet.LatLng[] {
+        if (!this.geoLayers || this.geoLayers.size === 0) {
+            return [];
+        }
+        const candidates: leaflet.Layer[] = [];
+        if (mapContainerId !== undefined) {
+            const exact = this.geoLayers.get(mapContainerId);
+            if (exact) candidates.push(exact);
+        } else {
+            for (const layer of this.geoLayers.values()) {
+                candidates.push(layer);
+            }
+        }
+        for (const candidate of candidates) {
+            if (
+                candidate &&
+                'getBounds' in candidate &&
+                typeof candidate.getBounds === 'function'
+            ) {
+                const bounds = (candidate as leaflet.FeatureGroup).getBounds();
+                if (bounds?.isValid()) {
+                    return [bounds.getSouthWest(), bounds.getNorthEast()];
                 }
-                break;
             }
         }
         return [];
@@ -235,12 +246,7 @@ export class GeoJsonFeatureHandle extends BaseGeoLayer {
             typeof props.unmodeled_residue === 'string'
                 ? props.unmodeled_residue.trim()
                 : '';
-        const rawGmaps = props.google_maps_url;
-        this.googleMapsUrl =
-            typeof rawGmaps === 'string' &&
-            /^https?:\/\//i.test(rawGmaps.trim())
-                ? rawGmaps.trim()
-                : '';
+        this.googleMapsUrl = sanitizeGoogleMapsUrl(props.google_maps_url);
         this.generateId();
     }
 
@@ -273,17 +279,43 @@ export class GeoJsonFeatureHandle extends BaseGeoLayer {
     }
 }
 
+const fileWriteQueues = new Map<string, Promise<unknown>>();
+
+/**
+ * Serialize asynchronous vault writes targeting the same file path so overlapping
+ * `pm:edit` or `appendFeatureToGeoJsonFile` operations execute strictly in order.
+ * @param filePath Vault file path used as the serialization lock key.
+ * @param task Async read-modify-write callback.
+ * @returns Promise resolving to the callback's return value.
+ */
+function withFileWriteLock<T>(
+    filePath: string,
+    task: () => Promise<T>,
+): Promise<T> {
+    const prev = fileWriteQueues.get(filePath) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(task);
+    const cleanup = next.finally(() => {
+        if (fileWriteQueues.get(filePath) === cleanup) {
+            fileWriteQueues.delete(filePath);
+        }
+    });
+    fileWriteQueues.set(filePath, cleanup);
+    return next;
+}
+
 /**
  * Pure helper that splices an edited GeoJSON `Feature` back into its original `GeoJSON`
  * document at `featureIndex` without overwriting sibling features, top-level metadata, or
  * existing feature `properties`.
  *
- * Fixes the critical multi-feature `pm:edit` data-loss bug where editing one geometry in a
- * `FeatureCollection` previously replaced the entire file with a single feature.
+ * Refuses out-of-range indices (throwing an error rather than silently appending a duplicate
+ * or overwriting index 0) and removes stale `bbox` properties whose coordinates are invalidated
+ * by the edit.
  * @param originalGeoJson Existing parsed GeoJSON document (`FeatureCollection` or `Feature`).
  * @param featureIndex Zero-based index of the edited feature inside `FeatureCollection.features`.
  * @param updatedFeature GeoJSON `Feature` produced by Leaflet `layer.toGeoJSON()`.
  * @returns New GeoJSON object with only the targeted feature's geometry/properties updated.
+ * @throws When `originalGeoJson` is missing/unsupported or `featureIndex` is out of range.
  */
 export function spliceEditedFeature(
     originalGeoJson: GeoJSON | null | undefined,
@@ -291,51 +323,163 @@ export function spliceEditedFeature(
     updatedFeature: Feature<Geometry>,
 ): GeoJSON {
     if (!originalGeoJson) {
-        return updatedFeature;
+        throw new Error('Cannot splice edit into empty GeoJSON document.');
+    }
+    if (!Number.isInteger(featureIndex) || featureIndex < 0) {
+        throw new Error(`Invalid GeoJSON feature index: ${featureIndex}`);
     }
     if (originalGeoJson.type === 'FeatureCollection') {
         const features = Array.isArray(originalGeoJson.features)
             ? [...originalGeoJson.features]
             : [];
-        if (featureIndex >= 0 && featureIndex < features.length) {
-            const existing = features[featureIndex];
-            const mergedProps = {
-                ...(existing?.properties ?? {}),
-                ...(updatedFeature.properties ?? {}),
-            };
-            features[featureIndex] = {
-                ...existing,
-                ...updatedFeature,
-                type: 'Feature',
-                geometry: updatedFeature.geometry,
-                properties: mergedProps,
-            };
-            return {
-                ...originalGeoJson,
-                type: 'FeatureCollection',
-                features,
-            };
+        if (featureIndex >= features.length) {
+            throw new Error(
+                `GeoJSON feature index ${featureIndex} is out of bounds (collection has ${features.length} feature(s)).`,
+            );
         }
-        return {
+        const existing = features[featureIndex];
+        const mergedProps = {
+            ...(existing?.properties ?? {}),
+            ...(updatedFeature.properties ?? {}),
+        };
+        const nextFeature: Feature<Geometry> = {
+            ...existing,
+            ...updatedFeature,
+            type: 'Feature',
+            geometry: updatedFeature.geometry,
+            properties: mergedProps,
+        };
+        delete nextFeature.bbox;
+        features[featureIndex] = nextFeature;
+
+        const nextCollection: FeatureCollection = {
             ...originalGeoJson,
             type: 'FeatureCollection',
-            features: [...features, updatedFeature],
+            features,
         };
+        delete nextCollection.bbox;
+        return nextCollection;
     }
     if (originalGeoJson.type === 'Feature') {
+        if (featureIndex !== 0) {
+            throw new Error(
+                `GeoJSON feature index ${featureIndex} is invalid for a standalone Feature.`,
+            );
+        }
         const mergedProps = {
             ...(originalGeoJson.properties ?? {}),
             ...(updatedFeature.properties ?? {}),
         };
-        return {
+        const nextFeature: Feature<Geometry> = {
             ...originalGeoJson,
             ...updatedFeature,
             type: 'Feature',
             geometry: updatedFeature.geometry,
             properties: mergedProps,
         };
+        delete nextFeature.bbox;
+        return nextFeature;
     }
-    return updatedFeature;
+    throw new Error(
+        `Cannot safely splice edited feature into GeoJSON type "${originalGeoJson.type}".`,
+    );
+}
+
+/**
+ * Reconstruct a complete GeoJSON `Feature` from an edited Leaflet child layer, properly
+ * preserving parent `MultiPoint` and `GeometryCollection` geometries when a user drags
+ * or edits one child sub-layer.
+ *
+ * Returns `null` if the edited layer cannot safely reconstruct the original geometry type
+ * (preventing silent replacement of a `MultiPoint` or `GeometryCollection` by a single child).
+ * @param editedLayer Leaflet layer emitted by Geoman `pm:edit`.
+ * @param originalFeature Original GeoJSON `Feature` at `featureIndex` before editing.
+ * @param parentFeatureGroup Parent Leaflet `LayerGroup` owning all child layers of `originalFeature` (required for `MultiPoint` / `GeometryCollection`).
+ * @returns Reconstructed `Feature<Geometry>`, or `null` if unsafe to serialize.
+ */
+export function reconstructEditedFeature(
+    editedLayer: leaflet.Layer,
+    originalFeature: Feature<Geometry> | undefined,
+    parentFeatureGroup?: leaflet.LayerGroup,
+): Feature<Geometry> | null {
+    const origType = originalFeature?.geometry?.type;
+    const toGeoJsonLayer = editedLayer as leaflet.Layer & {
+        toGeoJSON?: () => Feature<Geometry>;
+    };
+
+    if (origType === 'MultiPoint') {
+        if (!parentFeatureGroup) return null;
+        const coordinates: Position[] = [];
+        parentFeatureGroup.eachLayer((child) => {
+            const c = child as leaflet.Layer & {
+                toGeoJSON?: () => Feature<Geometry>;
+            };
+            if (typeof c.toGeoJSON === 'function') {
+                const feat = c.toGeoJSON();
+                if (feat?.geometry?.type === 'Point') {
+                    coordinates.push(feat.geometry.coordinates);
+                }
+            }
+        });
+        if (coordinates.length === 0) return null;
+        return {
+            type: 'Feature',
+            geometry: {
+                type: 'MultiPoint',
+                coordinates,
+            },
+            properties: { ...(originalFeature?.properties ?? {}) },
+        };
+    }
+
+    if (origType === 'GeometryCollection') {
+        if (!parentFeatureGroup) return null;
+        const geometries: Geometry[] = [];
+        const collectGeoms = (group: leaflet.LayerGroup) => {
+            group.eachLayer((child) => {
+                if (child instanceof leaflet.LayerGroup) {
+                    const cGeo = child as leaflet.LayerGroup & {
+                        toGeoJSON?: () => GeoJSON;
+                    };
+                    if (typeof cGeo.toGeoJSON === 'function') {
+                        const gj = cGeo.toGeoJSON();
+                        if (gj?.type === 'Feature' && gj.geometry) {
+                            geometries.push(gj.geometry);
+                            return;
+                        }
+                    }
+                    collectGeoms(child);
+                } else {
+                    const c = child as leaflet.Layer & {
+                        toGeoJSON?: () => Feature<Geometry>;
+                    };
+                    if (typeof c.toGeoJSON === 'function') {
+                        const feat = c.toGeoJSON();
+                        if (feat?.geometry) geometries.push(feat.geometry);
+                    }
+                }
+            });
+        };
+        collectGeoms(parentFeatureGroup);
+        if (geometries.length === 0) return null;
+        return {
+            type: 'Feature',
+            geometry: {
+                type: 'GeometryCollection',
+                geometries,
+            },
+            properties: { ...(originalFeature?.properties ?? {}) },
+        };
+    }
+
+    if (typeof toGeoJsonLayer.toGeoJSON !== 'function') {
+        return null;
+    }
+    const serialized = toGeoJsonLayer.toGeoJSON();
+    if (!serialized || serialized.type !== 'Feature' || !serialized.geometry) {
+        return null;
+    }
+    return serialized;
 }
 
 /**
@@ -387,23 +531,37 @@ export function appendFeatureToGeoJson(
 
 /**
  * Append a newly drawn GeoJSON `Feature` cleanly to an existing standalone `.geojson` vault file
- * without clobbering sibling features or metadata.
+ * without clobbering sibling features or metadata. Operations targeting the same file path are
+ * serialized via an internal write queue, and malformed non-empty files abort with an error
+ * instead of silently overwriting disk contents.
  * @param newFeature Styled RFC 7946 `Feature` to append.
  * @param file Target `.geojson` vault file.
  * @param app Obsidian `App` instance used to read and modify the file.
  * @returns Promise resolving to the updated `FeatureCollection`.
+ * @throws When the existing non-empty `.geojson` file cannot be parsed as valid JSON.
  */
 export async function appendFeatureToGeoJsonFile(
     newFeature: Feature<Geometry>,
     file: TFile,
     app: App,
 ): Promise<FeatureCollection> {
-    const raw = await app.vault.read(file);
-    const parsed =
-        raw.trim().length > 0 ? convertToGeoJson(raw, 'geojson') : null;
-    const updated = appendFeatureToGeoJson(parsed, newFeature);
-    await app.vault.modify(file, JSON.stringify(updated, null, 2) + '\n');
-    return updated;
+    return withFileWriteLock(file.path, async () => {
+        const raw = await app.vault.read(file);
+        const trimmed = raw.trim();
+        let parsed: GeoJSON | null = null;
+        if (trimmed.length > 0) {
+            parsed = convertToGeoJson(trimmed, 'geojson');
+            if (!parsed) {
+                throw new Error(
+                    `Refusing to append to "${file.name}": existing file is not valid GeoJSON.`,
+                );
+            }
+        }
+        const updated = appendFeatureToGeoJson(parsed, newFeature);
+        delete updated.bbox;
+        await app.vault.modify(file, JSON.stringify(updated, null, 2) + '\n');
+        return updated;
+    });
 }
 
 /**
@@ -627,15 +785,17 @@ export async function createGeoJsonInFile(
  * Persist edits to an existing `GeoJsonLayer` back to its backing vault file.
  *
  * Only layers with `sourceType === 'geojson'` are editable; attempting to edit a GPX/KML/TCX
- * layer displays a user `Notice` and exits without modifying disk. When `featureIndex` is supplied
- * and `geojson` is a single `Feature`, {@link spliceEditedFeature} replaces only that index inside
- * `layer.geojson` so sibling features and existing properties are never lost.
+ * layer displays a user `Notice` and exits without modifying disk. When `featureIndex` is supplied,
+ * {@link spliceEditedFeature} replaces only that index (reading the latest on-disk GeoJSON first
+ * for standalone files) and aborts with a `Notice` if the index is invalid or out of bounds.
+ * Writes targeting the same file path are serialized and `layer.geojson` is updated only after
+ * the vault write succeeds.
  * @param layer The existing `GeoJsonLayer` whose backing file should be updated.
  * @param geojson Updated GeoJSON payload (either full document or single edited `Feature` when `featureIndex` is passed).
  * @param _settings Plugin settings (reserved parameter, unused).
  * @param app Obsidian `App` instance used to read and modify the vault file.
  * @param featureIndex Optional 0-based index of the edited feature inside a `FeatureCollection`.
- * @returns Promise resolving once the edit completes or aborts.
+ * @returns Promise resolving to `true` if changes were persisted, or `false` if aborted or failed.
  */
 export async function editGeoJson(
     layer: GeoJsonLayer,
@@ -643,50 +803,86 @@ export async function editGeoJson(
     _settings: PluginSettings,
     app: App,
     featureIndex?: number,
-) {
+): Promise<boolean> {
     if (layer.sourceType !== 'geojson') {
         new Notice(
             'The edit tool currently supports only GeoJSON paths. Your changes will not be saved.',
         );
-        return;
+        return false;
     }
 
-    const payloadToWrite: GeoJSON =
-        typeof featureIndex === 'number' &&
-        geojson?.type === 'Feature' &&
-        layer.geojson
-            ? spliceEditedFeature(layer.geojson, featureIndex, geojson)
-            : geojson;
+    return withFileWriteLock(layer.file.path, async () => {
+        const computePayload = (baseGeoJson: GeoJSON | undefined): GeoJSON => {
+            if (typeof featureIndex !== 'number') {
+                return geojson;
+            }
+            if (geojson?.type !== 'Feature') {
+                throw new Error(
+                    'Feature-level edit requires a GeoJSON Feature payload.',
+                );
+            }
+            return spliceEditedFeature(baseGeoJson, featureIndex, geojson);
+        };
 
-    if (layer.fileLocation) {
-        // Step 1: delete the GeoJson from the file
-        const fileContent = await app.vault.read(layer.file);
-        const contentBeforeGeoJson = fileContent.substring(
-            0,
-            layer.fileLocation,
-        );
-        const contentAfterGeoJson = fileContent.substring(layer.fileLocation);
-        // Find the GeoJSON to remove
-        const match = contentAfterGeoJson.match(regex.INLINE_GEOJSON);
-        if (!match) {
-            console.warn(
-                `No GeoJSON block found at the specified location in ${layer.file.name}`,
+        try {
+            if (layer.fileLocation) {
+                const fileContent = await app.vault.read(layer.file);
+                const contentBeforeGeoJson = fileContent.substring(
+                    0,
+                    layer.fileLocation,
+                );
+                const contentAfterGeoJson = fileContent.substring(
+                    layer.fileLocation,
+                );
+                const match = contentAfterGeoJson.match(regex.INLINE_GEOJSON);
+                if (!match) {
+                    console.warn(
+                        `No GeoJSON block found at the specified location in ${layer.file.name}`,
+                    );
+                    return false;
+                }
+                const diskBlock = match.groups?.content
+                    ? convertToGeoJson(match.groups.content, 'geojson')
+                    : null;
+                const payloadToWrite = computePayload(
+                    diskBlock ?? layer.geojson,
+                );
+                const matchEnd = match[0].length;
+                const newContent =
+                    contentBeforeGeoJson +
+                    geoJsonString(payloadToWrite, layer.tags) +
+                    contentAfterGeoJson.substring(matchEnd);
+                await app.vault.modify(layer.file, newContent);
+                layer.geojson = payloadToWrite;
+                return true;
+            }
+
+            let baseGeoJson: GeoJSON | undefined = layer.geojson;
+            if (typeof featureIndex === 'number') {
+                const diskRaw = await app.vault.read(layer.file);
+                if (typeof diskRaw === 'string' && diskRaw.trim().length > 0) {
+                    const parsedDisk = convertToGeoJson(diskRaw, 'geojson');
+                    if (parsedDisk) {
+                        baseGeoJson = parsedDisk;
+                    }
+                }
+            }
+            const payloadToWrite = computePayload(baseGeoJson);
+            const serialized =
+                typeof featureIndex === 'number'
+                    ? JSON.stringify(payloadToWrite, null, 2) + '\n'
+                    : JSON.stringify(payloadToWrite);
+            await app.vault.modify(layer.file, serialized);
+            layer.geojson = payloadToWrite;
+            return true;
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            console.error(
+                `Failed to save GeoJSON edit to ${layer.file.name}:`,
+                err,
             );
-            return;
+            new Notice(`Could not save GeoJSON edit: ${msg}`);
+            return false;
         }
-        const matchEnd = match[0].length;
-        const newContent =
-            contentBeforeGeoJson +
-            geoJsonString(payloadToWrite, layer.tags) +
-            contentAfterGeoJson.substring(matchEnd);
-        layer.geojson = payloadToWrite;
-        await app.vault.modify(layer.file, newContent);
-    } else {
-        layer.geojson = payloadToWrite;
-        const serialized =
-            typeof featureIndex === 'number'
-                ? JSON.stringify(payloadToWrite, null, 2) + '\n'
-                : JSON.stringify(payloadToWrite);
-        await app.vault.modify(layer.file, serialized);
-    }
+    });
 }

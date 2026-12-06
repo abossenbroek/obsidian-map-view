@@ -17,6 +17,7 @@
     import { FloatingPath } from '../floatingPath';
     import {
         extractElevationProfile,
+        sanitizeGoogleMapsUrl,
         type ElevationProfilePoint,
     } from '../cartography/geojsonStyleResolver';
     import * as utils from '../utils';
@@ -443,12 +444,13 @@
     }
 
     function openGoogleMaps() {
-        if (googleMapsUrl) {
-            window.open(googleMapsUrl, '_blank', 'noopener,noreferrer');
+        const safeUrl = sanitizeGoogleMapsUrl(googleMapsUrl);
+        if (safeUrl) {
+            window.open(safeUrl, '_blank', 'noopener,noreferrer');
             return;
         }
         if (!coords) return;
-        const url = `https://maps.google.com/?q=${coords.lat.toFixed(6)},${coords.lng.toFixed(6)}`;
+        const url = `https://www.google.com/maps/search/?api=1&query=${coords.lat.toFixed(6)},${coords.lng.toFixed(6)}`;
         window.open(url, '_blank', 'noopener,noreferrer');
     }
 </script>

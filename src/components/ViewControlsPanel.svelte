@@ -101,12 +101,13 @@
     }
 
     $effect(() => {
+        const snapshot = $state.snapshot(mapState);
         const considerAutoFit = statesDifferOnlyInQuery(
-            mapState,
+            snapshot,
             previousState,
         );
-        if (!areStatesEqual(mapState, view.getState(), view.display?.map)) {
-            view.internalSetViewState(mapState, false, considerAutoFit);
+        if (!areStatesEqual(snapshot, view.getState(), view.display?.map)) {
+            view.internalSetViewState(snapshot, false, considerAutoFit);
         }
         // If the new state matches an existing preset, select that preset.
         const preset = findPresetIndexForCurrentState().toString();
@@ -115,7 +116,7 @@
         const untrackedSelectedPreset = untrack(() => selectedPreset);
         if (preset !== untrackedSelectedPreset)
             selectedPreset = preset.toString();
-        previousState = copyState(mapState);
+        previousState = copyState(snapshot);
     });
 
     $effect(() => {
@@ -127,7 +128,16 @@
         editModeTools.markerShape = editMarkerShape;
         editModeTools.fovDrawMode = editFovDrawMode;
         editModeTools.fovCameraFormat = editFovFormat;
-        editModeTools.fovFocalLengthMm = Number(editFovFocalMm) || 150;
+        editModeTools.fovFocalLengthMm = Math.min(
+            2000,
+            Math.max(10, Number(editFovFocalMm) || 150),
+        );
+        editModeTools.onFovDrawModeChange = (active: boolean) => {
+            editFovDrawMode = active;
+        };
+        if (!editFovDrawMode || !mapState?.editMode) {
+            view?.cancelFovDraw?.();
+        }
         if (view?.display?.map?.pm) {
             view.display.map.pm.setGlobalOptions({
                 pathOptions: {
@@ -278,7 +288,10 @@
         const presetIndex = parseInt(selectedPreset);
         if (presetIndex > -1) {
             const chosenPreset: MapState = presets[presetIndex];
-            const mergedState = mergeStates(mapState, chosenPreset);
+            const mergedState = mergeStates(
+                $state.snapshot(mapState),
+                chosenPreset,
+            );
             mapState = { ...mergedState };
         }
     }
@@ -286,7 +299,7 @@
     async function presetSaveAs() {
         const dialog = new NewPresetDialog(
             app,
-            mapState,
+            $state.snapshot(mapState),
             plugin,
             settings,
             (index: string) => {
@@ -309,7 +322,7 @@
     }
 
     async function saveAsDefault() {
-        const newDefault = { ...mapState, name: 'Default' };
+        const newDefault = { ...$state.snapshot(mapState), name: 'Default' };
         settings.defaultState = newDefault;
         view.defaultState = newDefault;
         presets = [view.defaultState, ...(settings.savedStates || [])];
@@ -326,7 +339,7 @@
     }
 
     async function openButtonClick(ev: MouseEvent) {
-        const state = mapState;
+        const state = $state.snapshot(mapState);
         state.followActiveNote = false;
         state.autoFit = false;
         plugin.openMapWithState(
@@ -338,7 +351,7 @@
 
     async function saveButton() {
         view.updateCodeBlockCallback();
-        lastSavedState = mapState;
+        lastSavedState = copyState($state.snapshot(mapState));
     }
 
     // Return true if the two states are identical except their query field

@@ -26,6 +26,7 @@ export function buildPatternId(
     scopePrefix = 'mv',
 ): string {
     const safePrefix = scopePrefix.replace(/[^a-zA-Z0-9_-]/g, '');
+    const safePattern = String(config.pattern).replace(/[^a-zA-Z0-9_-]/g, '');
     const safeColor = (sanitizeCssColor(config.color) || '#2563eb').replace(
         /[^a-zA-Z0-9]/g,
         '',
@@ -34,7 +35,7 @@ export function buildPatternId(
     const opacityPct = Math.round(
         clampNumber(config.opacity, 0, 1, 0.55) * 100,
     );
-    return `${safePrefix}-pat-${config.pattern}-${safeColor}-${spacing}-${opacityPct}`;
+    return `${safePrefix}-pat-${safePattern}-${safeColor}-${spacing}-${opacityPct}`;
 }
 
 /**
@@ -137,12 +138,11 @@ export class SvgPatternRegistry {
      * @returns CSS `url(#<patternId>)` fill reference, or `null` if the registry is not attached.
      */
     public registerPattern(config: ResolvedPatternConfig): string | null {
+        if (!this.defsEl) return null;
         const id = buildPatternId(config, this.scopePrefix);
         if (!this.registered.has(id)) {
             this.registered.set(id, config);
-            if (this.defsEl) {
-                this.appendPatternElement(id, config);
-            }
+            this.appendPatternElement(id, config);
         }
         return `url(#${id})`;
     }

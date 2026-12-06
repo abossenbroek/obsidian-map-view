@@ -97,7 +97,7 @@ export class Query {
             )
             .replace(regex.TAG_NAME_WITH_HEADER_AND_WILDCARD, '"tag:$1"')
             .replace(regex.DISTANCEFROM_QUERY_WITH_HEADER, '"distancefrom:$1"')
-            .replace(/geom:([a-zA-Z0-9_-]+)/gi, '"geom:$1"')
+            .replace(/(^|[\s(])geom:([a-zA-Z0-9_-]+)/gi, '$1"geom:$2"')
             .replace(/^\[(")(.+?)\1:/, "['$2':")
             .replace(/:(")(.+)?\1\]/, ":'$2']");
         return protectedString.replace(
@@ -109,6 +109,10 @@ export class Query {
     /**
      * Evaluate the compiled RPN expression against a geographic layer (and optionally a specific GeoJSON feature).
      * Empty queries unconditionally return `true`.
+     *
+     * When `feature` is omitted and `layer` is a `GeoJsonLayer` holding a `FeatureCollection`,
+     * evaluates the compiled expression per feature (`features.some(...)`) so compound `AND`
+     * clauses only match when a single feature satisfies all predicates simultaneously.
      * @param layer Candidate `BaseGeoLayer` to test.
      * @param feature Optional GeoJSON `Feature` evaluated when testing individual sub-features of a `GeoJsonLayer`.
      * @returns `true` if `layer` (and optional `feature`) satisfies the query; otherwise `false`.
@@ -116,6 +120,30 @@ export class Query {
      */
     testLayer(layer: BaseGeoLayer, feature?: Feature<Geometry>): boolean {
         if (this.queryEmpty) return true;
+        if (
+            !feature &&
+            layer instanceof GeoJsonLayer &&
+            layer.geojson?.type === 'FeatureCollection' &&
+            Array.isArray(layer.geojson.features) &&
+            layer.geojson.features.length > 0
+        ) {
+            return layer.geojson.features.some((f) =>
+                this.evaluateRpn(layer, f),
+            );
+        }
+        return this.evaluateRpn(layer, feature);
+    }
+
+    /**
+     * Execute the compiled postfix RPN stack against `layer` and an optional specific GeoJSON `feature`.
+     * @param layer Candidate `BaseGeoLayer`.
+     * @param feature Optional GeoJSON `Feature`.
+     * @returns Boolean evaluation result.
+     */
+    private evaluateRpn(
+        layer: BaseGeoLayer,
+        feature?: Feature<Geometry>,
+    ): boolean {
         const toBool = (s: string) => {
             return s === 'true';
         };
@@ -442,7 +470,18 @@ export class Query {
  * @throws When `value` is an unsupported type (such as a plain object or `undefined`).
  */
 export function normalizePropertyValues(value: unknown): string[] {
-    if (Array.isArray(value)) return value.flatMap(normalizePropertyValues);
+    if (Array.isArray(value)) {
+        return value.flatMap((item) => {
+            if (
+                item !== null &&
+                typeof item === 'object' &&
+                !Array.isArray(item)
+            ) {
+                return [];
+            }
+            return normalizePropertyValues(item);
+        });
+    }
     if (value === null) return ['null'];
     if (typeof value === 'string') return [value.toLowerCase()];
     if (typeof value === 'boolean' || typeof value === 'number')

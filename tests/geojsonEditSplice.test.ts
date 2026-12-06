@@ -1,13 +1,15 @@
 import type { Feature, FeatureCollection, Geometry } from 'geojson';
+import * as leaflet from 'leaflet';
 import {
     appendFeatureToGeoJson,
     appendFeatureToGeoJsonFile,
     editGeoJson,
     GeoJsonLayer,
+    reconstructEditedFeature,
     spliceEditedFeature,
 } from 'src/geojsonLayer';
 import type { PluginSettings } from 'src/settings';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { makeApp, makeFile } from './testHelpers';
 
 const MULTI_FEATURE_COLLECTION: FeatureCollection = {
@@ -187,5 +189,162 @@ describe('spliceEditedFeature (multi-feature pm:edit data-loss fix)', () => {
         );
         expect(upgraded.type).toBe('FeatureCollection');
         expect(upgraded.features).toHaveLength(2);
+    });
+
+    it('refuses out-of-range featureIndex instead of appending duplicates or corrupting files', async () => {
+        expect(() =>
+            spliceEditedFeature(MULTI_FEATURE_COLLECTION, 99, {
+                type: 'Feature',
+                geometry: { type: 'Point', coordinates: [29.1, -26.5] },
+                properties: {},
+            }),
+        ).toThrow(/out of bounds/i);
+
+        const { app } = makeApp();
+        const layer = new GeoJsonLayer(makeFile('pipelines.geojson'));
+        layer.sourceType = 'geojson';
+        layer.geojson = MULTI_FEATURE_COLLECTION;
+
+        const saved = await editGeoJson(
+            layer,
+            {
+                type: 'Feature',
+                geometry: { type: 'Point', coordinates: [29.1, -26.5] },
+                properties: {},
+            },
+            {} as PluginSettings,
+            app,
+            99,
+        );
+        expect(saved).toBe(false);
+        expect(app.vault.modify).not.toHaveBeenCalled();
+    });
+
+    it('strips stale bbox on edited features and collections', () => {
+        const withBbox: FeatureCollection = {
+            ...MULTI_FEATURE_COLLECTION,
+            bbox: [29.0, -26.6, 29.3, -26.4],
+            features: [
+                {
+                    ...MULTI_FEATURE_COLLECTION.features[0],
+                    bbox: [29.1, -26.5, 29.2, -26.5],
+                },
+                ...MULTI_FEATURE_COLLECTION.features.slice(1),
+            ],
+        };
+        const result = spliceEditedFeature(withBbox, 0, {
+            type: 'Feature',
+            geometry: {
+                type: 'LineString',
+                coordinates: [
+                    [29.1, -26.5],
+                    [29.5, -26.2],
+                ],
+            },
+            properties: {},
+        }) as FeatureCollection;
+        expect(result.bbox).toBeUndefined();
+        expect(result.features[0].bbox).toBeUndefined();
+    });
+
+    it('reconstructs full MultiPoint and GeometryCollection geometries when editing a single child layer', () => {
+        const origMultiPoint: Feature<Geometry> = {
+            type: 'Feature',
+            geometry: {
+                type: 'MultiPoint',
+                coordinates: [
+                    [29.1, -26.5],
+                    [29.2, -26.6],
+                ],
+            },
+            properties: { name: 'Monitoring Pair' },
+        };
+        const m1 = leaflet.marker([-26.51, 29.11]);
+        const m2 = leaflet.marker([-26.6, 29.2]);
+        const mpGroup = leaflet.layerGroup([m1, m2]);
+
+        const reconstructedMp = reconstructEditedFeature(
+            m1,
+            origMultiPoint,
+            mpGroup,
+        );
+        expect(reconstructedMp).not.toBeNull();
+        expect(reconstructedMp!.geometry.type).toBe('MultiPoint');
+        expect((reconstructedMp!.geometry as any).coordinates).toEqual([
+            [29.11, -26.51],
+            [29.2, -26.6],
+        ]);
+        expect(reconstructedMp?.properties?.name).toBe('Monitoring Pair');
+        // Without parent group, refuses to clobber MultiPoint with a single Point
+        expect(reconstructEditedFeature(m1, origMultiPoint)).toBeNull();
+
+        const origGeomCol: Feature<Geometry> = {
+            type: 'Feature',
+            geometry: {
+                type: 'GeometryCollection',
+                geometries: [
+                    { type: 'Point', coordinates: [29.1, -26.5] },
+                    {
+                        type: 'LineString',
+                        coordinates: [
+                            [29.1, -26.5],
+                            [29.2, -26.6],
+                        ],
+                    },
+                ],
+            },
+            properties: { name: 'Composite Site' },
+        };
+        const line = leaflet.polyline([
+            [-26.5, 29.1],
+            [-26.65, 29.25],
+        ]);
+        const gcGroup = leaflet.layerGroup([m1, line]);
+        const reconstructedGc = reconstructEditedFeature(
+            line,
+            origGeomCol,
+            gcGroup,
+        );
+        expect(reconstructedGc).not.toBeNull();
+        expect(reconstructedGc!.geometry.type).toBe('GeometryCollection');
+        expect((reconstructedGc!.geometry as any).geometries).toHaveLength(2);
+    });
+
+    it('serializes concurrent appendFeatureToGeoJsonFile calls so neither feature is lost', async () => {
+        let disk = JSON.stringify(MULTI_FEATURE_COLLECTION);
+        const { app } = makeApp();
+        (app.vault.read as any) = vi.fn(async () => {
+            await new Promise((r) => setTimeout(r, 5));
+            return disk;
+        });
+        (app.vault.modify as any) = vi.fn(async (_f: unknown, next: string) => {
+            disk = next;
+        });
+
+        const file = makeFile('concurrent.geojson');
+        const fA: Feature<Geometry> = {
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [29.4, -26.7] },
+            properties: { name: 'Feature A' },
+        };
+        const fB: Feature<Geometry> = {
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [29.5, -26.8] },
+            properties: { name: 'Feature B' },
+        };
+
+        await Promise.all([
+            appendFeatureToGeoJsonFile(fA, file, app),
+            appendFeatureToGeoJsonFile(fB, file, app),
+        ]);
+
+        const finalDoc = JSON.parse(disk) as FeatureCollection;
+        expect(finalDoc.features).toHaveLength(5);
+        expect(finalDoc.features.map((f) => f.properties?.name)).toContain(
+            'Feature A',
+        );
+        expect(finalDoc.features.map((f) => f.properties?.name)).toContain(
+            'Feature B',
+        );
     });
 });

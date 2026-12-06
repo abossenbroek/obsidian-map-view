@@ -56,6 +56,8 @@ export type EditModeTools = {
     fovCameraFormat: CameraFormat;
     /** Lens focal length in millimeters used by FOV wedge drawing mode. */
     fovFocalLengthMm: number;
+    /** Optional callback invoked by `MapContainer` to keep Svelte UI synced when FOV draw completes or cancels. */
+    onFovDrawModeChange?: (active: boolean) => void;
 };
 
 type ViewControlsPanelInstance = {

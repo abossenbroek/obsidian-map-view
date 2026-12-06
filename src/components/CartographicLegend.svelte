@@ -1,3 +1,7 @@
+<script module lang="ts">
+    let nextLegendInstanceId = 1;
+</script>
+
 <script lang="ts">
     import { setIcon } from 'obsidian';
     import { untrack } from 'svelte';
@@ -7,6 +11,8 @@
         buildPatternId,
         buildPatternSvgMarkup,
     } from '../cartography/svgPatterns';
+
+    const legendInstanceId = nextLegendInstanceId++;
 
     let { initialEntries, onClose } = $props<{
         initialEntries: LegendEntry[];
@@ -36,7 +42,7 @@
 
     function swatchPatternId(entry: LegendEntry, idx: number): string {
         if (!entry.pattern) return '';
-        return buildPatternId(entry.pattern, `mvleg${idx}`);
+        return buildPatternId(entry.pattern, `mvleg${legendInstanceId}_${idx}`);
     }
 </script>
 

@@ -1,3 +1,4 @@
+import * as leaflet from 'leaflet';
 import {
     buildFovWedgeGeoJsonFeature,
     buildFovWedgePoints,
@@ -5,6 +6,7 @@ import {
     CAMERA_GATES,
     computeFrameWidthKm,
     computeHorizontalFovDeg,
+    createFovOverlayGroup,
     destinationPoint,
     extractFovSpecFromProperties,
     geodesicDistanceAndBearing,
@@ -32,8 +34,15 @@ describe('fovGeometry (4x5, 6x7, IQ3 100, 35mm optical & geodesic math)', () => 
         expect(computeHorizontalFovDeg('4x5', 300)).toBeCloseTo(22.62, 2);
         // 6x7 (70 mm gate) 150mm -> 2 * atan(35/150) = 26.268°
         expect(computeHorizontalFovDeg('6x7', 150)).toBeCloseTo(26.27, 2);
-        // IQ3 100 (53.7 mm gate) 150mm -> 20.30°
+        // IQ3 100 (53.7 mm gate): 150mm, 600mm, 800mm, 1200mm
         expect(computeHorizontalFovDeg('iq3-100', 150)).toBeCloseTo(20.3, 2);
+        expect(computeHorizontalFovDeg('iq3-100', 600)).toBeCloseTo(5.12, 2);
+        expect(computeHorizontalFovDeg('iq3-100', 800)).toBeCloseTo(3.84, 2);
+        expect(computeHorizontalFovDeg('iq3-100', 1200)).toBeCloseTo(2.56, 2);
+        // 4x5 super-telephoto checks: 600mm -> 11.42°, 800mm -> 8.58°, 1200mm -> 5.72°
+        expect(computeHorizontalFovDeg('4x5', 600)).toBeCloseTo(11.42, 2);
+        expect(computeHorizontalFovDeg('4x5', 800)).toBeCloseTo(8.58, 2);
+        expect(computeHorizontalFovDeg('4x5', 1200)).toBeCloseTo(5.72, 2);
         // 35mm super-telephotos: 600mm -> 3.437°, 800mm -> 2.578°, 1200mm -> 1.719°
         expect(computeHorizontalFovDeg('35mm', 600)).toBeCloseTo(3.44, 2);
         expect(computeHorizontalFovDeg('35mm', 800)).toBeCloseTo(2.58, 2);
@@ -56,7 +65,8 @@ describe('fovGeometry (4x5, 6x7, IQ3 100, 35mm optical & geodesic math)', () => 
             );
         expect(distanceKm).toBeCloseTo(59.4, 2);
         expect(bearingDeg).toBeCloseTo(58.0, 1);
-        expect(backAzimuthDeg).toBeCloseTo(238.0, 1);
+        // True spherical reverse bearing at 26.55°S includes ~-0.22° meridian convergence
+        expect(backAzimuthDeg).toBeCloseTo(237.78, 1);
     });
 
     it('computes projected frame width at target distance (1200mm on 35mm at 60 km ≈ 1.80 km)', () => {
@@ -95,6 +105,50 @@ describe('fovGeometry (4x5, 6x7, IQ3 100, 35mm optical & geodesic math)', () => 
         // RFC 7946 [lng, lat] order verified
         expect(feature.geometry.coordinates[0][0][0]).toBeCloseTo(29.18, 4);
         expect(feature.geometry.coordinates[0][0][1]).toBeCloseTo(-26.55, 4);
+
+        // RFC 7946 §3.1.6 counter-clockwise (CCW) exterior ring winding verified (signed shoelace area > 0)
+        const coords = feature.geometry.coordinates[0];
+        let signedArea2 = 0;
+        for (let i = 0; i < coords.length - 1; i++) {
+            signedArea2 +=
+                coords[i][0] * coords[i + 1][1] -
+                coords[i + 1][0] * coords[i][1];
+        }
+        expect(signedArea2).toBeGreaterThan(0);
+    });
+
+    it('computes true spherical reverse bearing on long east-west high-latitude rays', () => {
+        // At 60°N going due East (90°) for 1000 km, meridian convergence makes true reverse bearing != 270°
+        const dest = destinationPoint(60.0, 10.0, 90.0, 1000);
+        const { bearingDeg, backAzimuthDeg } = geodesicDistanceAndBearing(
+            60.0,
+            10.0,
+            dest.lat,
+            dest.lng,
+        );
+        expect(bearingDeg).toBeCloseTo(90.0, 1);
+        expect(Math.abs(backAzimuthDeg - 270.0)).toBeGreaterThan(5);
+    });
+
+    it('rejects generic bare bearing, caps rangeRadiiKm at 8, and marks every overlay layer pmIgnore: true', () => {
+        expect(extractFovSpecFromProperties({ bearing: 120 })).toBeNull();
+
+        const capped = extractFovSpecFromProperties({
+            fov_bearing_deg: 90,
+            range_radii_km: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        });
+        expect(capped?.rangeRadiiKm).toHaveLength(8);
+
+        const overlay = createFovOverlayGroup(
+            leaflet.latLng(-26.55, 29.18),
+            capped!,
+        );
+        let layerCount = 0;
+        overlay.eachLayer((l) => {
+            layerCount++;
+            expect((l.options as { pmIgnore?: boolean }).pmIgnore).toBe(true);
+        });
+        expect(layerCount).toBeGreaterThan(2);
     });
 
     it('auto-recognizes existing studio vault camera/sightline properties', () => {

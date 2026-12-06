@@ -1,15 +1,35 @@
-import type { Feature, Geometry } from 'geojson';
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('leaflet', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('leaflet')>();
+    return {
+        ...actual,
+        ExtraMarkers: {
+            icon: (options: any) => ({
+                createIcon: (): HTMLElement | null => null,
+                createShadow: (): HTMLElement | null => null,
+                options,
+            }),
+        },
+    };
+});
+
+import type { Feature, Geometry, Point } from 'geojson';
+import * as leaflet from 'leaflet';
 import { App } from 'obsidian';
 import {
     buildGeometricShapeSvg,
+    CARTOGRAPHY_PANE_ZINDEX,
     CARTOGRAPHY_PANES,
     clampNumber,
+    createGeoJsonPointLayer,
     extractFeatureDescription,
     extractFeatureGroup,
     extractFeatureTitle,
     resolveFeaturePathOptions,
     resolveFeatureStyle,
     sanitizeDashArray,
+    sanitizeGoogleMapsUrl,
 } from 'src/cartography/geojsonStyleResolver';
 import {
     buildCartographicLegendEntries,
@@ -17,8 +37,8 @@ import {
     isFeatureHiddenByState,
 } from 'src/cartography/layerSummary';
 import { GeoJsonFeatureHandle, GeoJsonLayer } from 'src/geojsonLayer';
-import { Query } from 'src/query';
-import { describe, expect, it } from 'vitest';
+import { IconFactory } from 'src/markerIcons';
+import { normalizePropertyValues, Query } from 'src/query';
 import { makeApp, makeFile } from './testHelpers';
 
 describe('geojsonStyleResolver', () => {
@@ -360,5 +380,136 @@ describe('Query GeoJSON [prop:val] and geom: operators', () => {
                 '[evidence_tier:evidence]',
             ).testLayer(handle),
         ).toBe(true);
+
+        // Compound AND across a FeatureCollection MUST evaluate per-feature (never cross-matching Feature 0 + Feature 1)
+        const crossMatchQuery = new Query(
+            app as unknown as App,
+            '[corridor_class:water_slurry] AND [location:underground]',
+        );
+        expect(crossMatchQuery.testLayer(layer)).toBe(false);
+
+        // Array-of-objects properties must not throw in normalizePropertyValues
+        expect(normalizePropertyValues([{ id: 1 }, 'verified', 42])).toEqual([
+            'verified',
+            '42',
+        ]);
+
+        // Quote-safe geom: does not corrupt [geom:line] property queries
+        const propGeomQuery = new Query(app as unknown as App, '[geom:line]');
+        expect(propGeomQuery.testLayer(layer)).toBe(false);
+    });
+});
+
+describe('Leaflet pointToLayer style isolation, pin symbols, z-index & Google Maps URL allowlist', () => {
+    it('preserves dot fillOpacity > 0 and none opacity === 0 when rendered through real L.geoJSON()', () => {
+        const fc = {
+            type: 'FeatureCollection' as const,
+            features: [
+                {
+                    type: 'Feature' as const,
+                    geometry: {
+                        type: 'Point' as const,
+                        coordinates: [29.18, -26.51],
+                    },
+                    properties: {
+                        role: 'trajectory_node',
+                        stroke: '#d9480f',
+                    },
+                },
+                {
+                    type: 'Feature' as const,
+                    geometry: {
+                        type: 'Point' as const,
+                        coordinates: [29.2, -26.52],
+                    },
+                    properties: {
+                        'marker-shape': 'none',
+                    },
+                },
+            ],
+        };
+        const iconFactory = new IconFactory({} as any);
+        const layers: leaflet.CircleMarker[] = [];
+
+        leaflet.geoJSON(fc, {
+            style: (feature) => {
+                const gType = feature?.geometry?.type;
+                if (gType === 'Point' || gType === 'MultiPoint') return {};
+                return resolveFeatureStyle(feature).pathOptions;
+            },
+            pointToLayer: (feature: Feature<Point>, latlng: leaflet.LatLng) => {
+                const resolved = resolveFeatureStyle(feature);
+                const pt = createGeoJsonPointLayer(
+                    latlng,
+                    resolved,
+                    iconFactory,
+                );
+                layers.push(pt as leaflet.CircleMarker);
+                return pt;
+            },
+        });
+
+        expect(layers).toHaveLength(2);
+        // trajectory_node dot keeps fillOpacity > 0 and radius 4.5
+        expect(layers[0].options.radius).toBe(4.5);
+        expect(layers[0].options.fillOpacity).toBeGreaterThan(0);
+        // marker-shape: none stays completely hidden and non-interactive
+        expect(layers[1].options.opacity).toBe(0);
+        expect(layers[1].options.fillOpacity).toBe(0);
+        expect(layers[1].options.interactive).toBe(false);
+        expect(CARTOGRAPHY_PANE_ZINDEX[CARTOGRAPHY_PANES.GEOJSON_POINTS]).toBe(
+            550,
+        );
+    });
+
+    it('renders non-FA marker-symbol ("1", "B2", "🏭") on pin shape without falling back to ❓', () => {
+        const iconFactory = new IconFactory({} as any);
+        for (const sym of ['1', 'B2', '🏭']) {
+            const feat: Feature<Point> = {
+                type: 'Feature',
+                geometry: { type: 'Point', coordinates: [29.18, -26.51] },
+                properties: {
+                    'marker-shape': 'pin',
+                    'marker-color': '#d9480f',
+                    'marker-symbol': sym,
+                },
+            };
+            const resolved = resolveFeatureStyle(feat);
+            const marker = createGeoJsonPointLayer(
+                leaflet.latLng(-26.51, 29.18),
+                resolved,
+                iconFactory,
+            ) as leaflet.Marker;
+            const inner = String(
+                (marker.options.icon?.options as { innerHTML?: string })
+                    ?.innerHTML ?? '',
+            );
+            expect(inner).toContain(sym);
+            expect(inner).not.toContain('❓');
+        }
+    });
+
+    it('strictly allowlists HTTPS Google Maps hosts and rejects untrusted URLs', () => {
+        expect(
+            sanitizeGoogleMapsUrl('https://maps.google.com/?q=-26.51,29.18'),
+        ).toBe('https://maps.google.com/?q=-26.51,29.18');
+        expect(
+            sanitizeGoogleMapsUrl(
+                'https://www.google.com/maps/place/-26.51,29.18',
+            ),
+        ).toBe('https://www.google.com/maps/place/-26.51,29.18');
+        expect(sanitizeGoogleMapsUrl('https://maps.app.goo.gl/abc123')).toBe(
+            'https://maps.app.goo.gl/abc123',
+        );
+        expect(
+            sanitizeGoogleMapsUrl('http://maps.google.com/?q=-26.51,29.18'),
+        ).toBe('');
+        expect(sanitizeGoogleMapsUrl('https://evil.example.com/phish')).toBe(
+            '',
+        );
+        expect(sanitizeGoogleMapsUrl('https://www.google.com/search?q=x')).toBe(
+            '',
+        );
+        expect(sanitizeGoogleMapsUrl('javascript:alert(1)')).toBe('');
     });
 });

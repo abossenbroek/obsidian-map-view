@@ -1,5 +1,6 @@
 <script lang="ts">
     import { setIcon } from 'obsidian';
+    import { onDestroy } from 'svelte';
     import type { LayerFileSummary } from '../cartography/layerSummary';
     import type { MapState } from '../mapState';
 
@@ -24,6 +25,15 @@
     }>();
 
     let expandedFiles = $state<Record<string, boolean>>({});
+    let draftOpacities = $state<Record<string, number>>({});
+    const opacityTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+    onDestroy(() => {
+        for (const timer of opacityTimers.values()) {
+            clearTimeout(timer);
+        }
+        opacityTimers.clear();
+    });
 
     function lucideIcon(node: HTMLElement, name: string) {
         setIcon(node, name);
@@ -40,8 +50,36 @@
     }
 
     function getOpacityPercent(filePath: string): number {
+        if (typeof draftOpacities[filePath] === 'number') {
+            return draftOpacities[filePath];
+        }
         const val = mapState?.layerOpacities?.[filePath];
         return typeof val === 'number' ? Math.round(val * 100) : 100;
+    }
+
+    function scheduleOpacityCommit(
+        filePath: string,
+        percent: number,
+        immediate = false,
+    ) {
+        draftOpacities = { ...draftOpacities, [filePath]: percent };
+        const existing = opacityTimers.get(filePath);
+        if (existing) {
+            clearTimeout(existing);
+            opacityTimers.delete(filePath);
+        }
+        const commit = () => {
+            opacityTimers.delete(filePath);
+            const nextDrafts = { ...draftOpacities };
+            delete nextDrafts[filePath];
+            draftOpacities = nextDrafts;
+            onOpacityChange(filePath, percent / 100);
+        };
+        if (immediate) {
+            commit();
+        } else {
+            opacityTimers.set(filePath, setTimeout(commit, 70));
+        }
     }
 
     function toggleExpand(filePath: string) {
@@ -149,12 +187,22 @@
                             disabled={fileHidden}
                             aria-label={`Opacity for ${file.displayName}`}
                             oninput={(ev) =>
-                                onOpacityChange(
+                                scheduleOpacityCommit(
                                     file.filePath,
                                     Number(
                                         (ev.currentTarget as HTMLInputElement)
                                             .value,
-                                    ) / 100,
+                                    ),
+                                    false,
+                                )}
+                            onchange={(ev) =>
+                                scheduleOpacityCommit(
+                                    file.filePath,
+                                    Number(
+                                        (ev.currentTarget as HTMLInputElement)
+                                            .value,
+                                    ),
+                                    true,
                                 )}
                         />
                         <span class="mv-layer-opacity-val">{opacityPct}%</span>
