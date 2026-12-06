@@ -26,6 +26,94 @@ import {
     VectorProtocolRegistry,
 } from '../src/vector/pmtilesSource';
 
+function makeValidPmtilesV3Archive(
+    tilePayload: Uint8Array = new Uint8Array([0x1a, 0x05, 0x77, 0x61, 0x74]),
+): { bytes: Uint8Array; tileDataOffset: number; tileDataLength: number } {
+    // 1-entry root directory for tile 0/0/0 (tileId=0, runLength=1, length=tilePayload.byteLength, offset=0 -> varint 1)
+    const rootDir = new Uint8Array([1, 0, 1, tilePayload.byteLength, 1]);
+    const jsonMetadata = new TextEncoder().encode(
+        JSON.stringify({ name: 'test', vector_layers: [{ id: 'water' }] }),
+    );
+    const rootDirOffset = 127;
+    const jsonMetadataOffset = rootDirOffset + rootDir.byteLength;
+    const tileDataOffset = jsonMetadataOffset + jsonMetadata.byteLength;
+    const totalLength = tileDataOffset + tilePayload.byteLength;
+
+    const bytes = new Uint8Array(totalLength);
+    const view = new DataView(bytes.buffer);
+    const writeUint64 = (byteOffset: number, value: number) => {
+        view.setUint32(byteOffset, value >>> 0, true);
+        view.setUint32(byteOffset + 4, Math.floor(value / 2 ** 32) >>> 0, true);
+    };
+
+    bytes.set(new TextEncoder().encode('PMTiles'), 0);
+    view.setUint8(7, 3); // specVersion = 3
+    writeUint64(8, rootDirOffset);
+    writeUint64(16, rootDir.byteLength);
+    writeUint64(24, jsonMetadataOffset);
+    writeUint64(32, jsonMetadata.byteLength);
+    writeUint64(40, 0); // leafDirectoryOffset
+    writeUint64(48, 0); // leafDirectoryLength
+    writeUint64(56, tileDataOffset);
+    writeUint64(64, tilePayload.byteLength);
+    writeUint64(72, 1); // numAddressedTiles
+    writeUint64(80, 1); // numTileEntries
+    writeUint64(88, 1); // numTileContents
+    view.setUint8(96, 1); // clustered
+    view.setUint8(97, 1); // internalCompression = Compression.None
+    view.setUint8(98, 1); // tileCompression = Compression.None
+    view.setUint8(99, 1); // tileType = TileType.Mvt
+    view.setUint8(100, 0); // minZoom
+    view.setUint8(101, 14); // maxZoom
+    view.setInt32(102, -180 * 1e7, true); // minLon
+    view.setInt32(106, -85 * 1e7, true); // minLat
+    view.setInt32(110, 180 * 1e7, true); // maxLon
+    view.setInt32(114, 85 * 1e7, true); // maxLat
+    view.setUint8(118, 2); // centerZoom
+    view.setInt32(119, 0, true); // centerLon
+    view.setInt32(123, 0, true); // centerLat
+
+    bytes.set(rootDir, rootDirOffset);
+    bytes.set(jsonMetadata, jsonMetadataOffset);
+    bytes.set(tilePayload, tileDataOffset);
+
+    return {
+        bytes,
+        tileDataOffset,
+        tileDataLength: tilePayload.byteLength,
+    };
+}
+
+function serveArchiveByteRange(
+    bytes: Uint8Array,
+    init?: RequestInit,
+): Response {
+    const rawHeaders = init?.headers;
+    let rangeHeader = '';
+    if (rawHeaders instanceof Headers) {
+        rangeHeader = rawHeaders.get('Range') ?? rawHeaders.get('range') ?? '';
+    } else if (Array.isArray(rawHeaders)) {
+        const match = rawHeaders.find(([k]) => k.toLowerCase() === 'range');
+        rangeHeader = match?.[1] ?? '';
+    } else if (rawHeaders && typeof rawHeaders === 'object') {
+        const rec = rawHeaders as Record<string, string>;
+        rangeHeader = rec.Range ?? rec.range ?? '';
+    }
+    const parsed = /^bytes=(\d+)-(\d+)$/.exec(rangeHeader);
+    const start = parsed ? Number(parsed[1]) : 0;
+    const end = parsed
+        ? Math.min(Number(parsed[2]), bytes.byteLength - 1)
+        : bytes.byteLength - 1;
+    const slice = bytes.slice(start, end + 1);
+    return new Response(slice, {
+        status: 206,
+        headers: {
+            'Content-Length': String(slice.byteLength),
+            'Content-Range': `bytes ${start}-${end}/${bytes.byteLength}`,
+        },
+    });
+}
+
 function makeValidPmtilesBlob(
     totalBytes: number = 512,
     fillByte: number = 7,
@@ -646,6 +734,367 @@ describe('VectorProtocolRegistry archive registration, overwrite refresh & unreg
         expect(okResp.data).toEqual(new Uint8Array([1, 2, 3]));
         expect(tilev4Spy).toHaveBeenCalledTimes(2);
         await remoteRegistry.dispose();
+    });
+
+    it('recovers from a transient offline initial header fetch on a remote online archive and resolves valid TileJSON on retry', async () => {
+        const registry = new VectorProtocolRegistry();
+        const app = new App();
+        const archiveKey = 'https://build.protomaps.com/offline-retry.pmtiles';
+        const remoteUrl = registry.registerArchive(archiveKey, app, false);
+        expect(remoteUrl).toBe(`pmtiles://${archiveKey}`);
+
+        const internals = registry as unknown as {
+            protocol: {
+                tiles: Map<string, unknown>;
+            };
+            registeredRemoteOnlineKeys: Set<string>;
+        };
+        const deleteSpy = vi.spyOn(internals.protocol.tiles, 'delete');
+        const archive = makeValidPmtilesV3Archive();
+
+        let offline = true;
+        const fetchMock = vi.fn(async (_input: unknown, init?: RequestInit) => {
+            if (offline) {
+                throw new Error('Network offline');
+            }
+            return serveArchiveByteRange(archive.bytes, init);
+        });
+        vi.stubGlobal('fetch', fetchMock);
+        try {
+            // 1. Initial header fetch fails -> protocol.tiles.delete(archiveKey) clears cached rejected header promise
+            await expect(
+                registry.handlePMTilesRequest(
+                    { url: remoteUrl, type: 'json' },
+                    new AbortController(),
+                ),
+            ).rejects.toThrow(/Network offline/i);
+
+            expect(deleteSpy).toHaveBeenCalledWith(archiveKey);
+            expect(internals.protocol.tiles.has(archiveKey)).toBe(false);
+            expect(internals.registeredRemoteOnlineKeys.has(archiveKey)).toBe(
+                true,
+            );
+            expect(fetchMock).toHaveBeenCalledTimes(1);
+
+            // 2. Network returns -> retry resolves with valid TileJSON (proving SharedPromiseCache was cleared!)
+            offline = false;
+            const tileJsonResp = await registry.handlePMTilesRequest(
+                { url: remoteUrl, type: 'json' },
+                new AbortController(),
+            );
+            expect(tileJsonResp.data).toEqual({
+                tiles: [`${remoteUrl}/{z}/{x}/{y}`],
+                minzoom: 0,
+                maxzoom: 14,
+                bounds: [-180, -85, 180, 85],
+            });
+            expect(fetchMock).toHaveBeenCalledTimes(2);
+            expect(internals.registeredRemoteOnlineKeys.has(archiveKey)).toBe(
+                true,
+            );
+        } finally {
+            vi.unstubAllGlobals();
+            await registry.dispose();
+        }
+    });
+
+    it('recovers cleanly from a transient 503 tile-body failure on a remote online archive via real Protocol.tilev4', async () => {
+        const registry = new VectorProtocolRegistry();
+        const app = new App();
+        const archiveKey = 'https://build.protomaps.com/tile-503.pmtiles';
+        const remoteUrl = registry.registerArchive(archiveKey, app, false);
+
+        const internals = registry as unknown as {
+            protocol: {
+                tiles: Map<string, unknown>;
+            };
+            registeredRemoteOnlineKeys: Set<string>;
+        };
+        const deleteSpy = vi.spyOn(internals.protocol.tiles, 'delete');
+        const expectedTile = new Uint8Array([0x1a, 0x05, 0x77, 0x61, 0x74]);
+        const archive = makeValidPmtilesV3Archive(expectedTile);
+
+        let failNextTileBody = true;
+        const fetchMock = vi.fn(async (_input: unknown, init?: RequestInit) => {
+            const rawHeaders = init?.headers as
+                | Record<string, string>
+                | Headers
+                | undefined;
+            const range =
+                rawHeaders instanceof Headers
+                    ? (rawHeaders.get('Range') ?? '')
+                    : ((rawHeaders as Record<string, string> | undefined)
+                          ?.Range ??
+                      (rawHeaders as Record<string, string> | undefined)
+                          ?.range ??
+                      '');
+            if (
+                failNextTileBody &&
+                range.startsWith(`bytes=${archive.tileDataOffset}-`)
+            ) {
+                failNextTileBody = false;
+                return new Response(null, { status: 503 });
+            }
+            return serveArchiveByteRange(archive.bytes, init);
+        });
+        vi.stubGlobal('fetch', fetchMock);
+        try {
+            // 1. Header/TileJSON succeeds first
+            const tileJson = await registry.handlePMTilesRequest(
+                { url: remoteUrl, type: 'json' },
+                new AbortController(),
+            );
+            expect(tileJson.data).toMatchObject({ minzoom: 0, maxzoom: 14 });
+            expect(internals.protocol.tiles.has(archiveKey)).toBe(true);
+
+            // 2. Tile-body range fetch fails with HTTP 503 -> evicts Protocol.tiles entry while keeping key registered
+            await expect(
+                registry.handlePMTilesRequest(
+                    { url: `${remoteUrl}/0/0/0`, type: 'arrayBuffer' },
+                    new AbortController(),
+                ),
+            ).rejects.toThrow(/503/);
+            expect(deleteSpy).toHaveBeenCalledWith(archiveKey);
+            expect(internals.protocol.tiles.has(archiveKey)).toBe(false);
+            expect(internals.registeredRemoteOnlineKeys.has(archiveKey)).toBe(
+                true,
+            );
+
+            // 3. Subsequent retry re-fetches header + tile body and resolves with the exact tile payload
+            const tileResp = await registry.handlePMTilesRequest(
+                { url: `${remoteUrl}/0/0/0`, type: 'arrayBuffer' },
+                new AbortController(),
+            );
+            expect(Array.from(tileResp.data as Uint8Array)).toEqual(
+                Array.from(expectedTile),
+            );
+            expect(internals.protocol.tiles.has(archiveKey)).toBe(true);
+        } finally {
+            vi.unstubAllGlobals();
+            await registry.dispose();
+        }
+    });
+
+    it('preserves cached remote Protocol.tiles entries on AbortError, custom abort reason, and cross-realm AbortError, while evicting on non-abort errors with an aborted signal', async () => {
+        const registry = new VectorProtocolRegistry();
+        const app = new App();
+        const archiveKey = 'https://build.protomaps.com/abort-checks.pmtiles';
+        const remoteUrl = registry.registerArchive(archiveKey, app, false);
+
+        const internals = registry as unknown as {
+            protocol: {
+                tiles: Map<string, unknown>;
+                tilev4: (...args: unknown[]) => Promise<unknown>;
+            };
+            registeredRemoteOnlineKeys: Set<string>;
+        };
+        const deleteSpy = vi.spyOn(internals.protocol.tiles, 'delete');
+        const cachedEntry = { marker: 'live-remote-instance' };
+        try {
+            // 1. Standard AbortError preserves cached remote entry
+            internals.protocol.tiles.set(archiveKey, cachedEntry);
+            const abortCtrl = new AbortController();
+            abortCtrl.abort();
+            const abortErr = new Error('Aborted');
+            abortErr.name = 'AbortError';
+            vi.spyOn(internals.protocol, 'tilev4').mockRejectedValueOnce(
+                abortErr,
+            );
+            await expect(
+                registry.handlePMTilesRequest(
+                    { url: `${remoteUrl}/10/512/341` },
+                    abortCtrl,
+                ),
+            ).rejects.toThrow(/Aborted/i);
+            expect(deleteSpy).not.toHaveBeenCalled();
+            expect(internals.protocol.tiles.get(archiveKey)).toBe(cachedEntry);
+
+            // 2. Custom non-Error abort reason preserves cached remote entry
+            const customAbortCtrl = new AbortController();
+            customAbortCtrl.abort('user-cancelled');
+            vi.spyOn(internals.protocol, 'tilev4').mockRejectedValueOnce(
+                'user-cancelled',
+            );
+            await expect(
+                registry.handlePMTilesRequest(
+                    { url: `${remoteUrl}/10/512/341` },
+                    customAbortCtrl,
+                ),
+            ).rejects.toBe('user-cancelled');
+            expect(deleteSpy).not.toHaveBeenCalled();
+            expect(internals.protocol.tiles.get(archiveKey)).toBe(cachedEntry);
+
+            // 3. Cross-realm/WebKit non-Error { name: 'AbortError' } preserves cached remote entry
+            const crossRealmAbortCtrl = new AbortController();
+            crossRealmAbortCtrl.abort();
+            const crossRealmDomEx = Object.create(null);
+            crossRealmDomEx.name = 'AbortError';
+            vi.spyOn(internals.protocol, 'tilev4').mockRejectedValueOnce(
+                crossRealmDomEx,
+            );
+            await expect(
+                registry.handlePMTilesRequest(
+                    { url: `${remoteUrl}/10/512/342` },
+                    crossRealmAbortCtrl,
+                ),
+            ).rejects.toBe(crossRealmDomEx);
+            expect(deleteSpy).not.toHaveBeenCalled();
+            expect(internals.protocol.tiles.get(archiveKey)).toBe(cachedEntry);
+
+            // 4. Aborted AbortController paired with a real non-abort network failure STILL evicts poisoned cache entry
+            const abortedNetworkCtrl = new AbortController();
+            abortedNetworkCtrl.abort();
+            vi.spyOn(internals.protocol, 'tilev4').mockRejectedValueOnce(
+                new Error('TypeError: Failed to fetch'),
+            );
+            await expect(
+                registry.handlePMTilesRequest(
+                    { url: remoteUrl, type: 'json' },
+                    abortedNetworkCtrl,
+                ),
+            ).rejects.toThrow(/Failed to fetch/i);
+            expect(deleteSpy).toHaveBeenCalledWith(archiveKey);
+            expect(internals.protocol.tiles.has(archiveKey)).toBe(false);
+            expect(internals.registeredRemoteOnlineKeys.has(archiveKey)).toBe(
+                true,
+            );
+        } finally {
+            await registry.dispose();
+        }
+    });
+
+    it('prevents stale rejections, unobserved failures, and post-dispose errors from evicting healthy cached PMTiles instances', async () => {
+        const registry = new VectorProtocolRegistry();
+        const app = new App();
+        const archiveKey = 'https://build.protomaps.com/stale-guard.pmtiles';
+        const remoteUrl = registry.registerArchive(archiveKey, app, false);
+
+        const internals = registry as unknown as {
+            protocol: {
+                tiles: Map<string, unknown>;
+                tilev4: (...args: unknown[]) => Promise<unknown>;
+            };
+        };
+        const deleteSpy = vi.spyOn(internals.protocol.tiles, 'delete');
+        const oldInstance = { marker: 'old-instance' };
+        const freshInstance = { marker: 'fresh-healthy-instance' };
+        try {
+            // 1. Stale rejection from an older remote instance does NOT evict newer healthy instance
+            internals.protocol.tiles.set(archiveKey, oldInstance);
+            let rejectStale!: (err: Error) => void;
+            vi.spyOn(internals.protocol, 'tilev4').mockImplementationOnce(
+                () =>
+                    new Promise((_resolve, reject) => {
+                        rejectStale = reject;
+                    }),
+            );
+            const staleReq = registry.handlePMTilesRequest(
+                { url: remoteUrl, type: 'json' },
+                new AbortController(),
+            );
+            internals.protocol.tiles.set(archiveKey, freshInstance);
+            rejectStale(new Error('Stale network failure'));
+            await expect(staleReq).rejects.toThrow(/Stale network failure/i);
+            expect(deleteSpy).not.toHaveBeenCalled();
+            expect(internals.protocol.tiles.get(archiveKey)).toBe(
+                freshInstance,
+            );
+
+            // 2. Unobserved failedInstance (empty tiles map at invocation) does NOT evict concurrently inserted healthy instance
+            internals.protocol.tiles.delete(archiveKey);
+            deleteSpy.mockClear();
+            let rejectUnobserved!: (err: Error) => void;
+            vi.spyOn(internals.protocol, 'tilev4').mockImplementationOnce(
+                () =>
+                    new Promise((_resolve, reject) => {
+                        rejectUnobserved = reject;
+                    }),
+            );
+            const unobservedReq = registry.handlePMTilesRequest(
+                { url: remoteUrl, type: 'json' },
+                new AbortController(),
+            );
+            internals.protocol.tiles.set(archiveKey, freshInstance);
+            rejectUnobserved(new Error('Early failure before cache write'));
+            await expect(unobservedReq).rejects.toThrow(
+                /Early failure before cache write/i,
+            );
+            expect(deleteSpy).not.toHaveBeenCalled();
+            expect(internals.protocol.tiles.get(archiveKey)).toBe(
+                freshInstance,
+            );
+
+            // 3. Local archive stale-instance guard & non-abort failure with aborted signal
+            const localKey = 'opfs://local-guard.pmtiles';
+            const localUrl = registry.registerArchive(localKey, app, true);
+            const resetSpy = vi.spyOn(
+                registry,
+                'resetLocalArchiveCacheInPlace',
+            );
+            let rejectLocalStale!: (err: Error) => void;
+            vi.spyOn(internals.protocol, 'tilev4').mockImplementationOnce(
+                () =>
+                    new Promise((_resolve, reject) => {
+                        rejectLocalStale = reject;
+                    }),
+            );
+            const localStaleReq = registry.handlePMTilesRequest(
+                { url: localUrl, type: 'json' },
+                new AbortController(),
+            );
+            registry.resetLocalArchiveCacheInPlace(localKey);
+            resetSpy.mockClear();
+            rejectLocalStale(new Error('Stale local read error'));
+            await expect(localStaleReq).rejects.toThrow(
+                /Stale local read error/i,
+            );
+            expect(resetSpy).not.toHaveBeenCalled();
+
+            const localAbortedCtrl = new AbortController();
+            localAbortedCtrl.abort();
+            vi.spyOn(internals.protocol, 'tilev4').mockRejectedValueOnce(
+                new Error('NotFoundError: OPFS file removed'),
+            );
+            await expect(
+                registry.handlePMTilesRequest(
+                    { url: localUrl, type: 'json' },
+                    localAbortedCtrl,
+                ),
+            ).rejects.toThrow(/NotFoundError/i);
+            expect(resetSpy).toHaveBeenCalledWith(localKey);
+
+            // 4. Concurrent dispose() + re-register: late error from old protocol NEVER evicts new protocol's entry
+            internals.protocol.tiles.set(archiveKey, freshInstance);
+            let rejectPreDispose!: (err: Error) => void;
+            vi.spyOn(internals.protocol, 'tilev4').mockImplementationOnce(
+                () =>
+                    new Promise((_resolve, reject) => {
+                        rejectPreDispose = reject;
+                    }),
+            );
+            const preDisposeReq = registry.handlePMTilesRequest(
+                { url: remoteUrl, type: 'json' },
+                new AbortController(),
+            );
+            await registry.dispose();
+            registry.registerArchive(archiveKey, app, false);
+            const newProtocol = (
+                registry as unknown as {
+                    protocol: { tiles: Map<string, unknown> };
+                }
+            ).protocol;
+            const postDisposeHealthy = { marker: 'new-protocol-healthy' };
+            newProtocol.tiles.set(archiveKey, postDisposeHealthy);
+            const newDeleteSpy = vi.spyOn(newProtocol.tiles, 'delete');
+            rejectPreDispose(new Error('Late error from disposed protocol'));
+            await expect(preDisposeReq).rejects.toThrow(
+                /Late error from disposed protocol/i,
+            );
+            expect(newDeleteSpy).not.toHaveBeenCalled();
+            expect(newProtocol.tiles.get(archiveKey)).toBe(postDisposeHealthy);
+        } finally {
+            await registry.dispose();
+        }
     });
 });
 

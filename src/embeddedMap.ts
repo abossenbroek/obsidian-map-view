@@ -37,6 +37,7 @@ export class EmbeddedMap {
     private markdownContext: MarkdownPostProcessorContext;
     private parentEl: HTMLElement;
     private customViewSettings: Partial<ViewSettings>;
+    private closed: boolean = false;
 
     /**
      * Creates an embedded map container and wires code-block persistence and
@@ -168,6 +169,7 @@ export class EmbeddedMap {
      * @returns Promise resolving once the map has opened and rendered its initial state.
      */
     async open(state: MapState) {
+        if (this.closed) return;
         if (this.markdownContext?.sourcePath) {
             const abstractFile = this.app.vault.getAbstractFileByPath(
                 this.markdownContext.sourcePath,
@@ -197,11 +199,27 @@ export class EmbeddedMap {
         }
         this.mapContainer.defaultState = state;
         await this.mapContainer.onOpen();
+        if (
+            this.closed ||
+            !this.mapContainer.isOpen ||
+            !this.mapContainer.display.map
+        )
+            return;
+        this.resizeObserver?.disconnect();
         this.resizeObserver = new ResizeObserver(() => {
             this.onResize();
         });
         this.resizeObserver.observe(this.mapContainer.display.mapDiv);
         await this.mapContainer.highLevelSetViewStateAsync(state);
+        if (
+            this.closed ||
+            !this.mapContainer.isOpen ||
+            !this.mapContainer.display.map
+        ) {
+            this.resizeObserver?.disconnect();
+            this.resizeObserver = null;
+            return;
+        }
         if (state.embeddedHeight && state.embeddedHeight > 0)
             this.parentEl.style.height = `${state.embeddedHeight}px`;
         this.settings.mapControlsSections.viewDisplayed = false;
@@ -213,6 +231,7 @@ export class EmbeddedMap {
      * clean up listeners, intervals, pin-drop overlays, and GPS subscriptions.
      */
     close() {
+        this.closed = true;
         this.resizeObserver?.disconnect();
         this.resizeObserver = null;
         this.mapContainer?.onClose();
@@ -237,6 +256,7 @@ export class EmbeddedMap {
      * away during pin placement or editing.
      */
     onResize() {
+        if (this.closed || !this.mapContainer.isOpen) return;
         if (this.mapContainer.display.mapDiv && this.mapContainer.display.map) {
             this.mapContainer.display.map.invalidateSize();
             const mapSize = this.mapContainer.display.map.getSize();

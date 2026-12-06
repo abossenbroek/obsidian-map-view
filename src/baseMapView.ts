@@ -218,6 +218,7 @@ export abstract class BaseMapView extends ItemView {
         // (this is partially cheating because we use the actual map and not the state object)
         if (
             this.lastSavedState.mapCenter &&
+            this.mapContainer.display.map &&
             !this.mapContainer.display.map
                 .getBounds()
                 .contains(this.lastSavedState.mapCenter)
@@ -294,32 +295,37 @@ export abstract class BaseMapView extends ItemView {
      * @returns Promise resolving once any resulting state update finishes.
      */
     async onFileOpen(file: TFile) {
-        if (this.getState().followActiveNote) {
-            if (file) {
-                if (!this.leaf || this.leaf.view == null) return;
-                const viewState = this.leaf?.getViewState();
-                if (viewState) {
-                    const mapState = viewState.state as MapState;
-                    const newQuery = utils.replaceFollowActiveNoteQuery(
-                        file,
-                        this.mapContainer.settings,
+        if (
+            !this.mapContainer.isOpen ||
+            !this.mapContainer.display.map ||
+            !this.getState()?.followActiveNote
+        ) {
+            return;
+        }
+        if (file) {
+            if (!this.leaf || this.leaf.view == null) return;
+            const viewState = this.leaf?.getViewState();
+            if (viewState?.state) {
+                const mapState = viewState.state as MapState;
+                const newQuery = utils.replaceFollowActiveNoteQuery(
+                    file,
+                    this.mapContainer.settings,
+                );
+                // Change the map state only if the file has actually changed. If the user just went back
+                // and forth and the map is still focused on the same file, don't ruin the user's possible
+                // zoom and pan.
+                // However, if the view is an auto-zoom view (unlike an auto-zoom global setting), we re-zoom
+                // on every switch
+                if (
+                    mapState.query != newQuery ||
+                    this.mapContainer.viewSettings.autoZoom
+                ) {
+                    mapState.query = newQuery;
+                    await this.mapContainer.internalSetViewState(
+                        mapState,
+                        true,
+                        true,
                     );
-                    // Change the map state only if the file has actually changed. If the user just went back
-                    // and forth and the map is still focused on the same file, don't ruin the user's possible
-                    // zoom and pan.
-                    // However, if the view is an auto-zoom view (unlike an auto-zoom global setting), we re-zoom
-                    // on every switch
-                    if (
-                        mapState.query != newQuery ||
-                        this.mapContainer.viewSettings.autoZoom
-                    ) {
-                        mapState.query = newQuery;
-                        await this.mapContainer.internalSetViewState(
-                            mapState,
-                            true,
-                            true,
-                        );
-                    }
                 }
             }
         }

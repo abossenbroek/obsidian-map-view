@@ -1694,8 +1694,17 @@ export class VectorProtocolRegistry {
      * `opfs://`, `vault-mem://`), replaces the `PMTiles` wrapper in-place via
      * `resetLocalArchiveCacheInPlace()` while keeping the archive key
      * registered so `pmtiles`'s cached rejected header promise clears and
-     * subsequent retries recover automatically. Remote online archives stay
-     * registered on transient tile errors.
+     * subsequent retries recover automatically.
+     *
+     * For remote online archives, deletes only the cached `Protocol.tiles`
+     * entry (`activeProtocol.tiles.delete(archiveKey)`) on non-abort errors
+     * while keeping `archiveKey` in `registeredRemoteOnlineKeys`. This is an
+     * intentional trade-off: evicting the `Protocol.tiles` entry guarantees
+     * that BOTH poisoned header promises AND poisoned leaf-directory promises
+     * inside `pmtiles@4.5.0`'s `SharedPromiseCache` are cleared so a briefly
+     * offline remote archive recovers cleanly on retry, at the cost of
+     * re-fetching the archive header/directories after a transient tile-body
+     * failure.
      *
      * @param params MapLibre `RequestParameters` for a `pmtiles://` URL.
      * @param abortController Abort controller for the tile request.
@@ -1709,7 +1718,8 @@ export class VectorProtocolRegistry {
         },
         abortController: AbortController,
     ): Promise<{ data: unknown; cacheControl?: string; expires?: string }> {
-        if (!this.protocol) {
+        const activeProtocol = this.protocol;
+        if (!activeProtocol) {
             throw new Error('PMTiles protocol has been disposed');
         }
         const archiveKey = extractPMTilesArchiveKeyFromUrl(params.url);
@@ -1721,14 +1731,31 @@ export class VectorProtocolRegistry {
                 `[Map View Offline Guard] Refused unregistered PMTiles archive key: ${archiveKey}`,
             );
         }
+        let failedInstance: PMTiles | undefined;
         try {
-            return await this.protocol.tilev4(params, abortController);
+            const pending = activeProtocol.tilev4(params, abortController);
+            failedInstance = activeProtocol.tiles.get(archiveKey);
+            return await pending;
         } catch (err: unknown) {
+            const isAbortErrorName =
+                typeof err === 'object' &&
+                err !== null &&
+                (err as { name?: unknown }).name === 'AbortError';
             const isAbort =
-                abortController.signal.aborted ||
-                (err instanceof Error && err.name === 'AbortError');
-            if (!isAbort && this.registeredArchives.has(archiveKey)) {
-                this.resetLocalArchiveCacheInPlace(archiveKey);
+                isAbortErrorName ||
+                (abortController.signal.aborted &&
+                    err === abortController.signal.reason);
+            if (
+                !isAbort &&
+                this.protocol === activeProtocol &&
+                failedInstance !== undefined &&
+                activeProtocol.tiles.get(archiveKey) === failedInstance
+            ) {
+                if (this.registeredArchives.has(archiveKey)) {
+                    this.resetLocalArchiveCacheInPlace(archiveKey);
+                } else if (this.registeredRemoteOnlineKeys.has(archiveKey)) {
+                    activeProtocol.tiles.delete(archiveKey);
+                }
             }
             throw err;
         }

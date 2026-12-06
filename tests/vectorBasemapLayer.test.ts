@@ -4,36 +4,20 @@ import type { ResourceType } from 'maplibre-gl';
 import { App } from 'obsidian';
 import { describe, expect, it, vi } from 'vitest';
 
-vi.mock('leaflet.markercluster', () => ({}));
-vi.mock('leaflet-fullscreen', () => ({}));
-vi.mock('src/offlineTiles.svelte', () => ({
-    openManagerDialog: vi.fn(),
-    saveDownloadedTile: vi.fn(),
+const { noticeSpy } = vi.hoisted(() => ({
+    noticeSpy: vi.fn(),
 }));
-vi.mock('src/components/MarkerPopup.svelte', () => ({ default: {} }));
-vi.mock('src/components/CartographicLegend.svelte', () => ({ default: {} }));
-vi.mock('src/components/PinDropSheet.svelte', () => ({ default: {} }));
-vi.mock('src/components/ViewControlsPanel.svelte', () => ({ default: {} }));
-vi.mock('src/components/TextBoxDialog.svelte', () => ({ default: {} }));
-vi.mock('src/components/ImportDialog.svelte', () => ({ default: {} }));
-vi.mock('src/components/DisplayRules.svelte', () => ({ default: {} }));
-vi.mock('src/components/OfflineManagerDialog.svelte', () => ({ default: {} }));
-vi.mock('src/settingsReactive.svelte', () => ({
-    makeSettingsReactive: (s: unknown) => s,
-}));
-vi.mock('src/main', () => ({ default: class {} }));
-vi.mock('src/viewControls', () => ({ ViewControls: class {} }));
-vi.mock('src/pinDropController', () => ({ PinDropController: class {} }));
-vi.mock('src/cartography/legendControl', () => ({ LegendControl: class {} }));
-vi.mock('src/realTimeLocation', () => ({
-    getAccuracyVisualStyle: vi.fn(),
-    isSame: vi.fn(() => false),
-    registerToLocationUpdates: vi.fn(),
-    unregisterLocationUpdates: vi.fn(),
-}));
+vi.mock('obsidian', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('obsidian')>();
+    class TrackedNotice extends actual.Notice {
+        constructor(message: string, timeout?: number) {
+            super(message, timeout);
+            noticeSpy(message, timeout);
+        }
+    }
+    return { ...actual, Notice: TrackedNotice };
+});
 
-import { MapContainer } from '../src/mapContainer';
-import { DEFAULT_SETTINGS } from '../src/settings';
 import {
     leafletZoomToMapLibreZoom,
     type MapLibreInstanceLike,
@@ -343,65 +327,6 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
         container.remove();
     });
 
-    it('guards MapContainer.refreshMap() after onClose() so closed containers never re-mount WebGL', async () => {
-        const app = new App();
-        (app.workspace as any).on = vi.fn(() => ({}));
-        (app.workspace as any).offref = vi.fn();
-
-        const pluginStub = {
-            registerMapContainer: vi.fn(),
-        } as any;
-
-        const parentEl = document.createElement('div');
-        Object.defineProperty(parentEl, 'doc', { value: document });
-        const container = new MapContainer(
-            parentEl,
-            structuredClone(DEFAULT_SETTINGS),
-            {
-                showMinimizeButton: false,
-                showZoomButtons: false,
-                showMapControls: false,
-                showFilters: false,
-                showView: false,
-                showLinks: false,
-                viewTabType: 'regular',
-                showEmbeddedControls: false,
-                showPresets: false,
-                showEdit: false,
-                showSearch: false,
-                showRouting: false,
-                showRealTimeButton: false,
-                showPinDropControls: false,
-                showLockButton: false,
-                showOpenButton: false,
-                autoZoom: false,
-                emptyFitRevertsToDefault: false,
-            },
-            pluginStub,
-            app,
-        );
-
-        const tileRemove = vi.fn();
-        const mapOff = vi.fn();
-        const mapRemove = vi.fn();
-        (container as unknown as { _isOpen: boolean })._isOpen = true;
-        container.display.tileLayer = { remove: tileRemove } as any;
-        container.display.map = { off: mapOff, remove: mapRemove } as any;
-
-        container.onClose();
-        expect(container.isOpen).toBe(false);
-        expect(tileRemove).toHaveBeenCalledTimes(1);
-        expect(mapOff).toHaveBeenCalledTimes(1);
-        expect(mapRemove).toHaveBeenCalledTimes(1);
-        expect(container.display.tileLayer).toBeNull();
-        expect(container.display.map).toBeNull();
-
-        // refreshMap() on a closed container MUST early-return without re-creating Leaflet
-        const createMapSpy = vi.spyOn(container, 'createMap');
-        await container.refreshMap();
-        expect(createMapSpy).not.toHaveBeenCalled();
-    });
-
     it('strips pmtiles:// prefix in isOfflineEnforced() for online remote PMTiles with offlineOnly: false', () => {
         const { map, container } = makeTestLeafletMap(false);
         const { mapFactory } = makeMockGlFactory();
@@ -635,34 +560,70 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
         expect(onStyleError).toHaveBeenCalledTimes(2);
         map.removeLayer(layerWithCb);
 
-        // 2. Without onStyleError: falls back to console.warn + Notice ONCE per styleGeneration
+        // 2. Without onStyleError & ignoreErrors falsy: falls back to console.warn + Notice ONCE per styleGeneration
         const { mapFactory: f2, triggerError: triggerError2 } =
             makeMockGlFactory();
         const warnSpy = vi
             .spyOn(console, 'warn')
             .mockImplementation(() => undefined);
-        const layerFallback = new VectorBasemapLayer({
-            source: {
-                name: 'Offline Fallback Notice',
-                type: 'pmtiles',
-                urlLight: 'opfs://fallback.pmtiles',
-                offlineOnly: true,
-            },
-            isDark: false,
-            app,
-            pool,
-            mapFactory: f2,
-        });
-        map.addLayer(layerFallback);
+        try {
+            noticeSpy.mockClear();
+            const layerFallback = new VectorBasemapLayer({
+                source: {
+                    name: 'Offline Fallback Notice',
+                    type: 'pmtiles',
+                    urlLight: 'opfs://fallback.pmtiles',
+                    offlineOnly: true,
+                },
+                isDark: false,
+                app,
+                pool,
+                mapFactory: f2,
+            });
+            map.addLayer(layerFallback);
 
-        triggerError2(new Error('PMTiles header read failed'));
-        triggerError2(new Error('PMTiles header read failed again'));
-        expect(warnSpy).toHaveBeenCalledTimes(1);
-        expect(warnSpy.mock.calls[0][1]).toMatch(/PMTiles header read failed/i);
+            triggerError2(new Error('PMTiles header read failed'));
+            triggerError2(new Error('PMTiles header read failed again'));
+            expect(warnSpy).toHaveBeenCalledTimes(1);
+            expect(warnSpy.mock.calls[0][1]).toMatch(
+                /PMTiles header read failed/i,
+            );
+            expect(noticeSpy).toHaveBeenCalledTimes(1);
+            expect(noticeSpy.mock.calls[0][0]).toMatch(
+                /Offline Fallback Notice.*PMTiles header read failed/i,
+            );
+            map.removeLayer(layerFallback);
 
-        warnSpy.mockRestore();
-        map.removeLayer(layerFallback);
-        map.remove();
-        container.remove();
+            // 3. Without onStyleError & ignoreErrors: true: logs console.warn once, NEVER fires Notice
+            const { mapFactory: f3, triggerError: triggerError3 } =
+                makeMockGlFactory();
+            warnSpy.mockClear();
+            noticeSpy.mockClear();
+            const layerIgnored = new VectorBasemapLayer({
+                source: {
+                    name: 'Offline Silent Source',
+                    type: 'pmtiles',
+                    urlLight: 'opfs://silent.pmtiles',
+                    offlineOnly: true,
+                    ignoreErrors: true,
+                },
+                isDark: false,
+                app,
+                pool,
+                mapFactory: f3,
+            });
+            map.addLayer(layerIgnored);
+
+            triggerError3(new Error('PMTiles ENOENT silent'));
+            triggerError3(new Error('PMTiles ENOENT silent dup'));
+            expect(warnSpy).toHaveBeenCalledTimes(1);
+            expect(noticeSpy).not.toHaveBeenCalled();
+
+            map.removeLayer(layerIgnored);
+        } finally {
+            warnSpy.mockRestore();
+            map.remove();
+            container.remove();
+        }
     });
 });

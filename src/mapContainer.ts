@@ -494,6 +494,7 @@ export class MapContainer {
         this.display.offlineHelperCanvas.addClass('mv-hidden');
 
         await this.createMap();
+        if (!this._isOpen || !this.display.map) return;
 
         if (this.settings.supportRealTimeGeolocation)
             registerToLocationUpdates(this.app, this.settings, this);
@@ -593,6 +594,8 @@ export class MapContainer {
             this.display.map.remove();
             this.display.map = null;
         }
+        this.display.zoomControls = null;
+        this.display.addFileControl = null;
         unregisterLocationUpdates(this);
     }
 
@@ -643,6 +646,7 @@ export class MapContainer {
         considerAutoFit: boolean = false,
         freezeMap: boolean = false,
     ) {
+        if (!this._isOpen || !this.display.map) return;
         if (state) {
             const newState = mergeStates(this.state, state);
             this.updateTileLayerByState(newState);
@@ -658,9 +662,14 @@ export class MapContainer {
                     (considerAutoFit && // Global auto-fit
                         (this.settings.autoZoom || this.viewSettings.autoZoom));
                 await this.updateMarkersToState(newState, false, willAutoFit);
-                if (willAutoFit) await this.autoFitMapToMarkers();
+                if (!this._isOpen || !this.display.map) return;
+                if (willAutoFit) {
+                    await this.autoFitMapToMarkers();
+                    if (!this._isOpen || !this.display.map) return;
+                }
                 this.applyLock();
             }
+            if (!this._isOpen || !this.display.map) return;
             if (this.display.controls) {
                 this.display.controls.updateControlsToState();
                 if (newState.editMode) {
@@ -828,6 +837,7 @@ export class MapContainer {
      * @param newState Target state providing `chosenMapSource`.
      */
     updateTileLayerByState(newState: MapState) {
+        if (!this._isOpen || !this.display.map) return;
         if (
             this.display.tileLayer &&
             this.state.chosenMapSource != newState.chosenMapSource
@@ -928,16 +938,22 @@ export class MapContainer {
      * @returns Promise resolving after the recreated map finishes rendering markers.
      */
     async refreshMap() {
-        if (!this.isOpen) return;
+        if (!this._isOpen) return;
         this.clearAllCartographyResources();
+        this.clearOrderPolylines();
         this.display?.tileLayer?.remove();
         this.display.tileLayer = null;
         this.display?.map?.off();
         this.display?.map?.remove();
+        this.display.map = null;
+        this.display.zoomControls = null;
+        this.display.addFileControl = null;
         this.display?.layers?.clear();
         this.display?.controls?.reload();
         await this.createMap();
+        if (!this._isOpen || !this.display.map) return;
         await this.updateMarkersToState(this.state, true);
+        if (!this._isOpen || !this.display.map) return;
         this.display?.controls?.updateControlsToState();
     }
 
@@ -950,6 +966,7 @@ export class MapContainer {
      * @returns Promise resolving once the map and controls are attached.
      */
     async createMap() {
+        if (!this._isOpen) return;
         // Obsidian Leaflet compatability: disable tree-shaking for the full-screen module
         this.display.map = new leaflet.Map(this.display.mapDiv, {
             center: this.defaultState.mapCenter,
@@ -1385,6 +1402,7 @@ export class MapContainer {
      * @returns Promise resolving after the check completes.
      */
     private async checkStaleMarkerPopup() {
+        if (!this._isOpen || !this.display.map) return;
         if (this.display.popupDiv?.hasClass('visible')) {
             if (utils.isMobile(this.app)) return;
             // If the popup is displayed, we're not on mobile (so it should be only displayed on hover) but
@@ -1393,6 +1411,7 @@ export class MapContainer {
             if (this.display.popupElement instanceof leaflet.Marker) {
                 // This is doable only for markers and not paths
                 const mousePosition = await utils.getMousePosition();
+                if (!this._isOpen || !this.display.map) return;
                 const element = this.display.popupElement?.getElement();
                 const rect = element?.getBoundingClientRect();
                 if (
@@ -1430,12 +1449,12 @@ export class MapContainer {
         freezeMap: boolean = false,
     ) {
         const startTime = this.settings.debug ? performance.now() : 0;
-        if (!this.isOpen) {
+        if (!this._isOpen || !this.display?.map) {
             console.debug('Skipping closed map container:', this);
             return;
         }
         await this.plugin.waitForInitialization();
-        if (!this.isOpen || !this.display?.map) return;
+        if (!this._isOpen || !this.display?.map) return;
         if (this.display.loadAnimationDiv)
             this.display.loadAnimationDiv.addClass('mv-hidden');
         const allLayers = this.filterAndPrepareMarkers(
@@ -1703,6 +1722,7 @@ export class MapContainer {
      * @param layerId Deterministic `GeoJsonLayer.id` to fit.
      */
     public fitToGeoJsonLayer(layerId: string) {
+        if (!this._isOpen || !this.display.map) return;
         const target = this.display.layers.get(layerId);
         if (!target || !(target instanceof GeoJsonLayer)) return;
         const pts = target.getBounds(this.mapContainerId);
@@ -2560,6 +2580,7 @@ export class MapContainer {
      * @param keepZoom When `true`, avoids changing the current zoom level.
      */
     addSearchResultMarker(details: GeoSearchResult, keepZoom: boolean) {
+        if (!this._isOpen || !this.display.map) return;
         this.display.searchResult = leaflet.marker(details.location, {
             icon: getIconFromOptions(
                 consts.SEARCH_RESULT_MARKER,
@@ -2609,6 +2630,7 @@ export class MapContainer {
      * @param route Routing result returned by the routing provider.
      */
     addFloatingRoute(route: RoutingResult) {
+        if (!this._isOpen || !this.display.map) return;
         const distanceKmStr = (route.distanceMeters / 1000).toFixed(1);
         const floatingPath = new FloatingPath(null, route.path);
         floatingPath.routingResult = route;
@@ -2646,7 +2668,7 @@ export class MapContainer {
                 this.app,
                 this.plugin,
                 () => {
-                    this.display.map.removeLayer(geoJsonLayer);
+                    this.display.map?.removeLayer(geoJsonLayer);
                     this.display.calculatedRoutes.remove(geoJsonLayer);
                 },
             );
@@ -2654,7 +2676,7 @@ export class MapContainer {
                 item.setTitle('Remove calculated route');
                 item.setIcon('trash');
                 item.onClick(() => {
-                    this.display.map.removeLayer(geoJsonLayer);
+                    this.display.map?.removeLayer(geoJsonLayer);
                     this.display.calculatedRoutes.remove(geoJsonLayer);
                 });
             });
@@ -2687,6 +2709,7 @@ export class MapContainer {
         marker: FileMarker | leaflet.Marker,
         keepZoom: boolean = false,
     ) {
+        if (!this._isOpen || !this.display.map) return;
         this.setHighlight(marker);
         let newState: Partial<MapState> = {};
         if (!keepZoom) {
@@ -2710,7 +2733,8 @@ export class MapContainer {
      */
     removeSearchResultMarker() {
         if (this.display.searchResult) {
-            this.display.searchResult.removeFrom(this.display.map);
+            if (this.display.map)
+                this.display.searchResult.removeFrom(this.display.map);
             this.display.searchResult = null;
         }
     }
@@ -2744,7 +2768,8 @@ export class MapContainer {
         if (highlight) {
             if (highlight instanceof leaflet.Marker) {
                 const parent =
-                    this.display.clusterGroup.getVisibleParent(highlight);
+                    this.display.clusterGroup?.getVisibleParent(highlight) ??
+                    null;
                 actualHighlight = parent || highlight;
             }
         }
@@ -2806,6 +2831,7 @@ export class MapContainer {
      * or disabling `realTimeControls` accordingly.
      */
     updateRealTimeLocationMarkers() {
+        if (!this._isOpen || !this.display.map) return;
         if (this.display.realTimeLocationMarker)
             this.display.realTimeLocationMarker.removeFrom(this.display.map);
         if (this.display.realTimeLocationRadius)
@@ -2938,6 +2964,7 @@ export class MapContainer {
      * not increase. Displays a notice if no GPS reading is available.
      */
     goToRealTimeLocation() {
+        if (!this._isOpen || !this.display.map) return;
         const location = this.lastRealTimeLocation;
         if (location) {
             const newState: Partial<MapState> = {};
@@ -2967,71 +2994,76 @@ export class MapContainer {
      */
     setRoutingSource(location: leaflet.LatLng, name?: string) {
         if (this.display.routingSource) {
-            this.display.routingSource.removeFrom(this.display.map);
+            if (this.display.map)
+                this.display.routingSource.removeFrom(this.display.map);
             this.display.routingSource = null;
         }
-        if (location) {
-            this.display.routingSource = leaflet
-                .marker(location, {
-                    icon: getIconFromOptions(
-                        consts.ROUTING_SOURCE_MARKER,
-                        [],
-                        this.plugin.iconFactory,
-                    ),
-                    zIndexOffset: 1000, // Ensure this marker appears on top of others
-                })
-                .addTo(this.display.map);
-
-            const marker = this.display.routingSource;
-            marker.on('mouseover', (_event: leaflet.LeafletMouseEvent) => {
-                const popupEl = this.parentEl.doc.win.createSpan({
-                    text: name ? `Routing source: ${name}` : 'Routing source',
-                });
-                this.display.routingSource
-                    .bindPopup(popupEl, { autoClose: true })
-                    .openPopup();
-            });
-            marker.on('mouseout', (_event: leaflet.LeafletMouseEvent) => {
-                marker.closePopup();
-            });
-            marker.on('contextmenu', (ev: leaflet.LeafletMouseEvent) => {
-                const routingSourcePopup = new Menu();
-                routingSourcePopup.addItem((item: MenuItem) => {
-                    item.setTitle('Remove routing source');
-                    item.setIcon('trash');
-                    item.onClick(() => {
-                        this.setRoutingSource(null);
-                    });
-                });
-                routingSourcePopup.addItem((item: MenuItem) => {
-                    item.setTitle('Route to...');
-                    item.setIcon('milestone');
-                    item.onClick(async () => {
-                        const result = await getMarkerFromUser(
-                            this.getState().mapCenter,
-                            'Select a marker for routing',
-                            this.app,
-                            this.plugin,
-                            this.settings,
-                        );
-                        if (result) {
-                            const [marker, _] = result;
-                            if (marker && marker instanceof FileMarker) {
-                                const menu = new Menu();
-                                menus.populateRouteToPoint(
-                                    this,
-                                    marker.location,
-                                    menu,
-                                    this.settings,
-                                );
-                                menu.showAtMouseEvent(ev.originalEvent);
-                            }
-                        }
-                    });
-                });
-                routingSourcePopup.showAtPosition(ev.originalEvent);
-            });
+        if (!location) {
+            this.display.routingControls?.updateControlsToState();
+            return;
         }
+        if (!this._isOpen || !this.display.map) return;
+        this.display.routingSource = leaflet
+            .marker(location, {
+                icon: getIconFromOptions(
+                    consts.ROUTING_SOURCE_MARKER,
+                    [],
+                    this.plugin.iconFactory,
+                ),
+                zIndexOffset: 1000, // Ensure this marker appears on top of others
+            })
+            .addTo(this.display.map);
+
+        const marker = this.display.routingSource;
+        marker.on('mouseover', (_event: leaflet.LeafletMouseEvent) => {
+            const popupEl = this.parentEl.doc.win.createSpan({
+                text: name ? `Routing source: ${name}` : 'Routing source',
+            });
+            this.display.routingSource
+                .bindPopup(popupEl, { autoClose: true })
+                .openPopup();
+        });
+        marker.on('mouseout', (_event: leaflet.LeafletMouseEvent) => {
+            marker.closePopup();
+        });
+        marker.on('contextmenu', (ev: leaflet.LeafletMouseEvent) => {
+            const routingSourcePopup = new Menu();
+            routingSourcePopup.addItem((item: MenuItem) => {
+                item.setTitle('Remove routing source');
+                item.setIcon('trash');
+                item.onClick(() => {
+                    this.setRoutingSource(null);
+                });
+            });
+            routingSourcePopup.addItem((item: MenuItem) => {
+                item.setTitle('Route to...');
+                item.setIcon('milestone');
+                item.onClick(async () => {
+                    const result = await getMarkerFromUser(
+                        this.getState().mapCenter,
+                        'Select a marker for routing',
+                        this.app,
+                        this.plugin,
+                        this.settings,
+                    );
+                    if (!this._isOpen || !this.display.map) return;
+                    if (result) {
+                        const [marker, _] = result;
+                        if (marker && marker instanceof FileMarker) {
+                            const menu = new Menu();
+                            menus.populateRouteToPoint(
+                                this,
+                                marker.location,
+                                menu,
+                                this.settings,
+                            );
+                            menu.showAtMouseEvent(ev.originalEvent);
+                        }
+                    }
+                });
+            });
+            routingSourcePopup.showAtPosition(ev.originalEvent);
+        });
         this.display.routingControls?.updateControlsToState();
     }
 
@@ -3042,8 +3074,10 @@ export class MapContainer {
      * @param alsoSource When `true`, also removes the routing source marker.
      */
     clearAllRouting(alsoSource: boolean) {
-        for (const route of this.display.calculatedRoutes)
-            this.display.map.removeLayer(route);
+        if (this.display.map) {
+            for (const route of this.display.calculatedRoutes)
+                this.display.map.removeLayer(route);
+        }
         this.display.calculatedRoutes = [];
         if (alsoSource) this.setRoutingSource(null);
     }
@@ -3064,6 +3098,7 @@ export class MapContainer {
      * by `viewSettings.showZoomButtons` and the map is not locked.
      */
     addZoomButtons() {
+        if (!this._isOpen || !this.display.map) return;
         if (this.viewSettings.showZoomButtons && !this.state.lock) {
             this.display.zoomControls = leaflet.control
                 .zoom({
@@ -3082,6 +3117,7 @@ export class MapContainer {
      * `false`, preventing locked embedded states from locking a full view.
      */
     applyLock() {
+        if (!this._isOpen || !this.display.map) return;
         // If the view does not support locking, refuse to lock.
         // This is important if the MapState is taken from another view, e.g. Open is clicked in a locked embedded map
         // to open it in a full Map View, which cannot be locked.
@@ -3162,7 +3198,7 @@ export class MapContainer {
      * `mv-fade-edge-shown`) from the map, markers/clusters, and edge polylines.
      */
     endHoverHighlight() {
-        this.display.mapDiv.removeClass('mv-fade-active');
+        this.display.mapDiv?.removeClass('mv-fade-active');
         for (const marker of this.display.layers.layers) {
             const geoLayer = this.getGeoLayer(marker);
             if (geoLayer && geoLayer instanceof leaflet.Marker) {
@@ -3214,20 +3250,30 @@ export class MapContainer {
             element.style.width = tileSize.x + 1 + 'px';
             element.style.height = tileSize.y + 1 + 'px';
             const key = tileLayer._getStorageKey(coords);
-            void hasTile(key).then((availableOffline) => {
-                if (availableOffline) element.classList.add('mv-offline');
-                else {
-                    element.classList.add('mv-online');
-                    if (this.settings.cacheAllTiles)
-                        void offlineTiles.saveDownloadedTile(
-                            element as HTMLImageElement,
-                            tileLayer,
-                            coords,
-                            this.display.map.getZoom(),
-                            this.display.offlineHelperCanvas,
-                        );
-                }
-            });
+            void hasTile(key)
+                .then((availableOffline) => {
+                    if (
+                        !this._isOpen ||
+                        !this.display.map ||
+                        this.display.tileLayer !== tileLayer
+                    )
+                        return;
+                    if (availableOffline) element.classList.add('mv-offline');
+                    else {
+                        element.classList.add('mv-online');
+                        if (this.settings.cacheAllTiles)
+                            void offlineTiles.saveDownloadedTile(
+                                element as HTMLImageElement,
+                                tileLayer,
+                                coords,
+                                this.display.map.getZoom(),
+                                this.display.offlineHelperCanvas,
+                            );
+                    }
+                })
+                .catch((err: unknown): void => {
+                    console.debug('Offline tile cache check failed:', err);
+                });
             return element;
         };
         return tileLayer;
