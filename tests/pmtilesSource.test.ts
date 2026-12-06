@@ -647,6 +647,88 @@ describe('VectorProtocolRegistry archive registration, overwrite refresh & unreg
         expect(tilev4Spy).toHaveBeenCalledTimes(2);
         await remoteRegistry.dispose();
     });
+
+    it('clears cached pmtiles Protocol.tiles entry on remote online archive error while keeping key in registeredRemoteOnlineKeys for retry recovery', async () => {
+        const registry = new VectorProtocolRegistry();
+        const app = new App();
+        const archiveKey = 'https://build.protomaps.com/offline-retry.pmtiles';
+        const remoteUrl = registry.registerArchive(archiveKey, app, false);
+        expect(remoteUrl).toBe(`pmtiles://${archiveKey}`);
+
+        const internals = registry as unknown as {
+            protocol: {
+                tiles: Map<string, unknown>;
+                tilev4: (...args: unknown[]) => Promise<unknown>;
+            };
+            registeredRemoteOnlineKeys: Set<string>;
+        };
+        const deleteSpy = vi.spyOn(internals.protocol.tiles, 'delete');
+
+        // Simulate briefly offline remote archive during initial header fetch using real pmtiles@4.5.0 Protocol.tilev4
+        let offline = true;
+        const fetchMock = vi.fn(async () => {
+            if (offline) {
+                throw new Error('Network offline');
+            }
+            return new Response(new Uint8Array(256), { status: 206 });
+        });
+        vi.stubGlobal('fetch', fetchMock);
+        try {
+            // 1. Initial header fetch fails -> protocol.tiles.delete(archiveKey) clears cached rejected header promise
+            await expect(
+                registry.handlePMTilesRequest(
+                    { url: remoteUrl, type: 'json' },
+                    new AbortController(),
+                ),
+            ).rejects.toThrow(/Network offline/i);
+
+            expect(deleteSpy).toHaveBeenCalledWith(archiveKey);
+            expect(internals.protocol.tiles.has(archiveKey)).toBe(false);
+            expect(internals.registeredRemoteOnlineKeys.has(archiveKey)).toBe(
+                true,
+            );
+            expect(fetchMock).toHaveBeenCalledTimes(1);
+
+            // 2. Network returns -> retry creates fresh PMTiles instance and calls fetch() again
+            // (without protocol.tiles.delete, pmtiles@4.5.0 SharedPromiseCache would permanently replay "Network offline"!)
+            offline = false;
+            await expect(
+                registry.handlePMTilesRequest(
+                    { url: remoteUrl, type: 'json' },
+                    new AbortController(),
+                ),
+            ).rejects.not.toThrow(
+                /Network offline|unregistered PMTiles archive key/i,
+            );
+            expect(fetchMock).toHaveBeenCalledTimes(2);
+            expect(internals.registeredRemoteOnlineKeys.has(archiveKey)).toBe(
+                true,
+            );
+
+            // 3. Aborted request MUST NOT evict the cached remote Protocol.tiles entry
+            deleteSpy.mockClear();
+            const abortCtrl = new AbortController();
+            abortCtrl.abort();
+            const abortErr = new Error('Aborted');
+            abortErr.name = 'AbortError';
+            vi.spyOn(internals.protocol, 'tilev4').mockRejectedValueOnce(
+                abortErr,
+            );
+            await expect(
+                registry.handlePMTilesRequest(
+                    { url: `${remoteUrl}/10/512/341` },
+                    abortCtrl,
+                ),
+            ).rejects.toThrow(/Aborted/i);
+            expect(deleteSpy).not.toHaveBeenCalled();
+            expect(internals.registeredRemoteOnlineKeys.has(archiveKey)).toBe(
+                true,
+            );
+        } finally {
+            vi.unstubAllGlobals();
+            await registry.dispose();
+        }
+    });
 });
 
 describe('OPFS PMTiles Reader, Atomic Import, Worker Fallback & Cache Eviction', () => {

@@ -197,11 +197,13 @@ export class EmbeddedMap {
         }
         this.mapContainer.defaultState = state;
         await this.mapContainer.onOpen();
+        if (!this.mapContainer.isOpen || !this.mapContainer.display.map) return;
         this.resizeObserver = new ResizeObserver(() => {
             this.onResize();
         });
         this.resizeObserver.observe(this.mapContainer.display.mapDiv);
         await this.mapContainer.highLevelSetViewStateAsync(state);
+        if (!this.mapContainer.isOpen || !this.mapContainer.display.map) return;
         if (state.embeddedHeight && state.embeddedHeight > 0)
             this.parentEl.style.height = `${state.embeddedHeight}px`;
         this.settings.mapControlsSections.viewDisplayed = false;

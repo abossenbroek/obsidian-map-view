@@ -1694,8 +1694,11 @@ export class VectorProtocolRegistry {
      * `opfs://`, `vault-mem://`), replaces the `PMTiles` wrapper in-place via
      * `resetLocalArchiveCacheInPlace()` while keeping the archive key
      * registered so `pmtiles`'s cached rejected header promise clears and
-     * subsequent retries recover automatically. Remote online archives stay
-     * registered on transient tile errors.
+     * subsequent retries recover automatically. For remote online archives,
+     * deletes only the cached `Protocol.tiles` entry (clearing any cached
+     * rejected header promise) while keeping the key in
+     * `registeredRemoteOnlineKeys` so a briefly offline remote archive recovers
+     * on retry.
      *
      * @param params MapLibre `RequestParameters` for a `pmtiles://` URL.
      * @param abortController Abort controller for the tile request.
@@ -1727,8 +1730,12 @@ export class VectorProtocolRegistry {
             const isAbort =
                 abortController.signal.aborted ||
                 (err instanceof Error && err.name === 'AbortError');
-            if (!isAbort && this.registeredArchives.has(archiveKey)) {
-                this.resetLocalArchiveCacheInPlace(archiveKey);
+            if (!isAbort) {
+                if (this.registeredArchives.has(archiveKey)) {
+                    this.resetLocalArchiveCacheInPlace(archiveKey);
+                } else if (this.registeredRemoteOnlineKeys.has(archiveKey)) {
+                    this.protocol?.tiles.delete(archiveKey);
+                }
             }
             throw err;
         }

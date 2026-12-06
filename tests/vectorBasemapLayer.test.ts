@@ -4,6 +4,18 @@ import type { ResourceType } from 'maplibre-gl';
 import { App } from 'obsidian';
 import { describe, expect, it, vi } from 'vitest';
 
+const noticeSpy = vi.fn();
+vi.mock('obsidian', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('obsidian')>();
+    class TrackedNotice extends actual.Notice {
+        constructor(message: string, timeout?: number) {
+            super(message, timeout);
+            noticeSpy(message, timeout);
+        }
+    }
+    return { ...actual, Notice: TrackedNotice };
+});
+
 vi.mock('leaflet.markercluster', () => ({}));
 vi.mock('leaflet-fullscreen', () => ({}));
 vi.mock('src/offlineTiles.svelte', () => ({
@@ -635,12 +647,13 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
         expect(onStyleError).toHaveBeenCalledTimes(2);
         map.removeLayer(layerWithCb);
 
-        // 2. Without onStyleError: falls back to console.warn + Notice ONCE per styleGeneration
+        // 2. Without onStyleError & ignoreErrors falsy: falls back to console.warn + Notice ONCE per styleGeneration
         const { mapFactory: f2, triggerError: triggerError2 } =
             makeMockGlFactory();
         const warnSpy = vi
             .spyOn(console, 'warn')
             .mockImplementation(() => undefined);
+        noticeSpy.mockClear();
         const layerFallback = new VectorBasemapLayer({
             source: {
                 name: 'Offline Fallback Notice',
@@ -659,10 +672,191 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
         triggerError2(new Error('PMTiles header read failed again'));
         expect(warnSpy).toHaveBeenCalledTimes(1);
         expect(warnSpy.mock.calls[0][1]).toMatch(/PMTiles header read failed/i);
+        expect(noticeSpy).toHaveBeenCalledTimes(1);
+        expect(noticeSpy.mock.calls[0][0]).toMatch(
+            /Offline Fallback Notice.*PMTiles header read failed/i,
+        );
+        map.removeLayer(layerFallback);
+
+        // 3. Without onStyleError & ignoreErrors: true: logs console.warn once, NEVER fires Notice
+        const { mapFactory: f3, triggerError: triggerError3 } =
+            makeMockGlFactory();
+        warnSpy.mockClear();
+        noticeSpy.mockClear();
+        const layerIgnored = new VectorBasemapLayer({
+            source: {
+                name: 'Offline Silent Source',
+                type: 'pmtiles',
+                urlLight: 'opfs://silent.pmtiles',
+                offlineOnly: true,
+                ignoreErrors: true,
+            },
+            isDark: false,
+            app,
+            pool,
+            mapFactory: f3,
+        });
+        map.addLayer(layerIgnored);
+
+        triggerError3(new Error('PMTiles ENOENT silent'));
+        triggerError3(new Error('PMTiles ENOENT silent dup'));
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        expect(noticeSpy).not.toHaveBeenCalled();
 
         warnSpy.mockRestore();
-        map.removeLayer(layerFallback);
+        map.removeLayer(layerIgnored);
         map.remove();
         container.remove();
+    });
+
+    it('guards MapContainer.internalSetViewState(), applyLock(), addZoomButtons(), and updateTileLayerByState() when onClose() fires mid-flight', async () => {
+        const app = new App();
+        (app.workspace as any).on = vi.fn(() => ({}));
+        (app.workspace as any).offref = vi.fn();
+
+        const pluginStub = {
+            registerMapContainer: vi.fn(),
+        } as any;
+
+        const makeContainer = () => {
+            const parentEl = document.createElement('div');
+            Object.defineProperty(parentEl, 'doc', { value: document });
+            const container = new MapContainer(
+                parentEl,
+                structuredClone(DEFAULT_SETTINGS),
+                {
+                    showMinimizeButton: false,
+                    showZoomButtons: true,
+                    showMapControls: true,
+                    showFilters: false,
+                    showView: false,
+                    showLinks: false,
+                    viewTabType: 'mini',
+                    showEmbeddedControls: false,
+                    showPresets: false,
+                    showEdit: true,
+                    showSearch: false,
+                    showRouting: false,
+                    showRealTimeButton: false,
+                    showPinDropControls: false,
+                    showLockButton: true,
+                    showOpenButton: false,
+                    autoZoom: false,
+                    emptyFitRevertsToDefault: false,
+                },
+                pluginStub,
+                app,
+            );
+            const pmAddControls = vi.fn();
+            const pmRemoveControls = vi.fn();
+            const updateControlsToState = vi.fn();
+            const lockUpdateFromState = vi.fn();
+            const editUpdateFromState = vi.fn();
+
+            (container as unknown as { _isOpen: boolean })._isOpen = true;
+            container.state = structuredClone(container.defaultState);
+            container.display.tileLayer = { remove: vi.fn() } as any;
+            container.display.map = {
+                off: vi.fn(),
+                remove: vi.fn(),
+                addLayer: vi.fn(),
+                addControl: vi.fn(),
+                pm: {
+                    addControls: pmAddControls,
+                    removeControls: pmRemoveControls,
+                },
+                dragging: { disable: vi.fn(), enable: vi.fn() },
+                touchZoom: { disable: vi.fn(), enable: vi.fn() },
+                doubleClickZoom: { disable: vi.fn(), enable: vi.fn() },
+                scrollWheelZoom: { disable: vi.fn(), enable: vi.fn() },
+                boxZoom: { disable: vi.fn(), enable: vi.fn() },
+                keyboard: { disable: vi.fn(), enable: vi.fn() },
+            } as any;
+            container.display.controls = {
+                updateControlsToState,
+            } as any;
+            container.display.lockControl = {
+                updateFromState: lockUpdateFromState,
+            } as any;
+            container.display.editControl = {
+                updateFromState: editUpdateFromState,
+            } as any;
+
+            return {
+                container,
+                pmAddControls,
+                pmRemoveControls,
+                updateControlsToState,
+                lockUpdateFromState,
+                editUpdateFromState,
+            };
+        };
+
+        // 1. onClose() fires while updateMarkersToState() is in flight
+        const c1 = makeContainer();
+        let resolveMarkers!: () => void;
+        vi.spyOn(c1.container, 'updateMarkersToState').mockImplementation(
+            () =>
+                new Promise<void>((resolve) => {
+                    resolveMarkers = resolve;
+                }),
+        );
+        const autoFitSpy1 = vi
+            .spyOn(c1.container, 'autoFitMapToMarkers')
+            .mockResolvedValue(undefined);
+
+        const inFlight1 = c1.container.internalSetViewState({
+            ...c1.container.defaultState,
+            lock: true,
+            autoFit: true,
+            editMode: true,
+        });
+        c1.container.onClose();
+        resolveMarkers();
+        await expect(inFlight1).resolves.toBeUndefined();
+        expect(autoFitSpy1).not.toHaveBeenCalled();
+        expect(c1.pmAddControls).not.toHaveBeenCalled();
+        expect(c1.pmRemoveControls).not.toHaveBeenCalled();
+        expect(c1.updateControlsToState).not.toHaveBeenCalled();
+        expect(c1.lockUpdateFromState).not.toHaveBeenCalled();
+        expect(c1.editUpdateFromState).not.toHaveBeenCalled();
+
+        // 2. onClose() fires while autoFitMapToMarkers() is in flight
+        const c2 = makeContainer();
+        vi.spyOn(c2.container, 'updateMarkersToState').mockResolvedValue(
+            undefined,
+        );
+        let resolveAutoFit!: () => void;
+        vi.spyOn(c2.container, 'autoFitMapToMarkers').mockImplementation(
+            () =>
+                new Promise<void>((resolve) => {
+                    resolveAutoFit = resolve;
+                }),
+        );
+
+        const inFlight2 = c2.container.internalSetViewState({
+            ...c2.container.defaultState,
+            lock: true,
+            autoFit: true,
+            editMode: true,
+        });
+        await Promise.resolve();
+        c2.container.onClose();
+        resolveAutoFit();
+        await expect(inFlight2).resolves.toBeUndefined();
+        expect(c2.pmAddControls).not.toHaveBeenCalled();
+        expect(c2.updateControlsToState).not.toHaveBeenCalled();
+        expect(c2.lockUpdateFromState).not.toHaveBeenCalled();
+        expect(c2.editUpdateFromState).not.toHaveBeenCalled();
+
+        // 3. Post-onClose() direct calls to applyLock(), addZoomButtons(), updateTileLayerByState(), and internalSetViewState() never throw
+        expect(() => c1.container.applyLock()).not.toThrow();
+        expect(() => c1.container.addZoomButtons()).not.toThrow();
+        expect(() =>
+            c1.container.updateTileLayerByState(c1.container.defaultState),
+        ).not.toThrow();
+        await expect(
+            c1.container.internalSetViewState(c1.container.defaultState),
+        ).resolves.toBeUndefined();
     });
 });
