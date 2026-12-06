@@ -1,5 +1,6 @@
 import * as leaflet from 'leaflet';
 import type maplibregl from 'maplibre-gl';
+import type { ResourceType } from 'maplibre-gl';
 import { App } from 'obsidian';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -192,7 +193,7 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
         expect(() =>
             passedOpts.transformRequest?.(
                 'https://tiles.openfreemap.org/styles/bright',
-                'Style',
+                'Style' as ResourceType,
             ),
         ).toThrow(/Offline Guard/i);
 
@@ -372,7 +373,7 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
         const tileRemove = vi.fn();
         const mapOff = vi.fn();
         const mapRemove = vi.fn();
-        container.isOpen = true;
+        (container as unknown as { _isOpen: boolean })._isOpen = true;
         container.display.tileLayer = { remove: tileRemove } as any;
         container.display.map = { off: mapOff, remove: mapRemove } as any;
 
@@ -388,5 +389,122 @@ describe('VectorBasemapLayer lifecycle, zoom limits, eviction/rehydration & offl
         const createMapSpy = vi.spyOn(container, 'createMap');
         await container.refreshMap();
         expect(createMapSpy).not.toHaveBeenCalled();
+    });
+
+    it('strips pmtiles:// prefix in isOfflineEnforced() for online remote PMTiles with offlineOnly: false', () => {
+        const { map, container } = makeTestLeafletMap(false);
+        const { mapFactory } = makeMockGlFactory();
+        const pool = new WebGLContextPool({ maxActiveContexts: 4 });
+        const app = new App();
+
+        const layer = new VectorBasemapLayer({
+            source: {
+                name: 'Remote PMTiles',
+                type: 'pmtiles',
+                urlLight:
+                    'pmtiles://https://build.protomaps.com/20261205.pmtiles',
+                offlineOnly: false,
+            },
+            isDark: false,
+            app,
+            pool,
+            mapFactory,
+        });
+
+        map.addLayer(layer);
+        const passedOpts = mapFactory.mock.calls[0][0];
+        // offlineOnly: false on remote pmtiles://https://... MUST allow HTTPS requests cleanly
+        expect(
+            passedOpts.transformRequest?.(
+                'https://build.protomaps.com/20261205.pmtiles',
+                'Source' as ResourceType,
+            ),
+        ).toEqual({ url: 'https://build.protomaps.com/20261205.pmtiles' });
+
+        map.removeLayer(layer);
+        map.remove();
+        container.remove();
+    });
+
+    it('frees pool slot on failed mountWebGL(), cools down retries, and rehydrates evicted visible embeds on resize/setStyleSource', () => {
+        const { map, container } = makeTestLeafletMap(false);
+        const pool = new WebGLContextPool({ maxActiveContexts: 2 });
+        const app = new App();
+        const onStyleError = vi.fn();
+        const failingFactory = vi.fn(() => {
+            throw new Error('WebGL context unavailable');
+        });
+
+        const failedLayer = new VectorBasemapLayer({
+            source: {
+                name: 'Broken GPU Layer',
+                type: 'pmtiles',
+                urlLight: 'opfs://broken.pmtiles',
+                offlineOnly: true,
+            },
+            isDark: false,
+            app,
+            pool,
+            onStyleError,
+            mapFactory: failingFactory,
+        });
+
+        map.addLayer(failedLayer);
+        // Failed mount must NOT remain stuck in WebGLContextPool active slots
+        expect(pool.getActiveCount()).toBe(0);
+        expect(failedLayer.isWebGLActive()).toBe(false);
+        expect(onStyleError).toHaveBeenCalledTimes(1);
+
+        // Immediate pointerdown / movestart during cooldown must NOT spam onStyleError
+        map.fire('movestart');
+        expect(failingFactory).toHaveBeenCalledTimes(1);
+        expect(onStyleError).toHaveBeenCalledTimes(1);
+        map.removeLayer(failedLayer);
+
+        // Now verify resize & setStyleSource rehydrate a visible evicted embedded layer
+        const { mapFactory } = makeMockGlFactory();
+        vi.spyOn(map, 'getSize').mockReturnValue(leaflet.point(400, 300));
+        const embedLayer = new VectorBasemapLayer({
+            source: {
+                name: 'Embedded Vector',
+                type: 'pmtiles',
+                urlLight: 'opfs://embed.pmtiles',
+                offlineOnly: true,
+            },
+            isDark: false,
+            app,
+            pool,
+            isEmbedded: true,
+            mapFactory,
+        });
+
+        map.addLayer(embedLayer);
+        pool.touch(embedLayer.getPoolId());
+        expect(embedLayer.isWebGLActive()).toBe(true);
+
+        // Evict and fire resize -> must rehydrate cleanly
+        pool.markOffscreen(embedLayer.getPoolId(), true);
+        expect(embedLayer.isWebGLActive()).toBe(false);
+        map.fire('resize');
+        expect(embedLayer.isWebGLActive()).toBe(true);
+
+        // Evict again and call setStyleSource on visible embed -> must rehydrate cleanly
+        pool.markOffscreen(embedLayer.getPoolId(), true);
+        expect(embedLayer.isWebGLActive()).toBe(false);
+        embedLayer.setStyleSource(
+            {
+                name: 'Embedded Vector Dark',
+                type: 'pmtiles',
+                urlLight: 'opfs://embed.pmtiles',
+                vectorFlavor: 'dark',
+                offlineOnly: true,
+            },
+            true,
+        );
+        expect(embedLayer.isWebGLActive()).toBe(true);
+
+        map.removeLayer(embedLayer);
+        map.remove();
+        container.remove();
     });
 });

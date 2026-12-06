@@ -320,7 +320,16 @@ export class MapContainer {
      */
     private lastTabLeaf: WorkspaceLeaf;
     /** Is the view currently open */
-    private isOpen: boolean = false;
+    private _isOpen: boolean = false;
+
+    /**
+     * Returns whether this `MapContainer` is currently open and mounted.
+     *
+     * @returns `true` while open; `false` before `onOpen()` or after `onClose()`.
+     */
+    public get isOpen(): boolean {
+        return this._isOpen;
+    }
     // MapContainer objects have an increasing ID for the purpose of being able to identify themselves in the BaseGeoLayer.geoLayers
     // maps
     private mapContainerId: number;
@@ -452,7 +461,7 @@ export class MapContainer {
      * @returns Promise resolving once Leaflet and controls have been initialized.
      */
     async onOpen() {
-        this.isOpen = true;
+        this._isOpen = true;
         this.state = structuredClone(this.defaultState);
         this.display.viewDiv = this.parentEl.createDiv('map-view-main');
         if (this.viewSettings.showMapControls) {
@@ -552,7 +561,7 @@ export class MapContainer {
      * layer, Leaflet map instance, and real-time GPS update registration.
      */
     onClose() {
-        this.isOpen = false;
+        this._isOpen = false;
         if (this.cssChangeEventRef) {
             this.app.workspace.offref(this.cssChangeEventRef);
             this.cssChangeEventRef = null;
@@ -1538,6 +1547,7 @@ export class MapContainer {
      * @param newLayers Complete iterable of logical layers that should be displayed.
      */
     updateMapLayers(newLayers: Iterable<BaseGeoLayer>) {
+        if (!this.isOpen || !this.display?.map) return;
         const cartoKey = JSON.stringify({
             hidden: this.state?.hiddenLayers ?? [],
             opacities: this.state?.layerOpacities ?? {},

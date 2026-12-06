@@ -297,7 +297,7 @@ export function parseLinktext(_linktext: string) {
     return { path: _linktext, subpath: '' };
 }
 
-export function resolveSubpath(_cache: any, _subpath: string) {
+export function resolveSubpath(_cache: any, _subpath: string): null {
     return null;
 }
 

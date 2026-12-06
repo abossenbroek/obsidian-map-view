@@ -13,7 +13,8 @@
         "moduleResolution": "node",
         "importHelpers": true,
         "allowImportingTsExtensions": true,
-        "lib": ["dom", "es2020", "scripthost"]
+        "lib": ["dom", "es2020", "es2022.error", "scripthost"]
     },
-    "include": ["**/*.ts"]
+    "include": ["**/*.ts"],
+    "exclude": ["vitest.config.ts"]
 }

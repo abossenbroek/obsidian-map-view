@@ -209,6 +209,11 @@ export class WebGLContextPool {
             this.promote(client.id);
             if (!client.isWebGLActive()) {
                 client.mountWebGL();
+                if (!client.isWebGLActive()) {
+                    this.activeOrder = this.activeOrder.filter(
+                        (id) => id !== client.id,
+                    );
+                }
             }
             return;
         }
@@ -223,6 +228,12 @@ export class WebGLContextPool {
 
         this.activeOrder.push(client.id);
         client.mountWebGL();
+        // If mounting threw/failed, immediately free the pool slot instead of stranding it in activeOrder.
+        if (!client.isWebGLActive()) {
+            this.activeOrder = this.activeOrder.filter(
+                (id) => id !== client.id,
+            );
+        }
     }
 
     /**

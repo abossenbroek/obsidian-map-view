@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { App } from 'obsidian';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+    buildOpfsImportWorkerSource,
     deleteOpfsPmtiles,
     ElectronFsPMTilesSource,
     type FsFileHandleLike,
@@ -405,11 +407,29 @@ describe('mv-asset:// Path Traversal Containment & Per-Source Glyph Root Isolati
             ),
         ).rejects.toThrow(/symlink escaping/i);
 
+        // Missing realpath implementation MUST fail closed on Desktop
+        const noRealpathRegistry = new VectorProtocolRegistry({
+            fsPromises: {
+                open: fs.promises.open as unknown as FsPromisesLike['open'],
+                readFile: fs.promises
+                    .readFile as unknown as FsPromisesLike['readFile'],
+            },
+            pathMod: path,
+        });
+        const idNoReal = noRealpathRegistry.registerLocalGlyphRoot(rootA);
+        await expect(
+            noRealpathRegistry.handleMvAssetRequest(
+                `mv-asset://fonts/${idNoReal}/Noto%20Sans/0-255.pbf`,
+                ac,
+            ),
+        ).rejects.toThrow(/realpath is unavailable/i);
+
         await registry.dispose();
+        await noRealpathRegistry.dispose();
     });
 });
 
-describe('VectorProtocolRegistry archive registration & unregistered-key refusal', () => {
+describe('VectorProtocolRegistry archive registration, overwrite refresh & unregistered-key refusal', () => {
     it('blocks remote http(s) PMTiles in offline mode and refuses unregistered keys in protocol handler', async () => {
         const registry = new VectorProtocolRegistry();
         const app = new App();
@@ -433,6 +453,56 @@ describe('VectorProtocolRegistry archive registration & unregistered-key refusal
         await expect(
             registry.handlePMTilesRequest(
                 { url: 'pmtiles://https://evil.example/leak.pmtiles/0/0/0' },
+                new AbortController(),
+            ),
+        ).rejects.toThrow(/unregistered PMTiles archive key/i);
+
+        await registry.dispose();
+    });
+
+    it('keeps overwritten OPFS archive registered and reads refreshed bytes after refreshRegisteredOpfsArchive()', async () => {
+        const { dir, files } = makeInMemoryOpfsDir(true);
+        const v1 = new Uint8Array(256);
+        v1.set(new TextEncoder().encode('PMTiles'), 0);
+        v1[7] = 3;
+        v1[8] = 11;
+        files.set('live.pmtiles', v1);
+
+        const registry = new VectorProtocolRegistry();
+        const app = new App();
+        registry.registerArchive('opfs://live.pmtiles', app, true);
+
+        // Overwrite archive on disk with v2 bytes and refresh the registered OPFS archive in-place
+        const v2 = new Uint8Array(256);
+        v2.set(new TextEncoder().encode('PMTiles'), 0);
+        v2[7] = 3;
+        v2[8] = 77;
+        files.set('live.pmtiles', v2);
+        registry.refreshRegisteredOpfsArchive(
+            'opfs://live.pmtiles',
+            async () => dir,
+        );
+
+        // Verify archive stays registered (does NOT throw "unregistered PMTiles archive key")
+        const reqPromise = registry.handlePMTilesRequest(
+            { url: 'pmtiles://opfs://live.pmtiles' },
+            new AbortController(),
+        );
+        await expect(reqPromise).rejects.not.toThrow(/unregistered PMTiles/i);
+
+        // Confirm underlying OPFS source reads the new v2 bytes
+        const refreshedSource = new OpfsPMTilesSource(
+            'opfs://live.pmtiles',
+            async () => dir,
+        );
+        const slice = await refreshedSource.getBytes(8, 1);
+        expect(new Uint8Array(slice.data)[0]).toBe(77);
+
+        // Evicting archive removes it completely so subsequent requests are refused
+        await registry.evictArchive('opfs://live.pmtiles');
+        await expect(
+            registry.handlePMTilesRequest(
+                { url: 'pmtiles://opfs://live.pmtiles' },
                 new AbortController(),
             ),
         ).rejects.toThrow(/unregistered PMTiles archive key/i);
@@ -589,6 +659,184 @@ describe('OPFS PMTiles Reader, Atomic Import, Worker Fallback & Cache Eviction',
             }),
         ).rejects.toThrow(/sync access failed/i);
         expect(files.has('failed-ios.pmtiles')).toBe(false);
+    });
+
+    it('executes the real generated buildOpfsImportWorkerSource() across move(), copy-fallback, and error cleanup', async () => {
+        const runWorkerScript = async (opts: {
+            supportsMove: boolean;
+            moveThrows?: boolean;
+            failOnTargetWrite?: boolean;
+            existedBefore: boolean;
+            initialFiles?: Record<string, Uint8Array>;
+            blob: Blob;
+            targetName: string;
+        }) => {
+            const store = new Map<string, Uint8Array>(
+                Object.entries(opts.initialFiles ?? {}),
+            );
+            const makeWorkerHandle = (name: string) => {
+                const handle: Record<string, any> = {
+                    kind: 'file',
+                    name,
+                    async getFile() {
+                        const data = store.get(name) ?? new Uint8Array(0);
+                        return {
+                            size: data.byteLength,
+                            slice(start: number, end: number) {
+                                const sub = data.slice(start, end);
+                                return {
+                                    async arrayBuffer() {
+                                        return sub.buffer.slice(
+                                            sub.byteOffset,
+                                            sub.byteOffset + sub.byteLength,
+                                        );
+                                    },
+                                };
+                            },
+                        };
+                    },
+                    async createSyncAccessHandle() {
+                        const initial = store.get(name);
+                        let buf = initial
+                            ? new Uint8Array(initial)
+                            : new Uint8Array(0);
+                        return {
+                            async truncate(size: number) {
+                                buf = buf.slice(0, size);
+                                store.set(name, buf);
+                            },
+                            async write(
+                                chunk: Uint8Array,
+                                writeOpts?: { at?: number },
+                            ) {
+                                if (
+                                    opts.failOnTargetWrite &&
+                                    name === opts.targetName
+                                ) {
+                                    throw new Error('target write failed');
+                                }
+                                const at = writeOpts?.at ?? 0;
+                                const nextLen = Math.max(
+                                    buf.byteLength,
+                                    at + chunk.byteLength,
+                                );
+                                const grown = new Uint8Array(nextLen);
+                                grown.set(buf, 0);
+                                grown.set(chunk, at);
+                                buf = grown;
+                                store.set(name, buf);
+                                return chunk.byteLength;
+                            },
+                            async flush() {},
+                            async close() {},
+                        };
+                    },
+                };
+                if (opts.supportsMove) {
+                    handle.move = async (arg1: unknown, arg2?: string) => {
+                        if (opts.moveThrows) {
+                            throw new Error('InvalidModificationError');
+                        }
+                        const dest = typeof arg1 === 'string' ? arg1 : arg2!;
+                        const bytes = store.get(name) ?? new Uint8Array(0);
+                        store.set(dest, bytes);
+                        store.delete(name);
+                    };
+                }
+                return handle;
+            };
+
+            const mockDir = {
+                async getDirectoryHandle() {
+                    return mockDir;
+                },
+                async getFileHandle(name: string) {
+                    if (!store.has(name)) store.set(name, new Uint8Array(0));
+                    return makeWorkerHandle(name);
+                },
+                async removeEntry(name: string) {
+                    store.delete(name);
+                },
+            };
+
+            let postedResult: { ok: boolean; error?: string } | null = null;
+            let resolvePosted!: () => void;
+            const postedPromise = new Promise<void>((resolve) => {
+                resolvePosted = resolve;
+            });
+
+            const sandbox: Record<string, any> = {
+                Uint8Array,
+                Math,
+                Error,
+                Boolean,
+                String,
+                navigator: {
+                    storage: {
+                        getDirectory: async () => mockDir,
+                    },
+                },
+            };
+            sandbox.self = sandbox;
+            sandbox.postMessage = (msg: { ok: boolean; error?: string }) => {
+                postedResult = msg;
+                resolvePosted();
+            };
+
+            vm.runInNewContext(buildOpfsImportWorkerSource(), sandbox);
+            await sandbox.onmessage({
+                data: {
+                    blob: opts.blob,
+                    dirName: 'obsidian-map-view-pmtiles',
+                    targetName: opts.targetName,
+                    existedBefore: opts.existedBefore,
+                },
+            });
+            await postedPromise;
+            return { result: postedResult!, store };
+        };
+
+        const payload = makeValidPmtilesBlob(320, 15);
+        const expectedBytes = new Uint8Array(await payload.arrayBuffer());
+
+        // 1. Atomic move() path (modern iOS Safari 17.2+)
+        const movedRun = await runWorkerScript({
+            supportsMove: true,
+            existedBefore: false,
+            blob: payload,
+            targetName: 'moved.pmtiles',
+        });
+        expect(movedRun.result.ok).toBe(true);
+        expect(Array.from(movedRun.store.get('moved.pmtiles')!)).toEqual(
+            Array.from(expectedBytes),
+        );
+        expect(movedRun.store.has('moved.pmtiles.part')).toBe(false);
+
+        // 2. Copy fallback when move() throws or is absent (older iOS 15.2-16.x)
+        const copyRun = await runWorkerScript({
+            supportsMove: true,
+            moveThrows: true,
+            existedBefore: false,
+            blob: payload,
+            targetName: 'copied.pmtiles',
+        });
+        expect(copyRun.result.ok).toBe(true);
+        expect(Array.from(copyRun.store.get('copied.pmtiles')!)).toEqual(
+            Array.from(expectedBytes),
+        );
+        expect(copyRun.store.has('copied.pmtiles.part')).toBe(false);
+
+        // 3. Error during copy fallback removes newly-created target (!existedBefore) & .part
+        const failedNewRun = await runWorkerScript({
+            supportsMove: false,
+            failOnTargetWrite: true,
+            existedBefore: false,
+            blob: payload,
+            targetName: 'broken-new.pmtiles',
+        });
+        expect(failedNewRun.result.ok).toBe(false);
+        expect(failedNewRun.store.has('broken-new.pmtiles')).toBe(false);
+        expect(failedNewRun.store.has('broken-new.pmtiles.part')).toBe(false);
     });
 });
 

@@ -12,6 +12,7 @@
         "stylecheck": "oxfmt --check .",
         "oxlint": "oxlint --deny-warnings",
         "lint:obsidian": "eslint src manifest.json",
+        "typecheck": "tsc --noEmit",
         "doc-lint": "node scripts/check-docs.mjs",
         "ios-check": "node scripts/check-ios-compat.mjs",
         "lint": "npm run oxlint && npm run lint:obsidian",

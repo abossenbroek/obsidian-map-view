@@ -759,34 +759,32 @@ export async function validatePmtilesMagicHeader(file: Blob): Promise<void> {
 }
 
 /**
- * Runs an inline Dedicated Web Worker that streams `file` into OPFS via
- * `FileSystemFileHandle.createSyncAccessHandle()` (required on iOS Safari /
- * WKWebView < 26 where `createWritable()` is absent).
+ * Builds the self-contained Dedicated Web Worker JavaScript source used on
+ * platforms lacking `FileSystemFileHandle.createWritable()` (notably iOS
+ * Safari / WKWebView < 26).
  *
- * Writes into a temporary `<safeName>.part` staging file first and promotes
- * into `<safeName>` only after all chunks succeed so any pre-existing archive
- * is never corrupted on error.
+ * Uses `await` on all `FileSystemSyncAccessHandle` operations for compatibility
+ * with older async iOS 15.2-16.3 WebKit implementations as well as synchronous
+ * modern WebKit/Chromium handles. Writes into `<targetName>.part` first, then
+ * atomically renames via `partHandle.move()` where supported or falls back to
+ * a staged copy into `<targetName>`, preserving any pre-existing archive on error.
  *
- * @param file Validated `.pmtiles` `Blob` or `File`.
- * @param safeName Sanitized destination filename inside `OPFS_PMTILES_DIR`.
- * @returns Promise resolving once the archive is fully flushed and finalized.
- * @throws When the worker cannot start or `createSyncAccessHandle()` fails.
+ * @returns Plain ES5-compatible worker script string (zero Node APIs, zero regex lookbehinds).
  */
-function importPmtilesViaSyncAccessWorker(
-    file: Blob,
-    safeName: string,
-): Promise<void> {
-    const workerSource = [
+export function buildOpfsImportWorkerSource(): string {
+    return [
         'self.onmessage = async function (ev) {',
         '  var msg = ev.data;',
         '  var blob = msg.blob;',
         '  var dirName = msg.dirName;',
         '  var targetName = msg.targetName;',
+        '  var existedBefore = Boolean(msg.existedBefore);',
         '  var partName = targetName + ".part";',
         '  var dir = null;',
         '  var partHandle = null;',
         '  var access = null;',
         '  var targetAccess = null;',
+        '  var beganCopyToTarget = false;',
         '  try {',
         '    var root = await navigator.storage.getDirectory();',
         '    dir = await root.getDirectoryHandle(dirName, { create: true });',
@@ -795,41 +793,79 @@ function importPmtilesViaSyncAccessWorker(
         '      throw new Error("OPFS createSyncAccessHandle() is unavailable in this WebView.");',
         '    }',
         '    access = await partHandle.createSyncAccessHandle();',
-        '    access.truncate(0);',
+        '    await access.truncate(0);',
         '    var chunkSize = 4 * 1024 * 1024;',
         '    for (var offset = 0; offset < blob.size; offset += chunkSize) {',
         '      var slice = blob.slice(offset, Math.min(blob.size, offset + chunkSize));',
         '      var buf = await slice.arrayBuffer();',
-        '      access.write(new Uint8Array(buf), { at: offset });',
+        '      await access.write(new Uint8Array(buf), { at: offset });',
         '    }',
-        '    access.flush();',
-        '    access.close();',
+        '    await access.flush();',
+        '    await access.close();',
         '    access = null;',
+        '    var moved = false;',
         '    if (typeof partHandle.move === "function") {',
-        '      await partHandle.move(targetName);',
-        '    } else {',
+        '      try {',
+        '        await partHandle.move(dir, targetName);',
+        '        moved = true;',
+        '      } catch (_moveTwoArgErr) {',
+        '        try {',
+        '          await partHandle.move(targetName);',
+        '          moved = true;',
+        '        } catch (_moveOneArgErr) {',
+        '          moved = false;',
+        '        }',
+        '      }',
+        '    }',
+        '    if (!moved) {',
         '      var stagedFile = await partHandle.getFile();',
         '      var targetHandle = await dir.getFileHandle(targetName, { create: true });',
+        '      beganCopyToTarget = true;',
         '      targetAccess = await targetHandle.createSyncAccessHandle();',
-        '      targetAccess.truncate(0);',
+        '      await targetAccess.truncate(0);',
         '      for (var pos = 0; pos < stagedFile.size; pos += chunkSize) {',
         '        var partBuf = await stagedFile.slice(pos, Math.min(stagedFile.size, pos + chunkSize)).arrayBuffer();',
-        '        targetAccess.write(new Uint8Array(partBuf), { at: pos });',
+        '        await targetAccess.write(new Uint8Array(partBuf), { at: pos });',
         '      }',
-        '      targetAccess.flush();',
-        '      targetAccess.close();',
+        '      await targetAccess.flush();',
+        '      await targetAccess.close();',
         '      targetAccess = null;',
         '      await dir.removeEntry(partName);',
         '    }',
         '    self.postMessage({ ok: true });',
         '  } catch (err) {',
-        '    try { if (access) access.close(); } catch (_e1) {}',
-        '    try { if (targetAccess) targetAccess.close(); } catch (_e2) {}',
+        '    try { if (access) await access.close(); } catch (_e1) {}',
+        '    try { if (targetAccess) await targetAccess.close(); } catch (_e2) {}',
         '    try { if (dir) await dir.removeEntry(partName); } catch (_e3) {}',
+        '    try { if (dir && beganCopyToTarget && !existedBefore) await dir.removeEntry(targetName); } catch (_e4) {}',
         '    self.postMessage({ ok: false, error: err && err.message ? err.message : String(err) });',
         '  }',
         '};',
     ].join('\n');
+}
+
+/**
+ * Runs an inline Dedicated Web Worker that streams `file` into OPFS via
+ * `FileSystemFileHandle.createSyncAccessHandle()` (required on iOS Safari /
+ * WKWebView < 26 where `createWritable()` is absent).
+ *
+ * Writes into a temporary `<safeName>.part` staging file first. Where
+ * `FileSystemFileHandle.move()` is supported, promotes atomically; otherwise
+ * falls back to a staged copy into `<safeName>` while preserving any
+ * pre-existing archive if staging fails.
+ *
+ * @param file Validated `.pmtiles` `Blob` or `File`.
+ * @param safeName Sanitized destination filename inside `OPFS_PMTILES_DIR`.
+ * @param existedBefore Whether `<safeName>` already existed in OPFS before this import.
+ * @returns Promise resolving once the archive is fully flushed and finalized.
+ * @throws When the worker cannot start or `createSyncAccessHandle()` fails.
+ */
+function importPmtilesViaSyncAccessWorker(
+    file: Blob,
+    safeName: string,
+    existedBefore: boolean,
+): Promise<void> {
+    const workerSource = buildOpfsImportWorkerSource();
 
     return new Promise<void>((resolve, reject) => {
         const blobUrl = URL.createObjectURL(
@@ -882,6 +918,7 @@ function importPmtilesViaSyncAccessWorker(
             blob: file,
             dirName: OPFS_PMTILES_DIR,
             targetName: safeName,
+            existedBefore,
         });
     });
 }
@@ -1138,12 +1175,16 @@ export async function importPmtilesToOpfs(
         if (options.workerImportRunner) {
             await options.workerImportRunner(file, safeName);
         } else {
-            await importPmtilesViaSyncAccessWorker(file, safeName);
+            await importPmtilesViaSyncAccessWorker(
+                file,
+                safeName,
+                existedBefore,
+            );
         }
     }
 
     const uri = `${OPFS_PREFIX}${safeName}`;
-    evictPMTilesArchiveCache(uri);
+    refreshRegisteredOpfsArchive(uri);
 
     return {
         name: safeName,
@@ -1221,7 +1262,7 @@ export async function deleteOpfsPmtiles(
         : await getOpfsPmtilesDirectory();
     try {
         await dir.removeEntry(safeName);
-        evictPMTilesArchiveCache(`${OPFS_PREFIX}${safeName}`);
+        await evictPMTilesArchiveCache(`${OPFS_PREFIX}${safeName}`);
         return true;
     } catch {
         return false;
@@ -1537,20 +1578,73 @@ export class VectorProtocolRegistry {
     }
 
     /**
-     * Evicts a cached OPFS or local archive entry (for example after overwriting
-     * or deleting an OPFS `.pmtiles` file) so subsequent reads see fresh data.
+     * Refreshes an already-registered OPFS archive in-place (invoked when
+     * `importPmtilesToOpfs()` overwrites an existing filename) so live open
+     * maps keep a valid registered key while immediately reading the new bytes.
      *
-     * @param archiveKey Canonical archive key (e.g. `opfs://highveld.pmtiles`).
+     * @param archiveKey Canonical `opfs://<filename>` key.
+     * @param dirOverride Optional OPFS directory provider injected for unit tests.
      */
-    evictArchive(archiveKey: string): void {
+    refreshRegisteredOpfsArchive(
+        archiveKey: string,
+        dirOverride?: () => Promise<OpfsDirectoryHandleLike>,
+    ): void {
+        const wasRegistered =
+            this.registeredArchives.has(archiveKey) ||
+            this.opfsSources.has(archiveKey);
+        const oldOpfs = this.opfsSources.get(archiveKey);
+        if (oldOpfs) {
+            oldOpfs.invalidateCache();
+            this.opfsSources.delete(archiveKey);
+        }
+        this.registeredArchives.delete(archiveKey);
+        this.protocol?.tiles.delete(archiveKey);
+
+        if (wasRegistered && /^opfs:\/\//i.test(archiveKey)) {
+            const freshSource = new OpfsPMTilesSource(archiveKey, dirOverride);
+            const freshArchive = new PMTiles(freshSource);
+            this.opfsSources.set(archiveKey, freshSource);
+            this.registeredArchives.set(archiveKey, freshArchive);
+            this.protocol?.add(freshArchive);
+        }
+    }
+
+    /**
+     * Evicts a cached OPFS, desktop filesystem, or vault-memory archive entry
+     * (closing any open desktop file handle cleanly) so deleted or failed
+     * archives are removed from the registry and can recover on retry.
+     *
+     * @param archiveKey Canonical archive key (e.g. `opfs://...`, `desktop-fs://...`, `vault-mem://...`).
+     * @returns Promise resolving once any associated desktop `FileHandle` is closed.
+     */
+    async evictArchive(archiveKey: string): Promise<void> {
         const opfs = this.opfsSources.get(archiveKey);
         if (opfs) {
             opfs.invalidateCache();
             this.opfsSources.delete(archiveKey);
         }
+
+        const closing: Promise<void>[] = [];
+        for (const [resolvedPath, desktopSource] of this.desktopSources) {
+            if (
+                desktopSource.getKey() === archiveKey ||
+                resolvedPath === archiveKey
+            ) {
+                closing.push(desktopSource.close());
+                this.desktopSources.delete(resolvedPath);
+            }
+        }
+        for (const [vaultPath, memSource] of this.vaultMemorySources) {
+            if (memSource.getKey() === archiveKey || vaultPath === archiveKey) {
+                memSource.dispose();
+                this.vaultMemorySources.delete(vaultPath);
+            }
+        }
+
         this.registeredArchives.delete(archiveKey);
         this.registeredRemoteOnlineKeys.delete(archiveKey);
         this.protocol?.tiles.delete(archiveKey);
+        await Promise.all(closing);
     }
 
     /**
@@ -1627,22 +1721,25 @@ export class VectorProtocolRegistry {
                 );
             }
 
-            if (typeof fsMod.realpath === 'function') {
-                const realBase = await fsMod.realpath(baseDir);
-                const realTarget = await fsMod.realpath(fullPath);
-                const realRel = pathMod.relative(realBase, realTarget);
-                if (
-                    !realRel ||
-                    realRel.startsWith('..') ||
-                    pathMod.isAbsolute(realRel)
-                ) {
-                    throw new Error(
-                        `Rejected mv-asset symlink escaping glyph root directory: ${url}`,
-                    );
-                }
+            if (typeof fsMod.realpath !== 'function') {
+                throw new Error(
+                    'Desktop fs.realpath is unavailable; refusing unverified mv-asset glyph path.',
+                );
+            }
+            const realBase = await fsMod.realpath(baseDir);
+            const realTarget = await fsMod.realpath(fullPath);
+            const realRel = pathMod.relative(realBase, realTarget);
+            if (
+                !realRel ||
+                realRel.startsWith('..') ||
+                pathMod.isAbsolute(realRel)
+            ) {
+                throw new Error(
+                    `Rejected mv-asset symlink escaping glyph root directory: ${url}`,
+                );
             }
 
-            const buf = await fsMod.readFile(fullPath);
+            const buf = await fsMod.readFile(realTarget);
             throwIfAborted(abortController.signal);
             const copy = new Uint8Array(buf.byteLength);
             copy.set(buf);
@@ -1762,13 +1859,27 @@ export function registerPMTilesArchive(
 }
 
 /**
- * Evicts any cached PMTiles archive handle/reader for `archiveKey` from the
- * singleton registry (invoked automatically when OPFS files are overwritten or deleted).
+ * Refreshes an already-registered OPFS archive in-place on the singleton
+ * registry so overwriting a `.pmtiles` file keeps live maps registered while
+ * reading the updated bytes.
  *
- * @param archiveKey Canonical archive key (e.g. `opfs://highveld.pmtiles`).
+ * @param archiveKey Canonical `opfs://<filename>` key.
  */
-export function evictPMTilesArchiveCache(archiveKey: string): void {
-    sharedRegistry.evictArchive(archiveKey);
+export function refreshRegisteredOpfsArchive(archiveKey: string): void {
+    sharedRegistry.refreshRegisteredOpfsArchive(archiveKey);
+}
+
+/**
+ * Evicts any cached PMTiles archive handle/reader for `archiveKey` from the
+ * singleton registry (closing any open desktop file handle cleanly).
+ *
+ * @param archiveKey Canonical archive key (e.g. `opfs://...`, `desktop-fs://...`, `vault-mem://...`).
+ * @returns Promise resolving once any open file handle is closed.
+ */
+export async function evictPMTilesArchiveCache(
+    archiveKey: string,
+): Promise<void> {
+    await sharedRegistry.evictArchive(archiveKey);
 }
 
 /**

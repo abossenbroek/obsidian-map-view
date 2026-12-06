@@ -25,6 +25,8 @@ import {
 } from 'src/settings';
 import {
     ensureVectorProtocolsRegistered,
+    evictPMTilesArchiveCache,
+    extractPMTilesArchiveKeyFromUrl,
     registerLocalGlyphRootTemplate,
     registerPMTilesArchive,
 } from 'src/vector/pmtilesSource';
@@ -168,7 +170,10 @@ export class VectorBasemapLayer extends leaflet.Layer {
     private lastWidth = 0;
     private lastHeight = 0;
     private animatingZoom = false;
+    private lastMountFailureAt = 0;
     private rehydrateListener: (() => void) | null = null;
+
+    private static readonly MOUNT_RETRY_COOLDOWN_MS = 2_000;
 
     /**
      * Creates a new `VectorBasemapLayer`.
@@ -291,9 +296,7 @@ export class VectorBasemapLayer extends leaflet.Layer {
         map.on('zoomanim', this.handleZoomAnim);
 
         this.rehydrateListener = () => {
-            if (this.leafletMap && !this.glMap) {
-                this.pool.touch(this.poolId);
-            }
+            this.tryRehydrateIfAllowed();
         };
         const mapContainerEl = map.getContainer();
         mapContainerEl.addEventListener('pointerdown', this.rehydrateListener, {
@@ -378,6 +381,7 @@ export class VectorBasemapLayer extends leaflet.Layer {
         const nextOffline = this.isOfflineEnforced(source);
         this.currentSource = source;
         this.currentIsDark = isDark;
+        this.lastMountFailureAt = 0;
         this.styleGeneration++;
         this.hideAndClearSnapshot();
 
@@ -392,7 +396,10 @@ export class VectorBasemapLayer extends leaflet.Layer {
         }
         if (this.glMap) {
             void this.applyResolvedStyle(this.glMap);
-        } else if (!this.layerOptions.isEmbedded) {
+        } else if (
+            this.isContainerVisiblySized() ||
+            !this.layerOptions.isEmbedded
+        ) {
             this.pool.touch(this.poolId);
         }
     }
@@ -435,12 +442,38 @@ export class VectorBasemapLayer extends leaflet.Layer {
 
     private isOfflineEnforced(source: TileSource): boolean {
         if (getMapSourceType(source) === 'pmtiles') {
-            const raw = (source.urlLight ?? '').trim();
+            const raw = (source.urlLight ?? '')
+                .trim()
+                .replace(/^pmtiles:\/\//i, '');
             const isRemoteHttp = /^(?:https?:)?\/\//i.test(raw);
             // Local PMTiles (desktop paths, opfs://, vault paths) ALWAYS enforce offline firewall.
             return isRemoteHttp ? source.offlineOnly !== false : true;
         }
         return Boolean(source.offlineOnly);
+    }
+
+    private isContainerVisiblySized(): boolean {
+        if (!this.leafletMap) return false;
+        const mapEl = this.leafletMap.getContainer();
+        if (mapEl.ownerDocument?.hidden || mapEl.style?.display === 'none') {
+            return false;
+        }
+        const size = this.leafletMap.getSize();
+        return size.x > 0 && size.y > 0;
+    }
+
+    private tryRehydrateIfAllowed(): void {
+        if (!this.leafletMap || this.glMap) {
+            return;
+        }
+        if (
+            this.lastMountFailureAt > 0 &&
+            Date.now() - this.lastMountFailureAt <
+                VectorBasemapLayer.MOUNT_RETRY_COOLDOWN_MS
+        ) {
+            return;
+        }
+        this.pool.touch(this.poolId);
     }
 
     private hideAndClearSnapshot(): void {
@@ -501,6 +534,7 @@ export class VectorBasemapLayer extends leaflet.Layer {
             this.syncPosition();
             void this.applyResolvedStyle(instance);
         } catch (err) {
+            this.lastMountFailureAt = Date.now();
             this.destroyMapLibreInstance();
             this.hideAndClearSnapshot();
             const error = err instanceof Error ? err : new Error(String(err));
@@ -567,6 +601,7 @@ export class VectorBasemapLayer extends leaflet.Layer {
         const sourceType = getMapSourceType(source);
         const offlineEnforced = this.isOfflineEnforced(source);
 
+        let registeredPmtilesUrl: string | null = null;
         try {
             let style: StyleSpecification;
             if (sourceType === 'pmtiles') {
@@ -579,6 +614,7 @@ export class VectorBasemapLayer extends leaflet.Layer {
                     this.layerOptions.app,
                     offlineEnforced,
                 );
+                registeredPmtilesUrl = pmtilesUrl;
                 style = buildProtomapsOfflineStyle({
                     pmtilesUrl,
                     flavor: source.vectorFlavor,
@@ -626,6 +662,11 @@ export class VectorBasemapLayer extends leaflet.Layer {
             targetGlMap.setStyle(style);
             this.syncPosition();
         } catch (err) {
+            if (registeredPmtilesUrl) {
+                void evictPMTilesArchiveCache(
+                    extractPMTilesArchiveKeyFromUrl(registeredPmtilesUrl),
+                );
+            }
             if (gen !== this.styleGeneration) {
                 return;
             }
@@ -664,9 +705,7 @@ export class VectorBasemapLayer extends leaflet.Layer {
     }
 
     private readonly handleInteractionStart = (): void => {
-        if (this.leafletMap && !this.glMap) {
-            this.pool.touch(this.poolId);
-        }
+        this.tryRehydrateIfAllowed();
     };
 
     private readonly handleSyncEvent = (): void => {
@@ -685,6 +724,10 @@ export class VectorBasemapLayer extends leaflet.Layer {
     };
 
     private readonly handleResize = (): void => {
+        if (!this.glMap && this.isContainerVisiblySized()) {
+            this.tryRehydrateIfAllowed();
+            return;
+        }
         this.syncPosition();
     };
 

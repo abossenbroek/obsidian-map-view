@@ -89,9 +89,7 @@ export interface ProtomapsOfflineStyleOptions {
     isDark?: boolean;
     /** Preferred label language code (defaults to `'en'`). */
     lang?: string;
-    /** Optional local directory containing PBF glyph ranges; when omitted, `style.glyphs` is left `undefined` so MapLibre v5 uses built-in `TinySDF`. */
-    localGlyphsPath?: string;
-    /** Per-source `mv-asset://fonts/<rootId>/{fontstack}/{range}.pbf` glyph template when local glyphs are configured. */
+    /** Per-source `mv-asset://fonts/<rootId>/{fontstack}/{range}.pbf` glyph template when local glyphs are configured; omit to use built-in `TinySDF`. */
     glyphsProtocolTemplate?: string;
     /** Optional HTML attribution string attached to the `protomaps` vector source. */
     attribution?: string;
@@ -254,8 +252,6 @@ export function buildProtomapsOfflineStyle(
 
     if (options.glyphsProtocolTemplate?.trim()) {
         style.glyphs = options.glyphsProtocolTemplate.trim();
-    } else if (options.localGlyphsPath?.trim()) {
-        style.glyphs = 'mv-asset://fonts/default/{fontstack}/{range}.pbf';
     }
 
     return style;

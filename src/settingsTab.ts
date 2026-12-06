@@ -1195,8 +1195,9 @@ export class SettingsTab extends PluginSettingTab {
                         });
                         await this.plugin.saveSettings();
                         this.refreshMapSourceSettings(mapSourcesDiv);
-                        this.refreshPluginOnHide = true;
                     }
+                    this.refreshPluginOnHide = true;
+                    this.plugin.refreshAllMapViews();
                     await this.refreshOpfsPmtilesList(
                         opfsListDiv,
                         mapSourcesDiv,
@@ -1684,12 +1685,21 @@ export class SettingsTab extends PluginSettingTab {
                     .addButton((btn) => {
                         btn.setButtonText('Delete').onClick(async () => {
                             await deleteOpfsPmtiles(entry.name);
+                            this.refreshPluginOnHide = true;
+                            this.plugin.refreshAllMapViews();
                             await this.refreshOpfsPmtilesList(
                                 containerEl,
                                 mapSourcesDiv,
                             );
+                            const referenced =
+                                this.plugin.settings.mapSources.some(
+                                    (s) => s.urlLight === entry.uri,
+                                );
                             new Notice(
-                                `Deleted "${entry.name}" from device storage.`,
+                                referenced
+                                    ? `Deleted "${entry.name}" from device storage. Note: a Map Source still references ${entry.uri} — remove or update it in Map Sources.`
+                                    : `Deleted "${entry.name}" from device storage.`,
+                                referenced ? 7000 : 4000,
                             );
                         });
                         btn.buttonEl.addClass('mod-warning');
