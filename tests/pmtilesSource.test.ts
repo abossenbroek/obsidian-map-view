@@ -1493,4 +1493,89 @@ describe('VaultMemoryPMTilesSource (<= 32 MiB mobile fallback cap)', () => {
         await expect(source.getBytes(0, 127)).rejects.toThrow(/OPFS/i);
         expect(adapter.readBinary).not.toHaveBeenCalled();
     });
+
+    it('throttles repeated per-archive PMTiles warning logs within 5s and resets on evictArchive/dispose', async () => {
+        const { disposeDebugLogs, getDebugLogs } =
+            await import('../src/debugLog');
+        disposeDebugLogs(true);
+        const warnSpy = vi
+            .spyOn(console, 'warn')
+            .mockImplementation(() => undefined);
+        let nowMs = 1_700_000_000_000;
+        const dateNowSpy = vi
+            .spyOn(Date, 'now')
+            .mockImplementation(() => nowMs);
+        const registry = new VectorProtocolRegistry();
+        try {
+            registry.ensureRegistered();
+            const controller = new AbortController();
+
+            // Two rapid unregistered requests for the same archive key -> only 1 warning logged
+            await expect(
+                registry.handlePMTilesRequest(
+                    { url: 'pmtiles://opfs://missing.pmtiles/1/2/3' },
+                    controller,
+                ),
+            ).rejects.toThrow(/Offline Guard/i);
+            await expect(
+                registry.handlePMTilesRequest(
+                    { url: 'pmtiles://opfs://missing.pmtiles/1/2/4' },
+                    controller,
+                ),
+            ).rejects.toThrow(/Offline Guard/i);
+            expect(
+                getDebugLogs('errors').filter(
+                    (e) => e.scope === 'vector:pmtiles',
+                ),
+            ).toHaveLength(1);
+
+            // Advancing time past 5s window allows another warning
+            nowMs += 5001;
+            await expect(
+                registry.handlePMTilesRequest(
+                    { url: 'pmtiles://opfs://missing.pmtiles/1/2/5' },
+                    controller,
+                ),
+            ).rejects.toThrow(/Offline Guard/i);
+            expect(
+                getDebugLogs('errors').filter(
+                    (e) => e.scope === 'vector:pmtiles',
+                ),
+            ).toHaveLength(2);
+
+            // evictArchive clears the per-archive throttle immediately without waiting 5s
+            await registry.evictArchive('opfs://missing.pmtiles');
+            await expect(
+                registry.handlePMTilesRequest(
+                    { url: 'pmtiles://opfs://missing.pmtiles/1/2/6' },
+                    controller,
+                ),
+            ).rejects.toThrow(/Offline Guard/i);
+            expect(
+                getDebugLogs('errors').filter(
+                    (e) => e.scope === 'vector:pmtiles',
+                ),
+            ).toHaveLength(3);
+
+            // dispose also resets throttle map cleanly
+            await registry.dispose();
+            registry.ensureRegistered();
+            await expect(
+                registry.handlePMTilesRequest(
+                    { url: 'pmtiles://opfs://missing.pmtiles/1/2/7' },
+                    controller,
+                ),
+            ).rejects.toThrow(/Offline Guard/i);
+            expect(
+                getDebugLogs('errors').filter(
+                    (e) => e.scope === 'vector:pmtiles',
+                ),
+            ).toHaveLength(4);
+        } finally {
+            await registry.dispose();
+            dateNowSpy.mockRestore();
+            warnSpy.mockRestore();
+            disposeDebugLogs(true);
+        }
+    });
 });

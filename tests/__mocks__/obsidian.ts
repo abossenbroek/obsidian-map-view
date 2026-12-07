@@ -116,8 +116,86 @@ export class AbstractInputSuggest<T> extends PopoverSuggest<T> {}
 
 export class Scope {}
 
+function patchObsidianEl<T extends HTMLElement>(el: T): T {
+    const anyEl = el as any;
+    anyEl.doc = document;
+    anyEl.empty = () => {
+        el.replaceChildren();
+    };
+    anyEl.setText = (text: string) => {
+        el.textContent = text;
+        return el;
+    };
+    anyEl.addClass = (cls: string) => {
+        for (const part of cls.split(/\s+/).filter(Boolean)) {
+            el.classList.add(part);
+        }
+        return el;
+    };
+    anyEl.removeClass = (cls: string) => {
+        el.classList.remove(cls);
+        return el;
+    };
+    anyEl.toggleClass = (cls: string, force?: boolean) => {
+        el.classList.toggle(cls, force);
+        return el;
+    };
+    anyEl.createDiv = (opts?: string | { cls?: string; text?: string }) => {
+        const div = patchObsidianEl(document.createElement('div'));
+        if (typeof opts === 'string' && opts) (div as any).addClass(opts);
+        else if (opts && typeof opts === 'object') {
+            if (opts.cls) (div as any).addClass(opts.cls);
+            if (opts.text) div.textContent = opts.text;
+        }
+        el.appendChild(div);
+        return div;
+    };
+    anyEl.createSpan = (opts?: string | { cls?: string; text?: string }) => {
+        const span = patchObsidianEl(document.createElement('span'));
+        if (typeof opts === 'string' && opts) (span as any).addClass(opts);
+        else if (opts && typeof opts === 'object') {
+            if (opts.cls) (span as any).addClass(opts.cls);
+            if (opts.text) span.textContent = opts.text;
+        }
+        el.appendChild(span);
+        return span;
+    };
+    anyEl.createEl = (
+        tag: string,
+        opts?: {
+            cls?: string;
+            text?: string;
+            href?: string;
+            type?: string;
+            attr?: Record<string, string>;
+        },
+    ) => {
+        const child = patchObsidianEl(document.createElement(tag));
+        if (opts?.cls) (child as any).addClass(opts.cls);
+        if (opts?.text) child.textContent = opts.text;
+        if (opts?.href) child.setAttribute('href', opts.href);
+        if (opts?.type) child.setAttribute('type', opts.type);
+        if (opts?.attr) {
+            for (const [k, v] of Object.entries(opts.attr)) {
+                child.setAttribute(k, v);
+            }
+        }
+        el.appendChild(child);
+        return child;
+    };
+    anyEl.appendText = (text: string) => {
+        el.appendChild(document.createTextNode(text));
+    };
+    return el;
+}
+
 export class TextComponent {
-    inputEl: HTMLInputElement = document.createElement('input');
+    inputEl: HTMLInputElement = patchObsidianEl(
+        document.createElement('input'),
+    );
+    constructor(containerEl?: HTMLElement) {
+        containerEl?.appendChild(this.inputEl);
+    }
     getValue() {
         return '';
     }
@@ -128,6 +206,36 @@ export class TextComponent {
         return this;
     }
     setPlaceholder(_p: string) {
+        return this;
+    }
+    setDisabled(_d: boolean) {
+        return this;
+    }
+}
+
+export class DropdownComponent {
+    selectEl: HTMLSelectElement = patchObsidianEl(
+        document.createElement('select'),
+    );
+    constructor(containerEl?: HTMLElement) {
+        containerEl?.appendChild(this.selectEl);
+    }
+    addOption(_value: string, _display: string) {
+        return this;
+    }
+    addOptions(_options: Record<string, string>) {
+        return this;
+    }
+    getValue() {
+        return '';
+    }
+    setValue(_v: string) {
+        return this;
+    }
+    setDisabled(_d: boolean) {
+        return this;
+    }
+    onChange(_fn: (v: string) => void) {
         return this;
     }
 }
@@ -205,38 +313,100 @@ export class FuzzySuggestModal<T> extends SuggestModal<T> {
 
 export class Setting {
     containerEl: HTMLElement;
-    settingEl: HTMLElement = document.createElement('div');
-    infoEl: HTMLElement = document.createElement('div');
-    nameEl: HTMLElement = document.createElement('div');
-    descEl: HTMLElement = document.createElement('div');
-    controlEl: HTMLElement = document.createElement('div');
+    settingEl: HTMLElement = patchObsidianEl(document.createElement('div'));
+    infoEl: HTMLElement = patchObsidianEl(document.createElement('div'));
+    nameEl: HTMLElement = patchObsidianEl(document.createElement('div'));
+    descEl: HTMLElement = patchObsidianEl(document.createElement('div'));
+    controlEl: HTMLElement = patchObsidianEl(document.createElement('div'));
     constructor(container: HTMLElement) {
         this.containerEl = container;
+        this.settingEl.className = 'setting-item';
+        this.infoEl.appendChild(this.nameEl);
+        this.infoEl.appendChild(this.descEl);
+        this.settingEl.appendChild(this.infoEl);
+        this.settingEl.appendChild(this.controlEl);
+        container.appendChild(this.settingEl);
     }
-    setName(_name: string) {
+    setHeading() {
         return this;
     }
-    setDesc(_desc: string) {
+    setClass(_cls: string) {
+        return this;
+    }
+    setTooltip(_tooltip: string) {
+        return this;
+    }
+    setName(name: string) {
+        this.nameEl.textContent = name;
+        return this;
+    }
+    setDesc(desc: string) {
+        this.descEl.textContent = desc;
         return this;
     }
     addText(_fn: (t: TextComponent) => void) {
         _fn(new TextComponent());
         return this;
     }
+    addSlider(_fn: (s: any) => void) {
+        const slider: any = {
+            setLimits: () => slider,
+            setValue: () => slider,
+            setDynamicTooltip: () => slider,
+            onChange: () => slider,
+        };
+        _fn(slider);
+        return this;
+    }
     addToggle(_fn: (t: any) => void) {
-        _fn({ setValue: () => this, onChange: () => this });
+        const input = document.createElement('input');
+        input.type = 'checkbox';
+        this.controlEl.appendChild(input);
+        let onChangeCb: ((value: boolean) => unknown) | null = null;
+        input.addEventListener('change', () => {
+            void onChangeCb?.(input.checked);
+        });
+        const toggle: any = {
+            toggleEl: input,
+            setValue: (v: boolean) => {
+                input.checked = Boolean(v);
+                return toggle;
+            },
+            setDisabled: (d: boolean) => {
+                input.disabled = Boolean(d);
+                return toggle;
+            },
+            setTooltip: () => toggle,
+            onChange: (cb: (value: boolean) => unknown) => {
+                onChangeCb = cb;
+                return toggle;
+            },
+        };
+        _fn(toggle);
         return this;
     }
     addButton(_fn: (b: any) => void) {
-        _fn({ setButtonText: () => this, onClick: () => this });
+        const btn: any = {
+            setButtonText: () => btn,
+            setCta: () => btn,
+            setIcon: () => btn,
+            setDisabled: () => btn,
+            setTooltip: () => btn,
+            onClick: () => btn,
+        };
+        _fn(btn);
         return this;
     }
     addDropdown(_fn: (d: any) => void) {
-        _fn({
-            addOption: () => this,
-            setValue: () => this,
-            onChange: () => this,
-        });
+        const selectEl = patchObsidianEl(document.createElement('select'));
+        const dropdown: any = {
+            selectEl,
+            addOption: () => dropdown,
+            setValue: () => dropdown,
+            setDisabled: () => dropdown,
+            onChange: () => dropdown,
+        };
+        _fn(dropdown);
         return this;
     }
 }

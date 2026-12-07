@@ -903,3 +903,44 @@ export function scrubApiKeys(
     }
     return scrubbed;
 }
+
+let collapsibleIdCounter = 0;
+
+/**
+ * Generates a unique DOM `id` for collapsible UI sections, using
+ * `crypto.randomUUID()` when available and falling back to a monotonic
+ * counter + timestamp/random suffix in non-secure WebView contexts.
+ *
+ * @returns Unique `collapsible-...` element identifier.
+ */
+export function generateCollapsibleId(): string {
+    collapsibleIdCounter += 1;
+    const randomPart =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `${Date.now().toString(36)}-${collapsibleIdCounter.toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    return `collapsible-${randomPart}`;
+}
+
+/**
+ * Performs a WebKit- and Svelte-5-proxy-safe deep clone of plain JSON-compatible
+ * data structures. Uses `structuredClone` when available and transparently falls
+ * back to `JSON.parse(JSON.stringify(...))` if `structuredClone` is missing or
+ * throws (such as `DataCloneError` on Svelte `$state` proxies).
+ *
+ * @param value Value to deep-clone.
+ * @returns Detached deep clone of `value`.
+ */
+export function safeDeepClone<T>(value: T): T {
+    if (value === null || typeof value !== 'object') {
+        return value;
+    }
+    if (typeof structuredClone === 'function') {
+        try {
+            return structuredClone(value);
+        } catch {
+            // Fall back to JSON clone for Svelte 5 proxies or non-cloneable host wrappers.
+        }
+    }
+    return JSON.parse(JSON.stringify(value)) as T;
+}

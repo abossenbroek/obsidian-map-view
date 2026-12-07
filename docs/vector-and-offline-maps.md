@@ -81,3 +81,13 @@ Notes containing many embedded ` ```mapview ` blocks automatically share a bound
 
 - Embedded maps mount lazily via `IntersectionObserver` as they scroll near the viewport.
 - When the pool reaches capacity, the least-recently-used off-screen embed captures a lightweight static PNG snapshot into an `<img>` placeholder and frees its WebGL context, seamlessly re-hydrating on scroll-in or touch/click.
+
+---
+
+## Mobile & Desktop Debug Logs
+
+Map View includes a built-in, touch-scrollable debug log viewer so you can inspect errors and lifecycle diagnostics directly on iOS, Android, or Desktop without attaching remote DevTools:
+
+- **Inline Settings viewer**: Enable **Settings → Map View → Advanced → Debug logs (advanced)** to capture verbose lifecycle breadcrumbs and immediately reveal an inline log preview, environment diagnostics block, **Open fullscreen log viewer**, **Copy logs**, and **Clear** controls directly below the toggle. Even while verbose debug logging is off, warnings and errors are still retained and surface a compact **View debug logs** button.
+- **Command Palette**: Run **Map View: Show debug logs** from the Command Palette at any time to open the fullscreen log modal with severity filters (`All`, `Errors & warnings`, `Debug & info`) and one-tap clipboard export.
+- **Privacy & redaction**: Copied and displayed logs automatically redact API keys, query/header tokens, URL credentials, and secret JSON fields as `[REDACTED]`, while preserving vault note paths and tile/OPFS lifecycle diagnostics for troubleshooting.

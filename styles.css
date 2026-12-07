@@ -1250,3 +1250,288 @@ div.map-view-highlight.marker-cluster {
     font-size: var(--font-ui-small);
     padding: 4px 0;
 }
+
+/* ── Mobile-Friendly Debug Log Viewer & Embed Error Diagnostics ── */
+
+.mv-clipboard-fallback {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 1px;
+    height: 1px;
+    font-size: 16px;
+    opacity: 0;
+    pointer-events: none;
+}
+
+body:not(.is-mobile) .mv-debug-log-modal {
+    width: min(92vw, 760px);
+    max-width: 96vw;
+}
+
+.mv-debug-log-modal-content {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.mv-debug-modal-header,
+.mv-debug-panel-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.mv-debug-modal-title,
+.mv-debug-panel-title {
+    margin: 0;
+    font-size: var(--font-ui-medium);
+    font-weight: 600;
+    color: var(--text-normal);
+}
+
+.mv-debug-count-badge {
+    font-size: var(--font-ui-smaller);
+    font-family: var(--font-monospace);
+    color: var(--text-muted);
+    background: var(--background-secondary);
+    border: 1px solid var(--background-modifier-border);
+    border-radius: 999px;
+    padding: 2px 8px;
+}
+
+.mv-debug-env-details {
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--radius-s);
+    background: var(--background-secondary);
+    padding: 6px 8px;
+}
+
+.mv-debug-env-summary {
+    cursor: pointer;
+    font-size: var(--font-ui-small);
+    font-weight: 600;
+    color: var(--text-normal);
+    user-select: none;
+}
+
+.mv-debug-env-pre {
+    margin: 6px 0 0;
+    padding: 6px 8px;
+    border-radius: var(--radius-s);
+    background: var(--background-primary);
+    border: 1px solid var(--background-modifier-border);
+    color: var(--text-muted);
+    font-family: var(--font-monospace);
+    font-size: 11px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-word;
+    overflow-x: auto;
+    user-select: text;
+    -webkit-user-select: text;
+}
+
+.mv-debug-toolbar,
+.mv-debug-panel-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.mv-debug-filter-group,
+.mv-debug-action-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.mv-debug-filter-btn,
+.mv-debug-action-btn {
+    font-size: var(--font-ui-small);
+    padding: 4px 10px;
+    min-height: 30px;
+    cursor: pointer;
+}
+
+.mv-debug-filter-btn.is-active {
+    background: var(--interactive-accent);
+    color: var(--text-on-accent);
+    border-color: var(--interactive-accent);
+}
+
+.mv-debug-log-panel {
+    margin-top: 8px;
+    margin-bottom: 12px;
+    padding: 10px;
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--radius-m);
+    background: var(--background-secondary);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.mv-debug-log-viewer {
+    max-height: 55vh;
+    min-height: 140px;
+    overflow-y: auto;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--radius-s);
+    background: var(--background-primary);
+    padding: 6px;
+    font-family: var(--font-monospace);
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--text-normal);
+    user-select: text;
+    -webkit-user-select: text;
+}
+
+.mv-debug-log-viewer-inline {
+    max-height: 280px;
+}
+
+.mv-debug-log-entry {
+    padding: 5px 6px;
+    border-bottom: 1px solid var(--background-modifier-border);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.mv-debug-log-entry:last-child {
+    border-bottom: none;
+}
+
+.mv-debug-entry-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 10.5px;
+}
+
+.mv-debug-level-badge {
+    display: inline-block;
+    padding: 1px 5px;
+    border-radius: var(--radius-s);
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    font-size: 10px;
+    line-height: 1.3;
+}
+
+.mv-debug-level-error {
+    background: var(--background-modifier-error);
+    color: var(--text-on-accent);
+}
+
+.mv-debug-level-warn {
+    background: var(--color-orange, #d97706);
+    color: var(--text-on-accent);
+}
+
+.mv-debug-level-info {
+    background: var(--interactive-accent);
+    color: var(--text-on-accent);
+}
+
+.mv-debug-level-debug {
+    background: var(--background-modifier-border);
+    color: var(--text-normal);
+}
+
+.mv-debug-entry-time {
+    color: var(--text-faint);
+}
+
+.mv-debug-entry-scope {
+    color: var(--text-accent);
+    font-weight: 600;
+}
+
+.mv-debug-entry-msg {
+    color: var(--text-normal);
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.mv-debug-entry-details {
+    margin: 2px 0 0;
+    padding: 4px 6px;
+    border-left: 2px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+    color: var(--text-muted);
+    font-family: var(--font-monospace);
+    font-size: 11px;
+    line-height: 1.4;
+    white-space: pre-wrap;
+    word-break: break-word;
+    overflow-x: auto;
+}
+
+.mv-debug-empty,
+.mv-debug-truncated-note {
+    padding: 8px;
+    color: var(--text-muted);
+    font-family: var(--font-interface);
+    font-size: var(--font-ui-small);
+}
+
+.mv-debug-truncated-note {
+    border-bottom: 1px dashed var(--background-modifier-border);
+    margin-bottom: 4px;
+}
+
+.mv-embed-error-box {
+    padding: 12px 14px;
+    border: 1px solid var(--background-modifier-error);
+    border-left: 4px solid var(--background-modifier-error);
+    border-radius: var(--radius-m);
+    background: var(--background-secondary);
+    color: var(--text-normal);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.mv-embed-error-title {
+    font-size: var(--font-ui-small);
+    line-height: 1.45;
+    word-break: break-word;
+}
+
+.mv-embed-error-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.mv-embed-error-btn {
+    font-size: var(--font-ui-small);
+    padding: 4px 10px;
+    min-height: 30px;
+    cursor: pointer;
+}
+
+.is-mobile .mv-debug-toolbar button,
+.is-mobile .mv-debug-log-panel button,
+.is-mobile .mv-embed-error-btn {
+    min-height: 44px;
+    font-size: 12px;
+}
+
+.is-mobile .mv-debug-log-viewer,
+.is-mobile .mv-debug-env-pre,
+.is-mobile .mv-debug-entry-details {
+    font-size: 12px;
+}

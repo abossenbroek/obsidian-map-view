@@ -101,11 +101,24 @@ export function copyState(state: MapState): MapState {
  * @returns Plain, detached deep clone of `state`.
  */
 export function cloneMapState(state: MapState): MapState {
+    if (!state) {
+        return state;
+    }
+    const rawCenter = state.mapCenter as
+        | { lat?: unknown; lng?: unknown }
+        | null
+        | undefined;
+    const mapCenter =
+        rawCenter &&
+        typeof rawCenter.lat === 'number' &&
+        Number.isFinite(rawCenter.lat) &&
+        typeof rawCenter.lng === 'number' &&
+        Number.isFinite(rawCenter.lng)
+            ? new leaflet.LatLng(rawCenter.lat, rawCenter.lng)
+            : null;
     const cloned: MapState = {
         ...state,
-        mapCenter: state.mapCenter
-            ? new leaflet.LatLng(state.mapCenter.lat, state.mapCenter.lng)
-            : state.mapCenter,
+        mapCenter,
     };
     if (Array.isArray(state.hiddenLayers)) {
         cloned.hiddenLayers = Array.from(state.hiddenLayers);
