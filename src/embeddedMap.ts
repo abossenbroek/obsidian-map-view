@@ -13,6 +13,7 @@ import {
     Notice,
     TFile,
 } from 'obsidian';
+import { logDebug } from 'src/debugLog';
 import MapViewPlugin from 'src/main';
 import { MapContainer, type ViewSettings } from 'src/mapContainer';
 import { getCodeBlock, type MapState } from 'src/mapState';
@@ -169,7 +170,23 @@ export class EmbeddedMap {
      * @returns Promise resolving once the map has opened and rendered its initial state.
      */
     async open(state: MapState) {
-        if (this.closed) return;
+        const sourcePath = this.markdownContext?.sourcePath ?? null;
+        if (this.closed) {
+            logDebug(
+                'embed:open',
+                'Aborted early: already closed before open',
+                {
+                    sourcePath,
+                },
+            );
+            return;
+        }
+        logDebug('embed:open', 'Opening embedded map', {
+            sourcePath,
+            embeddedHeight: state.embeddedHeight ?? null,
+            chosenMapSource: state.chosenMapSource,
+            listMode: Boolean(state.listMode),
+        });
         if (this.markdownContext?.sourcePath) {
             const abstractFile = this.app.vault.getAbstractFileByPath(
                 this.markdownContext.sourcePath,
@@ -203,8 +220,18 @@ export class EmbeddedMap {
             this.closed ||
             !this.mapContainer.isOpen ||
             !this.mapContainer.display.map
-        )
+        ) {
+            logDebug('embed:open', 'Closed early after onOpen', {
+                sourcePath,
+                reason: this.closed
+                    ? 'embeddedMap.closed'
+                    : !this.mapContainer.isOpen
+                      ? 'mapContainer.closed'
+                      : 'leafletMap.missing',
+            });
             return;
+        }
+        logDebug('embed:open', 'onOpen done', { sourcePath });
         this.resizeObserver?.disconnect();
         this.resizeObserver = new ResizeObserver(() => {
             this.onResize();
@@ -216,14 +243,27 @@ export class EmbeddedMap {
             !this.mapContainer.isOpen ||
             !this.mapContainer.display.map
         ) {
+            logDebug('embed:open', 'Closed early after highLevelSetViewState', {
+                sourcePath,
+                reason: this.closed
+                    ? 'embeddedMap.closed'
+                    : !this.mapContainer.isOpen
+                      ? 'mapContainer.closed'
+                      : 'leafletMap.missing',
+            });
             this.resizeObserver?.disconnect();
             this.resizeObserver = null;
             return;
         }
+        logDebug('embed:open', 'highLevelSetViewState done', { sourcePath });
         if (state.embeddedHeight && state.embeddedHeight > 0)
             this.parentEl.style.height = `${state.embeddedHeight}px`;
         this.settings.mapControlsSections.viewDisplayed = false;
         this.onResize();
+        logDebug('embed:open', 'Height applied', {
+            sourcePath,
+            embeddedHeight: state.embeddedHeight ?? null,
+        });
     }
 
     /**
@@ -231,6 +271,10 @@ export class EmbeddedMap {
      * clean up listeners, intervals, pin-drop overlays, and GPS subscriptions.
      */
     close() {
+        logDebug('embed:close', 'Closing embedded map', {
+            sourcePath: this.markdownContext?.sourcePath ?? null,
+            alreadyClosed: this.closed,
+        });
         this.closed = true;
         this.resizeObserver?.disconnect();
         this.resizeObserver = null;

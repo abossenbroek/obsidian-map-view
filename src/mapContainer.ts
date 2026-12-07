@@ -44,6 +44,7 @@ import {
     tileLayerOffline,
 } from 'leaflet.offline';
 import { BaseGeoLayer } from 'src/baseGeoLayer';
+import { logDebug } from 'src/debugLog';
 import {
     createEdgeLabelMarker,
     createFlowArrowDecorator,
@@ -461,8 +462,15 @@ export class MapContainer {
      * @returns Promise resolving once Leaflet and controls have been initialized.
      */
     async onOpen() {
+        const startTime = this.settings.debug ? performance.now() : 0;
         this._isOpen = true;
-        this.state = structuredClone(this.defaultState);
+        this.state = cloneMapState(this.defaultState);
+        logDebug('map:open', 'MapContainer.onOpen started', {
+            containerId: this.mapContainerId,
+            showMapControls: this.viewSettings.showMapControls,
+            viewTabType: this.viewSettings.viewTabType,
+            chosenMapSource: this.state.chosenMapSource,
+        });
         this.display.viewDiv = this.parentEl.createDiv('map-view-main');
         if (this.viewSettings.showMapControls) {
             this.display.controls = new ViewControls(
@@ -532,6 +540,12 @@ export class MapContainer {
                 },
             );
         }
+        logDebug('map:open', 'MapContainer.onOpen complete', {
+            containerId: this.mapContainerId,
+            elapsedMs: this.settings.debug
+                ? Number((performance.now() - startTime).toFixed(1))
+                : undefined,
+        });
     }
 
     private lastCartographyOverlayKey: string = '';
@@ -856,6 +870,13 @@ export class MapContainer {
                 : maxNativeZoom;
 
             if (isVectorTileSource(chosenMapSource)) {
+                logDebug('map:tileLayer', 'Mounting VectorBasemapLayer', {
+                    containerId: this.mapContainerId,
+                    sourceName: chosenMapSource.name,
+                    sourceType: chosenMapSource.type ?? 'vector',
+                    isDark,
+                    effectiveMaxZoom,
+                });
                 this.display.tileLayer = new VectorBasemapLayer({
                     source: chosenMapSource,
                     isDark,
@@ -881,6 +902,15 @@ export class MapContainer {
             );
             const subdomains = this.getTileSubdomains(mapSourceUrl);
             const neededClassName = revertMap ? 'dark-mode' : '';
+            logDebug('map:tileLayer', 'Mounting raster tile layer', {
+                containerId: this.mapContainerId,
+                sourceName: chosenMapSource.name,
+                url: mapSourceUrl,
+                isDark,
+                revertMap,
+                maxNativeZoom,
+                effectiveMaxZoom,
+            });
             this.display.tileLayer = this.createTileLayer(mapSourceUrl, {
                 maxZoom: effectiveMaxZoom,
                 maxNativeZoom: maxNativeZoom,
@@ -967,6 +997,12 @@ export class MapContainer {
      */
     async createMap() {
         if (!this._isOpen) return;
+        logDebug('map:open', 'Creating Leaflet map instance', {
+            containerId: this.mapContainerId,
+            zoom: this.defaultState.mapZoom,
+            hasCenter: Boolean(this.defaultState.mapCenter),
+            chosenMapSource: this.state.chosenMapSource,
+        });
         // Obsidian Leaflet compatability: disable tree-shaking for the full-screen module
         this.display.map = new leaflet.Map(this.display.mapDiv, {
             center: this.defaultState.mapCenter,
@@ -1450,7 +1486,9 @@ export class MapContainer {
     ) {
         const startTime = this.settings.debug ? performance.now() : 0;
         if (!this._isOpen || !this.display?.map) {
-            console.debug('Skipping closed map container:', this);
+            logDebug('map:markers', 'Skipping closed map container', {
+                containerId: this.mapContainerId,
+            });
             return;
         }
         await this.plugin.waitForInitialization();
@@ -1487,10 +1525,13 @@ export class MapContainer {
                 duration: 0.1,
             });
         }
-        if (this.settings.debug)
-            console.debug(
-                `updateMarkersToState: ${(performance.now() - startTime).toFixed(1)}ms`,
-            );
+        if (this.settings.debug) {
+            logDebug('map:markers', 'updateMarkersToState complete', {
+                containerId: this.mapContainerId,
+                elapsedMs: Number((performance.now() - startTime).toFixed(1)),
+                matchedLayers: allLayers.length,
+            });
+        }
     }
 
     /**

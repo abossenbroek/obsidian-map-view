@@ -17,6 +17,7 @@
 import * as leaflet from 'leaflet';
 import maplibregl, { type StyleSpecification } from 'maplibre-gl';
 import { type App, Notice } from 'obsidian';
+import { logDebug, logError, logWarn } from 'src/debugLog';
 import {
     getMapSourceType,
     inferStyleCategory,
@@ -549,10 +550,16 @@ export class VectorBasemapLayer extends leaflet.Layer {
                         this.lastReportedErrorGen = this.styleGeneration;
                         const source = this.currentSource;
                         if (this.layerOptions.onStyleError) {
+                            logDebug(
+                                'vector:basemap',
+                                `Vector basemap "${source.name}" source error forwarded to onStyleError`,
+                                msg,
+                            );
                             this.layerOptions.onStyleError(ev.error);
                         } else {
-                            console.warn(
-                                `Map View: vector basemap "${source.name}" encountered a source error:`,
+                            logWarn(
+                                'vector:basemap',
+                                `Vector basemap "${source.name}" encountered a source error`,
                                 msg,
                             );
                             if (!source.ignoreErrors) {
@@ -572,8 +579,9 @@ export class VectorBasemapLayer extends leaflet.Layer {
             this.destroyMapLibreInstance();
             this.hideAndClearSnapshot();
             const error = err instanceof Error ? err : new Error(String(err));
-            console.error(
-                'Map View: failed to initialize MapLibre GL vector basemap:',
+            logError(
+                'vector:basemap',
+                'Failed to initialize MapLibre GL vector basemap',
                 error,
             );
             this.layerOptions.onStyleError?.(error);
@@ -705,8 +713,9 @@ export class VectorBasemapLayer extends leaflet.Layer {
                 return;
             }
             const error = err instanceof Error ? err : new Error(String(err));
-            console.warn(
-                `Map View: vector basemap "${source.name}" failed to load:`,
+            logWarn(
+                'vector:basemap',
+                `Vector basemap "${source.name}" failed to load`,
                 error.message,
             );
             if (this.layerOptions.onStyleError) {

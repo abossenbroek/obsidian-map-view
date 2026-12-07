@@ -19,6 +19,17 @@ import {
 import { BaseMapView } from 'src/baseMapView';
 import * as consts from 'src/consts';
 import { DEFAULT_MAX_TILE_ZOOM, MAX_ZOOM } from 'src/consts';
+import {
+    buildEnvironmentDiagnostics,
+    clearDebugLogs,
+    copyTextToClipboard,
+    formatDebugLogsAsText,
+    getDebugLogs,
+    hasErrorOrWarningLogs,
+    setDebugEnabled,
+    subscribeDebugLogs,
+} from 'src/debugLog';
+import { DebugLogModal, renderDebugLogEntries } from 'src/debugLogModal';
 import MapViewPlugin from 'src/main';
 import { openManagerDialog } from 'src/offlineTiles.svelte';
 import {
@@ -51,6 +62,7 @@ import DisplayRules from './components/DisplayRules.svelte';
 export class SettingsTab extends PluginSettingTab {
     plugin: MapViewPlugin;
     private refreshPluginOnHide: boolean = false;
+    private debugLogUnsubscribe: (() => void) | null = null;
 
     /**
      * Creates the Map View settings tab.
@@ -83,6 +95,7 @@ export class SettingsTab extends PluginSettingTab {
      */
     display(): void {
         const { containerEl } = this;
+        this.unsubscribeDebugLogs();
 
         containerEl.empty();
 
@@ -1385,6 +1398,9 @@ export class SettingsTab extends PluginSettingTab {
 
         new Setting(containerEl)
             .setName('Debug logs (advanced)')
+            .setDesc(
+                'Capture verbose lifecycle breadcrumbs and display an inline debug log viewer directly below. Warnings and errors are always captured.',
+            )
             .addToggle((component) => {
                 component
                     .setValue(
@@ -1394,17 +1410,126 @@ export class SettingsTab extends PluginSettingTab {
                     )
                     .onChange(async (value) => {
                         this.plugin.settings.debug = value;
+                        setDebugEnabled(value);
                         await this.plugin.saveSettings();
+                        this.display();
                     });
             });
+
+        this.renderDebugLogsSection(containerEl);
+    }
+
+    private unsubscribeDebugLogs(): void {
+        if (this.debugLogUnsubscribe) {
+            this.debugLogUnsubscribe();
+            this.debugLogUnsubscribe = null;
+        }
+    }
+
+    private renderDebugLogsSection(containerEl: HTMLElement): void {
+        const debugEnabled = Boolean(this.plugin.settings.debug);
+        if (!debugEnabled) {
+            if (hasErrorOrWarningLogs()) {
+                new Setting(containerEl)
+                    .setName('Captured warnings or errors')
+                    .setDesc(
+                        'Map View recorded warnings or errors even while verbose debug logging is off.',
+                    )
+                    .addButton((btn) => {
+                        btn.setButtonText('View debug logs').onClick(() => {
+                            new DebugLogModal(this.app, this.plugin).open();
+                        });
+                    });
+            }
+            return;
+        }
+
+        const panelEl = containerEl.createDiv({ cls: 'mv-debug-log-panel' });
+        const headerEl = panelEl.createDiv({ cls: 'mv-debug-panel-header' });
+        const titleEl = headerEl.createDiv({ cls: 'mv-debug-panel-title' });
+        titleEl.textContent = 'Debug logs viewer';
+        const countEl = headerEl.createSpan({ cls: 'mv-debug-count-badge' });
+
+        const envPreEl = panelEl.createEl('pre', { cls: 'mv-debug-env-pre' });
+        const refreshEnv = () => {
+            envPreEl.textContent = buildEnvironmentDiagnostics(
+                this.app,
+                this.plugin,
+            );
+        };
+        refreshEnv();
+
+        const actionsEl = panelEl.createDiv({ cls: 'mv-debug-panel-actions' });
+
+        const openModalBtn = actionsEl.createEl('button', {
+            cls: 'mod-cta mv-debug-action-btn',
+            attr: { type: 'button' },
+        });
+        openModalBtn.textContent = 'Open fullscreen log viewer';
+        openModalBtn.addEventListener('click', () => {
+            new DebugLogModal(this.app, this.plugin).open();
+        });
+
+        const copyBtn = actionsEl.createEl('button', {
+            cls: 'mv-debug-action-btn',
+            attr: { type: 'button' },
+        });
+        copyBtn.textContent = 'Copy logs';
+        copyBtn.addEventListener('click', () => {
+            void (async () => {
+                const envSummary = buildEnvironmentDiagnostics(
+                    this.app,
+                    this.plugin,
+                );
+                const ok = await copyTextToClipboard(
+                    formatDebugLogsAsText(envSummary, 'all'),
+                    this.containerEl.doc,
+                );
+                if (ok) {
+                    new Notice('Copied Map View debug logs to clipboard.');
+                } else {
+                    new Notice(
+                        'Could not access clipboard. Open the fullscreen viewer to copy logs manually.',
+                    );
+                }
+            })();
+        });
+
+        const clearBtn = actionsEl.createEl('button', {
+            cls: 'mv-debug-action-btn',
+            attr: { type: 'button' },
+        });
+        clearBtn.textContent = 'Clear';
+        clearBtn.addEventListener('click', () => {
+            clearDebugLogs();
+            new Notice('Debug logs cleared.');
+        });
+
+        const viewerEl = panelEl.createDiv({
+            cls: 'mv-debug-log-viewer mv-debug-log-viewer-inline',
+        });
+
+        const renderInlinePreview = () => {
+            const allLogs = getDebugLogs('all');
+            countEl.textContent = `${allLogs.length} entries`;
+            refreshEnv();
+            renderDebugLogEntries(viewerEl, allLogs, { maxEntries: 80 });
+        };
+
+        renderInlinePreview();
+        this.debugLogUnsubscribe = subscribeDebugLogs(() => {
+            renderInlinePreview();
+        });
     }
 
     /**
-     * Triggered when the settings tab closes. Refreshes an open Map View if
-     * any map-affecting setting (such as tile sources, zoom limits, or cluster
-     * previews) was modified during the session.
+     * Triggered when the settings tab closes. Unsubscribes any live debug log
+     * listener and refreshes an open Map View if any map-affecting setting
+     * (such as tile sources, zoom limits, or cluster previews) was modified
+     * during the session.
      */
     hide() {
+        this.unsubscribeDebugLogs();
         if (this.refreshPluginOnHide) {
             const mapView = this.findMapView();
             if (mapView) void mapView.mapContainer.refreshMap();

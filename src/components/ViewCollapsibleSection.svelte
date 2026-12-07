@@ -12,7 +12,11 @@
         afterToggle?: (expanded: boolean) => void;
     } = $props();
 
-    const uniqueId = `collapsible-${crypto.randomUUID()}`;
+    const randomId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    const uniqueId = `collapsible-${randomId}`;
 </script>
 
 <div class="collapsible" class:open={expanded}>

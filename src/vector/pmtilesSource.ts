@@ -27,6 +27,14 @@
 import maplibregl from 'maplibre-gl';
 import { type App, Notice, Platform } from 'obsidian';
 import { PMTiles, Protocol, type RangeResponse, type Source } from 'pmtiles';
+import { logDebug, logWarn } from 'src/debugLog';
+import {
+    hasNativeCreateWritable,
+    isOpfsSupported,
+    isOpfsWriteSupported,
+} from 'src/vector/opfsSupport';
+
+export { isOpfsSupported, isOpfsWriteSupported };
 
 /** URI prefix identifying an archive stored in the device's Origin Private File System (OPFS). */
 export const OPFS_PREFIX = 'opfs://';
@@ -656,59 +664,6 @@ export function sanitizeOpfsFileName(rawName: string): string {
 }
 
 /**
- * Checks whether the current WebView/browser supports reading from the Origin
- * Private File System (`navigator.storage.getDirectory`).
- *
- * @returns `true` if OPFS directory access is available; `false` otherwise.
- */
-export function isOpfsSupported(): boolean {
-    const nav = window.navigator as
-        | { storage?: { getDirectory?: unknown } }
-        | undefined;
-    return typeof nav?.storage?.getDirectory === 'function';
-}
-
-/**
- * Checks whether native `FileSystemFileHandle.prototype.createWritable` is available.
- *
- * @returns `true` when main-thread `createWritable()` is supported.
- */
-function hasNativeCreateWritable(): boolean {
-    const ctor = (
-        window as unknown as {
-            FileSystemFileHandle?: { prototype?: { createWritable?: unknown } };
-        }
-    ).FileSystemFileHandle;
-    return typeof ctor?.prototype?.createWritable === 'function';
-}
-
-/**
- * Checks whether OPFS writing is supported on this platform via either main-thread
- * `createWritable()` or an inline Dedicated Web Worker using `createSyncAccessHandle()`
- * (iOS Safari / WKWebView < 26).
- *
- * @returns `true` if importing `.pmtiles` into OPFS is supported; `false` otherwise.
- */
-export function isOpfsWriteSupported(): boolean {
-    if (!isOpfsSupported()) {
-        return false;
-    }
-    if (hasNativeCreateWritable()) {
-        return true;
-    }
-    const winWithWorker = window as unknown as {
-        Worker?: unknown;
-        Blob?: unknown;
-        URL?: { createObjectURL?: unknown };
-    };
-    return (
-        typeof winWithWorker.Worker === 'function' &&
-        typeof winWithWorker.Blob === 'function' &&
-        typeof winWithWorker.URL?.createObjectURL === 'function'
-    );
-}
-
-/**
  * Opens (and creates if needed) the dedicated Map View OPFS subdirectory for
  * offline `.pmtiles` archives.
  *
@@ -1188,6 +1143,11 @@ export async function importPmtilesToOpfs(
 
     const uri = `${OPFS_PREFIX}${safeName}`;
     refreshRegisteredOpfsArchive(uri);
+    logDebug('vector:opfs', 'Imported PMTiles archive to OPFS', {
+        name: safeName,
+        sizeBytes: file.size,
+        method: usedCreateWritable ? 'createWritable' : 'syncAccessWorker',
+    });
 
     return {
         name: safeName,
@@ -1266,6 +1226,9 @@ export async function deleteOpfsPmtiles(
     try {
         await dir.removeEntry(safeName);
         await evictPMTilesArchiveCache(`${OPFS_PREFIX}${safeName}`);
+        logDebug('vector:opfs', 'Deleted PMTiles archive from OPFS', {
+            name: safeName,
+        });
         return true;
     } catch {
         return false;
@@ -1727,6 +1690,11 @@ export class VectorProtocolRegistry {
             !this.registeredArchives.has(archiveKey) &&
             !this.registeredRemoteOnlineKeys.has(archiveKey)
         ) {
+            logWarn(
+                'vector:pmtiles',
+                'Refused unregistered PMTiles archive key',
+                archiveKey,
+            );
             throw new Error(
                 `[Map View Offline Guard] Refused unregistered PMTiles archive key: ${archiveKey}`,
             );
@@ -1745,6 +1713,13 @@ export class VectorProtocolRegistry {
                 isAbortErrorName ||
                 (abortController.signal.aborted &&
                     err === abortController.signal.reason);
+            if (!isAbort) {
+                logWarn(
+                    'vector:pmtiles',
+                    `PMTiles request failed for "${archiveKey}"`,
+                    err,
+                );
+            }
             if (
                 !isAbort &&
                 this.protocol === activeProtocol &&

@@ -33,6 +33,15 @@ import {
 import { BasesMapView } from 'src/basesMapView';
 import { registerCliHandlers } from 'src/cli';
 import * as consts from 'src/consts';
+import {
+    disposeDebugLogs,
+    logDebug,
+    logError,
+    logInfo,
+    logWarn,
+    setDebugEnabled,
+} from 'src/debugLog';
+import { DebugLogModal, renderEmbeddedMapErrorBox } from 'src/debugLogModal';
 import { DisplayRulesCache } from 'src/displayRulesCache';
 import { EmbeddedComponent } from 'src/embeddedComponent';
 // import { MiniMapView } from 'src/miniMapView';
@@ -152,7 +161,16 @@ export default class MapViewPlugin extends Plugin {
      */
     async onload() {
         await this.loadSettings();
+        setDebugEnabled(Boolean(this.settings.debug));
+        logInfo('plugin:onload', 'Plugin onload started', {
+            version: this.manifest?.version ?? 'unknown',
+            mapSources: this.settings.mapSources?.length ?? 0,
+        });
         await convertLegacySettings(this.settings, this);
+        logDebug('plugin:onload', 'Settings loaded and migrated', {
+            mapSources: this.settings.mapSources?.length ?? 0,
+            loadLayersAhead: this.settings.loadLayersAhead,
+        });
 
         // Add a new ribbon entry to the left bar
         this.addRibbonIcon('map-pin', 'Open map view', (ev: MouseEvent) => {
@@ -276,30 +294,54 @@ export default class MapViewPlugin extends Plugin {
                             : typeof e === 'string'
                               ? e
                               : JSON.stringify(e);
+                    logWarn(
+                        'embed:mapview',
+                        'Unable to parse mapview saved state',
+                        e,
+                    );
                     el.setText(
                         'Map View is unable to parse this saved state: ' +
                             message,
                     );
                 }
                 if (state) {
-                    // Allow templates in the embedded query, e.g. to automatically insert the file name
-                    state.query = utils.formatEmbeddedWithTemplates(
-                        state.query,
-                        utils.escapeDoubleQuotes(ctx.sourcePath),
-                    );
-                    const map = new EmbeddedMap(
-                        el,
-                        ctx,
-                        this.app,
-                        this.settings,
-                        this,
-                        customViewSettings,
-                    );
-                    const fullState = mergeStates(
-                        this.settings.defaultState,
-                        state,
-                    );
-                    await map.open(fullState);
+                    let map: EmbeddedMap | null = null;
+                    try {
+                        // Allow templates in the embedded query, e.g. to automatically insert the file name
+                        if (typeof state.query === 'string') {
+                            state.query = utils.formatEmbeddedWithTemplates(
+                                state.query,
+                                utils.escapeDoubleQuotes(ctx.sourcePath),
+                            );
+                        }
+                        map = new EmbeddedMap(
+                            el,
+                            ctx,
+                            this.app,
+                            this.settings,
+                            this,
+                            customViewSettings,
+                        );
+                        const fullState = mergeStates(
+                            this.settings.defaultState,
+                            state,
+                        );
+                        await map.open(fullState);
+                    } catch (err: unknown) {
+                        try {
+                            map?.close();
+                        } catch {
+                            // Ignore secondary teardown failures when rendering error fallback.
+                        }
+                        logError(
+                            'embed:mapview',
+                            'Failed to render embedded map',
+                            err,
+                        );
+                        renderEmbeddedMapErrorBox(el, err, () => {
+                            new DebugLogModal(this.app, this).open();
+                        });
+                    }
                 }
             },
         );
@@ -312,24 +354,41 @@ export default class MapViewPlugin extends Plugin {
                     el: HTMLElement,
                     ctx: MarkdownPostProcessorContext,
                 ) => {
-                    const sectionInfo = ctx.getSectionInfo(el);
-                    if (sectionInfo) {
-                        const lineStart = sectionInfo.lineStart;
-                        const query = `path:"${ctx.sourcePath}" AND lines:${lineStart}-${lineStart}`;
-                        const map = new EmbeddedMap(
-                            el,
-                            ctx,
-                            this.app,
-                            this.settings,
-                            this,
-                            // The 'Save' button is extremely unwelcome in a geojson
-                            { showEmbeddedControls: false },
+                    let map: EmbeddedMap | null = null;
+                    try {
+                        const sectionInfo = ctx.getSectionInfo(el);
+                        if (sectionInfo) {
+                            const lineStart = sectionInfo.lineStart;
+                            const query = `path:"${ctx.sourcePath}" AND lines:${lineStart}-${lineStart}`;
+                            map = new EmbeddedMap(
+                                el,
+                                ctx,
+                                this.app,
+                                this.settings,
+                                this,
+                                // The 'Save' button is extremely unwelcome in a geojson
+                                { showEmbeddedControls: false },
+                            );
+                            const fullState = mergeStates(
+                                this.settings.defaultState,
+                                { query, lock: true, autoFit: true },
+                            );
+                            await map.open(fullState);
+                        }
+                    } catch (err: unknown) {
+                        try {
+                            map?.close();
+                        } catch {
+                            // Ignore secondary teardown failures when rendering error fallback.
+                        }
+                        logError(
+                            'embed:geojson',
+                            'Failed to render embedded GeoJSON map',
+                            err,
                         );
-                        const fullState = mergeStates(
-                            this.settings.defaultState,
-                            { query, lock: true, autoFit: true },
-                        );
-                        await map.open(fullState);
+                        renderEmbeddedMapErrorBox(el, err, () => {
+                            new DebugLogModal(this.app, this).open();
+                        });
                     }
                 },
             );
@@ -648,6 +707,15 @@ export default class MapViewPlugin extends Plugin {
             },
         });
 
+        this.addCommand({
+            id: 'show-debug-logs',
+            name: 'Show debug logs',
+            icon: 'bug',
+            callback: () => {
+                new DebugLogModal(this.app, this).open();
+            },
+        });
+
         if (typeof this.registerCliHandler === 'function') {
             try {
                 registerCliHandlers(this, this.app, this.settings);
@@ -813,6 +881,9 @@ export default class MapViewPlugin extends Plugin {
         );
 
         void purgeTilesBySettings(this.settings);
+        logInfo('plugin:onload', 'Plugin onload complete', {
+            mapSources: this.settings.mapSources?.length ?? 0,
+        });
     }
 
     /**
@@ -834,6 +905,15 @@ export default class MapViewPlugin extends Plugin {
      */
     public registerMapContainer(mapContainer: MapContainer) {
         this.allMapContainers.push(mapContainer);
+    }
+
+    /**
+     * Returns the count of currently tracked `MapContainer` instances for diagnostics.
+     *
+     * @returns Number of tracked `MapContainer` instances.
+     */
+    public getActiveMapContainerCount(): number {
+        return this.allMapContainers.length;
     }
 
     /**
@@ -1258,6 +1338,7 @@ export default class MapViewPlugin extends Plugin {
         clearRemoteStyleCache();
         void disposeVectorProtocols();
         cleanupRealTimeLocation();
+        disposeDebugLogs(true);
         if (this.settings.handlePathEmbeds) {
             const embedRegistry: EmbedRegistry = this.app.embedRegistry;
             if (embedRegistry) {
@@ -1273,7 +1354,30 @@ export default class MapViewPlugin extends Plugin {
      * @returns Promise resolving once settings are loaded and reactive.
      */
     async loadSettings() {
-        this.settings = Object.assign({}, structuredClone(DEFAULT_SETTINGS));
+        let clonedDefaults: PluginSettings;
+        if (typeof structuredClone === 'function') {
+            try {
+                clonedDefaults = structuredClone(DEFAULT_SETTINGS);
+            } catch {
+                clonedDefaults = JSON.parse(
+                    JSON.stringify(DEFAULT_SETTINGS),
+                ) as PluginSettings;
+            }
+        } else {
+            clonedDefaults = JSON.parse(
+                JSON.stringify(DEFAULT_SETTINGS),
+            ) as PluginSettings;
+        }
+        const rawCenter = clonedDefaults.defaultState?.mapCenter as
+            | { lat: number; lng: number }
+            | undefined;
+        if (rawCenter && !(rawCenter instanceof leaflet.LatLng)) {
+            clonedDefaults.defaultState.mapCenter = new leaflet.LatLng(
+                rawCenter.lat,
+                rawCenter.lng,
+            );
+        }
+        this.settings = Object.assign({}, clonedDefaults);
         Object.assign(this.settings, await this.loadData());
         this.settings = makeSettingsReactive(this.settings);
     }
@@ -2096,17 +2200,14 @@ export default class MapViewPlugin extends Plugin {
         // was done
         for (const layer of allLayers) layerCache.add(layer);
         this.layerCache = layerCache;
-        if (this.settings.debug) {
-            console.debug(
-                'buildInitialLayersCache:',
-                `${(performance.now() - startTime).toFixed(1)}ms`,
-            );
-            console.debug(
-                'Map View initialized with',
-                this.layerCache.size,
-                'markers & paths.',
-            );
-        }
+        logInfo('plugin:layerCache', 'Layer cache ready', {
+            count: this.layerCache.size,
+            markdownFiles: files.length,
+            geoJsonFiles: geoJsonFiles.length,
+            elapsedMs: this.settings.debug
+                ? Number((performance.now() - startTime).toFixed(1))
+                : undefined,
+        });
     }
 
     /**
