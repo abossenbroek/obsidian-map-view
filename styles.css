@@ -1255,15 +1255,16 @@ div.map-view-highlight.marker-cluster {
 
 .mv-clipboard-fallback {
     position: fixed;
-    top: -9999px;
-    left: -9999px;
+    top: 0;
+    left: 0;
     width: 1px;
     height: 1px;
+    font-size: 16px;
     opacity: 0;
     pointer-events: none;
 }
 
-.mv-debug-log-modal {
+body:not(.is-mobile) .mv-debug-log-modal {
     width: min(92vw, 760px);
     max-width: 96vw;
 }
@@ -1520,4 +1521,17 @@ div.map-view-highlight.marker-cluster {
     padding: 4px 10px;
     min-height: 30px;
     cursor: pointer;
+}
+
+.is-mobile .mv-debug-toolbar button,
+.is-mobile .mv-debug-log-panel button,
+.is-mobile .mv-embed-error-btn {
+    min-height: 44px;
+    font-size: 12px;
+}
+
+.is-mobile .mv-debug-log-viewer,
+.is-mobile .mv-debug-env-pre,
+.is-mobile .mv-debug-entry-details {
+    font-size: 12px;
 }

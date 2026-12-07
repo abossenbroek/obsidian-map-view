@@ -78,11 +78,18 @@ import {
     setDebugEnabled,
     subscribeDebugLogs,
 } from '../src/debugLog';
-import { DebugLogModal, renderEmbeddedMapErrorBox } from '../src/debugLogModal';
+import {
+    DebugLogModal,
+    renderDebugLogEntries,
+    renderEmbeddedMapErrorBox,
+} from '../src/debugLogModal';
 import { EmbeddedMap } from '../src/embeddedMap';
 import MapViewPlugin from '../src/main';
 import { MapContainer } from '../src/mapContainer';
+import { cloneMapState, type MapState } from '../src/mapState';
 import { DEFAULT_SETTINGS } from '../src/settings';
+import { SettingsTab } from '../src/settingsTab';
+import { generateCollapsibleId, safeDeepClone } from '../src/utils';
 
 function attachObsidianDomHelpers<T extends HTMLElement>(el: T): T {
     const anyEl = el as any;
@@ -117,7 +124,7 @@ function attachObsidianDomHelpers<T extends HTMLElement>(el: T): T {
     anyEl.hasClass = (cls: string) => el.classList.contains(cls);
     anyEl.createDiv = (opts?: string | { cls?: string }) => {
         const div = attachObsidianDomHelpers(document.createElement('div'));
-        if (typeof opts === 'string' && opts) div.addClass(opts);
+        if (typeof opts === 'string' && opts) (div as any).addClass(opts);
         else if (opts && typeof opts === 'object' && opts.cls)
             (div as any).addClass(opts.cls);
         el.appendChild(div);
@@ -148,7 +155,7 @@ function attachObsidianDomHelpers<T extends HTMLElement>(el: T): T {
     return el;
 }
 
-describe('debugLog bounded store & formatting', () => {
+describe('debugLog bounded store, redaction & retention', () => {
     beforeEach(() => {
         disposeDebugLogs(true);
         vi.spyOn(console, 'debug').mockImplementation(() => undefined);
@@ -161,16 +168,34 @@ describe('debugLog bounded store & formatting', () => {
         vi.restoreAllMocks();
     });
 
-    it('evicts oldest entries once MAX_DEBUG_LOG_ENTRIES (500) is exceeded', () => {
+    it('evicts oldest debug/info entries first and preserves warn/error entries during debug floods', () => {
         setDebugEnabled(true);
-        const total = MAX_DEBUG_LOG_ENTRIES + 35;
-        for (let i = 1; i <= total; i++) {
-            logDebug('ring', `entry-${i}`);
+        logError('boot', 'root-cause-error');
+        logWarn('boot', 'root-cause-warn');
+
+        for (let i = 1; i <= MAX_DEBUG_LOG_ENTRIES + 40; i++) {
+            logDebug('flood', `debug-${i}`);
         }
+
         const logs = getDebugLogs('all');
         expect(logs).toHaveLength(MAX_DEBUG_LOG_ENTRIES);
-        expect(logs[0].message).toBe('entry-36');
-        expect(logs[logs.length - 1].message).toBe(`entry-${total}`);
+        expect(logs[0].message).toBe('root-cause-error');
+        expect(logs[1].message).toBe('root-cause-warn');
+        expect(logs[logs.length - 1].message).toBe(
+            `debug-${MAX_DEBUG_LOG_ENTRIES + 40}`,
+        );
+
+        // When all 500 slots are warn/error, falls back to evicting oldest warn/error
+        clearDebugLogs();
+        for (let i = 1; i <= MAX_DEBUG_LOG_ENTRIES + 5; i++) {
+            logError('storm', `err-${i}`);
+        }
+        const errLogs = getDebugLogs('all');
+        expect(errLogs).toHaveLength(MAX_DEBUG_LOG_ENTRIES);
+        expect(errLogs[0].message).toBe('err-6');
+        expect(errLogs[errLogs.length - 1].message).toBe(
+            `err-${MAX_DEBUG_LOG_ENTRIES + 5}`,
+        );
     });
 
     it('always captures warn and error when debug is false, while gating debug and info on debug flag', () => {
@@ -206,34 +231,75 @@ describe('debugLog bounded store & formatting', () => {
         ]);
     });
 
-    it('redacts URL query credentials, basic-auth userinfo, and Bearer tokens without lookbehinds', () => {
+    it('redacts widened query params, percent-encoded secrets, URL userinfo variants, JSON keys, and avoids Basic prose over-redaction', () => {
         setDebugEnabled(true);
-        const leakyUrl =
-            'https://user:superpass@tiles.example.com/v1/map.json?key=AIzaSecret123&token=tok_abc_999&api_key=my_api_secret&safe=1';
-        const redacted = redactSensitiveText(
-            `${leakyUrl} Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload`,
+        const samples = [
+            'https://maps.example.com/t?subscription-key=sub_123&app_code=app_456&X-Amz-Signature=sig_789&jwt=eyJabc.def.ghi&x-api-key=xkey_999&safe=1',
+            'access_token=bare_tok_111',
+            'redirect=https%3A%2F%2Fauth.test%3Faccess_token%3Dencoded_secret_222%26next%3Dhome',
+            'https://ghp_singleparttoken999@github.com/org/repo',
+            'https://alice:pa/ss/word@tiles.example.com/a',
+            'https://example.com/@username/post',
+            'https://example.com:8080/foo/@username',
+            'Basic authentication failed for upstream proxy',
+            'Authorization: Basic dXNlcjpwYXNz',
+            'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload',
+            'X-Api-Key: hdr_secret_555',
+            '{"apiKey": "json_inline_secret", "safe": "ok"}',
+        ];
+
+        const redacted = samples.map((s) => redactSensitiveText(s));
+
+        expect(redacted[0]).not.toContain('sub_123');
+        expect(redacted[0]).not.toContain('app_456');
+        expect(redacted[0]).not.toContain('sig_789');
+        expect(redacted[0]).not.toContain('eyJabc');
+        expect(redacted[0]).not.toContain('xkey_999');
+        expect(redacted[0]).toContain('safe=1');
+
+        expect(redacted[1]).toBe('access_token=[REDACTED]');
+
+        expect(redacted[2]).not.toContain('encoded_secret_222');
+        expect(redacted[2]).toContain(
+            'access_token%3D[REDACTED]%26next%3Dhome',
         );
 
-        expect(redacted).not.toContain('superpass');
-        expect(redacted).not.toContain('AIzaSecret123');
-        expect(redacted).not.toContain('tok_abc_999');
-        expect(redacted).not.toContain('my_api_secret');
-        expect(redacted).not.toContain('eyJhbGciOiJIUzI1NiJ9');
-        expect(redacted).toContain('key=[REDACTED]');
-        expect(redacted).toContain('token=[REDACTED]');
-        expect(redacted).toContain('api_key=[REDACTED]');
-        expect(redacted).toContain('safe=1');
-        expect(redacted).toContain('Bearer [REDACTED]');
+        expect(redacted[3]).toBe('https://[REDACTED]@github.com/org/repo');
+        expect(redacted[4]).toBe('https://[REDACTED]@tiles.example.com/a');
+        expect(redacted[5]).toBe('https://example.com/@username/post');
+        expect(redacted[6]).toBe('https://example.com:8080/foo/@username');
 
-        const entry = logError('net', `Fetch failed for ${leakyUrl}`, {
-            url: leakyUrl,
+        // Must NOT mangle English prose
+        expect(redacted[7]).toBe(
+            'Basic authentication failed for upstream proxy',
+        );
+        expect(redacted[8]).toBe('Authorization: Basic [REDACTED]');
+        expect(redacted[9]).toBe('Authorization: Bearer [REDACTED]');
+        expect(redacted[10]).toBe('X-Api-Key: [REDACTED]');
+        expect(redacted[11]).toBe('{"apiKey": "[REDACTED]", "safe": "ok"}');
+
+        // Object key redaction inside formatDebugDetail
+        const detail = formatDebugDetail({
+            apiKey: 'secret_a',
+            geocodingApiKey: 'secret_b',
+            password: 'secret_c',
+            authorization: 'Bearer secret_d',
+            sourceName: 'OpenFreeMap',
         });
-        expect(entry?.message).not.toContain('AIzaSecret123');
-        expect(entry?.details).not.toContain('tok_abc_999');
-        expect(entry?.details).not.toContain('my_api_secret');
+        expect(detail).not.toContain('secret_a');
+        expect(detail).not.toContain('secret_b');
+        expect(detail).not.toContain('secret_c');
+        expect(detail).not.toContain('secret_d');
+        expect(detail).toContain('"sourceName": "OpenFreeMap"');
     });
 
-    it('safely serializes Errors (with stack & 1500-char truncation), circular objects, and primitives', () => {
+    it('caps message length (1000 chars) and detail length (1500 chars), and safely serializes Errors, circular objects, and primitives', () => {
+        setDebugEnabled(true);
+        const longMsgEntry = logError('cap', 'M'.repeat(2000));
+        expect(longMsgEntry).not.toBeNull();
+        expect(longMsgEntry!.message.length).toBeLessThanOrEqual(1000);
+        expect(longMsgEntry!.message).toContain('[truncated]');
+
         const err = new TypeError('Bad coordinate');
         const errDetail = formatDebugDetail(err);
         expect(errDetail).toContain('TypeError: Bad coordinate');
@@ -260,21 +326,29 @@ describe('debugLog bounded store & formatting', () => {
         expect(formatDebugDetail(undefined)).toBeUndefined();
     });
 
-    it('notifies subscribers on log/clear and stops after unsubscribe', () => {
+    it('isolates throwing subscribers, reports via console.error, and still notifies subsequent listeners', () => {
         setDebugEnabled(true);
-        const listener = vi.fn();
-        const unsubscribe = subscribeDebugLogs(listener);
+        const errorSpy = vi.mocked(console.error);
+        const badListener = vi.fn(() => {
+            throw new Error('listener boom');
+        });
+        const goodListener = vi.fn();
 
-        debugLog('info', 'test', 'first');
-        expect(listener).toHaveBeenCalledTimes(1);
+        const unsubBad = subscribeDebugLogs(badListener);
+        const unsubGood = subscribeDebugLogs(goodListener);
 
-        clearDebugLogs();
-        expect(listener).toHaveBeenCalledTimes(2);
-        expect(getDebugLogs('all')).toHaveLength(0);
+        expect(() => logError('sub', 'trigger')).not.toThrow();
+        expect(badListener).toHaveBeenCalledTimes(1);
+        expect(goodListener).toHaveBeenCalledTimes(1);
+        expect(errorSpy).toHaveBeenCalledWith(
+            'Map View debug log listener error:',
+            expect.any(Error),
+        );
 
-        unsubscribe();
-        debugLog('error', 'test', 'second');
-        expect(listener).toHaveBeenCalledTimes(2);
+        unsubBad();
+        unsubGood();
+        debugLog('error', 'sub', 'after unsub');
+        expect(goodListener).toHaveBeenCalledTimes(1);
     });
 
     it('formats logs and environment diagnostics cleanly into plain text', () => {
@@ -311,11 +385,68 @@ describe('debugLog bounded store & formatting', () => {
         expect(reportErrors).not.toContain('Opening embedded map');
         expect(reportErrors).toContain('[ERROR] [embed:mapview] Render failed');
     });
+});
 
-    it('falls back to textarea copy when navigator.clipboard.writeText rejects', async () => {
+describe('copyTextToClipboard iOS fallback hardening', () => {
+    afterEach(() => {
+        vi.restoreAllMocks();
+    });
+
+    it('skips navigator.clipboard.writeText synchronously when window.isSecureContext is false and restores focus', async () => {
         const originalClipboard = navigator.clipboard;
+        const originalSecure = Object.getOwnPropertyDescriptor(
+            window,
+            'isSecureContext',
+        );
+        const originalExecCommand = (document as any).execCommand;
+
+        const writeTextSpy = vi.fn(async () => undefined);
         const execCommandMock = vi.fn(() => true);
-        const originalExecCommand = document.execCommand;
+        Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: { writeText: writeTextSpy },
+        });
+        Object.defineProperty(window, 'isSecureContext', {
+            configurable: true,
+            value: false,
+        });
+        (document as any).execCommand = execCommandMock;
+
+        const prevBtn = document.createElement('button');
+        document.body.appendChild(prevBtn);
+        prevBtn.focus();
+        expect(document.activeElement).toBe(prevBtn);
+
+        try {
+            const ok = await copyTextToClipboard('ios payload', document);
+            expect(ok).toBe(true);
+            expect(writeTextSpy).not.toHaveBeenCalled();
+            expect(execCommandMock).toHaveBeenCalledWith('copy');
+            expect(document.querySelector('.mv-clipboard-fallback')).toBeNull();
+            expect(document.activeElement).toBe(prevBtn);
+        } finally {
+            prevBtn.remove();
+            Object.defineProperty(navigator, 'clipboard', {
+                configurable: true,
+                value: originalClipboard,
+            });
+            if (originalSecure) {
+                Object.defineProperty(
+                    window,
+                    'isSecureContext',
+                    originalSecure,
+                );
+            } else {
+                delete (window as any).isSecureContext;
+            }
+            (document as any).execCommand = originalExecCommand;
+        }
+    });
+
+    it('returns false cleanly when execCommand returns false or throws and cleans up textarea', async () => {
+        const originalClipboard = navigator.clipboard;
+        const originalExecCommand = (document as any).execCommand;
+
         Object.defineProperty(navigator, 'clipboard', {
             configurable: true,
             value: {
@@ -324,14 +455,20 @@ describe('debugLog bounded store & formatting', () => {
                 }),
             },
         });
-        (document as any).execCommand = execCommandMock;
+
         try {
-            const ok = await copyTextToClipboard(
-                'diagnostic payload',
-                document,
-            );
-            expect(ok).toBe(true);
-            expect(execCommandMock).toHaveBeenCalledWith('copy');
+            (document as any).execCommand = vi.fn(() => false);
+            await expect(
+                copyTextToClipboard('payload', document),
+            ).resolves.toBe(false);
+            expect(document.querySelector('.mv-clipboard-fallback')).toBeNull();
+
+            (document as any).execCommand = vi.fn(() => {
+                throw new Error('execCommand blocked');
+            });
+            await expect(
+                copyTextToClipboard('payload', document),
+            ).resolves.toBe(false);
             expect(document.querySelector('.mv-clipboard-fallback')).toBeNull();
         } finally {
             Object.defineProperty(navigator, 'clipboard', {
@@ -341,36 +478,9 @@ describe('debugLog bounded store & formatting', () => {
             (document as any).execCommand = originalExecCommand;
         }
     });
-
-    it('renders DebugLogModal safely, reacts to live logs, and unsubscribes onClose', () => {
-        setDebugEnabled(true);
-        const app = new App();
-        const modal = new DebugLogModal(app, {
-            manifest: { version: '6.2.0' },
-            settings: { debug: true, mapSources: [] },
-            layerCache: null,
-            getActiveMapContainerCount: () => 0,
-        });
-        attachObsidianDomHelpers(modal.contentEl);
-
-        logWarn('modal:test', '<img src=x onerror=alert(1)>');
-        modal.onOpen();
-
-        // Must never execute or inject HTML tags
-        expect(modal.contentEl.querySelector('img')).toBeNull();
-        expect(modal.contentEl.textContent).toContain(
-            '<img src=x onerror=alert(1)>',
-        );
-
-        logError('modal:test', 'Live appended error');
-        expect(modal.contentEl.textContent).toContain('Live appended error');
-
-        modal.onClose();
-        expect(modal.contentEl.childElementCount).toBe(0);
-    });
 });
 
-describe('iOS embed hardening', () => {
+describe('DebugLogModal & SettingsTab coalescing, smart auto-scroll & detached-DOM cleanup', () => {
     beforeEach(() => {
         disposeDebugLogs(true);
         vi.spyOn(console, 'debug').mockImplementation(() => undefined);
@@ -383,10 +493,172 @@ describe('iOS embed hardening', () => {
         vi.restoreAllMocks();
     });
 
-    it('MapContainer.onOpen() succeeds via cloneMapState() even when structuredClone is undefined or throws', async () => {
+    it('coalesces burst updates into a single requestAnimationFrame render and cancels onClose', () => {
+        setDebugEnabled(true);
+        const queuedFrames: FrameRequestCallback[] = [];
+        const rafSpy = vi
+            .spyOn(window, 'requestAnimationFrame')
+            .mockImplementation((cb: FrameRequestCallback) => {
+                queuedFrames.push(cb);
+                return queuedFrames.length;
+            });
+        const cancelSpy = vi
+            .spyOn(window, 'cancelAnimationFrame')
+            .mockImplementation(() => undefined);
+
+        const app = new App();
+        const modal = new DebugLogModal(app, {
+            manifest: { version: '6.2.0' },
+            settings: { debug: true, mapSources: [] },
+            layerCache: null,
+            getActiveMapContainerCount: () => 0,
+        });
+        attachObsidianDomHelpers(modal.contentEl);
+
+        logWarn('modal:test', '<img src=x onerror=alert(1)>');
+        modal.onOpen();
+
+        expect(modal.contentEl.querySelector('img')).toBeNull();
+        expect(modal.contentEl.textContent).toContain(
+            '<img src=x onerror=alert(1)>',
+        );
+
+        // Burst of 5 logs should schedule only ONE animation frame
+        for (let i = 1; i <= 5; i++) {
+            logError('modal:burst', `burst-${i}`);
+        }
+        expect(rafSpy).toHaveBeenCalledTimes(1);
+        expect(modal.contentEl.textContent).not.toContain('burst-5');
+
+        // Flush frame -> all 5 appear in one pass
+        queuedFrames[0](16);
+        expect(modal.contentEl.textContent).toContain('burst-5');
+
+        // Schedule another frame then close -> frame is cancelled cleanly
+        logError('modal:burst', 'after-flush');
+        expect(rafSpy).toHaveBeenCalledTimes(2);
+        modal.onClose();
+        expect(cancelSpy).toHaveBeenCalledWith(2);
+        expect(modal.contentEl.childElementCount).toBe(0);
+    });
+
+    it('preserves scrollTop when user scrolled up to read earlier entries and auto-scrolls when pinned to bottom', () => {
+        setDebugEnabled(true);
+        logInfo('scroll', 'entry-1');
+        logInfo('scroll', 'entry-2');
+
+        const viewerEl = attachObsidianDomHelpers(
+            document.createElement('div'),
+        );
+        Object.defineProperty(viewerEl, 'scrollHeight', {
+            configurable: true,
+            get: () => 500,
+        });
+        Object.defineProperty(viewerEl, 'clientHeight', {
+            configurable: true,
+            get: () => 100,
+        });
+
+        // Initial render pins to bottom (500)
+        renderDebugLogEntries(viewerEl, getDebugLogs('all'), {
+            isInitial: true,
+        });
+        expect(viewerEl.scrollTop).toBe(500);
+
+        // User scrolls up to 120 (farther than 24px from bottom=400)
+        viewerEl.scrollTop = 120;
+        logInfo('scroll', 'entry-3');
+        renderDebugLogEntries(viewerEl, getDebugLogs('all'), {
+            isInitial: false,
+        });
+        expect(viewerEl.scrollTop).toBe(120);
+
+        // User scrolls back near bottom (390 -> within 24px of 400)
+        viewerEl.scrollTop = 390;
+        logInfo('scroll', 'entry-4');
+        renderDebugLogEntries(viewerEl, getDebugLogs('all'), {
+            isInitial: false,
+        });
+        expect(viewerEl.scrollTop).toBe(500);
+    });
+
+    it('re-renders only the inline debug panel host (not display()) and auto-unsubscribes when detached', () => {
+        setDebugEnabled(true);
+        const queuedFrames: FrameRequestCallback[] = [];
+        vi.spyOn(window, 'requestAnimationFrame').mockImplementation(
+            (cb: FrameRequestCallback) => {
+                queuedFrames.push(cb);
+                return queuedFrames.length;
+            },
+        );
+        vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(
+            () => undefined,
+        );
+
+        const app = new App();
+        const pluginStub = {
+            manifest: { version: '6.2.0' },
+            settings: {
+                debug: true,
+                mapSources: [],
+            },
+            layerCache: null,
+            saveSettings: vi.fn(async () => undefined),
+            getActiveMapContainerCount: () => 0,
+        } as any;
+
+        const tab = new SettingsTab(app, pluginStub);
+        attachObsidianDomHelpers(tab.containerEl);
+        const hostEl = (tab.containerEl as any).createDiv({
+            cls: 'mv-debug-log-host',
+        });
+        document.body.appendChild(tab.containerEl);
+
+        const displaySpy = vi.spyOn(tab, 'display');
+        try {
+            (tab as any).renderDebugLogsSection(hostEl);
+            expect(hostEl.querySelector('.mv-debug-log-panel')).not.toBeNull();
+            expect(displaySpy).not.toHaveBeenCalled();
+
+            // Detach from document without calling hide() -> next flush auto-unsubscribes
+            tab.containerEl.remove();
+            logError('detached', 'after-detach-1');
+            expect(queuedFrames).toHaveLength(1);
+            queuedFrames[0](16);
+
+            // Subsequent logs no longer schedule any frames because listener auto-unsubscribed
+            logError('detached', 'after-detach-2');
+            expect(queuedFrames).toHaveLength(1);
+
+            // Toggling debug off renders compact button in hostEl without touching display()
+            pluginStub.settings.debug = false;
+            (tab as any).renderDebugLogsSection(hostEl);
+            expect(hostEl.querySelector('.mv-debug-log-panel')).toBeNull();
+            expect(displaySpy).not.toHaveBeenCalled();
+        } finally {
+            tab.hide();
+            tab.containerEl.remove();
+        }
+    });
+});
+
+describe('iOS embed hardening, safeDeepClone, loadSettings & collapsible IDs', () => {
+    beforeEach(() => {
+        disposeDebugLogs(true);
+        vi.spyOn(console, 'debug').mockImplementation(() => undefined);
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    });
+
+    afterEach(() => {
+        disposeDebugLogs(true);
+        vi.restoreAllMocks();
+    });
+
+    it('MapContainer.onOpen() succeeds via cloneMapState() when structuredClone is undefined AND with real non-cloneable Svelte-like Proxy defaultState', async () => {
         const originalStructuredClone = globalThis.structuredClone;
 
-        const runOpen = async () => {
+        const runOpen = async (useProxyState: boolean) => {
             const app = new App();
             (app.workspace as any).on = vi.fn(() => ({}));
             (app.workspace as any).offref = vi.fn();
@@ -425,7 +697,22 @@ describe('iOS embed hardening', () => {
                 pluginStub,
                 app,
             );
-            // Stub createMap to isolate onOpen's state cloning without needing full Leaflet DOM layout
+            if (useProxyState) {
+                const proxiedState = new Proxy(
+                    {
+                        ...DEFAULT_SETTINGS.defaultState,
+                        mapCenter: new Proxy(
+                            { lat: -26.5, lng: 29.2 },
+                            {},
+                        ) as unknown as leaflet.LatLng,
+                        hiddenLayers: new Proxy(['layer-a'], {}),
+                    },
+                    {},
+                );
+                // Confirm real native structuredClone actually rejects this Proxy
+                expect(() => originalStructuredClone(proxiedState)).toThrow();
+                container.defaultState = proxiedState;
+            }
             vi.spyOn(container, 'createMap').mockImplementation(async () => {
                 container.display.map = {
                     off: vi.fn(),
@@ -442,19 +729,88 @@ describe('iOS embed hardening', () => {
         try {
             // Case 1: structuredClone is undefined (older WebKit)
             (globalThis as any).structuredClone = undefined;
-            await expect(runOpen()).resolves.toBeUndefined();
+            await expect(runOpen(false)).resolves.toBeUndefined();
 
-            // Case 2: structuredClone throws DataCloneError (Svelte 5 proxy)
-            (globalThis as any).structuredClone = () => {
-                throw new DOMException('Cannot clone Proxy', 'DataCloneError');
-            };
-            await expect(runOpen()).resolves.toBeUndefined();
+            // Case 2: native structuredClone present, defaultState is a real non-cloneable Proxy
+            globalThis.structuredClone = originalStructuredClone;
+            await expect(runOpen(true)).resolves.toBeUndefined();
         } finally {
             globalThis.structuredClone = originalStructuredClone;
         }
     });
 
-    it('renders a clean diagnostic error box (and never throws) when mapview embed open fails', async () => {
+    it('cloneMapState handles null/undefined, NaN mapCenter, and Proxy inputs safely', () => {
+        expect(cloneMapState(null as unknown as MapState)).toBeNull();
+        expect(cloneMapState(undefined as unknown as MapState)).toBeUndefined();
+
+        const malformed = {
+            ...DEFAULT_SETTINGS.defaultState,
+            mapCenter: {
+                lat: Number.NaN,
+                lng: 28.0,
+            } as unknown as leaflet.LatLng,
+        };
+        const clonedMalformed = cloneMapState(malformed);
+        expect(clonedMalformed.mapCenter).toBeNull();
+
+        const proxyState = new Proxy(
+            {
+                ...DEFAULT_SETTINGS.defaultState,
+                mapCenter: { lat: -26.2, lng: 28.0 } as leaflet.LatLng,
+            },
+            {},
+        );
+        const clonedProxy = cloneMapState(proxyState);
+        expect(clonedProxy.mapCenter).toBeInstanceOf(leaflet.LatLng);
+        expect(clonedProxy.mapCenter.lat).toBeCloseTo(-26.2);
+    });
+
+    it('loadSettings normalizes plain-object mapCenter, preserves defaultState fields, and recovers from NaN mapCenter without structuredClone', async () => {
+        const originalStructuredClone = globalThis.structuredClone;
+        const app = new App();
+        const plugin = new MapViewPlugin(app, { version: '6.2.0' } as any);
+
+        try {
+            (globalThis as any).structuredClone = undefined;
+
+            // Case 1: persisted plain-object mapCenter + partial defaultState
+            plugin.loadData = vi.fn(async () => ({
+                defaultState: {
+                    mapZoom: 9,
+                    mapCenter: { lat: -26.55, lng: 29.18 },
+                },
+            }));
+            await plugin.loadSettings();
+            expect(plugin.settings.defaultState.mapZoom).toBe(9);
+            expect(plugin.settings.defaultState.mapCenter).toBeInstanceOf(
+                leaflet.LatLng,
+            );
+            expect(plugin.settings.defaultState.mapCenter.lat).toBeCloseTo(
+                -26.55,
+            );
+            expect(plugin.settings.defaultState.chosenMapSource).toBe(
+                DEFAULT_SETTINGS.defaultState.chosenMapSource,
+            );
+
+            // Case 2: malformed NaN mapCenter falls back to DEFAULT_SETTINGS.defaultState.mapCenter
+            plugin.loadData = vi.fn(async () => ({
+                defaultState: {
+                    mapCenter: { lat: Number.NaN, lng: 'bad' },
+                },
+            }));
+            await plugin.loadSettings();
+            expect(plugin.settings.defaultState.mapCenter).toBeInstanceOf(
+                leaflet.LatLng,
+            );
+            expect(plugin.settings.defaultState.mapCenter.lat).toBeCloseTo(
+                DEFAULT_SETTINGS.defaultState.mapCenter.lat,
+            );
+        } finally {
+            globalThis.structuredClone = originalStructuredClone;
+        }
+    });
+
+    it('handles mapview error fallback, closed-before-error race, and geojson error fallback cleanly', async () => {
         const hadActiveDoc = 'activeDocument' in globalThis;
         const prevActiveDoc = (globalThis as any).activeDocument;
         (globalThis as any).activeDocument = document;
@@ -490,25 +846,26 @@ describe('iOS embed hardening', () => {
             await plugin.onload();
 
             const mapviewHandler = processors.get('mapview');
+            const geojsonHandler = processors.get('geojson');
             expect(mapviewHandler).toBeDefined();
+            expect(geojsonHandler).toBeDefined();
 
-            const openSpy = vi
-                .spyOn(EmbeddedMap.prototype, 'open')
-                .mockRejectedValueOnce(
-                    new Error(
-                        'WebKit DataCloneError on https://api.test/tiles?key=topsecret',
-                    ),
-                );
             const modalOpenSpy = vi
                 .spyOn(DebugLogModal.prototype, 'open')
                 .mockImplementation(() => undefined);
 
+            // 1. Live mapview open error renders diagnostic card with redacted URL
+            vi.spyOn(EmbeddedMap.prototype, 'open').mockRejectedValueOnce(
+                new Error(
+                    'WebKit DataCloneError on https://api.test/tiles?key=topsecret',
+                ),
+            );
             const el = attachObsidianDomHelpers(document.createElement('div'));
             el.createDiv('stale-child');
             const ctx = {
                 sourcePath: 'Field/Note.md',
                 addChild: vi.fn(),
-                getSectionInfo: vi.fn(),
+                getSectionInfo: vi.fn(() => ({ lineStart: 4, lineEnd: 10 })),
             };
 
             await expect(
@@ -519,30 +876,46 @@ describe('iOS embed hardening', () => {
                 ),
             ).resolves.toBeUndefined();
 
-            expect(openSpy).toHaveBeenCalledTimes(1);
             const errorBox = el.querySelector('.mv-embed-error-box');
             expect(errorBox).not.toBeNull();
-            expect(errorBox?.textContent).toContain(
-                'Map View could not render this embedded map:',
-            );
             expect(errorBox?.textContent).toContain('key=[REDACTED]');
             expect(errorBox?.textContent).not.toContain('topsecret');
-
-            const viewBtn = el.querySelector(
-                '.mv-embed-error-btn',
-            ) as HTMLButtonElement | null;
-            expect(viewBtn).not.toBeNull();
-            viewBtn?.click();
+            (
+                el.querySelector('.mv-embed-error-btn') as HTMLButtonElement
+            ).click();
             expect(modalOpenSpy).toHaveBeenCalledTimes(1);
 
-            const errors = getDebugLogs('errors');
-            expect(
-                errors.some(
-                    (e) =>
-                        e.scope === 'embed:mapview' &&
-                        e.message === 'Failed to render embedded map',
+            // 2. Closed-before-error race skips rendering error box into unmounted container
+            const unmountedEl = attachObsidianDomHelpers(
+                document.createElement('div'),
+            );
+            vi.spyOn(EmbeddedMap.prototype, 'open').mockImplementationOnce(
+                async function (this: EmbeddedMap) {
+                    this.close();
+                    throw new Error('Late rejection after unmount');
+                },
+            );
+            await expect(
+                mapviewHandler!(
+                    JSON.stringify({ name: 'Race Embed', mapZoom: 10 }),
+                    unmountedEl,
+                    ctx,
                 ),
-            ).toBe(true);
+            ).resolves.toBeUndefined();
+            expect(unmountedEl.querySelector('.mv-embed-error-box')).toBeNull();
+
+            // 3. geojson processor error renders diagnostic card cleanly without throwing
+            const geoEl = attachObsidianDomHelpers(
+                document.createElement('div'),
+            );
+            vi.spyOn(EmbeddedMap.prototype, 'open').mockRejectedValueOnce(
+                new Error('GeoJSON layer init failed'),
+            );
+            await expect(
+                geojsonHandler!('{"type":"FeatureCollection"}', geoEl, ctx),
+            ).resolves.toBeUndefined();
+            expect(geoEl.querySelector('.mv-embed-error-box')).not.toBeNull();
+            expect(geoEl.textContent).toContain('GeoJSON layer init failed');
         } finally {
             if (hadActiveDoc) {
                 (globalThis as any).activeDocument = prevActiveDoc;
@@ -552,18 +925,59 @@ describe('iOS embed hardening', () => {
         }
     });
 
-    it('renderEmbeddedMapErrorBox escapes error text safely with zero innerHTML', () => {
+    it('renderEmbeddedMapErrorBox escapes HTML and caps overly long messages at 400 chars', () => {
         const el = attachObsidianDomHelpers(document.createElement('div'));
         const onView = vi.fn();
         renderEmbeddedMapErrorBox(
             el,
-            new Error('<script>alert(1)</script>'),
+            new Error('<script>alert(1)</script> ' + 'E'.repeat(1000)),
             onView,
         );
         expect(el.querySelector('script')).toBeNull();
         expect(el.textContent).toContain('<script>alert(1)</script>');
-        const btn = el.querySelector('button');
-        btn?.click();
+        const titleText =
+            el.querySelector('.mv-embed-error-title')?.textContent ?? '';
+        const prefix = 'Map View could not render this embedded map: ';
+        expect(titleText.startsWith(prefix)).toBe(true);
+        expect(titleText.length - prefix.length).toBeLessThanOrEqual(400);
+        el.querySelector('button')?.click();
         expect(onView).toHaveBeenCalledTimes(1);
+    });
+
+    it('generateCollapsibleId produces unique IDs across rapid synchronous calls without crypto.randomUUID, and safeDeepClone handles missing structuredClone and Proxies', () => {
+        const originalCrypto = globalThis.crypto;
+        const originalStructuredClone = globalThis.structuredClone;
+        vi.spyOn(Date, 'now').mockReturnValue(1700000000000);
+        vi.spyOn(Math, 'random').mockReturnValue(0.123456789);
+        Object.defineProperty(globalThis, 'crypto', {
+            configurable: true,
+            value: undefined,
+        });
+
+        try {
+            const ids = new Set<string>();
+            for (let i = 0; i < 20; i++) {
+                const id = generateCollapsibleId();
+                expect(id.startsWith('collapsible-')).toBe(true);
+                ids.add(id);
+            }
+            expect(ids.size).toBe(20);
+
+            (globalThis as any).structuredClone = undefined;
+            const src = { nested: { list: [1, 2, 3] } };
+            const clonedNoSc = safeDeepClone(src);
+            expect(clonedNoSc).toEqual(src);
+            expect(clonedNoSc).not.toBe(src);
+
+            globalThis.structuredClone = originalStructuredClone;
+            const proxied = new Proxy({ a: 1, b: [2, 3] }, {});
+            expect(safeDeepClone(proxied)).toEqual({ a: 1, b: [2, 3] });
+        } finally {
+            Object.defineProperty(globalThis, 'crypto', {
+                configurable: true,
+                value: originalCrypto,
+            });
+            globalThis.structuredClone = originalStructuredClone;
+        }
     });
 });

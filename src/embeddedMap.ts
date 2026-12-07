@@ -41,6 +41,15 @@ export class EmbeddedMap {
     private closed: boolean = false;
 
     /**
+     * Returns whether `close()` has already been called on this embedded map.
+     *
+     * @returns `true` after teardown has begun.
+     */
+    public get isClosed(): boolean {
+        return this.closed;
+    }
+
+    /**
      * Creates an embedded map container and wires code-block persistence and
      * unload cleanup hooks.
      *

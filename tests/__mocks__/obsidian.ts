@@ -224,19 +224,31 @@ export class Setting {
         return this;
     }
     addToggle(_fn: (t: any) => void) {
-        _fn({ setValue: () => this, onChange: () => this });
+        const toggle: any = {
+            setValue: () => toggle,
+            onChange: () => toggle,
+        };
+        _fn(toggle);
         return this;
     }
     addButton(_fn: (b: any) => void) {
-        _fn({ setButtonText: () => this, onClick: () => this });
+        const btn: any = {
+            setButtonText: () => btn,
+            setCta: () => btn,
+            setIcon: () => btn,
+            setTooltip: () => btn,
+            onClick: () => btn,
+        };
+        _fn(btn);
         return this;
     }
     addDropdown(_fn: (d: any) => void) {
-        _fn({
-            addOption: () => this,
-            setValue: () => this,
-            onChange: () => this,
-        });
+        const dropdown: any = {
+            addOption: () => dropdown,
+            setValue: () => dropdown,
+            onChange: () => dropdown,
+        };
+        _fn(dropdown);
         return this;
     }
 }

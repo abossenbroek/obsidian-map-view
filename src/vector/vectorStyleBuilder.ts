@@ -32,6 +32,7 @@ import {
     type ProtomapsFlavor,
     type TileSource,
 } from 'src/settings';
+import { safeDeepClone } from 'src/utils';
 
 /** Default attribution string for local Protomaps `.pmtiles` archives. */
 export const DEFAULT_PROTOMAPS_ATTRIBUTION =
@@ -331,7 +332,7 @@ export async function loadRemoteVectorStyle(
             // Promote to MRU tail
             remoteStyleCache.delete(cacheKey);
             remoteStyleCache.set(cacheKey, cached);
-            return structuredClone(cached);
+            return safeDeepClone(cached);
         }
     }
 
@@ -443,7 +444,7 @@ export async function loadRemoteVectorStyle(
                 break;
             }
         }
-        remoteStyleCache.set(cacheKey, structuredClone(normalized));
+        remoteStyleCache.set(cacheKey, safeDeepClone(normalized));
     }
 
     return normalized;

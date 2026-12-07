@@ -9,6 +9,7 @@
     import { SimpleInputSuggest } from '../simpleInputSuggest';
     import { tick, untrack } from 'svelte';
     import { BaseGeoLayer } from '../baseGeoLayer';
+    import { safeDeepClone } from '../utils';
 
     let { close, app, plugin, settings } = $props<{
         close: () => void;
@@ -18,7 +19,7 @@
     }>();
 
     let rulesCopy: DisplayRule[] = $state(
-        untrack(() => structuredClone(settings.displayRules)),
+        untrack(() => safeDeepClone(settings.displayRules)),
     );
     let allOk: boolean = $derived(sanityCheck(rulesCopy));
     let previewLayerName: string = $state('');

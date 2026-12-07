@@ -7,6 +7,7 @@
         type IconBadgeOptions,
         EMPTY_DISPLAY_RULE,
     } from '../settings';
+    import { safeDeepClone } from '../utils';
     import ViewCollapsibleSection from './ViewCollapsibleSection.svelte';
 
     let { close, displayRule, allRules, plugin, app, onSave, makePreview } =
@@ -21,7 +22,7 @@
         }>();
 
     let ruleCopy: DisplayRule = $state(
-        untrack(() => structuredClone(expandDisplayRule(displayRule))),
+        untrack(() => safeDeepClone(expandDisplayRule(displayRule))),
     );
     let allOk: boolean = $derived(sanityCheck(ruleCopy));
     let rulesCopyFormatted: string = $state('');
@@ -67,7 +68,7 @@
     }
 
     function shrinkDisplayRule(rule: DisplayRule) {
-        const cleanedRule = structuredClone(rule);
+        const cleanedRule = safeDeepClone(rule);
         const iconDetails = cleanedRule.iconDetails as Record<string, unknown>;
         for (const key in iconDetails) {
             if (iconDetails[key] === '' || iconDetails[key] === null) {

@@ -328,10 +328,19 @@ export default class MapViewPlugin extends Plugin {
                         );
                         await map.open(fullState);
                     } catch (err: unknown) {
+                        const closedBeforeError = map?.isClosed ?? false;
                         try {
                             map?.close();
                         } catch {
                             // Ignore secondary teardown failures when rendering error fallback.
+                        }
+                        if (closedBeforeError) {
+                            logDebug(
+                                'embed:mapview',
+                                'Ignored embed open error after unmount',
+                                err,
+                            );
+                            return;
                         }
                         logError(
                             'embed:mapview',
@@ -376,10 +385,19 @@ export default class MapViewPlugin extends Plugin {
                             await map.open(fullState);
                         }
                     } catch (err: unknown) {
+                        const closedBeforeError = map?.isClosed ?? false;
                         try {
                             map?.close();
                         } catch {
                             // Ignore secondary teardown failures when rendering error fallback.
+                        }
+                        if (closedBeforeError) {
+                            logDebug(
+                                'embed:geojson',
+                                'Ignored GeoJSON embed open error after unmount',
+                                err,
+                            );
+                            return;
                         }
                         logError(
                             'embed:geojson',
@@ -1354,31 +1372,37 @@ export default class MapViewPlugin extends Plugin {
      * @returns Promise resolving once settings are loaded and reactive.
      */
     async loadSettings() {
-        let clonedDefaults: PluginSettings;
-        if (typeof structuredClone === 'function') {
-            try {
-                clonedDefaults = structuredClone(DEFAULT_SETTINGS);
-            } catch {
-                clonedDefaults = JSON.parse(
-                    JSON.stringify(DEFAULT_SETTINGS),
-                ) as PluginSettings;
-            }
-        } else {
-            clonedDefaults = JSON.parse(
-                JSON.stringify(DEFAULT_SETTINGS),
-            ) as PluginSettings;
-        }
-        const rawCenter = clonedDefaults.defaultState?.mapCenter as
-            | { lat: number; lng: number }
+        const clonedDefaults = utils.safeDeepClone(DEFAULT_SETTINGS);
+        const savedData =
+            (await this.loadData()) as Partial<PluginSettings> | null;
+        this.settings = Object.assign({}, clonedDefaults, savedData ?? {});
+        const mergedDefaultState = Object.assign(
+            {},
+            clonedDefaults.defaultState,
+            savedData?.defaultState ?? {},
+        );
+        const rawCenter = mergedDefaultState.mapCenter as
+            | { lat?: unknown; lng?: unknown }
+            | null
             | undefined;
-        if (rawCenter && !(rawCenter instanceof leaflet.LatLng)) {
-            clonedDefaults.defaultState.mapCenter = new leaflet.LatLng(
+        if (
+            rawCenter &&
+            typeof rawCenter.lat === 'number' &&
+            Number.isFinite(rawCenter.lat) &&
+            typeof rawCenter.lng === 'number' &&
+            Number.isFinite(rawCenter.lng)
+        ) {
+            mergedDefaultState.mapCenter = new leaflet.LatLng(
                 rawCenter.lat,
                 rawCenter.lng,
             );
+        } else {
+            mergedDefaultState.mapCenter = new leaflet.LatLng(
+                DEFAULT_SETTINGS.defaultState.mapCenter.lat,
+                DEFAULT_SETTINGS.defaultState.mapCenter.lng,
+            );
         }
-        this.settings = Object.assign({}, clonedDefaults);
-        Object.assign(this.settings, await this.loadData());
+        this.settings.defaultState = mergedDefaultState;
         this.settings = makeSettingsReactive(this.settings);
     }
 

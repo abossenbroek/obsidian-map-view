@@ -5,6 +5,8 @@
  */
 
 import { App, Component, TFile } from 'obsidian';
+import { logDebug, logError } from 'src/debugLog';
+import { DebugLogModal, renderEmbeddedMapErrorBox } from 'src/debugLogModal';
 import { EmbeddedMap } from 'src/embeddedMap';
 import MapViewPlugin from 'src/main';
 import { mergeStates } from 'src/mapState';
@@ -75,7 +77,25 @@ export class EmbeddedComponent extends Component {
             lock: true,
             autoFit: true,
         });
-        void this.map.open(fullState);
+        const activeMap = this.map;
+        void activeMap.open(fullState).catch((err: unknown) => {
+            if (activeMap.isClosed) {
+                logDebug(
+                    'embed:file',
+                    `Ignored spatial embed error after unload for "${this.file.path}"`,
+                    err,
+                );
+                return;
+            }
+            logError(
+                'embed:file',
+                `Failed to render embedded spatial file "${this.file.path}"`,
+                err,
+            );
+            renderEmbeddedMapErrorBox(this.contentEl, err, () => {
+                new DebugLogModal(this.app, this.plugin).open();
+            });
+        });
     }
 
     /**

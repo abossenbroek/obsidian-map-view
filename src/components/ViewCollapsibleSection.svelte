@@ -1,5 +1,6 @@
 <script lang="ts">
     import { type Snippet } from 'svelte';
+    import { generateCollapsibleId } from '../utils';
     let {
         headerText,
         children,
@@ -12,11 +13,7 @@
         afterToggle?: (expanded: boolean) => void;
     } = $props();
 
-    const randomId =
-        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-            ? crypto.randomUUID()
-            : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-    const uniqueId = `collapsible-${randomId}`;
+    const uniqueId = generateCollapsibleId();
 </script>
 
 <div class="collapsible" class:open={expanded}>

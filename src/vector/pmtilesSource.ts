@@ -1372,6 +1372,9 @@ export function extractPMTilesArchiveKeyFromUrl(url: string): string {
     return withoutScheme.replace(/\/\d+\/\d+\/\d+$/, '');
 }
 
+/** Minimum interval between repeated PMTiles warning log entries per archive key. */
+const PMTILES_WARN_THROTTLE_MS = 5000;
+
 /**
  * Manages singleton `pmtiles://` and `mv-asset://` MapLibre GL protocols,
  * per-source local glyph root containment, strict archive-key allowlisting, and
@@ -1390,6 +1393,7 @@ export class VectorProtocolRegistry {
     private registeredRemoteOnlineKeys = new Set<string>();
     private glyphRoots = new Map<string, RegisteredGlyphRoot>();
     private glyphPathToRootId = new Map<string, string>();
+    private lastWarnAtByArchive = new Map<string, number>();
     private nextGlyphRootSeq = 1;
     private vaultAdapter: VaultAdapterLike | null = null;
     private vaultBasePath = '';
@@ -1644,6 +1648,8 @@ export class VectorProtocolRegistry {
 
         this.registeredArchives.delete(archiveKey);
         this.registeredRemoteOnlineKeys.delete(archiveKey);
+        this.lastWarnAtByArchive.delete(archiveKey);
+        this.lastWarnAtByArchive.delete(`unregistered:${archiveKey}`);
         this.protocol?.tiles.delete(archiveKey);
         await Promise.all(closing);
     }
@@ -1690,8 +1696,8 @@ export class VectorProtocolRegistry {
             !this.registeredArchives.has(archiveKey) &&
             !this.registeredRemoteOnlineKeys.has(archiveKey)
         ) {
-            logWarn(
-                'vector:pmtiles',
+            this.logThrottledArchiveWarn(
+                `unregistered:${archiveKey}`,
                 'Refused unregistered PMTiles archive key',
                 archiveKey,
             );
@@ -1714,8 +1720,8 @@ export class VectorProtocolRegistry {
                 (abortController.signal.aborted &&
                     err === abortController.signal.reason);
             if (!isAbort) {
-                logWarn(
-                    'vector:pmtiles',
+                this.logThrottledArchiveWarn(
+                    archiveKey,
                     `PMTiles request failed for "${archiveKey}"`,
                     err,
                 );
@@ -1834,6 +1840,7 @@ export class VectorProtocolRegistry {
         this.protocol = null;
         this.registeredArchives.clear();
         this.registeredRemoteOnlineKeys.clear();
+        this.lastWarnAtByArchive.clear();
         this.glyphRoots.clear();
         this.glyphPathToRootId.clear();
 
@@ -1853,6 +1860,19 @@ export class VectorProtocolRegistry {
         }
         this.vaultMemorySources.clear();
         await Promise.all(closing);
+    }
+
+    private logThrottledArchiveWarn(
+        throttleKey: string,
+        message: string,
+        detail: unknown,
+    ): void {
+        const now = Date.now();
+        const lastWarn = this.lastWarnAtByArchive.get(throttleKey) ?? 0;
+        if (now - lastWarn >= PMTILES_WARN_THROTTLE_MS) {
+            this.lastWarnAtByArchive.set(throttleKey, now);
+            logWarn('vector:pmtiles', message, detail);
+        }
     }
 
     private captureVaultAdapter(app: App): void {

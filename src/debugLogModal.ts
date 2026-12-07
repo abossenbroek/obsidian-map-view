@@ -3,7 +3,8 @@
  *
  * Mobile-friendly Obsidian `Modal` for viewing, filtering, refreshing, clearing,
  * and copying structured Map View debug logs and environment diagnostics, plus
- * shared safe DOM helpers for inline settings previews and embedded-map error boxes.
+ * shared safe DOM helpers for inline settings previews, coalesced rendering,
+ * and embedded-map error boxes.
  */
 
 import { type App, Modal, Notice } from 'obsidian';
@@ -21,12 +22,85 @@ import {
     subscribeDebugLogs,
 } from 'src/debugLog';
 
+/** Maximum character length displayed inside an inline embedded-map error card. */
+const MAX_EMBED_ERROR_MESSAGE_LENGTH = 400;
+
+/** Distance in pixels from the bottom scroll edge considered "pinned to bottom". */
+const AUTO_SCROLL_BOTTOM_THRESHOLD_PX = 24;
+
+/** Fallback debounce interval when `requestAnimationFrame` is unavailable. */
+const FALLBACK_RENDER_COALESCE_MS = 50;
+
 /** Options controlling how {@link renderDebugLogEntries} formats a log list. */
 export interface RenderDebugLogOptions {
     /** Optional maximum number of latest entries to render (defaults to all provided entries). */
     maxEntries?: number;
     /** Optional empty-state message shown when `entries` is empty. */
     emptyHint?: string;
+    /** When `true`, forces scrolling to the latest entry (e.g. initial render or filter change). */
+    isInitial?: boolean;
+}
+
+/** Handle returned by {@link createCoalescedScheduler}. */
+export interface CoalescedScheduler {
+    /** Queues one deferred invocation of `callback` if not already scheduled. */
+    schedule: () => void;
+    /** Cancels any pending scheduled invocation cleanly. */
+    cancel: () => void;
+}
+
+/**
+ * Creates a frame-coalescing scheduler backed by `requestAnimationFrame` (or a
+ * 50ms `setTimeout` fallback in headless environments) so rapid log bursts
+ * rebuild DOM views at most once per animation frame.
+ *
+ * @param callback Render callback executed once per coalesced window.
+ * @returns {@link CoalescedScheduler} handle with `schedule()` and `cancel()`.
+ */
+export function createCoalescedScheduler(
+    callback: () => void,
+): CoalescedScheduler {
+    let rafId: number | null = null;
+    let timerId: number | null = null;
+
+    const schedule = (): void => {
+        if (rafId !== null || timerId !== null) {
+            return;
+        }
+        if (
+            typeof window !== 'undefined' &&
+            typeof window.requestAnimationFrame === 'function'
+        ) {
+            rafId = window.requestAnimationFrame(() => {
+                rafId = null;
+                callback();
+            });
+        } else if (typeof window !== 'undefined') {
+            timerId = window.setTimeout(() => {
+                timerId = null;
+                callback();
+            }, FALLBACK_RENDER_COALESCE_MS);
+        } else {
+            callback();
+        }
+    };
+
+    const cancel = (): void => {
+        if (
+            rafId !== null &&
+            typeof window !== 'undefined' &&
+            typeof window.cancelAnimationFrame === 'function'
+        ) {
+            window.cancelAnimationFrame(rafId);
+        }
+        rafId = null;
+        if (timerId !== null && typeof window !== 'undefined') {
+            window.clearTimeout(timerId);
+            timerId = null;
+        }
+    };
+
+    return { schedule, cancel };
 }
 
 /**
@@ -47,15 +121,28 @@ function formatShortTimestamp(isoTimestamp: string): string {
  * Safely renders structured {@link DebugLogEntry} items into `containerEl` using
  * DOM creation helpers and `textContent` only (never `innerHTML`).
  *
+ * Preserves the user's current scroll position when reading earlier entries,
+ * only auto-scrolling to the bottom on initial render or when already within
+ * {@link AUTO_SCROLL_BOTTOM_THRESHOLD_PX} pixels of the bottom.
+ *
  * @param containerEl Target scrollable container element to clear and populate.
  * @param entries Chronological list of entries to render.
- * @param options Optional display truncation and empty-state hint settings.
+ * @param options Optional display truncation, empty-state hint, and auto-scroll settings.
  */
 export function renderDebugLogEntries(
     containerEl: HTMLElement,
     entries: DebugLogEntry[],
     options: RenderDebugLogOptions = {},
 ): void {
+    const distanceFromBottom =
+        containerEl.scrollHeight -
+        containerEl.scrollTop -
+        containerEl.clientHeight;
+    const shouldAutoScroll =
+        options.isInitial === true ||
+        distanceFromBottom <= AUTO_SCROLL_BOTTOM_THRESHOLD_PX;
+    const previousScrollTop = containerEl.scrollTop;
+
     if (typeof containerEl.empty === 'function') {
         containerEl.empty();
     } else {
@@ -112,7 +199,11 @@ export function renderDebugLogEntries(
         }
     }
 
-    containerEl.scrollTop = containerEl.scrollHeight;
+    if (shouldAutoScroll) {
+        containerEl.scrollTop = containerEl.scrollHeight;
+    } else {
+        containerEl.scrollTop = previousScrollTop;
+    }
 }
 
 /**
@@ -141,7 +232,11 @@ export function renderEmbeddedMapErrorBox(
             : typeof error === 'string'
               ? error
               : 'Unknown error';
-    const safeMessage = redactSensitiveText(rawMessage);
+    const redacted = redactSensitiveText(rawMessage);
+    const safeMessage =
+        redacted.length > MAX_EMBED_ERROR_MESSAGE_LENGTH
+            ? redacted.slice(0, MAX_EMBED_ERROR_MESSAGE_LENGTH - 1) + '…'
+            : redacted;
 
     const box = el.createDiv({ cls: 'mv-embed-error-box' });
 
@@ -168,6 +263,7 @@ export class DebugLogModal extends Modal {
     private plugin: DiagnosticsPluginLike;
     private filter: DebugLogFilter = 'all';
     private unsubscribe: (() => void) | null = null;
+    private renderScheduler: CoalescedScheduler | null = null;
     private envPreEl: HTMLPreElement | null = null;
     private logListEl: HTMLElement | null = null;
     private countBadgeEl: HTMLElement | null = null;
@@ -186,9 +282,12 @@ export class DebugLogModal extends Modal {
 
     /**
      * Builds the modal header, collapsible environment diagnostics block,
-     * filter/action toolbar, scrollable log list, and live buffer subscription.
+     * filter/action toolbar, scrollable log list, and coalesced live buffer
+     * subscription.
      */
     onOpen(): void {
+        this.cleanupSubscription();
+
         const { contentEl } = this;
         contentEl.empty();
         this.modalEl?.addClass?.('mv-debug-log-modal');
@@ -234,7 +333,7 @@ export class DebugLogModal extends Modal {
             btn.addEventListener('click', () => {
                 this.filter = def.id;
                 this.updateFilterButtons();
-                this.renderLogs();
+                this.renderLogs(true);
             });
             this.filterButtons.set(def.id, btn);
         }
@@ -256,7 +355,7 @@ export class DebugLogModal extends Modal {
         refreshBtn.textContent = 'Refresh';
         refreshBtn.addEventListener('click', () => {
             this.renderEnvironment();
-            this.renderLogs();
+            this.renderLogs(true);
         });
 
         const clearBtn = actionsEl.createEl('button', {
@@ -273,26 +372,38 @@ export class DebugLogModal extends Modal {
 
         this.updateFilterButtons();
         this.renderEnvironment();
-        this.renderLogs();
+        this.renderLogs(true);
 
+        this.renderScheduler = createCoalescedScheduler(() => {
+            this.renderLogs(false);
+        });
         this.unsubscribe = subscribeDebugLogs(() => {
-            this.renderLogs();
+            this.renderScheduler?.schedule();
         });
     }
 
     /**
-     * Unsubscribes from live log buffer updates and releases DOM references.
+     * Unsubscribes from live log buffer updates, cancels any queued animation
+     * frame, and releases DOM references.
      */
     onClose(): void {
-        if (this.unsubscribe) {
-            this.unsubscribe();
-            this.unsubscribe = null;
-        }
+        this.cleanupSubscription();
         this.filterButtons.clear();
         this.envPreEl = null;
         this.logListEl = null;
         this.countBadgeEl = null;
         this.contentEl.empty();
+    }
+
+    private cleanupSubscription(): void {
+        if (this.unsubscribe) {
+            this.unsubscribe();
+            this.unsubscribe = null;
+        }
+        if (this.renderScheduler) {
+            this.renderScheduler.cancel();
+            this.renderScheduler = null;
+        }
     }
 
     private updateFilterButtons(): void {
@@ -309,7 +420,7 @@ export class DebugLogModal extends Modal {
         );
     }
 
-    private renderLogs(): void {
+    private renderLogs(isInitial: boolean): void {
         if (!this.logListEl) return;
         const filtered = getDebugLogs(this.filter);
         const total = getDebugLogs('all').length;
@@ -319,7 +430,7 @@ export class DebugLogModal extends Modal {
                     ? `${total} entries`
                     : `${filtered.length} / ${total} entries`;
         }
-        renderDebugLogEntries(this.logListEl, filtered);
+        renderDebugLogEntries(this.logListEl, filtered, { isInitial });
     }
 
     private async handleCopyLogs(): Promise<void> {

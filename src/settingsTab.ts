@@ -29,7 +29,12 @@ import {
     setDebugEnabled,
     subscribeDebugLogs,
 } from 'src/debugLog';
-import { DebugLogModal, renderDebugLogEntries } from 'src/debugLogModal';
+import {
+    type CoalescedScheduler,
+    createCoalescedScheduler,
+    DebugLogModal,
+    renderDebugLogEntries,
+} from 'src/debugLogModal';
 import MapViewPlugin from 'src/main';
 import { openManagerDialog } from 'src/offlineTiles.svelte';
 import {
@@ -63,6 +68,7 @@ export class SettingsTab extends PluginSettingTab {
     plugin: MapViewPlugin;
     private refreshPluginOnHide: boolean = false;
     private debugLogUnsubscribe: (() => void) | null = null;
+    private debugLogScheduler: CoalescedScheduler | null = null;
 
     /**
      * Creates the Map View settings tab.
@@ -1396,6 +1402,8 @@ export class SettingsTab extends PluginSettingTab {
 
         new Setting(containerEl).setHeading().setName('Advanced');
 
+        let debugLogHostEl: HTMLElement | null = null;
+
         new Setting(containerEl)
             .setName('Debug logs (advanced)')
             .setDesc(
@@ -1412,11 +1420,14 @@ export class SettingsTab extends PluginSettingTab {
                         this.plugin.settings.debug = value;
                         setDebugEnabled(value);
                         await this.plugin.saveSettings();
-                        this.display();
+                        if (debugLogHostEl) {
+                            this.renderDebugLogsSection(debugLogHostEl);
+                        }
                     });
             });
 
-        this.renderDebugLogsSection(containerEl);
+        debugLogHostEl = containerEl.createDiv({ cls: 'mv-debug-log-host' });
+        this.renderDebugLogsSection(debugLogHostEl);
     }
 
     private unsubscribeDebugLogs(): void {
@@ -1424,13 +1435,20 @@ export class SettingsTab extends PluginSettingTab {
             this.debugLogUnsubscribe();
             this.debugLogUnsubscribe = null;
         }
+        if (this.debugLogScheduler) {
+            this.debugLogScheduler.cancel();
+            this.debugLogScheduler = null;
+        }
     }
 
-    private renderDebugLogsSection(containerEl: HTMLElement): void {
+    private renderDebugLogsSection(hostEl: HTMLElement): void {
+        this.unsubscribeDebugLogs();
+        hostEl.empty();
+
         const debugEnabled = Boolean(this.plugin.settings.debug);
         if (!debugEnabled) {
             if (hasErrorOrWarningLogs()) {
-                new Setting(containerEl)
+                new Setting(hostEl)
                     .setName('Captured warnings or errors')
                     .setDesc(
                         'Map View recorded warnings or errors even while verbose debug logging is off.',
@@ -1444,7 +1462,7 @@ export class SettingsTab extends PluginSettingTab {
             return;
         }
 
-        const panelEl = containerEl.createDiv({ cls: 'mv-debug-log-panel' });
+        const panelEl = hostEl.createDiv({ cls: 'mv-debug-log-panel' });
         const headerEl = panelEl.createDiv({ cls: 'mv-debug-panel-header' });
         const titleEl = headerEl.createDiv({ cls: 'mv-debug-panel-title' });
         titleEl.textContent = 'Debug logs viewer';
@@ -1509,16 +1527,29 @@ export class SettingsTab extends PluginSettingTab {
             cls: 'mv-debug-log-viewer mv-debug-log-viewer-inline',
         });
 
-        const renderInlinePreview = () => {
+        let wasConnected = viewerEl.isConnected;
+        const renderInlinePreview = (isInitial: boolean) => {
+            if (viewerEl.isConnected) {
+                wasConnected = true;
+            } else if (wasConnected) {
+                this.unsubscribeDebugLogs();
+                return;
+            }
             const allLogs = getDebugLogs('all');
             countEl.textContent = `${allLogs.length} entries`;
             refreshEnv();
-            renderDebugLogEntries(viewerEl, allLogs, { maxEntries: 80 });
+            renderDebugLogEntries(viewerEl, allLogs, {
+                maxEntries: 80,
+                isInitial,
+            });
         };
 
-        renderInlinePreview();
+        renderInlinePreview(true);
+        this.debugLogScheduler = createCoalescedScheduler(() => {
+            renderInlinePreview(false);
+        });
         this.debugLogUnsubscribe = subscribeDebugLogs(() => {
-            renderInlinePreview();
+            this.debugLogScheduler?.schedule();
         });
     }
 

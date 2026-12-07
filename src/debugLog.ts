@@ -8,10 +8,14 @@
  */
 
 import { type App, Platform } from 'obsidian';
+import { isMobile } from 'src/utils';
 import { isOpfsSupported, isOpfsWriteSupported } from 'src/vector/opfsSupport';
 
 /** Maximum number of structured log entries retained in the ring buffer. */
 export const MAX_DEBUG_LOG_ENTRIES = 500;
+
+/** Maximum character length of a stored entry `message`. */
+const MAX_MESSAGE_LENGTH = 1000;
 
 /** Maximum character length of a formatted entry `details` payload. */
 const MAX_DETAIL_LENGTH = 1500;
@@ -59,10 +63,20 @@ export interface DiagnosticsPluginLike {
 // Note: All redaction regexes intentionally avoid lookbehind assertions
 // (`(?<=` / `(?<!`) for iOS < 16.4 Safari / WKWebView compatibility.
 const QUERY_SECRET_RE =
-    /([?&#](?:key|api[_-]?key|apikey|token|access[_-]?token|auth[_-]?token|auth|secret|password|passwd|pwd|client[_-]?secret|session[_-]?id|sig|signature)=)([^&#\s"'<>]+)/gi;
-const URL_BASIC_AUTH_RE = /(https?:\/\/)([^:@\s/]+):([^@\s/]+)@/gi;
-const AUTH_SCHEME_TOKEN_RE =
-    /(\b(?:Bearer|Basic)\s+)([A-Za-z0-9._~+/=-]{6,})/gi;
+    /(^|[?&#\s]|%3[fF]|%26)((?:key|api[_-]?key|apikey|x[_-]?api[_-]?key|subscription[_-]?key|app[_-]?code|x[_-]?amz[_-]?signature|x[_-]?amz[_-]?credential|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth|authorization|jwt|code|secret|api[_-]?secret|client[_-]?secret|private[_-]?key|password|passwd|pwd)(?:=|%3[dD]))((?:[^&#\s"'<>%]|%(?!26|23|20))+)/gi;
+const URL_SIMPLE_USERINFO_RE = /(https?:\/\/)([^@\s/]+)@/gi;
+const URL_SLASH_PASSWORD_USERINFO_RE =
+    /(https?:\/\/)([^:@\s/]+:[^@\s]*[^@\s/])@([a-zA-Z0-9.-]+(?::\d+)?(?:\/|$|\s|\?|#))/gi;
+const AUTH_HEADER_RE =
+    /(\b(?:Authorization|Proxy-Authorization)\s*:\s*(?:(?:Bearer|Basic|Token|ApiKey)\s+)?)([^\s"',;]+)/gi;
+const X_API_KEY_HEADER_RE = /(\bX-Api-Key\s*:\s*)([^\s"',;]+)/gi;
+const STANDALONE_BEARER_RE = /(\bBearer\s+)([A-Za-z0-9._~+/=-]{8,})/gi;
+const STANDALONE_BASIC_RE =
+    /(\bBasic\s+)([A-Za-z0-9+/]{8,}={0,2})(?=$|[\s"',;])/g;
+const JSON_SECRET_FIELD_RE =
+    /("(?:key|api[_-]?key|apikey|x[_-]?api[_-]?key|geocodingapikey|routinggraphhopperapikey|subscription[_-]?key|app[_-]?code|password|passwd|pwd|secret|api[_-]?secret|client[_-]?secret|private[_-]?key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth|authorization|credential|signature)"\s*:\s*")((?:\\.|[^"\\])*)(")/gi;
+const SENSITIVE_OBJECT_KEY_RE =
+    /^(?:key|api[_-]?key|apikey|x[_-]?api[_-]?key|geocodingapikey|routinggraphhopperapikey|subscription[_-]?key|app[_-]?code|password|passwd|pwd|secret|api[_-]?secret|client[_-]?secret|private[_-]?key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth|authorization|credential|signature)$/i;
 
 let debugEnabled = false;
 let nextEntryId = 1;
@@ -70,38 +84,55 @@ const entries: DebugLogEntry[] = [];
 const listeners = new Set<DebugLogListener>();
 
 /**
- * Redacts query-parameter credentials, basic-auth URL userinfo, and Bearer/Basic
- * authorization tokens from a text string before storing or printing it.
+ * Redacts query-parameter credentials, percent-encoded secret params, URL
+ * userinfo (including single-part tokens and passwords containing `/`),
+ * Authorization/X-Api-Key headers, Bearer/Basic tokens, and serialized JSON
+ * secret fields before storing or displaying text.
  *
  * @param input Raw string that may contain URLs or credentials.
  * @returns Sanitized string with secret values replaced by `[REDACTED]`.
  */
 export function redactSensitiveText(input: string): string {
     return input
-        .replace(QUERY_SECRET_RE, '$1[REDACTED]')
-        .replace(URL_BASIC_AUTH_RE, '$1[REDACTED]:[REDACTED]@')
-        .replace(AUTH_SCHEME_TOKEN_RE, '$1[REDACTED]');
+        .replace(URL_SIMPLE_USERINFO_RE, '$1[REDACTED]@')
+        .replace(URL_SLASH_PASSWORD_USERINFO_RE, '$1[REDACTED]@$3')
+        .replace(QUERY_SECRET_RE, '$1$2[REDACTED]')
+        .replace(AUTH_HEADER_RE, '$1[REDACTED]')
+        .replace(X_API_KEY_HEADER_RE, '$1[REDACTED]')
+        .replace(STANDALONE_BEARER_RE, '$1[REDACTED]')
+        .replace(
+            STANDALONE_BASIC_RE,
+            (full: string, prefix: string, candidate: string) => {
+                // Preserve plain lowercase English prose such as "Basic authentication failed".
+                if (/^[a-z]+$/.test(candidate) && !candidate.endsWith('=')) {
+                    return full;
+                }
+                return `${prefix}[REDACTED]`;
+            },
+        )
+        .replace(JSON_SECRET_FIELD_RE, '$1[REDACTED]$3');
 }
 
 /**
- * Truncates `text` to {@link MAX_DETAIL_LENGTH} characters with a clear suffix.
+ * Truncates `text` to `maxLength` characters with a clear suffix.
  *
  * @param text Sanitized text string to bound.
- * @returns Bounded string of length at most {@link MAX_DETAIL_LENGTH}.
+ * @param maxLength Maximum allowed length in characters.
+ * @returns Bounded string of length at most `maxLength`.
  */
-function truncateDetail(text: string): string {
-    if (text.length <= MAX_DETAIL_LENGTH) {
+function truncateText(text: string, maxLength: number): string {
+    if (text.length <= maxLength) {
         return text;
     }
     const suffix = '… [truncated]';
-    return text.slice(0, MAX_DETAIL_LENGTH - suffix.length) + suffix;
+    return text.slice(0, Math.max(0, maxLength - suffix.length)) + suffix;
 }
 
 /**
  * Safely serializes an unknown value into a redacted, length-bounded detail string.
  *
- * Handles `Error` instances (including stack traces), circular objects, `BigInt`
- * values, and primitives without throwing.
+ * Handles `Error` instances (including stack traces), sensitive object keys,
+ * circular objects, `BigInt` values, and primitives without throwing.
  *
  * @param detail Arbitrary diagnostic payload attached to a log call.
  * @returns Redacted, truncated string representation, or `undefined` when `detail` is `undefined`.
@@ -120,11 +151,11 @@ export function formatDebugDetail(detail: unknown): string | undefined {
         if (stack) {
             combined = stack.startsWith(header) ? stack : `${header}\n${stack}`;
         }
-        return truncateDetail(redactSensitiveText(combined));
+        return truncateText(redactSensitiveText(combined), MAX_DETAIL_LENGTH);
     }
 
     if (typeof detail === 'string') {
-        return truncateDetail(redactSensitiveText(detail));
+        return truncateText(redactSensitiveText(detail), MAX_DETAIL_LENGTH);
     }
 
     if (detail === null) {
@@ -136,16 +167,23 @@ export function formatDebugDetail(detail: unknown): string | undefined {
         typeof detail === 'boolean' ||
         typeof detail === 'bigint'
     ) {
-        return truncateDetail(redactSensitiveText(String(detail)));
+        return truncateText(
+            redactSensitiveText(String(detail)),
+            MAX_DETAIL_LENGTH,
+        );
     }
 
     if (typeof detail === 'symbol') {
-        return truncateDetail(redactSensitiveText(detail.toString()));
+        return truncateText(
+            redactSensitiveText(detail.toString()),
+            MAX_DETAIL_LENGTH,
+        );
     }
 
     if (typeof detail === 'function') {
-        return truncateDetail(
+        return truncateText(
             redactSensitiveText(`[Function ${detail.name || 'anonymous'}]`),
+            MAX_DETAIL_LENGTH,
         );
     }
 
@@ -153,7 +191,14 @@ export function formatDebugDetail(detail: unknown): string | undefined {
     try {
         const serialized = JSON.stringify(
             detail,
-            (_key, value: unknown) => {
+            (key, value: unknown) => {
+                if (
+                    key &&
+                    SENSITIVE_OBJECT_KEY_RE.test(key) &&
+                    (typeof value === 'string' || typeof value === 'number')
+                ) {
+                    return '[REDACTED]';
+                }
                 if (typeof value === 'bigint') {
                     return value.toString();
                 }
@@ -175,29 +220,33 @@ export function formatDebugDetail(detail: unknown): string | undefined {
             2,
         );
         if (typeof serialized === 'string') {
-            return truncateDetail(redactSensitiveText(serialized));
+            return truncateText(
+                redactSensitiveText(serialized),
+                MAX_DETAIL_LENGTH,
+            );
         }
     } catch {
-        // Fall through to String() fallback when a getter or exotic host object throws.
+        // Fall through to Object.prototype.toString fallback when a getter throws.
     }
 
     try {
         const tag = Object.prototype.toString.call(detail) as string;
-        return truncateDetail(redactSensitiveText(tag));
+        return truncateText(redactSensitiveText(tag), MAX_DETAIL_LENGTH);
     } catch {
         return '[Unserializable detail]';
     }
 }
 
 /**
- * Notifies all registered UI listeners that the log buffer changed.
+ * Notifies all registered UI listeners that the log buffer changed, isolating
+ * and reporting any listener exception so logging never fails callers.
  */
 function notifyListeners(): void {
     for (const listener of [...listeners]) {
         try {
             listener();
-        } catch {
-            // Isolate UI listener errors so logging never crashes callers.
+        } catch (err: unknown) {
+            console.error('Map View debug log listener error:', err);
         }
     }
 }
@@ -227,8 +276,10 @@ export function setDebugEnabled(enabled: boolean): void {
  * Records a structured debug log entry in the bounded ring buffer and echoes it
  * to the corresponding `console` method.
  *
- * `'warn'` and `'error'` entries are always stored. `'debug'` and `'info'`
- * entries are only recorded when {@link isDebugEnabled} is `true`.
+ * `'warn'` and `'error'` entries are always stored and receive priority
+ * retention: when the buffer reaches {@link MAX_DEBUG_LOG_ENTRIES}, the oldest
+ * `'debug'` or `'info'` entry is evicted first before evicting any `'warn'` or
+ * `'error'` entry.
  *
  * @param level Severity level for the entry.
  * @param scope Subsystem scope tag (for example `embed:mapview`).
@@ -247,7 +298,10 @@ export function debugLog(
     }
 
     const safeScope = scope || 'general';
-    const safeMessage = redactSensitiveText(String(message));
+    const safeMessage = truncateText(
+        redactSensitiveText(String(message)),
+        MAX_MESSAGE_LENGTH,
+    );
     const safeDetails = formatDebugDetail(detail);
 
     const entry: DebugLogEntry = {
@@ -259,10 +313,14 @@ export function debugLog(
         ...(safeDetails !== undefined ? { details: safeDetails } : {}),
     };
 
-    entries.push(entry);
-    if (entries.length > MAX_DEBUG_LOG_ENTRIES) {
-        entries.splice(0, entries.length - MAX_DEBUG_LOG_ENTRIES);
+    if (entries.length >= MAX_DEBUG_LOG_ENTRIES) {
+        const evictIdx = entries.findIndex(
+            (existing) =>
+                existing.level === 'debug' || existing.level === 'info',
+        );
+        entries.splice(evictIdx >= 0 ? evictIdx : 0, 1);
     }
+    entries.push(entry);
 
     const prefix = `[Map View][${safeScope}]`;
     if (level === 'error') {
@@ -456,16 +514,17 @@ export function formatDebugLogsAsText(
  * version, Obsidian platform flags, viewport geometry, WebView runtime API
  * support, OPFS capability, and live plugin state.
  *
- * @param _app Optional Obsidian `App` instance (reserved for future workspace diagnostics).
+ * @param app Optional Obsidian `App` instance used for mobile/environment detection.
  * @param plugin Optional Map View plugin instance (or lightweight diagnostics stub).
  * @returns Multi-line plain-text diagnostic summary.
  */
 export function buildEnvironmentDiagnostics(
-    _app?: App | null,
+    app?: App | null,
     plugin?: DiagnosticsPluginLike | null,
 ): string {
     const version = plugin?.manifest?.version ?? 'unknown';
     const debugFlag = Boolean(plugin?.settings?.debug ?? debugEnabled);
+    const mobileDetected = app ? isMobile(app) : Boolean(Platform.isMobile);
 
     const hasWindow = typeof window !== 'undefined';
     const viewport = hasWindow
@@ -494,7 +553,7 @@ export function buildEnvironmentDiagnostics(
 
     return [
         `Plugin: Map View v${version} (debug=${debugFlag ? 'on' : 'off'})`,
-        `Platform: isMobile=${Boolean(Platform.isMobile)}, isIosApp=${Boolean(Platform.isIosApp)}, isDesktopApp=${Boolean(Platform.isDesktopApp)}`,
+        `Platform: isMobile=${mobileDetected}, isIosApp=${Boolean(Platform.isIosApp)}, isDesktopApp=${Boolean(Platform.isDesktopApp)}`,
         `Viewport: ${viewport} | isSecureContext=${secureContext}`,
         `APIs: structuredClone=${structuredCloneType}, crypto.randomUUID=${randomUuidType}, OPFS(read=${opfsRead}, write=${opfsWrite})`,
         `State: mapSources=${mapSourcesCount}, activeMapContainers=${activeContainers}, layerCache=${layerCacheState}`,
@@ -502,19 +561,24 @@ export function buildEnvironmentDiagnostics(
 }
 
 /**
- * Copies plain text to the system clipboard using `navigator.clipboard.writeText`
- * with an iOS-safe hidden `<textarea>` fallback when the async Clipboard API is
- * unavailable or rejects (such as non-secure WKWebView contexts).
+ * Copies plain text to the system clipboard. Uses `navigator.clipboard.writeText`
+ * when running in a secure context, and runs a synchronous hidden-`<textarea>`
+ * selection fallback (preserving user activation, preventing iOS viewport zoom,
+ * and restoring previous focus) when the context is non-secure or the async
+ * Clipboard API rejects.
  *
  * @param text Plain-text payload to copy.
- * @param targetDoc Optional owning `Document` (defaults to Obsidian's `activeDocument` for popout compatibility).
+ * @param targetDoc Optional owning `Document` (defaults to Obsidian's `activeDocument`, then `window.document`).
  * @returns Promise resolving to `true` if copying succeeded, or `false` otherwise.
  */
 export async function copyTextToClipboard(
     text: string,
     targetDoc?: Document,
 ): Promise<boolean> {
+    const isSecure =
+        typeof window === 'undefined' || window.isSecureContext === true;
     if (
+        isSecure &&
         typeof navigator !== 'undefined' &&
         navigator.clipboard &&
         typeof navigator.clipboard.writeText === 'function'
@@ -523,17 +587,22 @@ export async function copyTextToClipboard(
             await navigator.clipboard.writeText(text);
             return true;
         } catch {
-            // Fall through to legacy textarea selection fallback for iOS WKWebView.
+            // Fall through to legacy textarea selection fallback.
         }
     }
 
     const doc =
         targetDoc ??
-        (typeof activeDocument !== 'undefined' ? activeDocument : null);
+        (typeof activeDocument !== 'undefined'
+            ? activeDocument
+            : typeof window !== 'undefined' && window.document
+              ? window.document
+              : null);
     if (!doc?.body) {
         return false;
     }
 
+    const previouslyFocused = doc.activeElement as HTMLElement | null;
     const textarea = doc.createElement('textarea');
     textarea.value = text;
     textarea.setAttribute('readonly', '');
@@ -541,8 +610,15 @@ export async function copyTextToClipboard(
     doc.body.appendChild(textarea);
 
     try {
-        textarea.focus();
+        textarea.focus({ preventScroll: true });
         textarea.select();
+        const selection = doc.defaultView?.getSelection?.();
+        if (selection && typeof doc.createRange === 'function') {
+            const range = doc.createRange();
+            range.selectNodeContents(textarea);
+            selection.removeAllRanges();
+            selection.addRange(range);
+        }
         textarea.setSelectionRange(0, text.length);
         const execCopy = (
             doc as unknown as {
@@ -557,6 +633,17 @@ export async function copyTextToClipboard(
         return false;
     } finally {
         textarea.remove();
+        if (
+            previouslyFocused &&
+            previouslyFocused !== textarea &&
+            typeof previouslyFocused.focus === 'function'
+        ) {
+            try {
+                previouslyFocused.focus({ preventScroll: true });
+            } catch {
+                // Ignore focus-restoration errors on detached elements.
+            }
+        }
     }
 }
 
