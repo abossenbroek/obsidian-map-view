@@ -63,10 +63,10 @@ export interface DiagnosticsPluginLike {
 // Note: All redaction regexes intentionally avoid lookbehind assertions
 // (`(?<=` / `(?<!`) for iOS < 16.4 Safari / WKWebView compatibility.
 const QUERY_SECRET_RE =
-    /(^|[?&#\s]|%3[fF]|%26)((?:key|api[_-]?key|apikey|x[_-]?api[_-]?key|subscription[_-]?key|app[_-]?code|x[_-]?amz[_-]?signature|x[_-]?amz[_-]?credential|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth|authorization|jwt|code|secret|api[_-]?secret|client[_-]?secret|private[_-]?key|password|passwd|pwd)(?:=|%3[dD]))((?:[^&#\s"'<>%]|%(?!26|23|20))+)/gi;
-const URL_SIMPLE_USERINFO_RE = /(https?:\/\/)([^@\s/]+)@/gi;
+    /(^|[?&#]|%3[fF]|%26)((?:key|api[_-]?key|apikey|x[_-]?api[_-]?key|subscription[_-]?key|app[_-]?code|x[_-]?amz[_-]?signature|x[_-]?amz[_-]?credential|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?id|sig|signature|auth|authorization|jwt|code|secret|api[_-]?secret|client[_-]?secret|private[_-]?key|password|passwd|pwd)(?:=|%3[dD]))((?:[^&#\s"'<>%]|%(?!26|23|20))+)/gi;
+const URL_SIMPLE_USERINFO_RE = /(https?:\/\/)([^@\s/?#]+)@/gi;
 const URL_SLASH_PASSWORD_USERINFO_RE =
-    /(https?:\/\/)([^:@\s/]+:[^@\s]*[^@\s/])@([a-zA-Z0-9.-]+(?::\d+)?(?:\/|$|\s|\?|#))/gi;
+    /(https?:\/\/)([^@\s/?#.:]+:[^@\s?#\d][^@\s?#]*[^@\s?#/])@([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)/gi;
 const AUTH_HEADER_RE =
     /(\b(?:Authorization|Proxy-Authorization)\s*:\s*(?:(?:Bearer|Basic|Token|ApiKey)\s+)?)([^\s"',;]+)/gi;
 const X_API_KEY_HEADER_RE = /(\bX-Api-Key\s*:\s*)([^\s"',;]+)/gi;
@@ -74,9 +74,9 @@ const STANDALONE_BEARER_RE = /(\bBearer\s+)([A-Za-z0-9._~+/=-]{8,})/gi;
 const STANDALONE_BASIC_RE =
     /(\bBasic\s+)([A-Za-z0-9+/]{8,}={0,2})(?=$|[\s"',;])/g;
 const JSON_SECRET_FIELD_RE =
-    /("(?:key|api[_-]?key|apikey|x[_-]?api[_-]?key|geocodingapikey|routinggraphhopperapikey|subscription[_-]?key|app[_-]?code|password|passwd|pwd|secret|api[_-]?secret|client[_-]?secret|private[_-]?key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth|authorization|credential|signature)"\s*:\s*")((?:\\.|[^"\\])*)(")/gi;
+    /("(?:key|api[_-]?key|apikey|x[_-]?api[_-]?key|geocodingapikey|routinggraphhopperapikey|subscription[_-]?key|app[_-]?code|password|passwd|pwd|secret|api[_-]?secret|client[_-]?secret|private[_-]?key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?id|sig|auth|authorization|credential|signature)"\s*:\s*")((?:\\.|[^"\\])*)(")/gi;
 const SENSITIVE_OBJECT_KEY_RE =
-    /^(?:key|api[_-]?key|apikey|x[_-]?api[_-]?key|geocodingapikey|routinggraphhopperapikey|subscription[_-]?key|app[_-]?code|password|passwd|pwd|secret|api[_-]?secret|client[_-]?secret|private[_-]?key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth|authorization|credential|signature)$/i;
+    /^(?:key|api[_-]?key|apikey|x[_-]?api[_-]?key|geocodingapikey|routinggraphhopperapikey|subscription[_-]?key|app[_-]?code|password|passwd|pwd|secret|api[_-]?secret|client[_-]?secret|private[_-]?key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?id|sig|auth|authorization|credential|signature)$/i;
 
 let debugEnabled = false;
 let nextEntryId = 1;
@@ -103,8 +103,16 @@ export function redactSensitiveText(input: string): string {
         .replace(
             STANDALONE_BASIC_RE,
             (full: string, prefix: string, candidate: string) => {
-                // Preserve plain lowercase English prose such as "Basic authentication failed".
-                if (/^[a-z]+$/.test(candidate) && !candidate.endsWith('=')) {
+                // Require Base64 credential shape (digit, '+', '/', '=', >= 24 chars,
+                // or non-Title-Case mixed casing) so prose such as
+                // "Basic authentication failed" or "Basic Authentication failed" is preserved.
+                const hasBase64Signal =
+                    candidate.length >= 24 ||
+                    /[0-9+/=]/.test(candidate) ||
+                    (/[A-Z]/.test(candidate) &&
+                        /[a-z]/.test(candidate) &&
+                        !/^[A-Z][a-z]+$/.test(candidate));
+                if (!hasBase64Signal) {
                     return full;
                 }
                 return `${prefix}[REDACTED]`;
@@ -278,14 +286,16 @@ export function setDebugEnabled(enabled: boolean): void {
  *
  * `'warn'` and `'error'` entries are always stored and receive priority
  * retention: when the buffer reaches {@link MAX_DEBUG_LOG_ENTRIES}, the oldest
- * `'debug'` or `'info'` entry is evicted first before evicting any `'warn'` or
- * `'error'` entry.
+ * `'debug'` or `'info'` entry is evicted first. If all 500 slots are already
+ * occupied by `'warn'`/`'error'` entries, incoming `'debug'`/`'info'` entries
+ * are echoed to `console.debug` without evicting stored warnings/errors, while
+ * incoming `'warn'`/`'error'` entries evict the oldest slot.
  *
  * @param level Severity level for the entry.
  * @param scope Subsystem scope tag (for example `embed:mapview`).
  * @param message Concise diagnostic message (URL secrets are automatically redacted).
  * @param detail Optional error, metadata object, or primitive to attach.
- * @returns The stored {@link DebugLogEntry}, or `null` if skipped because verbose debug mode is off.
+ * @returns The stored {@link DebugLogEntry}, or `null` if skipped because verbose debug mode is off or the buffer is saturated with warnings/errors.
  */
 export function debugLog(
     level: DebugLogLevel,
@@ -313,14 +323,23 @@ export function debugLog(
         ...(safeDetails !== undefined ? { details: safeDetails } : {}),
     };
 
+    let stored = true;
     if (entries.length >= MAX_DEBUG_LOG_ENTRIES) {
         const evictIdx = entries.findIndex(
             (existing) =>
                 existing.level === 'debug' || existing.level === 'info',
         );
-        entries.splice(evictIdx >= 0 ? evictIdx : 0, 1);
+        if (evictIdx >= 0) {
+            entries.splice(evictIdx, 1);
+        } else if (level === 'warn' || level === 'error') {
+            entries.splice(0, 1);
+        } else {
+            stored = false;
+        }
     }
-    entries.push(entry);
+    if (stored) {
+        entries.push(entry);
+    }
 
     const prefix = `[Map View][${safeScope}]`;
     if (level === 'error') {
@@ -344,8 +363,11 @@ export function debugLog(
         }
     }
 
-    notifyListeners();
-    return entry;
+    if (stored) {
+        notifyListeners();
+        return entry;
+    }
+    return null;
 }
 
 /**

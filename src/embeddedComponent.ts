@@ -87,6 +87,11 @@ export class EmbeddedComponent extends Component {
                 );
                 return;
             }
+            try {
+                activeMap.close();
+            } catch {
+                // Ignore secondary teardown failures when rendering error fallback.
+            }
             logError(
                 'embed:file',
                 `Failed to render embedded spatial file "${this.file.path}"`,

@@ -185,9 +185,27 @@ describe('debugLog bounded store, redaction & retention', () => {
             `debug-${MAX_DEBUG_LOG_ENTRIES + 40}`,
         );
 
-        // When all 500 slots are warn/error, falls back to evicting oldest warn/error
+        // When all 500 slots are warn/error:
+        // - an incoming debug/info entry does NOT evict any warn/error
+        // - an incoming warn/error falls back to evicting the oldest warn/error
         clearDebugLogs();
-        for (let i = 1; i <= MAX_DEBUG_LOG_ENTRIES + 5; i++) {
+        for (let i = 1; i <= MAX_DEBUG_LOG_ENTRIES; i++) {
+            logError('storm', `err-${i}`);
+        }
+        expect(logDebug('storm', 'debug-ignored-when-full')).toBeNull();
+        expect(logInfo('storm', 'info-ignored-when-full')).toBeNull();
+        const saturatedLogs = getDebugLogs('all');
+        expect(saturatedLogs).toHaveLength(MAX_DEBUG_LOG_ENTRIES);
+        expect(saturatedLogs[0].message).toBe('err-1');
+        expect(saturatedLogs[saturatedLogs.length - 1].message).toBe(
+            `err-${MAX_DEBUG_LOG_ENTRIES}`,
+        );
+
+        for (
+            let i = MAX_DEBUG_LOG_ENTRIES + 1;
+            i <= MAX_DEBUG_LOG_ENTRIES + 5;
+            i++
+        ) {
             logError('storm', `err-${i}`);
         }
         const errLogs = getDebugLogs('all');
@@ -231,21 +249,24 @@ describe('debugLog bounded store, redaction & retention', () => {
         ]);
     });
 
-    it('redacts widened query params, percent-encoded secrets, URL userinfo variants, JSON keys, and avoids Basic prose over-redaction', () => {
+    it('redacts widened query params, percent-encoded secrets, URL userinfo variants, JSON keys, and avoids prose/path over-redaction', () => {
         setDebugEnabled(true);
         const samples = [
-            'https://maps.example.com/t?subscription-key=sub_123&app_code=app_456&X-Amz-Signature=sig_789&jwt=eyJabc.def.ghi&x-api-key=xkey_999&safe=1',
+            'https://maps.example.com/t?subscription-key=sub_123&app_code=app_456&X-Amz-Signature=sig_789&jwt=eyJabc.def.ghi&x-api-key=xkey_999&sig=short_sig_1&signature=long_sig_2&auth_token=atok_3&session_id=sid_4&safe=1',
             'access_token=bare_tok_111',
             'redirect=https%3A%2F%2Fauth.test%3Faccess_token%3Dencoded_secret_222%26next%3Dhome',
             'https://ghp_singleparttoken999@github.com/org/repo',
             'https://alice:pa/ss/word@tiles.example.com/a',
             'https://example.com/@username/post',
-            'https://example.com:8080/foo/@username',
+            'http://localhost:8080/tiles/1/2/3@2x.png',
+            'https://tile.example.com?email=a@b.com',
+            'status code=404 archive key=maps/world.pmtiles',
             'Basic authentication failed for upstream proxy',
+            'Basic Authentication failed for upstream proxy',
             'Authorization: Basic dXNlcjpwYXNz',
             'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload',
             'X-Api-Key: hdr_secret_555',
-            '{"apiKey": "json_inline_secret", "safe": "ok"}',
+            '{"apiKey": "json_inline_secret", "session_id": "sess_99", "safe": "ok"}',
         ];
 
         const redacted = samples.map((s) => redactSensitiveText(s));
@@ -255,6 +276,10 @@ describe('debugLog bounded store, redaction & retention', () => {
         expect(redacted[0]).not.toContain('sig_789');
         expect(redacted[0]).not.toContain('eyJabc');
         expect(redacted[0]).not.toContain('xkey_999');
+        expect(redacted[0]).not.toContain('short_sig_1');
+        expect(redacted[0]).not.toContain('long_sig_2');
+        expect(redacted[0]).not.toContain('atok_3');
+        expect(redacted[0]).not.toContain('sid_4');
         expect(redacted[0]).toContain('safe=1');
 
         expect(redacted[1]).toBe('access_token=[REDACTED]');
@@ -266,17 +291,27 @@ describe('debugLog bounded store, redaction & retention', () => {
 
         expect(redacted[3]).toBe('https://[REDACTED]@github.com/org/repo');
         expect(redacted[4]).toBe('https://[REDACTED]@tiles.example.com/a');
-        expect(redacted[5]).toBe('https://example.com/@username/post');
-        expect(redacted[6]).toBe('https://example.com:8080/foo/@username');
 
-        // Must NOT mangle English prose
-        expect(redacted[7]).toBe(
+        // Must NOT mangle @ in paths/queries, prose key/code words, or Basic auth prose
+        expect(redacted[5]).toBe('https://example.com/@username/post');
+        expect(redacted[6]).toBe('http://localhost:8080/tiles/1/2/3@2x.png');
+        expect(redacted[7]).toBe('https://tile.example.com?email=a@b.com');
+        expect(redacted[8]).toBe(
+            'status code=404 archive key=maps/world.pmtiles',
+        );
+        expect(redacted[9]).toBe(
             'Basic authentication failed for upstream proxy',
         );
-        expect(redacted[8]).toBe('Authorization: Basic [REDACTED]');
-        expect(redacted[9]).toBe('Authorization: Bearer [REDACTED]');
-        expect(redacted[10]).toBe('X-Api-Key: [REDACTED]');
-        expect(redacted[11]).toBe('{"apiKey": "[REDACTED]", "safe": "ok"}');
+        expect(redacted[10]).toBe(
+            'Basic Authentication failed for upstream proxy',
+        );
+
+        expect(redacted[11]).toBe('Authorization: Basic [REDACTED]');
+        expect(redacted[12]).toBe('Authorization: Bearer [REDACTED]');
+        expect(redacted[13]).toBe('X-Api-Key: [REDACTED]');
+        expect(redacted[14]).toBe(
+            '{"apiKey": "[REDACTED]", "session_id": "[REDACTED]", "safe": "ok"}',
+        );
 
         // Object key redaction inside formatDebugDetail
         const detail = formatDebugDetail({
@@ -284,12 +319,16 @@ describe('debugLog bounded store, redaction & retention', () => {
             geocodingApiKey: 'secret_b',
             password: 'secret_c',
             authorization: 'Bearer secret_d',
+            auth_token: 'secret_e',
+            session_id: 'secret_f',
             sourceName: 'OpenFreeMap',
         });
         expect(detail).not.toContain('secret_a');
         expect(detail).not.toContain('secret_b');
         expect(detail).not.toContain('secret_c');
         expect(detail).not.toContain('secret_d');
+        expect(detail).not.toContain('secret_e');
+        expect(detail).not.toContain('secret_f');
         expect(detail).toContain('"sourceName": "OpenFreeMap"');
     });
 
@@ -582,8 +621,7 @@ describe('DebugLogModal & SettingsTab coalescing, smart auto-scroll & detached-D
         expect(viewerEl.scrollTop).toBe(500);
     });
 
-    it('re-renders only the inline debug panel host (not display()) and auto-unsubscribes when detached', () => {
-        setDebugEnabled(true);
+    it('drives the rendered Debug logs toggle onChange to update .mv-debug-log-host without re-calling display(), and auto-unsubscribes when detached', async () => {
         const queuedFrames: FrameRequestCallback[] = [];
         vi.spyOn(window, 'requestAnimationFrame').mockImplementation(
             (cb: FrameRequestCallback) => {
@@ -599,8 +637,8 @@ describe('DebugLogModal & SettingsTab coalescing, smart auto-scroll & detached-D
         const pluginStub = {
             manifest: { version: '6.2.0' },
             settings: {
-                debug: true,
-                mapSources: [],
+                ...safeDeepClone(DEFAULT_SETTINGS),
+                debug: false,
             },
             layerCache: null,
             saveSettings: vi.fn(async () => undefined),
@@ -609,16 +647,80 @@ describe('DebugLogModal & SettingsTab coalescing, smart auto-scroll & detached-D
 
         const tab = new SettingsTab(app, pluginStub);
         attachObsidianDomHelpers(tab.containerEl);
-        const hostEl = (tab.containerEl as any).createDiv({
-            cls: 'mv-debug-log-host',
-        });
         document.body.appendChild(tab.containerEl);
+
+        const hadCreateFragment = 'createFragment' in globalThis;
+        const prevCreateFragment = (globalThis as any).createFragment;
+        (globalThis as any).createFragment = (
+            cb?: (frag: DocumentFragment) => void,
+        ) => {
+            const frag = document.createDocumentFragment();
+            const anyFrag = frag as any;
+            anyFrag.appendText = (text: string) => {
+                frag.appendChild(document.createTextNode(text));
+            };
+            anyFrag.createDiv = (
+                opts?: string | { cls?: string; text?: string },
+            ) => {
+                const div = attachObsidianDomHelpers(
+                    document.createElement('div'),
+                );
+                if (typeof opts === 'string' && opts)
+                    (div as any).addClass(opts);
+                else if (opts && typeof opts === 'object') {
+                    if (opts.cls) (div as any).addClass(opts.cls);
+                    if (opts.text) div.textContent = opts.text;
+                }
+                frag.appendChild(div);
+                return div;
+            };
+            anyFrag.createEl = (
+                tag: string,
+                opts?: { cls?: string; text?: string; href?: string },
+            ) => {
+                const el = attachObsidianDomHelpers(
+                    document.createElement(tag),
+                );
+                if (opts?.cls) (el as any).addClass(opts.cls);
+                if (opts?.text) el.textContent = opts.text;
+                if (opts?.href) el.setAttribute('href', opts.href);
+                frag.appendChild(el);
+                return el;
+            };
+            cb?.(frag);
+            return frag;
+        };
 
         const displaySpy = vi.spyOn(tab, 'display');
         try {
-            (tab as any).renderDebugLogsSection(hostEl);
-            expect(hostEl.querySelector('.mv-debug-log-panel')).not.toBeNull();
-            expect(displaySpy).not.toHaveBeenCalled();
+            tab.display();
+            expect(displaySpy).toHaveBeenCalledTimes(1);
+
+            const hostEl = tab.containerEl.querySelector('.mv-debug-log-host');
+            expect(hostEl).not.toBeNull();
+            expect(hostEl?.querySelector('.mv-debug-log-panel')).toBeNull();
+
+            // Locate the real rendered "Debug logs (advanced)" toggle input
+            const settingItems = Array.from(
+                tab.containerEl.querySelectorAll('.setting-item'),
+            );
+            const debugSetting = settingItems.find((item) =>
+                item.textContent?.includes('Debug logs (advanced)'),
+            );
+            const toggleInput = debugSetting?.querySelector(
+                'input[type="checkbox"]',
+            ) as HTMLInputElement | null;
+            expect(toggleInput).not.toBeNull();
+
+            // Flip toggle ON -> updates .mv-debug-log-host in place, NEVER re-calls display()
+            toggleInput!.checked = true;
+            toggleInput!.dispatchEvent(new Event('change'));
+            await new Promise((r) => setTimeout(r, 0));
+
+            expect(pluginStub.settings.debug).toBe(true);
+            expect(isDebugEnabled()).toBe(true);
+            expect(hostEl?.querySelector('.mv-debug-log-panel')).not.toBeNull();
+            expect(displaySpy).toHaveBeenCalledTimes(1);
 
             // Detach from document without calling hide() -> next flush auto-unsubscribes
             tab.containerEl.remove();
@@ -630,14 +732,24 @@ describe('DebugLogModal & SettingsTab coalescing, smart auto-scroll & detached-D
             logError('detached', 'after-detach-2');
             expect(queuedFrames).toHaveLength(1);
 
-            // Toggling debug off renders compact button in hostEl without touching display()
-            pluginStub.settings.debug = false;
-            (tab as any).renderDebugLogsSection(hostEl);
-            expect(hostEl.querySelector('.mv-debug-log-panel')).toBeNull();
-            expect(displaySpy).not.toHaveBeenCalled();
+            // Re-attach and flip toggle OFF -> removes panel in place without re-calling display()
+            document.body.appendChild(tab.containerEl);
+            toggleInput!.checked = false;
+            toggleInput!.dispatchEvent(new Event('change'));
+            await new Promise((r) => setTimeout(r, 0));
+
+            expect(pluginStub.settings.debug).toBe(false);
+            expect(isDebugEnabled()).toBe(false);
+            expect(hostEl?.querySelector('.mv-debug-log-panel')).toBeNull();
+            expect(displaySpy).toHaveBeenCalledTimes(1);
         } finally {
             tab.hide();
             tab.containerEl.remove();
+            if (hadCreateFragment) {
+                (globalThis as any).createFragment = prevCreateFragment;
+            } else {
+                delete (globalThis as any).createFragment;
+            }
         }
     });
 });
