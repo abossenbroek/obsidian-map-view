@@ -3,8 +3,10 @@ import { stateFromParsedUrl } from '../src/mapState';
 import { sanitizeCssColor } from '../src/markerIcons';
 import {
     DEFAULT_SETTINGS,
+    ensureExcludedGeoJsonPaths,
     getTileSubdomains,
     isCartoTileUrl,
+    isPathExcludedByPatterns,
     migrateLegacyCartoSources,
     type PluginSettings,
     removeLegacyPresets1,
@@ -434,5 +436,100 @@ describe('Security & hardening invariants', () => {
         );
         expect(scrubbed).not.toContain('SUPER_SECRET_123');
         expect(scrubbed).toContain('[REDACTED]');
+    });
+});
+
+describe('excludedGeoJsonPaths defaults, matching & migration', () => {
+    it('defaults to [] in DEFAULT_SETTINGS so third-party vaults never silently drop files on upgrade', () => {
+        expect(DEFAULT_SETTINGS.excludedGeoJsonPaths).toEqual([]);
+    });
+
+    it('matches nested segments, root prefixes, Windows backslashes, globs, and exact segments without over-matching single letters', () => {
+        expect(
+            isPathExcludedByPatterns(
+                '1. Projects/Secunda/Research/_sources/gee/file.geojson',
+                ['_sources/'],
+            ),
+        ).toBe(true);
+        expect(
+            isPathExcludedByPatterns('_sources/raw.geojson', ['_sources/']),
+        ).toBe(true);
+        expect(
+            isPathExcludedByPatterns(
+                '1. Projects\\Secunda\\Research\\_sources\\gee\\file.geojson',
+                ['_sources/'],
+            ),
+        ).toBe(true);
+        expect(
+            isPathExcludedByPatterns(
+                '1. Projects/Secunda/Research/_SOURCES/raw.geojson',
+                ['_sources/'],
+            ),
+        ).toBe(true);
+        // Directory pattern ending in '/' respects path-segment boundaries
+        expect(
+            isPathExcludedByPatterns(
+                '1. Projects/Secunda/my_sources/file.geojson',
+                ['_sources/'],
+            ),
+        ).toBe(false);
+        expect(
+            isPathExcludedByPatterns(
+                '1. Projects/Secunda/Research/secunda_plumes.geojson',
+                ['_sources/'],
+            ),
+        ).toBe(false);
+        // Plain patterns without wildcards match exact path segments or multi-segment subpaths (NOT single-char substrings!)
+        expect(isPathExcludedByPatterns('Secunda/map.geojson', ['a'])).toBe(
+            false,
+        );
+        expect(
+            isPathExcludedByPatterns(
+                '1. Projects/Secunda/_sources/raw_dump.geojson',
+                ['_sources'],
+            ),
+        ).toBe(true);
+        expect(
+            isPathExcludedByPatterns('4. Archive/raw_dump.geojson', [
+                'raw_dump.geojson',
+            ]),
+        ).toBe(true);
+        expect(
+            isPathExcludedByPatterns('4. Archive/raw_dump.geojson', [
+                '4. Archive/raw_dump.geojson',
+            ]),
+        ).toBe(true);
+        // Glob patterns match segments or full paths cleanly
+        expect(
+            isPathExcludedByPatterns('4. Archive/secunda_raw.geojson', [
+                '*_raw.geojson',
+            ]),
+        ).toBe(true);
+        expect(
+            isPathExcludedByPatterns('research/gee/plume.geojson', [
+                'research/*/*.geojson',
+            ]),
+        ).toBe(true);
+        // Empty or undefined pattern lists exclude nothing
+        expect(isPathExcludedByPatterns('_sources/raw.geojson', [])).toBe(
+            false,
+        );
+        expect(
+            isPathExcludedByPatterns('_sources/raw.geojson', undefined),
+        ).toBe(false);
+    });
+
+    it('backfills missing excludedGeoJsonPaths to [] while preserving explicit user arrays', () => {
+        const legacy = structuredClone(DEFAULT_SETTINGS) as PluginSettings & {
+            excludedGeoJsonPaths?: string[];
+        };
+        delete legacy.excludedGeoJsonPaths;
+        expect(ensureExcludedGeoJsonPaths(legacy)).toBe(true);
+        expect(legacy.excludedGeoJsonPaths).toEqual([]);
+
+        const configured = structuredClone(DEFAULT_SETTINGS);
+        configured.excludedGeoJsonPaths = ['_sources/'];
+        expect(ensureExcludedGeoJsonPaths(configured)).toBe(false);
+        expect(configured.excludedGeoJsonPaths).toEqual(['_sources/']);
     });
 });

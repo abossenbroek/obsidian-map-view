@@ -98,8 +98,8 @@ export class Query {
             .replace(regex.TAG_NAME_WITH_HEADER_AND_WILDCARD, '"tag:$1"')
             .replace(regex.DISTANCEFROM_QUERY_WITH_HEADER, '"distancefrom:$1"')
             .replace(/(^|[\s(])geom:([a-zA-Z0-9_-]+)/gi, '$1"geom:$2"')
-            .replace(/^\[(")(.+?)\1:/, "['$2':")
-            .replace(/:(")(.+)?\1\]/, ":'$2']");
+            .replace(/^\[(")([^"]*)\1:/, "['$2':")
+            .replace(/:(")([^"]*)\1\]/, ":'$2']");
         return protectedString.replace(
             /@@MVQ_CLAUSE_(\d+)@@/g,
             (_m, idxStr: string) => placeholders[Number.parseInt(idxStr, 10)],
@@ -144,30 +144,26 @@ export class Query {
         layer: BaseGeoLayer,
         feature?: Feature<Geometry>,
     ): boolean {
-        const toBool = (s: string) => {
-            return s === 'true';
-        };
-        const boolToString = (b: boolean) => {
-            return b ? 'true' : 'false';
-        };
-        const booleanStack: string[] = [];
-        for (const token of this.queryRpn) {
+        const booleanStack: boolean[] = [];
+        for (let i = 0; i < this.queryRpn.length; i++) {
+            const token = this.queryRpn[i];
             const tokenName: string = token.name;
             if (tokenName === 'IDENTIFIER') {
-                const result = this.testIdentifier(layer, token.value, feature);
-                booleanStack.push(boolToString(result));
+                booleanStack.push(
+                    Boolean(this.testIdentifier(layer, token.value, feature)),
+                );
             } else if (tokenName === 'OPERATOR') {
                 if (token.value === 'NOT') {
-                    const arg1 = toBool(booleanStack.pop());
-                    booleanStack.push(boolToString(!arg1));
+                    const arg1 = Boolean(booleanStack.pop());
+                    booleanStack.push(!arg1);
                 } else if (token.value === 'OR') {
-                    const arg1 = toBool(booleanStack.pop());
-                    const arg2 = toBool(booleanStack.pop());
-                    booleanStack.push(boolToString(arg1 || arg2));
+                    const arg1 = Boolean(booleanStack.pop());
+                    const arg2 = Boolean(booleanStack.pop());
+                    booleanStack.push(arg1 || arg2);
                 } else if (token.value === 'AND') {
-                    const arg1 = toBool(booleanStack.pop());
-                    const arg2 = toBool(booleanStack.pop());
-                    booleanStack.push(boolToString(arg1 && arg2));
+                    const arg1 = Boolean(booleanStack.pop());
+                    const arg2 = Boolean(booleanStack.pop());
+                    booleanStack.push(arg1 && arg2);
                 } else {
                     throw new Error('Unsuppoted operator' + token.value);
                 }
@@ -177,7 +173,7 @@ export class Query {
                 );
             }
         }
-        return toBool(booleanStack[0]);
+        return Boolean(booleanStack[0]);
     }
 
     /**

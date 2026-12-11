@@ -44,12 +44,20 @@ import {
     tileLayerOffline,
 } from 'leaflet.offline';
 import { BaseGeoLayer } from 'src/baseGeoLayer';
-import { logDebug } from 'src/debugLog';
+import { logDebug, logWarn } from 'src/debugLog';
 import {
     createEdgeLabelMarker,
-    createFlowArrowDecorator,
-    type FlowArrowDecoratorHandle,
+    FlowArrowManager,
 } from 'src/cartography/arrowDecorators';
+import {
+    type CartographicCanvasRenderer,
+    type CartographicPathOptions,
+    computeAdaptiveSmoothFactor,
+    countGeoJsonVertices,
+    createCartographicCanvasRenderer,
+    resolveDrawOrderForPane,
+} from 'src/cartography/canvasRenderer';
+import { type ClusterPickerItem } from 'src/cartography/clusterPickerTypes';
 import {
     buildFovWedgeGeoJsonFeature,
     buildRangeRingPoints,
@@ -74,7 +82,10 @@ import {
     isFeatureHiddenByState,
     type LayerFileSummary,
 } from 'src/cartography/layerSummary';
-import { createSemanticClusterIcon } from 'src/cartography/semanticClusters';
+import {
+    createSemanticClusterIcon,
+    extractMarkerSemanticColor,
+} from 'src/cartography/semanticClusters';
 import { SvgPatternRegistry } from 'src/cartography/svgPatterns';
 import * as consts from 'src/consts';
 import { addEdgesToMarkers, FileMarker, moveFileMarker } from 'src/fileMarker';
@@ -83,6 +94,7 @@ import {
     appendFeatureToGeoJsonFile,
     createGeoJsonInFile,
     editGeoJson,
+    extractFirstFiniteGeoJsonCoord,
     GeoJsonFeatureHandle,
     GeoJsonLayer,
     reconstructEditedFeature,
@@ -140,10 +152,22 @@ import {
     ViewControls,
 } from 'src/viewControls';
 import { mount, unmount } from 'svelte';
+import ClusterPickerPopup from './components/ClusterPickerPopup.svelte';
 import MarkerPopup from './components/MarkerPopup.svelte';
 
-interface MarkerClusterEvent extends leaflet.LeafletEvent {
-    propagatedFrom: leaflet.MarkerCluster & { activePopup?: HTMLDivElement };
+interface MarkerClusterEvent extends Omit<
+    leaflet.LeafletEvent,
+    'propagatedFrom' | 'layer'
+> {
+    layer?: leaflet.MarkerCluster;
+    propagatedFrom?: leaflet.MarkerCluster;
+    originalEvent?: MouseEvent;
+}
+
+interface TaggedLeafletLayer extends leaflet.Layer {
+    _mvLayer?: BaseGeoLayer;
+    _mvFileMarker?: FileMarker;
+    _mvColor?: string;
 }
 
 type VaultWithConfig = Vault & { getConfig?: (key: string) => unknown };
@@ -244,10 +268,28 @@ export class MapContainer {
         geojsonOverlayGroup: leaflet.LayerGroup = null;
         /** Dedicated overlay group for camera sightlines and FOV wedges */
         fovOverlayGroup: leaflet.LayerGroup = null;
-        /** Shared per-container SVG `<defs><pattern>` hatch/stipple registry */
+        /** Single shared z-ordered Canvas2D vector renderer (`polygons -> fov -> lines -> points`) */
+        cartographicRenderer: CartographicCanvasRenderer | null = null;
+        /** Shared per-container SVG `<defs><pattern>` hatch/stipple registry (legend swatches & edit mode) */
         patternRegistry: SvgPatternRegistry = null;
-        /** Active zoom-aware flow arrow decorator handles keyed by `GeoJsonLayer.id` */
-        flowDecorators: Map<string, FlowArrowDecoratorHandle[]> = new Map();
+        /** Single shared Canvas2D flow-arrow overlay manager for all flow-decorated polylines */
+        flowArrowManager: FlowArrowManager | null = null;
+        /** Registered `FlowArrowManager` entry keys grouped by owning `GeoJsonLayer.id` */
+        flowEntryKeys: Map<string, string[]> = new Map();
+        /** Single reusable non-blocking hover tooltip element for marker clusters */
+        clusterHoverTooltip: HTMLDivElement | null = null;
+        /** Managed overlay host element for the interactive stacked-cluster picker */
+        clusterPickerEl: HTMLDivElement | null = null;
+        /** Unmount callback for the active `ClusterPickerPopup` Svelte component */
+        clusterPickerUnmount: (() => void) | null = null;
+        /** Document `Escape` keydown listener teardown callback for the active cluster picker */
+        clusterPickerKeydownCleanup: (() => void) | null = null;
+        /** Highlighted layer active before opening the cluster picker (restored on hover-out / dismiss) */
+        clusterPickerPriorHighlight: leaflet.Layer | null = null;
+        /** DOM marker/cluster elements currently carrying `mv-fade-marker-shown` for O(deg) hover teardown */
+        highlightedElements: Set<HTMLElement> = new Set();
+        /** Edge polylines currently carrying `mv-fade-edge-shown` for O(deg) hover teardown */
+        highlightedEdges: Set<leaflet.Polyline> = new Set();
         /** GeoJSON point markers explicitly opted into `marker-cluster: 'always'`, keyed by `GeoJsonLayer.id` */
         clusteredGeoJsonMarkers: Map<string, leaflet.Layer[]> = new Map();
         /** Floating collapsible cartographic legend control */
@@ -351,6 +393,7 @@ export class MapContainer {
     private touchMoveListener: ((ev: TouchEvent) => void) | null = null;
     private popupCheckInterval: number | null = null;
     private cssChangeEventRef: EventRef | null = null;
+    private cachedErrorTileUrl: string | null = null;
 
     /**
      * Constructs a new `MapContainer`, assigns a unique monotonically increasing
@@ -595,8 +638,25 @@ export class MapContainer {
         if (this.display.popupDiv) {
             this.closeMarkerPopup(true);
         }
+        if (this.display.popperInstance) {
+            this.display.popperInstance.destroy();
+            this.display.popperInstance = null;
+        }
+        this.closeClusterPicker();
+        this.destroyClusterHoverTooltip();
+        this.display.highlightedElements.clear();
+        this.display.highlightedEdges.clear();
         this.clearAllCartographyResources();
         this.clearOrderPolylines();
+        this.releaseOwnedGeoLayers();
+        for (const poly of this.display.polylines) {
+            poly.remove();
+        }
+        this.display.polylines.length = 0;
+        this.display.clusterGroup?.clearLayers();
+        this.display.clusterGroup = null;
+        this.display.geojsonOverlayGroup = null;
+        this.display.fovOverlayGroup = null;
         this.pinDropController?.destroy();
         this.pinDropController = null;
         if (this.display.tileLayer) {
@@ -608,22 +668,59 @@ export class MapContainer {
             this.display.map.remove();
             this.display.map = null;
         }
+        if (this.display.viewDiv) {
+            this.display.viewDiv.remove();
+            this.display.viewDiv = undefined;
+        }
+        this.display.mapDiv = undefined;
+        this.display.popupDiv = undefined;
+        this.display.loadAnimationDiv = undefined;
+        this.display.offlineHelperCanvas = null;
         this.display.zoomControls = null;
         this.display.addFileControl = null;
+        this.display.highlight = null;
+        this.display.actualHighlight = null;
         unregisterLocationUpdates(this);
     }
 
     /**
-     * Tears down cartographic overlay groups, flow arrow zoom listeners, SVG pattern
-     * definitions, temporary FOV draw previews, and the legend control.
+     * Detaches this container's Leaflet layer references from shared `BaseGeoLayer.geoLayers`
+     * maps and clears `this.display.layers` so closed/refreshed maps never retain memory on
+     * plugin-global `LayerCache` instances.
+     */
+    private releaseOwnedGeoLayers() {
+        if (!this.display?.layers) return;
+        for (const layer of this.display.layers.layers) {
+            layer.geoLayers?.delete(this.mapContainerId);
+        }
+        this.display.layers.clear();
+    }
+
+    /**
+     * Tears down cartographic overlay groups, shared Canvas flow-arrow overlay, shared
+     * Canvas cartographic renderer, SVG pattern definitions, temporary FOV draw previews,
+     * cluster picker/tooltip overlays, and the legend control.
      */
     private clearAllCartographyResources() {
-        for (const handles of this.display.flowDecorators.values()) {
-            for (const handle of handles) {
-                handle.destroy();
+        this.closeClusterPicker();
+        this.closeClusterHoverTooltip();
+        this.display.flowArrowManager?.destroy();
+        this.display.flowArrowManager = null;
+        this.display.flowEntryKeys.clear();
+        if (this.display.cartographicRenderer) {
+            const renderer = this.display.cartographicRenderer;
+            renderer.clearPatterns();
+            if (
+                this.display.map &&
+                typeof this.display.map.hasLayer === 'function' &&
+                this.display.map.hasLayer(renderer)
+            ) {
+                this.display.map.removeLayer(renderer);
+            } else {
+                renderer.destroy();
             }
+            this.display.cartographicRenderer = null;
         }
-        this.display.flowDecorators.clear();
         this.display.clusteredGeoJsonMarkers.clear();
         this.display.patternRegistry?.destroy();
         this.display.patternRegistry = null;
@@ -930,35 +1027,38 @@ export class MapContainer {
      * @returns Data URL (`image/png`) displaying a "Tile unavailable" placeholder tile.
      */
     createErrorTile() {
+        if (this.cachedErrorTileUrl) return this.cachedErrorTileUrl;
         const dpr = window.devicePixelRatio || 1;
         const tileSize = 256;
         const canvas = this.display.viewDiv.createEl('canvas');
         canvas.addClass('mv-hidden');
 
-        // Set actual size in memory (scaled for retina)
-        canvas.width = tileSize * dpr;
-        canvas.height = tileSize * dpr;
+        try {
+            // Set actual size in memory (scaled for retina)
+            canvas.width = tileSize * dpr;
+            canvas.height = tileSize * dpr;
 
-        // Set display size
-        canvas.style.width = tileSize + 'px';
-        canvas.style.height = tileSize + 'px';
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return '';
 
-        const ctx = canvas.getContext('2d');
+            // Scale all drawing operations by dpr
+            ctx.scale(dpr, dpr);
 
-        // Scale all drawing operations by dpr
-        ctx.scale(dpr, dpr);
+            // Fill with light gray background
+            ctx.fillStyle = '#f0f0f0';
+            ctx.fillRect(0, 0, tileSize, tileSize);
 
-        // Fill with light gray background
-        ctx.fillStyle = '#f0f0f0';
-        ctx.fillRect(0, 0, tileSize, tileSize);
+            // Add error text
+            ctx.fillStyle = '#666666';
+            ctx.font = `${Math.round(14 * (dpr / 2))}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+            ctx.textAlign = 'center';
+            ctx.fillText('Tile unavailable', tileSize / 2, tileSize / 2);
 
-        // Add error text
-        ctx.fillStyle = '#666666';
-        ctx.font = `${Math.round(14 * (dpr / 2))}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
-        ctx.textAlign = 'center';
-        ctx.fillText('Tile unavailable', tileSize / 2, tileSize / 2);
-
-        return canvas.toDataURL();
+            this.cachedErrorTileUrl = canvas.toDataURL();
+            return this.cachedErrorTileUrl;
+        } finally {
+            canvas.remove();
+        }
     }
 
     /**
@@ -971,6 +1071,11 @@ export class MapContainer {
         if (!this._isOpen) return;
         this.clearAllCartographyResources();
         this.clearOrderPolylines();
+        this.releaseOwnedGeoLayers();
+        for (const poly of this.display.polylines) {
+            poly.remove();
+        }
+        this.display.polylines.length = 0;
         this.display?.tileLayer?.remove();
         this.display.tileLayer = null;
         this.display?.map?.off();
@@ -978,7 +1083,6 @@ export class MapContainer {
         this.display.map = null;
         this.display.zoomControls = null;
         this.display.addFileControl = null;
-        this.display?.layers?.clear();
         this.display?.controls?.reload();
         await this.createMap();
         if (!this._isOpen || !this.display.map) return;
@@ -1004,6 +1108,8 @@ export class MapContainer {
             chosenMapSource: this.state.chosenMapSource,
         });
         // Obsidian Leaflet compatability: disable tree-shaking for the full-screen module
+        // Keep Leaflet's default SVG overlayPane for note-link polylines (hover dimming/highlighting)
+        // while routing dense GeoJSON & FOV cartography explicitly to one z-ordered Canvas renderer.
         this.display.map = new leaflet.Map(this.display.mapDiv, {
             center: this.defaultState.mapCenter,
             zoom: this.defaultState.mapZoom,
@@ -1026,13 +1132,21 @@ export class MapContainer {
         this.addZoomButtons();
         this.updateTileLayerByState(this.state);
 
-        // Create z-ordered cartography panes so polygons never cover lines or points
+        // Create z-ordered cartography panes and ONE shared z-ordered Canvas2D renderer so
+        // dense polygons/FOVs/lines/dots render without SVG bloat, stacked canvases never
+        // swallow lower mouse events, and canvas memory stays within iOS Safari's 16.7 MP budget.
         for (const [paneName, zIndex] of Object.entries(
             CARTOGRAPHY_PANE_ZINDEX,
         )) {
             const pane = this.display.map.createPane(paneName);
             pane.style.setProperty('z-index', String(zIndex));
         }
+
+        this.display.cartographicRenderer = createCartographicCanvasRenderer(
+            this.display.map,
+            { scopePrefix: `mv${this.mapContainerId}` },
+        );
+        this.display.flowArrowManager = new FlowArrowManager(this.display.map);
 
         this.display.patternRegistry = new SvgPatternRegistry(
             this.mapContainerId,
@@ -1051,6 +1165,8 @@ export class MapContainer {
                 DEFAULT_SETTINGS.maxClusterRadiusPixels,
             animate: false,
             chunkedLoading: true,
+            zoomToBoundsOnClick: false,
+            spiderfyOnMaxZoom: false,
             pmIgnore: true,
             iconCreateFunction: createSemanticClusterIcon,
             polygonOptions: {
@@ -1060,7 +1176,7 @@ export class MapContainer {
         this.display.map.addLayer(this.display.clusterGroup);
 
         this.display.map.on('zoomend', (_event: leaflet.LeafletEvent) => {
-            this.ongoingChanges -= 1;
+            this.ongoingChanges = Math.max(0, this.ongoingChanges - 1);
             this.updateStateAfterMapChange({
                 mapZoom: this.display.map.getZoom(),
                 mapCenter: this.display.map.getCenter(),
@@ -1070,7 +1186,7 @@ export class MapContainer {
             this.doPostUpdateActions();
         });
         this.display.map.on('moveend', (_event: leaflet.LeafletEvent) => {
-            this.ongoingChanges -= 1;
+            this.ongoingChanges = Math.max(0, this.ongoingChanges - 1);
             this.updateStateAfterMapChange({
                 mapZoom: this.display.map.getZoom(),
                 mapCenter: this.display.map.getCenter(),
@@ -1081,9 +1197,13 @@ export class MapContainer {
         });
         this.display.map.on('movestart', (_event: leaflet.LeafletEvent) => {
             this.ongoingChanges += 1;
+            this.closeClusterHoverTooltip();
+            this.closeClusterPicker();
         });
         this.display.map.on('zoomstart', (_event: leaflet.LeafletEvent) => {
             this.ongoingChanges += 1;
+            this.closeClusterHoverTooltip();
+            this.closeClusterPicker();
         });
         this.display.map.on(
             'doubleClickZoom',
@@ -1359,30 +1479,35 @@ export class MapContainer {
             this.display.map.addControl(this.display.editControl);
         }
 
+        // Always manage cluster clicks explicitly (zoomToBoundsOnClick & spiderfyOnMaxZoom are false)
+        this.display.clusterGroup.on(
+            'clusterclick',
+            (event: MarkerClusterEvent) => {
+                this.handleClusterClick(event);
+            },
+        );
+
         if (this.settings.showClusterPreview) {
             this.display.clusterGroup.on(
                 'clustermouseover',
                 (event: MarkerClusterEvent) => {
-                    if (!utils.isMobile(this.app))
-                        this.openClusterPreviewPopup(event);
+                    if (!utils.isMobile(this.app)) {
+                        const cluster = event.layer ?? event.propagatedFrom;
+                        if (cluster) this.showClusterHoverTooltip(cluster);
+                    }
                 },
             );
             this.display.clusterGroup.on(
                 'clustercontextmenu',
                 (event: MarkerClusterEvent) => {
-                    if (utils.isMobile(this.app))
-                        this.openClusterPreviewPopup(event);
+                    if (utils.isMobile(this.app)) {
+                        const cluster = event.layer ?? event.propagatedFrom;
+                        if (cluster) this.openClusterPicker(cluster);
+                    }
                 },
             );
-            this.display.clusterGroup.on(
-                'clustermouseout',
-                (event: MarkerClusterEvent) => {
-                    event.propagatedFrom.closePopup();
-                },
-            );
-            this.display.clusterGroup.on('clusterclick', () => {
-                this.setHighlight(this.display.highlight);
-                this.updateRealTimeLocationMarkers();
+            this.display.clusterGroup.on('clustermouseout', () => {
+                this.closeClusterHoverTooltip();
             });
         }
 
@@ -1392,6 +1517,8 @@ export class MapContainer {
                 this.handleFovDrawClick(event.latlng);
                 return;
             }
+            this.closeClusterHoverTooltip();
+            this.closeClusterPicker();
             this.setHighlight(null);
             this.closeMarkerPopup(false);
         });
@@ -1619,6 +1746,7 @@ export class MapContainer {
 
         if (cartoStyleChanged) {
             this.display.patternRegistry?.clear();
+            this.display.cartographicRenderer?.clearPatterns();
         }
 
         for (const layer of this.display.layers.layers) layer.touched = false;
@@ -1712,7 +1840,7 @@ export class MapContainer {
     /**
      * Removes a rendered `GeoJsonLayer` from `geojsonOverlayGroup`, removes any
      * `marker-cluster: 'always'` points it contributed to `clusterGroup`, and
-     * destroys any zoom-attached flow arrow decorators.
+     * unregisters any flow-arrow entries from the shared `FlowArrowManager`.
      *
      * @param layer Logical `GeoJsonLayer` being removed or refreshed.
      */
@@ -1726,12 +1854,12 @@ export class MapContainer {
             this.display.clusterGroup?.removeLayers(clusteredPts);
         }
         this.display.clusteredGeoJsonMarkers.delete(layer.id);
-        const decorators = this.display.flowDecorators.get(layer.id);
-        if (decorators) {
-            for (const handle of decorators) {
-                handle.destroy();
+        const flowKeys = this.display.flowEntryKeys.get(layer.id);
+        if (flowKeys) {
+            for (const key of flowKeys) {
+                this.display.flowArrowManager?.unregister(key);
             }
-            this.display.flowDecorators.delete(layer.id);
+            this.display.flowEntryKeys.delete(layer.id);
         }
     }
 
@@ -1801,6 +1929,12 @@ export class MapContainer {
         const hiddenSet = new Set(this.state.hiddenLayers ?? []);
         const hideGeoJsonPoints = Boolean(this.state.hideGeoJsonPoints);
         const seenNoteFovs = new Set<string>();
+        const fovRenderers = this.display.cartographicRenderer
+            ? {
+                  fov: this.display.cartographicRenderer,
+                  lines: this.display.cartographicRenderer,
+              }
+            : undefined;
 
         for (const layer of this.display.layers.layers) {
             if (
@@ -1816,7 +1950,12 @@ export class MapContainer {
                 if (spec) {
                     seenNoteFovs.add(noteKey);
                     this.display.fovOverlayGroup.addLayer(
-                        createFovOverlayGroup(layer.location, spec),
+                        createFovOverlayGroup(
+                            layer.location,
+                            spec,
+                            true,
+                            fovRenderers,
+                        ),
                     );
                 }
             } else if (layer instanceof GeoJsonLayer) {
@@ -1846,7 +1985,12 @@ export class MapContainer {
                     if (spec) {
                         const origin = leaflet.latLng(coords[1], coords[0]);
                         this.display.fovOverlayGroup.addLayer(
-                            createFovOverlayGroup(origin, spec),
+                            createFovOverlayGroup(
+                                origin,
+                                spec,
+                                true,
+                                fovRenderers,
+                            ),
                         );
                     }
                 }
@@ -2143,10 +2287,12 @@ export class MapContainer {
             autoPan: true,
             opacity: marker.opacity,
         });
+        const taggedMarker = newMarker as TaggedLeafletLayer;
+        taggedMarker._mvLayer = marker;
+        taggedMarker._mvFileMarker = marker;
         const iconColor = (icon.options as IconOptions)?.markerColor;
         if (typeof iconColor === 'string' && iconColor.length > 0) {
-            (newMarker as leaflet.Marker & { _mvColor?: string })._mvColor =
-                iconColor;
+            taggedMarker._mvColor = iconColor;
         }
 
         if (this.state.markerLabels && this.state.markerLabels != 'off') {
@@ -2200,36 +2346,40 @@ export class MapContainer {
         });
 
         this.addPopupHandlingEvents(newMarker, marker, 'element');
+        // Bind stable DOM listeners once per mounted element and detach on remove
+        // so cluster-to-map reentry cycles never accumulate duplicate listeners.
+        let attachedEl: HTMLElement | null = null;
+        const onContextMenu = (ev: MouseEvent) => {
+            this.openMarkerContextMenu(marker, newMarker, ev);
+            ev.stopPropagation();
+        };
+        const onTouchSuppressClick = (ev: Event) => {
+            // For non-mobile devices, don't let the touch events trigger a 'click' event.
+            // This way a popup is displayed as part of a "mouse hover", but stays on.
+            if (!utils.isMobile(this.app)) {
+                ev.stopPropagation();
+                ev.preventDefault();
+            }
+        };
+        const detachDomListeners = () => {
+            if (!attachedEl) return;
+            attachedEl.removeEventListener('contextmenu', onContextMenu);
+            attachedEl.removeEventListener('touchstart', onTouchSuppressClick);
+            attachedEl.removeEventListener('touchend', onTouchSuppressClick);
+            attachedEl = null;
+        };
         newMarker.on('remove', (_event: leaflet.LeafletMouseEvent) => {
+            detachDomListeners();
             this.closeMarkerPopup(true);
         });
         newMarker.on('add', (_event: leaflet.LeafletEvent) => {
-            newMarker
-                .getElement()
-                .addEventListener('contextmenu', (ev: MouseEvent) => {
-                    this.openMarkerContextMenu(marker, newMarker, ev);
-                    ev.stopPropagation();
-                });
-            newMarker
-                .getElement()
-                .addEventListener('touchstart', (ev: MouseEvent) => {
-                    // For non-mobile devices, don't let the touch events trigger a 'click' event.
-                    // This way a popup is displayed as part of a "mouse hover", but stays on.
-                    if (!utils.isMobile(this.app)) {
-                        ev.stopPropagation();
-                        ev.preventDefault();
-                    }
-                });
-            newMarker
-                .getElement()
-                .addEventListener('touchend', (ev: MouseEvent) => {
-                    // For non-mobile devices, don't let the touch events trigger a 'click' event.
-                    // This way a popup is displayed as part of a "mouse hover", but stays on.
-                    if (!utils.isMobile(this.app)) {
-                        ev.stopPropagation();
-                        ev.preventDefault();
-                    }
-                });
+            const el = newMarker.getElement();
+            if (!el || el === attachedEl) return;
+            detachDomListeners();
+            attachedEl = el;
+            el.addEventListener('contextmenu', onContextMenu);
+            el.addEventListener('touchstart', onTouchSuppressClick);
+            el.addEventListener('touchend', onTouchSuppressClick);
         });
         newMarker.on(
             'pm:edit',
@@ -2429,7 +2579,7 @@ export class MapContainer {
      */
     private closeMarkerPopup(hardClose: boolean) {
         this.endHoverHighlight();
-        this.display.popupDiv.removeClass('visible');
+        this.display.popupDiv?.removeClass('visible');
         if (hardClose) {
             this.display.popupElement = null;
             if (this.display.popupElementUnmount)
@@ -2439,29 +2589,523 @@ export class MapContainer {
     }
 
     /**
-     * Opens a Leaflet popup over a marker cluster displaying up to
-     * `MAX_CLUSTER_PREVIEW_ICONS` icons of its child markers.
+     * Resolve the `BaseGeoLayer` backing a child Leaflet marker in O(1) via `_mvLayer` /
+     * `_mvFileMarker`, falling back to a lazily built map from `this.display.layers` only
+     * if an untagged marker is encountered.
      *
-     * @param event MarkerCluster mouseover (desktop) or contextmenu (mobile) event.
+     * @param children Child markers belonging to a cluster.
+     * @returns Array of resolved {@link ClusterPickerItem} descriptors for every child marker.
      */
-    private openClusterPreviewPopup(event: MarkerClusterEvent) {
-        const content = this.display.viewDiv.createDiv();
-        content.classList.add('clusterPreviewContainer');
-        for (const marker of event.propagatedFrom.getAllChildMarkers()) {
-            const iconElement = marker.options.icon.createIcon();
-            iconElement.classList.add('clusterPreviewIcon');
-            content.appendChild(iconElement);
-            if (content.children.length >= consts.MAX_CLUSTER_PREVIEW_ICONS)
-                break;
+    private buildClusterPickerItems(
+        children: leaflet.Marker[],
+    ): ClusterPickerItem[] {
+        let fallbackMap: Map<leaflet.Layer, BaseGeoLayer> | null = null;
+        const resolveGeoLayer = (
+            child: leaflet.Marker,
+        ): BaseGeoLayer | undefined => {
+            const tagged = child as TaggedLeafletLayer;
+            if (tagged._mvLayer) return tagged._mvLayer;
+            if (tagged._mvFileMarker) return tagged._mvFileMarker;
+            if (!fallbackMap) {
+                fallbackMap = new Map();
+                for (const layer of this.display.layers.layers) {
+                    const geo = this.getGeoLayer(layer);
+                    if (geo) fallbackMap.set(geo, layer);
+                }
+            }
+            return fallbackMap.get(child);
+        };
+
+        const items: ClusterPickerItem[] = [];
+        for (let i = 0; i < children.length; i++) {
+            const child = children[i];
+            const geoLayer = resolveGeoLayer(child);
+            const color = extractMarkerSemanticColor(child);
+
+            let title = `Pin #${i + 1}`;
+            let subtitle: string | undefined;
+            let tags: string[] | undefined;
+
+            if (geoLayer instanceof FileMarker) {
+                title =
+                    geoLayer.extraName ||
+                    geoLayer.file?.basename ||
+                    geoLayer.file?.name ||
+                    title;
+                if (geoLayer.inlineNote) {
+                    subtitle = geoLayer.inlineNote;
+                } else if (geoLayer.file?.path) {
+                    const lastSlash = geoLayer.file.path.lastIndexOf('/');
+                    if (lastSlash > 0) {
+                        subtitle = geoLayer.file.path.slice(0, lastSlash);
+                    }
+                }
+                if (Array.isArray(geoLayer.tags) && geoLayer.tags.length > 0) {
+                    tags = geoLayer.tags;
+                }
+            } else if (geoLayer instanceof GeoJsonFeatureHandle) {
+                title = geoLayer.header || title;
+                subtitle = geoLayer.description || geoLayer.extraName;
+                if (Array.isArray(geoLayer.tags) && geoLayer.tags.length > 0) {
+                    tags = geoLayer.tags;
+                }
+            } else if (geoLayer) {
+                title =
+                    geoLayer.extraName ||
+                    geoLayer.file?.basename ||
+                    geoLayer.file?.name ||
+                    title;
+                if (Array.isArray(geoLayer.tags) && geoLayer.tags.length > 0) {
+                    tags = geoLayer.tags;
+                }
+            } else if (
+                typeof child.options?.title === 'string' &&
+                child.options.title.trim().length > 0
+            ) {
+                title = child.options.title.trim();
+            }
+
+            const iconOpts = child.options?.icon?.options as
+                | { html?: unknown }
+                | undefined;
+            const iconHtml =
+                typeof iconOpts?.html === 'string' &&
+                iconOpts.html.trim().length > 0
+                    ? iconOpts.html
+                    : undefined;
+
+            const baseId = geoLayer?.id || `cluster-child`;
+            items.push({
+                id: `${baseId}#${i}`,
+                title,
+                subtitle,
+                tags,
+                color,
+                iconHtml,
+                marker: child,
+                geoLayer,
+            });
         }
-        event.propagatedFrom
-            .bindPopup(content, {
-                closeButton: true,
-                autoPan: false,
-                className: 'marker-popup',
-            })
-            .openPopup();
-        event.propagatedFrom.activePopup = content;
+        return items;
+    }
+
+    /**
+     * Show a single reusable, `pointer-events: none` floating hover summary above a cluster
+     * without calling `bindPopup()` or leaking orphan nodes into `viewDiv`.
+     *
+     * @param cluster Hovered Leaflet `MarkerCluster`.
+     */
+    private showClusterHoverTooltip(cluster: leaflet.MarkerCluster) {
+        if (!this._isOpen || !this.display.viewDiv || !this.display.map) return;
+        // Do not obscure an open interactive cluster picker
+        if (this.display.clusterPickerEl) return;
+
+        const children = cluster.getAllChildMarkers();
+        const count =
+            typeof cluster.getChildCount === 'function'
+                ? cluster.getChildCount()
+                : children.length;
+        if (count <= 0) return;
+
+        if (!this.display.clusterHoverTooltip) {
+            const tooltip = this.display.viewDiv.createDiv(
+                'mv-cluster-hover-tooltip mv-hidden',
+            );
+            tooltip.setAttribute('role', 'tooltip');
+            this.display.clusterHoverTooltip = tooltip;
+        }
+
+        const sampleTitles: string[] = [];
+        const maxPreviewTitles = 3;
+        for (
+            let i = 0;
+            i < children.length && sampleTitles.length < maxPreviewTitles;
+            i++
+        ) {
+            const child = children[i] as TaggedLeafletLayer;
+            const geoLayer = child._mvLayer ?? child._mvFileMarker;
+            const label =
+                geoLayer instanceof FileMarker
+                    ? geoLayer.extraName ||
+                      geoLayer.file?.basename ||
+                      geoLayer.file?.name
+                    : geoLayer instanceof GeoJsonFeatureHandle
+                      ? geoLayer.header
+                      : geoLayer?.extraName || geoLayer?.file?.basename;
+            if (label) sampleTitles.push(label);
+        }
+
+        const remainder = Math.max(0, count - sampleTitles.length);
+        let summary = `${count} ${count === 1 ? 'pin' : 'pins'}`;
+        if (sampleTitles.length > 0) {
+            summary += ` · ${sampleTitles.join(', ')}`;
+            if (remainder > 0) summary += ` (+${remainder})`;
+        }
+
+        const tooltip = this.display.clusterHoverTooltip;
+        tooltip.textContent = summary;
+
+        if (typeof cluster.getLatLng === 'function') {
+            const pt = this.display.map.latLngToContainerPoint(
+                cluster.getLatLng(),
+            );
+            const viewW = this.display.viewDiv.clientWidth || 800;
+            const left = clampNumber(pt.x, 48, Math.max(48, viewW - 48), pt.x);
+            const top = Math.max(36, pt.y);
+            tooltip.style.setProperty('left', `${Math.round(left)}px`);
+            tooltip.style.setProperty('top', `${Math.round(top)}px`);
+        }
+        tooltip.removeClass('mv-hidden');
+    }
+
+    /**
+     * Hide the reusable cluster hover tooltip immediately without removing it.
+     */
+    private closeClusterHoverTooltip() {
+        if (this.display.clusterHoverTooltip) {
+            this.display.clusterHoverTooltip.addClass('mv-hidden');
+        }
+    }
+
+    /**
+     * Remove the reusable cluster hover tooltip DOM node during container teardown.
+     */
+    private destroyClusterHoverTooltip() {
+        if (this.display.clusterHoverTooltip) {
+            this.display.clusterHoverTooltip.remove();
+            this.display.clusterHoverTooltip = null;
+        }
+    }
+
+    /**
+     * Determine whether a clicked cluster represents co-located or stacked pins that
+     * cannot be separated by zooming in further (tiny geographic span `< 1e-5°`,
+     * all children projecting within `< 8 px` of cluster center, or map already at `maxZoom - 1`).
+     *
+     * @param cluster Clicked Leaflet `MarkerCluster`.
+     * @returns `true` if the interactive `ClusterPickerPopup` should open; `false` if zooming into bounds is preferable.
+     */
+    private isClusterCoLocatedOrStacked(
+        cluster: leaflet.MarkerCluster,
+    ): boolean {
+        const children = cluster.getAllChildMarkers();
+        if (children.length === 0) return false;
+
+        let minLat = Infinity;
+        let maxLat = -Infinity;
+        let minLng = Infinity;
+        let maxLng = -Infinity;
+        for (let i = 0; i < children.length; i++) {
+            const ll = children[i].getLatLng?.();
+            if (!ll) continue;
+            if (ll.lat < minLat) minLat = ll.lat;
+            if (ll.lat > maxLat) maxLat = ll.lat;
+            if (ll.lng < minLng) minLng = ll.lng;
+            if (ll.lng > maxLng) maxLng = ll.lng;
+        }
+        if (
+            Number.isFinite(minLat) &&
+            maxLat - minLat < 1e-5 &&
+            maxLng - minLng < 1e-5
+        ) {
+            return true;
+        }
+
+        const map = this.display.map;
+        if (!map) return true;
+
+        const sourceMax =
+            this.getMapSource().maxZoom ?? consts.DEFAULT_MAX_TILE_ZOOM;
+        const mapMax =
+            typeof map.getMaxZoom === 'function' &&
+            Number.isFinite(map.getMaxZoom())
+                ? map.getMaxZoom()
+                : sourceMax;
+        const effectiveMaxZoom = Math.min(
+            mapMax,
+            this.settings.letZoomBeyondMax ? consts.MAX_ZOOM : sourceMax,
+        );
+        if (
+            typeof map.getZoom === 'function' &&
+            Number.isFinite(effectiveMaxZoom) &&
+            map.getZoom() >= effectiveMaxZoom
+        ) {
+            return true;
+        }
+
+        if (typeof cluster.getLatLng === 'function') {
+            const useMaxZoomProjection =
+                typeof map.project === 'function' &&
+                Number.isFinite(effectiveMaxZoom);
+            const projectPoint = useMaxZoomProjection
+                ? (ll: leaflet.LatLng) => map.project(ll, effectiveMaxZoom)
+                : typeof map.latLngToContainerPoint === 'function'
+                  ? (ll: leaflet.LatLng) => map.latLngToContainerPoint(ll)
+                  : null;
+            if (projectPoint) {
+                const centerPt = projectPoint(cluster.getLatLng());
+                let allWithinRadius = true;
+                for (let i = 0; i < children.length; i++) {
+                    const ll = children[i].getLatLng?.();
+                    if (!ll) continue;
+                    const pt = projectPoint(ll);
+                    if (Math.hypot(pt.x - centerPt.x, pt.y - centerPt.y) >= 8) {
+                        allWithinRadius = false;
+                        break;
+                    }
+                }
+                if (allWithinRadius) return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Handle clicking a marker cluster: opens `ClusterPickerPopup` when child pins are
+     * co-located/stacked OR when zooming to the cluster bounds would not strictly increase
+     * the map zoom level; otherwise smoothly zooms deeper to `cluster.getBounds()` up to
+     * `effectiveMaxZoom` (never stalling and never zooming out).
+     *
+     * @param event MarkerCluster `clusterclick` event.
+     */
+    private handleClusterClick(event: MarkerClusterEvent) {
+        this.closeClusterHoverTooltip();
+        this.closeMarkerPopup(false);
+
+        const cluster = event?.layer ?? event?.propagatedFrom;
+        if (!cluster) return;
+
+        const map = this.display.map;
+        const sourceMax =
+            this.getMapSource().maxZoom ?? consts.DEFAULT_MAX_TILE_ZOOM;
+        const configuredMax = this.settings.letZoomBeyondMax
+            ? consts.MAX_ZOOM
+            : sourceMax;
+        const mapMax =
+            map &&
+            typeof map.getMaxZoom === 'function' &&
+            Number.isFinite(map.getMaxZoom())
+                ? map.getMaxZoom()
+                : configuredMax;
+        const effectiveMaxZoom = Math.min(mapMax, configuredMax);
+        const currentZoom =
+            map && typeof map.getZoom === 'function' ? map.getZoom() : NaN;
+
+        let canZoomDeeper = false;
+        if (
+            !this.isClusterCoLocatedOrStacked(cluster) &&
+            map &&
+            typeof cluster.zoomToBounds === 'function' &&
+            typeof cluster.getBounds === 'function' &&
+            typeof map.getBoundsZoom === 'function' &&
+            Number.isFinite(currentZoom) &&
+            currentZoom < effectiveMaxZoom
+        ) {
+            const bounds = cluster.getBounds();
+            if (bounds?.isValid()) {
+                const boundsZoom = map.getBoundsZoom(
+                    bounds,
+                    false,
+                    leaflet.point(80, 80),
+                );
+                const targetZoom = Math.min(boundsZoom, effectiveMaxZoom);
+                canZoomDeeper =
+                    Number.isFinite(targetZoom) && targetZoom > currentZoom;
+            }
+        }
+
+        if (canZoomDeeper) {
+            this.closeClusterPicker();
+            cluster.zoomToBounds({
+                padding: [40, 40],
+                maxZoom: effectiveMaxZoom,
+            });
+        } else {
+            event.originalEvent?.stopPropagation?.();
+            this.openClusterPicker(cluster);
+        }
+
+        this.setHighlight(this.display.highlight);
+        this.updateRealTimeLocationMarkers();
+    }
+
+    /**
+     * Mount the interactive `ClusterPickerPopup.svelte` component anchored near `cluster`
+     * inside a dedicated managed overlay container in `viewDiv`.
+     *
+     * @param cluster Target Leaflet `MarkerCluster` whose stacked child pins should be listed.
+     */
+    private openClusterPicker(cluster: leaflet.MarkerCluster) {
+        if (!this._isOpen || !this.display.viewDiv) return;
+        this.closeClusterHoverTooltip();
+        this.closeClusterPicker();
+
+        const children = cluster.getAllChildMarkers();
+        if (children.length === 0) return;
+        const items = this.buildClusterPickerItems(children);
+        const priorHighlight = this.display.highlight;
+        this.display.clusterPickerPriorHighlight = priorHighlight;
+
+        const overlay = this.display.viewDiv.createDiv(
+            'mv-cluster-picker-overlay',
+        );
+        this.display.clusterPickerEl = overlay;
+
+        // Position near the clicked cluster, clamped neatly inside viewDiv
+        const viewW = this.display.viewDiv.clientWidth || 800;
+        const viewH = this.display.viewDiv.clientHeight || 600;
+        let left = 16;
+        let top = 16;
+        if (this.display.map && typeof cluster.getLatLng === 'function') {
+            const pt = this.display.map.latLngToContainerPoint(
+                cluster.getLatLng(),
+            );
+            left = clampNumber(pt.x + 16, 12, Math.max(12, viewW - 352), 16);
+            top = clampNumber(pt.y - 24, 12, Math.max(12, viewH - 360), 16);
+        }
+        overlay.style.setProperty('left', `${Math.round(left)}px`);
+        overlay.style.setProperty('top', `${Math.round(top)}px`);
+
+        const handleSelect = (
+            item: ClusterPickerItem,
+            ev: MouseEvent | KeyboardEvent,
+        ) => {
+            // Selection establishes a new focus target, so do not revert to priorHighlight on close
+            this.display.clusterPickerPriorHighlight = null;
+            const geoLayer = item.geoLayer;
+            if (geoLayer instanceof FileMarker) {
+                if (
+                    this.state.listMode &&
+                    !this.state.lock &&
+                    geoLayer.fileLine !== undefined &&
+                    this.pinDropController
+                ) {
+                    this.closeMarkerPopup(true);
+                    this.pinDropController.openExistingMarker(geoLayer);
+                    return;
+                }
+                const openBehavior: OpenBehavior =
+                    ev instanceof MouseEvent
+                        ? utils.mouseEventToOpenMode(
+                              this.settings,
+                              ev,
+                              'openNote',
+                          )
+                        : this.settings.markerClickBehavior || 'dedicatedPane';
+                void this.goToMarker(geoLayer, openBehavior, true);
+            } else if (geoLayer instanceof GeoJsonFeatureHandle) {
+                const isModified =
+                    ev instanceof MouseEvent &&
+                    (ev.ctrlKey || ev.metaKey || ev.button === 1);
+                if (isModified && geoLayer.file) {
+                    const openBehavior = utils.mouseEventToOpenMode(
+                        this.settings,
+                        ev,
+                        'openNote',
+                    );
+                    void this.goToFile(geoLayer.file, openBehavior);
+                } else if (ev instanceof MouseEvent) {
+                    const syntheticEvent = {
+                        originalEvent: ev,
+                        target: item.marker,
+                    } as unknown as leaflet.LeafletMouseEvent;
+                    this.showMarkerPopups(
+                        geoLayer,
+                        item.marker,
+                        syntheticEvent,
+                        'mouse',
+                    );
+                } else if (geoLayer.file) {
+                    void this.goToFile(
+                        geoLayer.file,
+                        this.settings.markerClickBehavior || 'dedicatedPane',
+                    );
+                }
+            } else if (geoLayer?.file) {
+                const openBehavior: OpenBehavior =
+                    ev instanceof MouseEvent
+                        ? utils.mouseEventToOpenMode(
+                              this.settings,
+                              ev,
+                              'openNote',
+                          )
+                        : this.settings.markerClickBehavior || 'dedicatedPane';
+                void this.goToMarker(geoLayer, openBehavior, true);
+            }
+        };
+
+        const handleHover = (item: ClusterPickerItem | null) => {
+            this.setHighlight(
+                item ? item.marker : this.display.clusterPickerPriorHighlight,
+            );
+        };
+
+        const handleContextMenu = (item: ClusterPickerItem, ev: MouseEvent) => {
+            if (
+                item.geoLayer instanceof FileMarker &&
+                item.marker instanceof leaflet.Marker
+            ) {
+                this.openMarkerContextMenu(item.geoLayer, item.marker, ev);
+            }
+        };
+
+        const component = mount(ClusterPickerPopup, {
+            target: overlay,
+            props: {
+                items,
+                onSelect: handleSelect,
+                onHover: handleHover,
+                onContextMenu: handleContextMenu,
+                onClose: () => {
+                    this.closeClusterPicker();
+                },
+            },
+        });
+        this.display.clusterPickerUnmount = () => {
+            void unmount(component);
+        };
+
+        const doc =
+            this.parentEl?.doc ??
+            (typeof activeDocument !== 'undefined'
+                ? activeDocument
+                : window.document);
+        const onDocKeydown = (ev: KeyboardEvent) => {
+            if (ev.key === 'Escape') {
+                this.closeClusterPicker();
+            }
+        };
+        doc.addEventListener('keydown', onDocKeydown);
+        this.display.clusterPickerKeydownCleanup = () => {
+            doc.removeEventListener('keydown', onDocKeydown);
+        };
+    }
+
+    /**
+     * Cleanly unmount any active `ClusterPickerPopup`, detach its `Escape` keydown listener,
+     * restore any prior highlight when dismissed without selection, and remove its managed
+     * overlay container from `viewDiv` (zero orphan DOM nodes).
+     */
+    private closeClusterPicker() {
+        const wasOpen = Boolean(this.display.clusterPickerEl);
+        const priorHighlight = this.display.clusterPickerPriorHighlight;
+        this.display.clusterPickerPriorHighlight = null;
+        if (this.display.clusterPickerKeydownCleanup) {
+            this.display.clusterPickerKeydownCleanup();
+            this.display.clusterPickerKeydownCleanup = null;
+        }
+        if (this.display.clusterPickerUnmount) {
+            this.display.clusterPickerUnmount();
+            this.display.clusterPickerUnmount = null;
+        }
+        if (this.display.clusterPickerEl) {
+            this.display.clusterPickerEl.remove();
+            this.display.clusterPickerEl = null;
+        }
+        if (wasOpen && priorHighlight && this._isOpen && this.display.map) {
+            this.setHighlight(priorHighlight);
+        }
     }
 
     /**
@@ -3192,42 +3836,43 @@ export class MapContainer {
     /**
      * When `state.showLinks` is enabled, dims unrelated markers/edges and
      * accentuates `markerToFocus`, its linked neighbor markers (or their visible
-     * cluster parents), and its connected edge polylines.
+     * cluster parents), and its connected edge polylines in O(deg(v)) time.
      *
      * @param markerToFocus Hovered or focused `BaseGeoLayer`.
      */
     startHoverHighlight(markerToFocus: BaseGeoLayer) {
-        if (!this.state.showLinks) return;
-        this.display.mapDiv.addClass('mv-fade-active');
-        for (const marker of this.display.layers.layers) {
-            if (
-                markerToFocus &&
-                marker instanceof FileMarker &&
-                this.getGeoLayer(marker)
-            ) {
-                const geoLayer = this.getGeoLayer(marker);
-                const parent =
-                    this.display.clusterGroup.getVisibleParent(geoLayer);
-                const visibleLeafletMarker = parent || geoLayer;
-                const element = visibleLeafletMarker.getElement();
-                const shouldBeVisible =
-                    marker === markerToFocus ||
-                    (markerToFocus.layerType === 'fileMarker' &&
-                        marker.isLinkedTo(markerToFocus as FileMarker));
-                if (element) {
-                    // We add two classes, one denoting that generally a fade is active and another to denote
-                    // that a specific marker should be shown. It is done this way because of cluster groups.
-                    // We want a cluster group to be shown if *at least one* of its layers should be shown
-                    if (shouldBeVisible)
-                        element.addClass('mv-fade-marker-shown');
+        if (!this.state.showLinks || !markerToFocus) return;
+        this.endHoverHighlight();
+        this.display.mapDiv?.addClass('mv-fade-active');
+
+        const markMarkerVisible = (fm: FileMarker) => {
+            const geoLayer = this.getGeoLayer(fm);
+            if (!geoLayer) return;
+            const parent =
+                this.display.clusterGroup?.getVisibleParent(geoLayer) ?? null;
+            const visibleLeafletMarker = parent || geoLayer;
+            const element = visibleLeafletMarker.getElement();
+            if (element && !this.display.highlightedElements.has(element)) {
+                element.addClass('mv-fade-marker-shown');
+                this.display.highlightedElements.add(element);
+            }
+        };
+
+        if (markerToFocus instanceof FileMarker) {
+            markMarkerVisible(markerToFocus);
+            for (const edge of markerToFocus.edges) {
+                const neighbor =
+                    edge.marker1 === markerToFocus
+                        ? edge.marker2
+                        : edge.marker1;
+                if (neighbor) {
+                    markMarkerVisible(neighbor);
                 }
-                if (marker === markerToFocus) {
-                    for (const edge of marker.edges) {
-                        if (edge.polyline) {
-                            edge.polyline
-                                .getElement()
-                                ?.addClass('mv-fade-edge-shown');
-                        }
+                if (edge.polyline) {
+                    const edgeEl = edge.polyline.getElement();
+                    if (edgeEl) {
+                        edgeEl.addClass('mv-fade-edge-shown');
+                        this.display.highlightedEdges.add(edge.polyline);
                     }
                 }
             }
@@ -3236,29 +3881,25 @@ export class MapContainer {
 
     /**
      * Removes link-fade CSS classes (`mv-fade-active`, `mv-fade-marker-shown`,
-     * `mv-fade-edge-shown`) from the map, markers/clusters, and edge polylines.
+     * `mv-fade-edge-shown`) in O(highlighted) time (O(1) when no highlight is active).
      */
     endHoverHighlight() {
+        const hadActive =
+            this.display.highlightedElements.size > 0 ||
+            this.display.highlightedEdges.size > 0 ||
+            Boolean(this.display.mapDiv?.hasClass('mv-fade-active'));
+        if (!hadActive) return;
+
         this.display.mapDiv?.removeClass('mv-fade-active');
-        for (const marker of this.display.layers.layers) {
-            const geoLayer = this.getGeoLayer(marker);
-            if (geoLayer && geoLayer instanceof leaflet.Marker) {
-                const parent =
-                    this.display.clusterGroup.getVisibleParent(geoLayer);
-                const visibleLeafletMarker = parent || geoLayer;
-                const element = visibleLeafletMarker.getElement();
-                if (element) element.removeClasses(['mv-fade-marker-shown']);
-                if (marker instanceof FileMarker) {
-                    for (const edge of marker.edges) {
-                        if (edge.polyline) {
-                            edge.polyline
-                                .getElement()
-                                ?.removeClass('mv-fade-edge-shown');
-                        }
-                    }
-                }
-            }
+        for (const element of this.display.highlightedElements) {
+            element.removeClass('mv-fade-marker-shown');
         }
+        this.display.highlightedElements.clear();
+
+        for (const polyline of this.display.highlightedEdges) {
+            polyline.getElement()?.removeClass('mv-fade-edge-shown');
+        }
+        this.display.highlightedEdges.clear();
     }
 
     /**
@@ -3360,9 +4001,20 @@ export class MapContainer {
             featureIndexMap.set(marker.geojson, 0);
         }
 
+        const vertexCount = countGeoJsonVertices(marker.geojson);
+        const smoothFactor = computeAdaptiveSmoothFactor(vertexCount);
+
         const registerPatternUrl = (
             cfg: Parameters<SvgPatternRegistry['registerPattern']>[0],
-        ) => this.display.patternRegistry?.registerPattern(cfg) ?? null;
+        ) => {
+            // Register on both Canvas renderer (native hatch fill) and SvgPatternRegistry
+            // (legend swatches / Geoman SVG edit mode).
+            const canvasUrl =
+                this.display.cartographicRenderer?.registerPattern(cfg) ?? null;
+            const svgUrl =
+                this.display.patternRegistry?.registerPattern(cfg) ?? null;
+            return svgUrl ?? canvasUrl;
+        };
 
         // Memoize resolved feature styles per Feature so we resolve once per visible feature
         const resolvedStyleCache = new Map<
@@ -3384,7 +4036,7 @@ export class MapContainer {
         };
 
         const wrapperGroup = leaflet.layerGroup();
-        const decoratorHandles: FlowArrowDecoratorHandle[] = [];
+        const flowEntryKeys: string[] = [];
         const clusteredPoints: leaflet.Layer[] = [];
 
         const flattenLatLngLines = (
@@ -3461,8 +4113,92 @@ export class MapContainer {
             );
         };
 
+        const hasRenderableFiniteGeometry = (
+            geometry: Geometry | null | undefined,
+        ): boolean => {
+            if (!geometry || typeof geometry !== 'object') return false;
+            const stack: Geometry[] = [geometry];
+            const visited = new Set<object>();
+            let sawAnyValidCoord = false;
+            while (stack.length > 0) {
+                const g = stack.pop();
+                if (!g || typeof g !== 'object' || visited.has(g)) continue;
+                visited.add(g);
+                if (g.type === 'GeometryCollection') {
+                    if (!Array.isArray(g.geometries)) return false;
+                    for (let i = g.geometries.length - 1; i >= 0; i--) {
+                        const child = g.geometries[i];
+                        if (child && typeof child === 'object') {
+                            stack.push(child);
+                        }
+                    }
+                    continue;
+                }
+                if (!('coordinates' in g) || !Array.isArray(g.coordinates)) {
+                    return false;
+                }
+                const checkPos = (pos: unknown): boolean =>
+                    Array.isArray(pos) &&
+                    pos.length >= 2 &&
+                    typeof pos[0] === 'number' &&
+                    typeof pos[1] === 'number' &&
+                    Number.isFinite(pos[0]) &&
+                    Number.isFinite(pos[1]);
+
+                if (g.type === 'Point') {
+                    if (!checkPos(g.coordinates)) return false;
+                    sawAnyValidCoord = true;
+                } else if (g.type === 'MultiPoint' || g.type === 'LineString') {
+                    if (g.coordinates.length === 0) return false;
+                    for (let i = 0; i < g.coordinates.length; i++) {
+                        if (!checkPos(g.coordinates[i])) return false;
+                    }
+                    sawAnyValidCoord = true;
+                } else if (
+                    g.type === 'MultiLineString' ||
+                    g.type === 'Polygon'
+                ) {
+                    if (g.coordinates.length === 0) return false;
+                    for (let r = 0; r < g.coordinates.length; r++) {
+                        const ring = g.coordinates[r];
+                        if (!Array.isArray(ring) || ring.length === 0) {
+                            return false;
+                        }
+                        for (let i = 0; i < ring.length; i++) {
+                            if (!checkPos(ring[i])) return false;
+                        }
+                    }
+                    sawAnyValidCoord = true;
+                } else if (g.type === 'MultiPolygon') {
+                    if (g.coordinates.length === 0) return false;
+                    for (let p = 0; p < g.coordinates.length; p++) {
+                        const poly = g.coordinates[p];
+                        if (!Array.isArray(poly) || poly.length === 0) {
+                            return false;
+                        }
+                        for (let r = 0; r < poly.length; r++) {
+                            const ring = poly[r];
+                            if (!Array.isArray(ring) || ring.length === 0) {
+                                return false;
+                            }
+                            for (let i = 0; i < ring.length; i++) {
+                                if (!checkPos(ring[i])) return false;
+                            }
+                        }
+                    }
+                    sawAnyValidCoord = true;
+                }
+            }
+            return sawAnyValidCoord;
+        };
+
+        let skippedMalformedCount = 0;
         const geoJsonLayer = leaflet.geoJSON(marker.geojson, {
             filter: (feature: Feature<Geometry>) => {
+                if (!hasRenderableFiniteGeometry(feature?.geometry)) {
+                    skippedMalformedCount++;
+                    return false;
+                }
                 // Use lightweight extractFeatureGroup() here so hidden features never register SVG patterns
                 const groupKey = extractFeatureGroup(feature);
                 if (
@@ -3489,7 +4225,18 @@ export class MapContainer {
                 if (gType === 'Point' || gType === 'MultiPoint') {
                     return {};
                 }
-                return resolveStyle(feature).pathOptions;
+                const resolved = resolveStyle(feature);
+                const sharedRenderer = this.display.cartographicRenderer;
+                const pathOpts: CartographicPathOptions = {
+                    ...resolved.pathOptions,
+                    smoothFactor,
+                    _mvDrawOrder: resolveDrawOrderForPane(resolved.pane),
+                    ...(sharedRenderer ? { renderer: sharedRenderer } : {}),
+                    ...(resolved.pattern
+                        ? { _mvPattern: resolved.pattern }
+                        : {}),
+                };
+                return pathOpts;
             },
             onEachFeature: (
                 feature: Feature<Geometry>,
@@ -3525,20 +4272,26 @@ export class MapContainer {
 
                 // Point and MultiPoint features bind popups inside pointToLayer below
                 if (gType !== 'Point' && gType !== 'MultiPoint') {
-                    let anchor: leaflet.LatLng | null = null;
-                    if (
-                        'getBounds' in layer &&
-                        typeof (layer as leaflet.Polygon).getBounds ===
-                            'function'
-                    ) {
-                        const b = (layer as leaflet.Polygon).getBounds();
-                        if (b?.isValid()) anchor = b.getCenter();
-                    }
+                    // Resolve feature anchor lazily on first read so mounting 100k-vertex
+                    // MultiPolygons never burns main-thread time calling getBounds() eagerly.
+                    const resolveLazyAnchor = (): leaflet.LatLng | null => {
+                        if (
+                            'getBounds' in layer &&
+                            typeof (layer as leaflet.Polygon).getBounds ===
+                                'function'
+                        ) {
+                            const b = (layer as leaflet.Polygon).getBounds();
+                            if (b?.isValid()) return b.getCenter();
+                        }
+                        return extractFirstFiniteGeoJsonCoord(
+                            feature?.geometry,
+                        );
+                    };
                     const handle = new GeoJsonFeatureHandle(
                         marker,
                         feature,
                         featureIndex,
-                        anchor,
+                        resolveLazyAnchor,
                         resolved,
                     );
                     if (resolved.interactive) {
@@ -3567,14 +4320,18 @@ export class MapContainer {
 
                     if (layer instanceof leaflet.Polyline) {
                         const lines = flattenLatLngLines(layer.getLatLngs());
-                        if (resolved.flow && lines.length > 0) {
-                            const dec = createFlowArrowDecorator(
-                                this.display.map,
+                        if (
+                            resolved.flow &&
+                            lines.length > 0 &&
+                            this.display.flowArrowManager
+                        ) {
+                            const entryKey = `${marker.id}#f${featureIndex}`;
+                            this.display.flowArrowManager.register(
+                                entryKey,
                                 lines,
                                 resolved.flow,
                             );
-                            decoratorHandles.push(dec);
-                            wrapperGroup.addLayer(dec.layerGroup);
+                            flowEntryKeys.push(entryKey);
                         }
                         if (resolved.edgeLabel && lines.length > 0) {
                             const labelMarker = createEdgeLabelMarker(
@@ -3596,10 +4353,13 @@ export class MapContainer {
             ) => {
                 const featureIndex = featureIndexMap.get(feature);
                 const resolved = resolveStyle(feature);
+                const pointRenderer =
+                    this.display.cartographicRenderer ?? undefined;
                 const pointLayer = createGeoJsonPointLayer(
                     latlng,
                     resolved,
                     this.plugin.iconFactory,
+                    pointRenderer,
                 );
                 if (featureIndex !== undefined) {
                     (
@@ -3616,6 +4376,7 @@ export class MapContainer {
                     latlng,
                     resolved,
                 );
+                (pointLayer as TaggedLeafletLayer)._mvLayer = handle;
 
                 if (resolved.markerShape !== 'none' && resolved.interactive) {
                     this.addPopupHandlingEvents(
@@ -3685,6 +4446,17 @@ export class MapContainer {
             },
         });
 
+        if (skippedMalformedCount > 0) {
+            logWarn(
+                'map:geojson',
+                'Skipped malformed GeoJSON feature(s) with non-finite or empty geometry',
+                {
+                    filePath,
+                    skippedCount: skippedMalformedCount,
+                },
+            );
+        }
+
         wrapperGroup.addLayer(geoJsonLayer);
         // Preserve getBounds() compatibility on the returned wrapper (including clusteredPoints!)
         (
@@ -3704,10 +4476,10 @@ export class MapContainer {
             return bounds;
         };
 
-        if (decoratorHandles.length > 0) {
-            this.display.flowDecorators.set(marker.id, decoratorHandles);
+        if (flowEntryKeys.length > 0) {
+            this.display.flowEntryKeys.set(marker.id, flowEntryKeys);
         } else {
-            this.display.flowDecorators.delete(marker.id);
+            this.display.flowEntryKeys.delete(marker.id);
         }
         if (clusteredPoints.length > 0) {
             this.display.clusteredGeoJsonMarkers.set(

@@ -44,8 +44,6 @@ export const GEOJSON_MARKER = {
     markerColor: 'blue',
 } as leaflet.ExtraMarkers.IconOptions;
 
-/** Maximum number of constituent marker icons shown inside a cluster preview tooltip. */
-export const MAX_CLUSTER_PREVIEW_ICONS = 4;
 /** Minimum zoom-level delta required before pushing a new entry onto the map view history stack. */
 export const HISTORY_SAVE_ZOOM_DIFF = 2;
 

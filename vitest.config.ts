@@ -1,6 +1,7 @@
 import { defineConfig } from 'vitest/config';
 import { resolve } from 'path';
 import type { Plugin } from 'vite';
+import { compile as svelteCompile } from 'svelte/compiler';
 
 // Handle .css imports in tests by returning an empty module.
 // Needed because source files import CSS from leaflet plugins directly.
@@ -16,14 +17,36 @@ function mockCssPlugin(): Plugin {
     };
 }
 
+// Compile Svelte 5 .svelte components natively for Vitest jsdom suites
+// (explicit vi.mock('...svelte') calls in tests continue to take precedence).
+function svelteTestCompilerPlugin(): Plugin {
+    return {
+        name: 'svelte-test-compiler',
+        transform(code: string, id: string) {
+            const cleanId = id.split('?')[0];
+            if (!cleanId.endsWith('.svelte')) return null;
+            const compiled = svelteCompile(code, {
+                filename: cleanId,
+                generate: 'client',
+                dev: false,
+            });
+            return {
+                code: compiled.js.code,
+                map: compiled.js.map,
+            };
+        },
+    };
+}
+
 export default defineConfig({
-    plugins: [mockCssPlugin()],
+    plugins: [mockCssPlugin(), svelteTestCompilerPlugin()],
     test: {
         environment: 'jsdom',
         include: ['tests/**/*.test.ts'],
         setupFiles: ['tests/setup.ts'],
     },
     resolve: {
+        conditions: ['browser'],
         alias: [
             // Obsidian API — not available outside the Obsidian app
             {

@@ -22,6 +22,7 @@ export const CARTOGRAPHY_PANES = {
     POLYGONS: 'mv-polygons',
     FOV: 'mv-fov',
     LINES: 'mv-lines',
+    FLOW_ARROWS: 'mv-flow-arrows',
     GEOJSON_POINTS: 'mv-geojson-points',
 } as const;
 
@@ -30,6 +31,7 @@ export const CARTOGRAPHY_PANE_ZINDEX: Record<string, number> = {
     [CARTOGRAPHY_PANES.POLYGONS]: 410,
     [CARTOGRAPHY_PANES.FOV]: 420,
     [CARTOGRAPHY_PANES.LINES]: 430,
+    [CARTOGRAPHY_PANES.FLOW_ARROWS]: 440,
     [CARTOGRAPHY_PANES.GEOJSON_POINTS]: 550,
 };
 
@@ -945,21 +947,30 @@ export function buildGeometricShapeSvg(
  * @param latlng Leaflet point coordinate.
  * @param resolved Resolved feature style.
  * @param iconFactory Plugin Font Awesome icon factory used for `'pin'` shapes.
+ * @param renderer Optional Leaflet Canvas/SVG renderer bound to the target pane for circle markers.
  * @returns Configured Leaflet point layer (`L.Marker` or `L.CircleMarker`).
  */
 export function createGeoJsonPointLayer(
     latlng: leaflet.LatLng,
     resolved: ResolvedFeatureStyle,
     iconFactory: IconFactory,
+    renderer?: leaflet.Renderer,
 ): leaflet.Marker | leaflet.CircleMarker {
     if (resolved.markerShape === 'none') {
-        return leaflet.circleMarker(latlng, {
+        const cm = leaflet.circleMarker(latlng, {
             radius: 0,
             opacity: 0,
             fillOpacity: 0,
             interactive: false,
             pane: resolved.pane,
+            ...(renderer ? { renderer } : {}),
         });
+        (
+            cm.options as leaflet.CircleMarkerOptions & {
+                _mvDrawOrder?: number;
+            }
+        )._mvDrawOrder = 3;
+        return cm;
     }
 
     if (resolved.markerShape === 'dot') {
@@ -973,7 +984,13 @@ export function createGeoJsonPointLayer(
             interactive: resolved.interactive,
             pane: resolved.pane,
             bubblingMouseEvents: false,
+            ...(renderer ? { renderer } : {}),
         });
+        (
+            cm.options as leaflet.CircleMarkerOptions & {
+                _mvDrawOrder?: number;
+            }
+        )._mvDrawOrder = 3;
         (cm as leaflet.Layer & { _mvColor?: string })._mvColor =
             resolved.markerColor;
         return cm;

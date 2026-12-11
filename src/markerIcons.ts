@@ -34,7 +34,6 @@ const localL = window.L;
 import type { FileMarker } from 'src/fileMarker';
 
 import { type IconBadgeOptions } from 'src/settings';
-import wildcard from 'wildcard';
 import type { DisplayRulesCache } from './displayRulesCache';
 
 /**
@@ -172,6 +171,7 @@ export function sanitizeCssColor(value: string | undefined): string {
     const trimmed = value.trim();
     if (
         !trimmed ||
+        trimmed.length > 64 ||
         hasControlChars(trimmed) ||
         /[;{}\\]/.test(trimmed) ||
         DANGEROUS_VALUE_RE.test(trimmed)
@@ -651,14 +651,93 @@ export class IconFactory {
     }
 }
 
-const wildcardMatch = wildcard as (
-    pattern: string,
-    input: string[],
-) => string[];
+/**
+ * Polynomial $O(N \cdot M)$ dynamic-programming wildcard matcher preserving exact legacy
+ * `wildcard` package semantics (unanchored match within a segment where `*` matches zero or
+ * more characters and `?` matches zero or one character) with zero RegExp compilation or ReDoS risk.
+ * @param pattern Wildcard pattern segment.
+ * @param text Candidate string segment.
+ * @returns `true` if `pattern` matches anywhere within `text`.
+ */
+function matchWildcardSegmentDp(pattern: string, text: string): boolean {
+    const m = pattern.length;
+    if (m === 0) return true;
+
+    let dp = new Uint8Array(m + 1);
+    dp[0] = 1;
+    for (let j = 0; j < m; j++) {
+        if ((pattern[j] === '*' || pattern[j] === '?') && dp[j]) {
+            dp[j + 1] = 1;
+        }
+    }
+    if (dp[m]) return true;
+
+    let next = new Uint8Array(m + 1);
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        next.fill(0);
+        // Unanchored: a match may start at any position in `text`
+        next[0] = 1;
+        for (let j = 0; j < m; j++) {
+            const p = pattern[j];
+            if (p === '*') {
+                if (dp[j + 1] || next[j]) {
+                    next[j + 1] = 1;
+                }
+            } else if (p === '?') {
+                // Legacy `wildcard` compiled `?` to `.?` (zero or one char)
+                if (dp[j] || next[j]) {
+                    next[j + 1] = 1;
+                }
+            } else if (dp[j] && p === ch) {
+                next[j + 1] = 1;
+            }
+        }
+        if (next[m]) return true;
+        const swap = dp;
+        dp = next;
+        next = swap;
+    }
+
+    return false;
+}
+
+/**
+ * Test whether a single tag matches a wildcard tag pattern, preserving exact legacy `wildcard`
+ * hierarchy semantics (`/` and `.` separators; trailing `/*` matches both `#trip` and `#trip/sub`;
+ * `*` matches zero or more chars and `?` matches zero or one char) in polynomial $O(N \cdot M)$
+ * time without ReDoS risk.
+ * @param pattern Wildcard tag pattern (e.g. `#trip*`, `#trip/*`).
+ * @param tag Candidate normalized tag string.
+ * @returns `true` if `tag` matches `pattern`.
+ */
+function matchesSingleTag(pattern: string, tag: string): boolean {
+    if (pattern.indexOf('*') === -1) {
+        return pattern === tag;
+    }
+    const patternParts = pattern.split(/[/.]/);
+    const tagParts = tag.split(/[/.]/);
+    for (let i = 0; i < patternParts.length; i++) {
+        const part = patternParts[i];
+        // Matches legacy `wildcard`: a `*` segment succeeds even if the tag has fewer segments
+        // (so `#trip/*` matches both `#trip` and `#trip/sub`).
+        if (part === '*') continue;
+        if (i >= tagParts.length) return false;
+        const candidate = tagParts[i];
+        if (part.indexOf('*') === -1 && part.indexOf('?') === -1) {
+            if (part !== candidate) return false;
+        } else if (!matchWildcardSegmentDp(part, candidate)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 /**
  * Test whether any tag in `tags` matches a wildcard pattern (e.g. `#trip/*`).
- * @param tagPattern Wildcard tag pattern supported by the `wildcard` package.
+ * Uses a polynomial $O(N \cdot M)$ dynamic-programming matcher immune to ReDoS backtracking
+ * while preserving exact legacy `wildcard` segment semantics (exact equality unless `*` is present).
+ * @param tagPattern Wildcard tag pattern supporting `*` (and `?` alongside `*`) wildcards.
  * @param tags List of normalized `#tag` strings attached to a layer.
  * @returns `true` if at least one tag matches `tagPattern`; otherwise `false`.
  */
@@ -666,8 +745,19 @@ export function checkTagPatternMatch(
     tagPattern: string,
     tags: string[],
 ): boolean {
-    const match = wildcardMatch(tagPattern, tags);
-    return Array.isArray(match) && match.length > 0;
+    if (!tagPattern || !Array.isArray(tags) || tags.length === 0) {
+        return false;
+    }
+    if (tagPattern.indexOf('*') === -1) {
+        for (let i = 0; i < tags.length; i++) {
+            if (tags[i] === tagPattern) return true;
+        }
+        return false;
+    }
+    for (let i = 0; i < tags.length; i++) {
+        if (matchesSingleTag(tagPattern, tags[i])) return true;
+    }
+    return false;
 }
 
 /**

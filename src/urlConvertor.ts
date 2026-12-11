@@ -219,6 +219,9 @@ export type ParsedLocation = {
     placeName?: string;
 };
 
+/** Maximum line length scanned by synchronous URL parsing regex rules to prevent ReDoS on giant lines. */
+const MAX_URL_SCAN_LINE_LENGTH = 8_192;
+
 /**
  * Converts URLs and raw coordinate strings into Leaflet geolocations using the user's
  * configured {@link PluginSettings.urlParsingRules} and replaces matched text in the editor.
@@ -226,6 +229,7 @@ export type ParsedLocation = {
 export class UrlConvertor {
     private settings: PluginSettings;
     private app: App;
+    private compiledRegexCache: Map<string, RegExp | null> = new Map();
 
     /**
      * Creates a new URL convertor bound to the given Obsidian app and plugin settings.
@@ -236,6 +240,27 @@ export class UrlConvertor {
     constructor(app: App, settings: PluginSettings) {
         this.settings = settings;
         this.app = app;
+    }
+
+    /**
+     * Compile and cache a global `RegExp` for a URL parsing rule pattern.
+     * @param pattern Raw regex source string from `UrlParsingRule.regExp`.
+     * @returns Compiled global `RegExp`, or `null` if invalid.
+     */
+    private getCompiledRegex(pattern: string): RegExp | null {
+        if (this.compiledRegexCache.has(pattern)) {
+            const cached = this.compiledRegexCache.get(pattern);
+            if (cached) cached.lastIndex = 0;
+            return cached ?? null;
+        }
+        try {
+            const compiled = new RegExp(pattern, 'g');
+            this.compiledRegexCache.set(pattern, compiled);
+            return compiled;
+        } catch {
+            this.compiledRegexCache.set(pattern, null);
+            return null;
+        }
     }
 
     /**
@@ -250,9 +275,11 @@ export class UrlConvertor {
     hasMatchInLine(editor: Editor): boolean {
         const cursor = editor.getCursor();
         const line = editor.getLine(cursor.line);
+        if (!line || line.length > MAX_URL_SCAN_LINE_LENGTH) return false;
         for (const rule of this.settings.urlParsingRules) {
             try {
-                const regexp = new RegExp(rule.regExp, 'g');
+                const regexp = this.getCompiledRegex(rule.regExp);
+                if (!regexp) continue;
                 const results = line.matchAll(regexp);
                 for (const result of results) {
                     if (rule.ruleType === 'fetch') {
@@ -269,7 +296,7 @@ export class UrlConvertor {
                             rule.ruleType === 'latLng'
                                 ? parseFloat(result[2])
                                 : parseFloat(result[1]);
-                        if (!Number.isNaN(lat) && !Number.isNaN(lng)) {
+                        if (Number.isFinite(lat) && Number.isFinite(lng)) {
                             return true;
                         }
                     }
@@ -293,9 +320,11 @@ export class UrlConvertor {
     parseLocationFromUrl(
         line: string,
     ): ParsedLocation | Promise<ParsedLocation> {
+        if (!line || line.length > MAX_URL_SCAN_LINE_LENGTH) return null;
         for (const rule of this.settings.urlParsingRules) {
             try {
-                const regexp = new RegExp(rule.regExp, 'g');
+                const regexp = this.getCompiledRegex(rule.regExp);
+                if (!regexp) continue;
                 const results = line.matchAll(regexp);
                 for (const result of results) {
                     if (rule.ruleType === 'fetch') {
@@ -308,17 +337,19 @@ export class UrlConvertor {
                             result[0].length,
                         );
                     } else {
+                        const lat =
+                            rule.ruleType === 'latLng'
+                                ? parseFloat(result[1])
+                                : parseFloat(result[2]);
+                        const lng =
+                            rule.ruleType === 'latLng'
+                                ? parseFloat(result[2])
+                                : parseFloat(result[1]);
+                        if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+                            continue;
+                        }
                         return {
-                            location:
-                                rule.ruleType === 'latLng'
-                                    ? new leaflet.LatLng(
-                                          parseFloat(result[1]),
-                                          parseFloat(result[2]),
-                                      )
-                                    : new leaflet.LatLng(
-                                          parseFloat(result[2]),
-                                          parseFloat(result[1]),
-                                      ),
+                            location: new leaflet.LatLng(lat, lng),
                             index: result.index,
                             matchLength: result[0].length,
                             ruleName: rule.name,

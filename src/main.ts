@@ -99,6 +99,7 @@ import {
 import {
     convertLegacySettings,
     DEFAULT_SETTINGS,
+    isPathExcludedByPatterns,
     type OpenBehavior,
     type PluginSettings,
 } from 'src/settings';
@@ -1403,6 +1404,16 @@ export default class MapViewPlugin extends Plugin {
             );
         }
         this.settings.defaultState = mergedDefaultState;
+        if (Array.isArray(savedData?.excludedGeoJsonPaths)) {
+            this.settings.excludedGeoJsonPaths =
+                savedData.excludedGeoJsonPaths.filter(
+                    (entry): entry is string => typeof entry === 'string',
+                );
+        } else {
+            this.settings.excludedGeoJsonPaths = [
+                ...DEFAULT_SETTINGS.excludedGeoJsonPaths,
+            ];
+        }
         this.settings = makeSettingsReactive(this.settings);
     }
 
@@ -2202,9 +2213,14 @@ export default class MapViewPlugin extends Plugin {
         const startTime = this.settings.debug ? performance.now() : 0;
         this.layerCacheInitStarted = true;
         const files = this.app.vault.getMarkdownFiles();
+        const excludedGeoJsonPaths = this.settings.excludedGeoJsonPaths;
         const geoJsonFiles = this.app.vault
             .getFiles()
-            .filter((file) => GEOJSON_EVERYTHING.includes(file.extension));
+            .filter(
+                (file) =>
+                    GEOJSON_EVERYTHING.includes(file.extension) &&
+                    !isPathExcludedByPatterns(file.path, excludedGeoJsonPaths),
+            );
         const newMarkers = await buildAndAppendFileMarkers(
             files,
             this.settings,
@@ -2219,7 +2235,7 @@ export default class MapViewPlugin extends Plugin {
         );
         const allLayers = Array.combine([newMarkers, geoJsonLayers]);
         cacheTagsFromLayers(allLayers, this.allTags);
-        const layerCache = new LayerCache();
+        const layerCache = new LayerCache(undefined, excludedGeoJsonPaths);
         // We do this on a variable rather than directly on the member so Map Views will be able to easily know when the initialization
         // was done
         for (const layer of allLayers) layerCache.add(layer);
@@ -2367,6 +2383,51 @@ export default class MapViewPlugin extends Plugin {
         for (const layer of this.layerCache.layers) {
             layer.runDisplayRules(this);
         }
+    }
+
+    /**
+     * Re-applies `settings.excludedGeoJsonPaths` against the global `layerCache`,
+     * evicting newly excluded GeoJSON layers and loading any newly un-excluded
+     * standalone/inline GeoJSON files before refreshing open map views.
+     *
+     * @returns Promise resolving once GeoJSON layers have been synchronized.
+     */
+    public async reloadGeoJsonLayers() {
+        if (!this.layerCache) return;
+        const excluded = this.settings.excludedGeoJsonPaths;
+        this.layerCache.setExcludedGeoJsonPaths(excluded);
+
+        const candidateFiles = this.app.vault
+            .getFiles()
+            .filter(
+                (file) =>
+                    GEOJSON_EVERYTHING.includes(file.extension) &&
+                    !isPathExcludedByPatterns(file.path, excluded),
+            );
+        const filesToLoad = candidateFiles.filter((file) => {
+            for (const existing of this.layerCache.getLayersByFile(file.path)) {
+                if (existing.layerType === 'geojson') {
+                    return false;
+                }
+            }
+            return true;
+        });
+
+        if (filesToLoad.length > 0) {
+            const newGeoJsonLayers = await buildGeoJsonLayers(
+                filesToLoad,
+                this.settings,
+                this.app,
+                this,
+            );
+            cacheTagsFromLayers(newGeoJsonLayers, this.allTags);
+            for (const layer of newGeoJsonLayers) {
+                if (!this.layerCache.get(layer.id)) {
+                    this.layerCache.add(layer);
+                }
+            }
+        }
+        this.refreshAllMapViews();
     }
 
     /**

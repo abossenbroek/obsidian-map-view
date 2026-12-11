@@ -58,6 +58,27 @@ describe('checkTagPatternMatch', () => {
     it('returns false for Japanese tag mismatch', () => {
         expect(checkTagPatternMatch('#旅行', ['#旅游'])).toBe(false);
     });
+
+    it('preserves legacy wildcard semantics for slash hierarchies (#trip/* matches #trip and #trip/sub)', () => {
+        expect(checkTagPatternMatch('#trip/*', ['#trip'])).toBe(true);
+        expect(checkTagPatternMatch('#trip/*', ['#trip/sub'])).toBe(true);
+        expect(checkTagPatternMatch('#trip/*', ['#trip/a/b'])).toBe(true);
+        expect(checkTagPatternMatch('#trip/*', ['#tripping'])).toBe(false);
+    });
+
+    it('preserves legacy wildcard behavior for ? without * (exact equality) and ? alongside *', () => {
+        // Legacy `wildcard` npm package requires `*` to enter wildcard mode; `?` alone is exact equality
+        expect(checkTagPatternMatch('#f?d', ['#f?d'])).toBe(true);
+        expect(checkTagPatternMatch('#f?d', ['#fd'])).toBe(false);
+        expect(checkTagPatternMatch('#f?d', ['#fad'])).toBe(false);
+        // Alongside `*`, `?` matches zero or one char and `*` matches unanchored segments
+        expect(checkTagPatternMatch('#f?d*', ['#fd'])).toBe(true);
+        expect(checkTagPatternMatch('#f?d*', ['#fad'])).toBe(true);
+        expect(checkTagPatternMatch('#f?d*', ['#fads'])).toBe(true);
+        expect(checkTagPatternMatch('#f?d*', ['#faad'])).toBe(false);
+        expect(checkTagPatternMatch('#f*d', ['#foods'])).toBe(true);
+        expect(checkTagPatternMatch('#f*d', ['#bar'])).toBe(false);
+    });
 });
 
 // ─── IconFactory ──────────────────────────────────────────────────────────────

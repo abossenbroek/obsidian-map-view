@@ -348,6 +348,35 @@ export class Setting {
         _fn(new TextComponent());
         return this;
     }
+    addTextArea(_fn: (t: any) => void) {
+        const inputEl = patchObsidianEl(document.createElement('textarea'));
+        this.controlEl.appendChild(inputEl);
+        let onChangeCb: ((value: string) => unknown) | null = null;
+        inputEl.addEventListener('input', () => {
+            void onChangeCb?.(inputEl.value);
+        });
+        const area: any = {
+            inputEl,
+            setPlaceholder: (p: string) => {
+                inputEl.placeholder = p;
+                return area;
+            },
+            setValue: (v: string) => {
+                inputEl.value = v;
+                return area;
+            },
+            setDisabled: (d: boolean) => {
+                inputEl.disabled = Boolean(d);
+                return area;
+            },
+            onChange: (cb: (value: string) => unknown) => {
+                onChangeCb = cb;
+                return area;
+            },
+        };
+        _fn(area);
+        return this;
+    }
     addSlider(_fn: (s: any) => void) {
         const slider: any = {
             setLimits: () => slider,
