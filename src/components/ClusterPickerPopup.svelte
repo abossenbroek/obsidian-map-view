@@ -98,10 +98,7 @@
             // Refresh LRU recency without ever re-parsing HTML
             sanitizedIconFragmentCache.delete(raw);
             sanitizedIconFragmentCache.set(raw, cached);
-            return targetDoc.importNode(
-                cached.cloneNode(true),
-                true,
-            ) as DocumentFragment;
+            return targetDoc.importNode(cached, true) as DocumentFragment;
         }
 
         const inertDoc = getInertIconDocument(targetDoc);
@@ -114,10 +111,7 @@
             }
         }
         sanitizedIconFragmentCache.set(raw, sanitizedFrag);
-        return targetDoc.importNode(
-            sanitizedFrag.cloneNode(true),
-            true,
-        ) as DocumentFragment;
+        return targetDoc.importNode(sanitizedFrag, true) as DocumentFragment;
     }
 
     function renderSanitizedIconHtml(node: HTMLElement, html: string) {
