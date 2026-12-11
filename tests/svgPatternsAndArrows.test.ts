@@ -9,15 +9,19 @@ import {
     selectEdgeLabelAnchor,
 } from 'src/cartography/arrowDecorators';
 import {
+    buildCanvasPatternTile,
+    CARTOGRAPHY_DRAW_ORDER,
     CartographicCanvasRenderer,
     computeAdaptiveSmoothFactor,
     countGeoJsonVertices,
+    createCartographicCanvasRenderer,
     createPaneCanvasRenderers,
 } from 'src/cartography/canvasRenderer';
 import {
     CARTOGRAPHY_PANES,
     type ResolvedPatternConfig,
 } from 'src/cartography/geojsonStyleResolver';
+import { formatVertexCount } from 'src/cartography/layerSummary';
 import {
     buildPatternId,
     buildPatternSvgMarkup,
@@ -678,10 +682,14 @@ describe('CanvasFlowArrowLayer and FlowArrowManager', () => {
                 );
             }
 
-            // Exactly ONE map.on registration regardless of 128 registered polylines
-            expect(onSpy).toHaveBeenCalledTimes(1);
+            // Constant O(1) map.on registrations (redraw + zoomstart clear) regardless of 128 registered polylines
+            expect(onSpy).toHaveBeenCalledTimes(2);
             expect(onSpy).toHaveBeenCalledWith(
                 'move moveend zoomend resize viewreset',
+                expect.any(Function),
+            );
+            expect(onSpy).toHaveBeenCalledWith(
+                'zoomstart',
                 expect.any(Function),
             );
             expect(pane.querySelectorAll('canvas')).toHaveLength(1);
@@ -717,7 +725,7 @@ describe('CanvasFlowArrowLayer and FlowArrowManager', () => {
 
             manager.destroy();
             expect(cancelRafSpy).toHaveBeenCalledTimes(1);
-            expect(offSpy).toHaveBeenCalledTimes(1);
+            expect(offSpy).toHaveBeenCalledTimes(2);
             expect(pane.querySelectorAll('canvas')).toHaveLength(0);
             expect(manager.size).toBe(0);
         } finally {
@@ -725,5 +733,332 @@ describe('CanvasFlowArrowLayer and FlowArrowManager', () => {
             window.requestAnimationFrame = origRaf;
             window.cancelAnimationFrame = origCancelRaf;
         }
+    });
+
+    it('handles 150x75@2x CSS sizing, unloaded Leaflet map, NaN/missing vertices, and zoomstart synchronous clear', () => {
+        const origGetContext = HTMLCanvasElement.prototype.getContext;
+        const origDpr = window.devicePixelRatio;
+        const clearRectSpy = vi.fn();
+        const setTransformSpy = vi.fn();
+        const strokeSpy = vi.fn();
+
+        HTMLCanvasElement.prototype.getContext = vi.fn(() => ({
+            setTransform: setTransformSpy,
+            clearRect: clearRectSpy,
+            save: vi.fn(),
+            restore: vi.fn(),
+            translate: vi.fn(),
+            rotate: vi.fn(),
+            beginPath: vi.fn(),
+            moveTo: vi.fn(),
+            lineTo: vi.fn(),
+            stroke: strokeSpy,
+            strokeStyle: '',
+            globalAlpha: 1,
+            lineWidth: 2,
+            lineCap: 'round',
+            lineJoin: 'round',
+        })) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+
+        Object.defineProperty(window, 'devicePixelRatio', {
+            value: 2,
+            configurable: true,
+        });
+
+        const pane = document.createElement('div');
+        document.body.appendChild(pane);
+        const listeners = new Map<string, Set<() => void>>();
+        let isLoaded = false;
+
+        const fakeMap = {
+            get _loaded() {
+                return isLoaded;
+            },
+            getPane: () => pane,
+            getContainer: () => pane,
+            // 150x75 @ 2x DPR = 300x150 backing buffer (identical to HTML5 <canvas> default!)
+            getSize: () => leaflet.point(150, 75),
+            containerPointToLayerPoint: (pt: leaflet.Point) => {
+                if (!isLoaded)
+                    throw new Error('Set map center and zoom first.');
+                return pt;
+            },
+            getBounds: () => {
+                if (!isLoaded)
+                    throw new Error('Set map center and zoom first.');
+                return leaflet.latLngBounds(
+                    leaflet.latLng(-26.6, 29.0),
+                    leaflet.latLng(-26.4, 29.4),
+                );
+            },
+            latLngToContainerPoint: (ll: leaflet.LatLng) => {
+                if (!Number.isFinite(ll.lat) || !Number.isFinite(ll.lng)) {
+                    throw new Error('Invalid LatLng');
+                }
+                return leaflet.point(
+                    ((ll.lng - 29.0) / 0.4) * 150,
+                    ((ll.lat - -26.6) / 0.2) * 75,
+                );
+            },
+            on: (events: string, fn: () => void) => {
+                for (const evt of events.split(/\s+/).filter(Boolean)) {
+                    if (!listeners.has(evt)) listeners.set(evt, new Set());
+                    listeners.get(evt)!.add(fn);
+                }
+            },
+            off: (events: string, fn: () => void) => {
+                for (const evt of events.split(/\s+/).filter(Boolean)) {
+                    listeners.get(evt)?.delete(fn);
+                }
+            },
+            hasLayer: () => true,
+            removeLayer: (l: leaflet.Layer) =>
+                (l as CanvasFlowArrowLayer).onRemove(
+                    fakeMap as unknown as leaflet.Map,
+                ),
+        } as unknown as leaflet.Map;
+
+        try {
+            const layer = new CanvasFlowArrowLayer();
+            layer.onAdd(fakeMap);
+            layer.register(
+                'mixed-nan-line',
+                [
+                    [
+                        leaflet.latLng(-26.5, 29.02),
+                        leaflet.latLng(-26.5, 29.2),
+                        { lat: Number.NaN, lng: 29.25 } as leaflet.LatLng,
+                        null as unknown as leaflet.LatLng,
+                        leaflet.latLng(-26.5, 29.26),
+                        leaflet.latLng(-26.5, 29.38),
+                    ],
+                ],
+                {
+                    direction: 'forward',
+                    color: '#2563eb',
+                    opacity: 0.9,
+                    spacingPx: 20,
+                    sizePx: 8,
+                },
+            );
+
+            // 1. Unloaded Leaflet map (_loaded === false) must return early without throwing
+            expect(() => layer.redrawNow()).not.toThrow();
+            expect(layer.lastDrawnCount).toBe(0);
+
+            // 2. Loaded map at 150x75@2x sets CSS width/height even though backing matches default 300x150
+            isLoaded = true;
+            expect(() => layer.redrawNow()).not.toThrow();
+            const canvas = layer.getCanvasElement();
+            expect(canvas).not.toBeNull();
+            expect(canvas!.width).toBe(300);
+            expect(canvas!.height).toBe(150);
+            expect(canvas!.style.width).toBe('150px');
+            expect(canvas!.style.height).toBe('75px');
+            // Valid segments on either side of the NaN/null gap still rendered chevrons
+            expect(layer.lastDrawnCount).toBeGreaterThan(0);
+
+            // 3. Firing zoomstart synchronously clears the canvas buffer and resets drawnCount
+            clearRectSpy.mockClear();
+            for (const fn of listeners.get('zoomstart') ?? []) fn();
+            expect(clearRectSpy).toHaveBeenCalledTimes(1);
+            expect(clearRectSpy).toHaveBeenCalledWith(0, 0, 300, 150);
+            expect(layer.lastDrawnCount).toBe(0);
+
+            layer.destroy();
+        } finally {
+            HTMLCanvasElement.prototype.getContext = origGetContext;
+            Object.defineProperty(window, 'devicePixelRatio', {
+                value: origDpr,
+                configurable: true,
+            });
+            pane.remove();
+        }
+    });
+});
+
+describe('CartographicCanvasRenderer O(1) tier ordering, integer DPR, cache cap, and cleanup', () => {
+    it('maintains O(1) per-tier ordering across _initPath, _removePath, _bringToFront, and _bringToBack', () => {
+        const renderer = new CartographicCanvasRenderer({
+            pane: CARTOGRAPHY_PANES.POLYGONS,
+        });
+        const internals = renderer as unknown as {
+            _drawFirst?: {
+                layer: { options: { _mvDrawOrder: number }; _id: string };
+                next?: any;
+            } | null;
+            _drawLast?: {
+                layer: { options: { _mvDrawOrder: number }; _id: string };
+                prev?: any;
+            } | null;
+        };
+
+        const makeLayer = (id: string, tier: number) =>
+            ({
+                _id: id,
+                options: { _mvDrawOrder: tier, interactive: true },
+            }) as unknown as Parameters<
+                CartographicCanvasRenderer['_initPath']
+            >[0];
+
+        // Insert 2,000 tier-3 points first, then 2,000 tier-0 polygons (worst-case for O(N*M) scan)
+        const t0 = performance.now();
+        const points = Array.from({ length: 2000 }, (_, i) =>
+            makeLayer(`pt-${i}`, CARTOGRAPHY_DRAW_ORDER.GEOJSON_POINTS),
+        );
+        for (const pt of points) renderer._initPath(pt);
+        const polys = Array.from({ length: 2000 }, (_, i) =>
+            makeLayer(`poly-${i}`, CARTOGRAPHY_DRAW_ORDER.POLYGONS),
+        );
+        for (const poly of polys) renderer._initPath(poly);
+        const elapsedMs = performance.now() - t0;
+        expect(elapsedMs).toBeLessThan(100);
+
+        // Verify all 2,000 polygons precede all 2,000 points in linked-list order
+        const tiersSeen: number[] = [];
+        let node = internals._drawFirst;
+        while (node) {
+            tiersSeen.push(node.layer.options._mvDrawOrder);
+            node = node.next;
+        }
+        expect(tiersSeen).toHaveLength(4000);
+        expect(tiersSeen[0]).toBe(CARTOGRAPHY_DRAW_ORDER.POLYGONS);
+        expect(tiersSeen[1999]).toBe(CARTOGRAPHY_DRAW_ORDER.POLYGONS);
+        expect(tiersSeen[2000]).toBe(CARTOGRAPHY_DRAW_ORDER.GEOJSON_POINTS);
+        expect(tiersSeen[3999]).toBe(CARTOGRAPHY_DRAW_ORDER.GEOJSON_POINTS);
+
+        // _bringToFront / _bringToBack stay bounded inside their own tier
+        renderer._bringToFront(polys[0]);
+        expect(internals._drawLast?.layer._id).toBe('pt-1999');
+        expect(internals._drawFirst?.layer._id).toBe('poly-1');
+
+        renderer._bringToBack(points[1999]);
+        expect(internals._drawFirst?.layer._id).toBe('poly-1');
+        expect(internals._drawLast?.layer._id).toBe('pt-1998');
+
+        // _removePath removes head/tail cleanly without breaking list links
+        renderer._removePath(polys[1]);
+        renderer._removePath(points[1998]);
+        expect(internals._drawFirst?.layer._id).toBe('poly-2');
+        expect(internals._drawLast?.layer._id).toBe('pt-1997');
+    });
+
+    it('uses integer Math.ceil DPR scaling (1.5x -> 2x) and caps patternCache at 256 entries', () => {
+        const origGetContext = HTMLCanvasElement.prototype.getContext;
+        const origDpr = window.devicePixelRatio;
+
+        HTMLCanvasElement.prototype.getContext = vi.fn(() => ({
+            scale: vi.fn(),
+            beginPath: vi.fn(),
+            moveTo: vi.fn(),
+            lineTo: vi.fn(),
+            arc: vi.fn(),
+            stroke: vi.fn(),
+            fill: vi.fn(),
+            globalAlpha: 1,
+            strokeStyle: '',
+            fillStyle: '',
+            lineWidth: 1,
+            lineCap: 'square',
+        })) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+
+        Object.defineProperty(window, 'devicePixelRatio', {
+            value: 1.5,
+            configurable: true,
+        });
+
+        try {
+            // 1.5x DPR must ceil to 2x so odd spacing (7px) produces exact integer 14x14 tile (not 11x11 seam)
+            const tile = buildCanvasPatternTile(
+                {
+                    pattern: 'diagonal-ne',
+                    color: '#2563eb',
+                    opacity: 0.6,
+                    spacing: 7,
+                },
+                1.5,
+            );
+            expect(tile).not.toBeNull();
+            expect(tile!.width).toBe(14);
+            expect(tile!.height).toBe(14);
+
+            // patternCache caps at <= 256 entries under dynamic scrubbing of 320 unique patterns
+            const renderer = new CartographicCanvasRenderer({
+                pane: CARTOGRAPHY_PANES.POLYGONS,
+            });
+            const fakeCtx = {
+                createPattern: vi.fn(() => ({ setTransform: vi.fn() })),
+                fill: vi.fn(),
+                stroke: vi.fn(),
+                setLineDash: vi.fn(),
+                globalAlpha: 1,
+                fillStyle: '',
+                strokeStyle: '',
+                lineWidth: 1,
+                lineCap: 'round',
+                lineJoin: 'round',
+            } as unknown as CanvasRenderingContext2D;
+
+            for (let i = 0; i < 320; i++) {
+                const hex = `#${i.toString(16).padStart(6, '0')}`;
+                renderer._fillStroke(fakeCtx, {
+                    options: {
+                        fill: true,
+                        stroke: false,
+                        _mvPattern: {
+                            pattern: 'diagonal-ne',
+                            color: hex,
+                            opacity: 0.5,
+                            spacing: 8 + (i % 5),
+                        },
+                    },
+                });
+            }
+            expect(renderer.patternCacheSize).toBeLessThanOrEqual(256);
+        } finally {
+            HTMLCanvasElement.prototype.getContext = origGetContext;
+            Object.defineProperty(window, 'devicePixelRatio', {
+                value: origDpr,
+                configurable: true,
+            });
+        }
+    });
+
+    it('clears map._paneRenderers entries pointing to the renderer on destroy() / onRemove()', () => {
+        const fakeMap = {
+            getPane: () => document.createElement('div'),
+            _paneRenderers: {} as Record<string, leaflet.Renderer>,
+        } as unknown as leaflet.Map & {
+            _paneRenderers: Record<string, leaflet.Renderer>;
+        };
+
+        const renderer = createCartographicCanvasRenderer(fakeMap);
+        expect(fakeMap._paneRenderers[CARTOGRAPHY_PANES.POLYGONS]).toBe(
+            renderer,
+        );
+        expect(fakeMap._paneRenderers[CARTOGRAPHY_PANES.GEOJSON_POINTS]).toBe(
+            renderer,
+        );
+
+        renderer.destroy();
+        expect(
+            fakeMap._paneRenderers[CARTOGRAPHY_PANES.POLYGONS],
+        ).toBeUndefined();
+        expect(fakeMap._paneRenderers[CARTOGRAPHY_PANES.FOV]).toBeUndefined();
+        expect(fakeMap._paneRenderers[CARTOGRAPHY_PANES.LINES]).toBeUndefined();
+        expect(
+            fakeMap._paneRenderers[CARTOGRAPHY_PANES.GEOJSON_POINTS],
+        ).toBeUndefined();
+    });
+});
+
+describe('formatVertexCount boundary formatting', () => {
+    it('formats 999_500 and 999_999 as 1M verts instead of 1000k verts', () => {
+        expect(formatVertexCount(0)).toBe('0 verts');
+        expect(formatVertexCount(999)).toBe('999 verts');
+        expect(formatVertexCount(999_499)).toBe('999k verts');
+        expect(formatVertexCount(999_500)).toBe('1M verts');
+        expect(formatVertexCount(999_999)).toBe('1M verts');
+        expect(formatVertexCount(1_000_000)).toBe('1M verts');
     });
 });

@@ -2350,6 +2350,66 @@ export default class MapViewPlugin extends Plugin {
      */
     public async renameFile(oldPath: string, file: TAbstractFile) {
         if (file instanceof TFile) {
+            if (!this.layerCache) return;
+            const isGeoJsonCandidate = GEOJSON_EVERYTHING.includes(
+                file.extension,
+            );
+            const excluded = this.settings.excludedGeoJsonPaths;
+            const wasExcluded = isPathExcludedByPatterns(oldPath, excluded);
+            const isExcluded = isPathExcludedByPatterns(file.path, excluded);
+
+            if (isGeoJsonCandidate && wasExcluded !== isExcluded) {
+                this.layerCache.renameFile(oldPath, file.path);
+                this.maintainMapContainersList();
+                if (isExcluded) {
+                    // Renamed INTO an excluded path: re-key live container caches so delete() finds
+                    // the moved path bucket, then evict excluded GeoJSON layers from every open map.
+                    for (const mapContainer of this.allMapContainers) {
+                        mapContainer.display.layers.renameFile(
+                            oldPath,
+                            file.path,
+                        );
+                        const nextLayers = new LayerCache(
+                            mapContainer.display.layers,
+                            excluded,
+                        );
+                        nextLayers.pruneExcludedGeoJsonLayers(excluded);
+                        try {
+                            mapContainer.updateMapLayers(nextLayers.layers);
+                        } catch (e) {
+                            console.error(
+                                'Error updating layers on excluded file rename:',
+                                e,
+                            );
+                        }
+                        mapContainer.display.layers.pruneExcludedGeoJsonLayers(
+                            excluded,
+                        );
+                    }
+                    const survivingLayers = this.layerCache.getLayersByFile(
+                        file.path,
+                    );
+                    for (const layer of survivingLayers) {
+                        layer.renameContainingFile(file);
+                    }
+                } else {
+                    // Renamed OUT OF an excluded path: re-key any existing non-GeoJSON layers,
+                    // then parse/load newly un-excluded GeoJSON layers and refresh open maps.
+                    for (const mapContainer of this.allMapContainers) {
+                        mapContainer.display.layers.renameFile(
+                            oldPath,
+                            file.path,
+                        );
+                    }
+                    await this.updateMarkersWithRelationToFile(
+                        file.path,
+                        file,
+                        false,
+                    );
+                }
+                return;
+            }
+
             this.layerCache.renameFile(oldPath, file.path);
             this.maintainMapContainersList();
             for (const mapContainer of this.allMapContainers) {

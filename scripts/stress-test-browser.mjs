@@ -644,7 +644,7 @@ let cachedFlowFc: any = null;
             // Check if a stacked picker / list opened with clickable items
             const pickerItems = Array.from(
                 document.body.querySelectorAll(
-                    '.mv-stacked-cluster-picker button, .mv-stacked-cluster-picker a, .mv-cluster-picker button, .mv-cluster-picker a, .mv-cluster-item, .leaflet-popup-content button, .leaflet-popup-content a',
+                    '.mv-stacked-cluster-picker button, .mv-stacked-cluster-picker a, .mv-cluster-picker-item, .mv-cluster-item, .leaflet-popup-content button, .leaflet-popup-content a',
                 ),
             ) as HTMLElement[];
 

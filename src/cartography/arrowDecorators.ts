@@ -616,7 +616,10 @@ export class CanvasFlowArrowLayer extends leaflet.Layer {
     private maxChevrons: number;
     private viewportPad: number;
     private drawnCount = 0;
+    private lastCssW = 0;
+    private lastCssH = 0;
     private readonly boundScheduleRedraw: () => void;
+    private readonly boundHandleZoomStart: () => void;
 
     /**
      * Create a shared Canvas2D flow-arrow overlay layer.
@@ -647,6 +650,9 @@ export class CanvasFlowArrowLayer extends leaflet.Layer {
         );
         this.boundScheduleRedraw = () => {
             this.scheduleRedraw();
+        };
+        this.boundHandleZoomStart = () => {
+            this.clearCanvasImmediately();
         };
     }
 
@@ -765,6 +771,8 @@ export class CanvasFlowArrowLayer extends leaflet.Layer {
             );
             pane.appendChild(canvas);
             this.canvas = canvas;
+            this.lastCssW = 0;
+            this.lastCssH = 0;
             try {
                 this.ctx = canvas.getContext('2d');
             } catch {
@@ -776,6 +784,7 @@ export class CanvasFlowArrowLayer extends leaflet.Layer {
             'move moveend zoomend resize viewreset',
             this.boundScheduleRedraw,
         );
+        map.on('zoomstart', this.boundHandleZoomStart);
         this.scheduleRedraw();
         return this;
     }
@@ -792,6 +801,7 @@ export class CanvasFlowArrowLayer extends leaflet.Layer {
                 'move moveend zoomend resize viewreset',
                 this.boundScheduleRedraw,
             );
+            map.off('zoomstart', this.boundHandleZoomStart);
         }
         if (this.canvas && this.canvas.parentNode) {
             this.canvas.parentNode.removeChild(this.canvas);
@@ -800,6 +810,8 @@ export class CanvasFlowArrowLayer extends leaflet.Layer {
         this.ctx = null;
         this.activeMap = null;
         this.drawnCount = 0;
+        this.lastCssW = 0;
+        this.lastCssH = 0;
         return this;
     }
 
@@ -854,12 +866,30 @@ export class CanvasFlowArrowLayer extends leaflet.Layer {
     }
 
     /**
+     * Immediately clear the canvas buffer on `zoomstart` so stale chevrons from the
+     * previous zoom level never flash for a frame on `zoomend` before the rAF redraw completes.
+     */
+    private clearCanvasImmediately(): void {
+        this.cancelPendingRedraw();
+        this.drawnCount = 0;
+        if (!this.ctx || !this.canvas) return;
+        if (typeof this.ctx.setTransform === 'function') {
+            this.ctx.setTransform(1, 0, 0, 1, 0, 0);
+        }
+        this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    }
+
+    /**
      * Immediately clear and redraw all viewport-visible flow chevrons onto the shared Retina canvas.
      */
     public redrawNow(): void {
         const map = this.activeMap;
         const canvas = this.canvas;
         if (!map || !canvas) return;
+        if ((map as { _loaded?: boolean })._loaded === false) {
+            this.drawnCount = 0;
+            return;
+        }
 
         const size =
             typeof map.getSize === 'function' ? map.getSize() : undefined;
@@ -889,8 +919,12 @@ export class CanvasFlowArrowLayer extends leaflet.Layer {
         if (canvas.width !== backingW || canvas.height !== backingH) {
             canvas.width = backingW;
             canvas.height = backingH;
+        }
+        if (this.lastCssW !== size.x || this.lastCssH !== size.y) {
             canvas.style.setProperty('width', `${size.x}px`);
             canvas.style.setProperty('height', `${size.y}px`);
+            this.lastCssW = size.x;
+            this.lastCssH = size.y;
         }
 
         const ctx = this.ctx;
@@ -997,6 +1031,19 @@ export class CanvasFlowArrowLayer extends leaflet.Layer {
             for (let i = 0; i < line.length - 1; i++) {
                 const a = line[i];
                 const b = line[i + 1];
+                if (
+                    !a ||
+                    !b ||
+                    !Number.isFinite(a.lat) ||
+                    !Number.isFinite(a.lng) ||
+                    !Number.isFinite(b.lat) ||
+                    !Number.isFinite(b.lng)
+                ) {
+                    if (currentRun.length >= 2) runs.push(currentRun);
+                    currentRun = [];
+                    lastPushedIdx = -1;
+                    continue;
+                }
                 if (hasGeoBounds) {
                     const segMinLat = a.lat < b.lat ? a.lat : b.lat;
                     const segMaxLat = a.lat > b.lat ? a.lat : b.lat;

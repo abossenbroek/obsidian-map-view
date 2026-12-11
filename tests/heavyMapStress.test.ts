@@ -1133,7 +1133,7 @@ describe('Heavy Map Stress Harness (Secunda Vault Scale: RC-1..RC-4)', () => {
             } as any);
 
             const pickerNodes = document.body.querySelectorAll(
-                '.mv-stacked-cluster-picker button, .mv-cluster-picker button, .mv-cluster-picker-item, .mv-cluster-list li, .leaflet-popup-content button, .leaflet-popup-content a, .leaflet-popup-content li',
+                '.mv-stacked-cluster-picker button, .mv-cluster-picker-item, .mv-cluster-list li, .leaflet-popup-content button, .leaflet-popup-content a, .leaflet-popup-content li',
             );
 
             console.info(

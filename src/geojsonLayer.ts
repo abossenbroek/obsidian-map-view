@@ -374,6 +374,104 @@ export function extractFirstFiniteGeoJsonCoord(
     return null;
 }
 
+/**
+ * Iteratively verify that a GeoJSON `Geometry` (including arbitrarily deep `GeometryCollection`
+ * trees) contains only recognized RFC 7946 geometry types with non-empty, finite `[lng, lat]`
+ * coordinate tuples so passing the parent feature to `leaflet.geoJSON` can never throw
+ * `Invalid GeoJSON object` or produce `NaN` projections.
+ *
+ * @param geometry Candidate GeoJSON geometry object (or `null`/`undefined`).
+ * @returns `true` if every leaf geometry is a recognized type with finite coordinates and at least one coordinate exists; otherwise `false`.
+ */
+export function hasRenderableFiniteGeometry(
+    geometry: Geometry | null | undefined,
+): boolean {
+    if (!geometry || typeof geometry !== 'object') return false;
+    const stack: unknown[] = [geometry];
+    const visited = new Set<object>();
+    let sawAnyValidCoord = false;
+    const checkPos = (pos: unknown): boolean =>
+        Array.isArray(pos) &&
+        pos.length >= 2 &&
+        typeof pos[0] === 'number' &&
+        typeof pos[1] === 'number' &&
+        Number.isFinite(pos[0]) &&
+        Number.isFinite(pos[1]);
+
+    while (stack.length > 0) {
+        const g = stack.pop();
+        if (!g || typeof g !== 'object') return false;
+        if (visited.has(g)) continue;
+        visited.add(g);
+
+        const geom = g as {
+            type?: unknown;
+            geometries?: unknown;
+            coordinates?: unknown;
+        };
+        if (geom.type === 'GeometryCollection') {
+            if (!Array.isArray(geom.geometries)) return false;
+            const geoms: unknown[] = geom.geometries;
+            for (let i = geoms.length - 1; i >= 0; i--) {
+                const child: unknown = geoms[i];
+                if (!child || typeof child !== 'object') {
+                    return false;
+                }
+                stack.push(child);
+            }
+            continue;
+        }
+        if (!Array.isArray(geom.coordinates)) {
+            return false;
+        }
+        const coords: unknown[] = geom.coordinates;
+
+        if (geom.type === 'Point') {
+            if (!checkPos(coords)) return false;
+            sawAnyValidCoord = true;
+        } else if (geom.type === 'MultiPoint' || geom.type === 'LineString') {
+            if (coords.length === 0) return false;
+            for (let i = 0; i < coords.length; i++) {
+                if (!checkPos(coords[i])) return false;
+            }
+            sawAnyValidCoord = true;
+        } else if (geom.type === 'MultiLineString' || geom.type === 'Polygon') {
+            if (coords.length === 0) return false;
+            for (let r = 0; r < coords.length; r++) {
+                const ring: unknown = coords[r];
+                if (!Array.isArray(ring) || ring.length === 0) {
+                    return false;
+                }
+                for (let i = 0; i < ring.length; i++) {
+                    if (!checkPos(ring[i])) return false;
+                }
+            }
+            sawAnyValidCoord = true;
+        } else if (geom.type === 'MultiPolygon') {
+            if (coords.length === 0) return false;
+            for (let p = 0; p < coords.length; p++) {
+                const poly: unknown = coords[p];
+                if (!Array.isArray(poly) || poly.length === 0) {
+                    return false;
+                }
+                for (let r = 0; r < poly.length; r++) {
+                    const ring: unknown = poly[r];
+                    if (!Array.isArray(ring) || ring.length === 0) {
+                        return false;
+                    }
+                    for (let i = 0; i < ring.length; i++) {
+                        if (!checkPos(ring[i])) return false;
+                    }
+                }
+            }
+            sawAnyValidCoord = true;
+        } else {
+            return false;
+        }
+    }
+    return sawAnyValidCoord;
+}
+
 const fileWriteQueues = new Map<string, Promise<unknown>>();
 
 /**

@@ -6,6 +6,7 @@ import {
     convertToGeoJson,
     editGeoJson,
     GeoJsonLayer,
+    hasRenderableFiniteGeometry,
 } from 'src/geojsonLayer';
 import { LayerCache } from 'src/layerCache';
 import type MapViewPlugin from 'src/main';
@@ -934,5 +935,73 @@ describe('excludedGeoJsonPaths filtering', () => {
         ]);
         expect(removed).toBe(1);
         expect(cache.get(archiveGeo.id)).toBeUndefined();
+    });
+
+    it('rejects unknown geometry types and null children inside GeometryCollection without crashing Leaflet', () => {
+        const mixedUnknownCollection = {
+            type: 'GeometryCollection',
+            geometries: [
+                { type: 'Point', coordinates: [29.18, -26.52] },
+                { type: 'UnknownShape', coordinates: [29.19, -26.53] },
+            ],
+        } as unknown as GeoJSON;
+        const mixedNullCollection = {
+            type: 'GeometryCollection',
+            geometries: [{ type: 'Point', coordinates: [29.18, -26.52] }, null],
+        } as unknown as GeoJSON;
+        const bareUnknown = {
+            type: 'Circle',
+            coordinates: [29.18, -26.52],
+        } as unknown as GeoJSON;
+
+        expect(
+            hasRenderableFiniteGeometry(
+                mixedUnknownCollection as unknown as Parameters<
+                    typeof hasRenderableFiniteGeometry
+                >[0],
+            ),
+        ).toBe(false);
+        expect(
+            hasRenderableFiniteGeometry(
+                mixedNullCollection as unknown as Parameters<
+                    typeof hasRenderableFiniteGeometry
+                >[0],
+            ),
+        ).toBe(false);
+        expect(
+            hasRenderableFiniteGeometry(
+                bareUnknown as unknown as Parameters<
+                    typeof hasRenderableFiniteGeometry
+                >[0],
+            ),
+        ).toBe(false);
+
+        const fc = {
+            type: 'FeatureCollection',
+            features: [
+                {
+                    type: 'Feature',
+                    geometry: mixedUnknownCollection,
+                    properties: { name: 'malformed-collection' },
+                },
+                {
+                    type: 'Feature',
+                    geometry: { type: 'Point', coordinates: [29.18, -26.52] },
+                    properties: { name: 'valid-point' },
+                },
+            ],
+        } as unknown as GeoJSON;
+
+        let mountedCount = 0;
+        expect(() => {
+            const gj = leaflet.geoJSON(fc, {
+                filter: (feature) =>
+                    hasRenderableFiniteGeometry(feature?.geometry),
+            });
+            gj.eachLayer(() => {
+                mountedCount++;
+            });
+        }).not.toThrow();
+        expect(mountedCount).toBe(1);
     });
 });

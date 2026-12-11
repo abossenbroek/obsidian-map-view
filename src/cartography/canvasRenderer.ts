@@ -80,6 +80,7 @@ export interface PaneCanvasRenderers {
 /** Doubly-linked list node stored on `layer._order` by Leaflet `L.Canvas`. */
 interface DrawOrderNode {
     layer: CanvasPathLayerLike;
+    tier: number;
     prev: DrawOrderNode | null;
     next: DrawOrderNode | null;
 }
@@ -122,12 +123,15 @@ interface LeafletMapWithPaneRenderers {
 const DEFAULT_FALLBACK_COLOR = '#2563eb';
 /** Leaflet default padding (0.1) keeps iPad Pro 2x canvas backing well under iOS Safari's 16.7 MP limit. */
 const CANVAS_RENDERER_PADDING = 0.1;
+/** Maximum cached `CanvasPattern` tiles retained per active Canvas2D context (LRU eviction). */
+const MAX_PATTERN_CACHE_ENTRIES = 256;
 
 /**
- * Resolve a safe positive device pixel ratio for offscreen pattern tile rendering
- * using the owning window (popout-window multi-DPI safe).
+ * Resolve a safe positive integer device pixel ratio for offscreen pattern tile rendering
+ * using the owning window (popout-window multi-DPI safe). Using integer `Math.ceil` scaling
+ * eliminates fractional tile-size rounding seams on Windows 125%/150% DPI displays.
  * @param win Optional owning `Window` (`canvas.ownerDocument.defaultView`).
- * @returns Clamped scale factor in `[1, 4]`.
+ * @returns Clamped integer scale factor in `[1, 4]`.
  */
 function resolveDevicePixelRatio(win?: Window | null): number {
     const targetWin = win ?? (typeof window !== 'undefined' ? window : null);
@@ -138,10 +142,7 @@ function resolveDevicePixelRatio(win?: Window | null): number {
     ) {
         return 1;
     }
-    return Math.min(
-        4,
-        Math.max(1, Math.round(targetWin.devicePixelRatio * 2) / 2),
-    );
+    return Math.min(4, Math.max(1, Math.ceil(targetWin.devicePixelRatio)));
 }
 
 /**
@@ -181,7 +182,10 @@ export function buildCanvasPatternTile(
         return null;
     }
 
-    const effectiveScale = clampNumber(scale, 1, 4, 1);
+    const effectiveScale = Math.min(
+        4,
+        Math.max(1, Math.ceil(clampNumber(scale, 1, 4, 1))),
+    );
     const color = sanitizeCssColor(config.color) || DEFAULT_FALLBACK_COLOR;
     const spacing = Math.round(clampNumber(config.spacing, 4, 32, 10));
     const opacity = clampNumber(config.opacity, 0, 1, 0.55);
@@ -323,6 +327,9 @@ export class CartographicCanvasRenderer extends leaflet.Canvas {
     private sharedPatterns: Map<string, ResolvedPatternConfig> | null;
     private patternCache = new Map<string, CanvasPattern | null>();
     private cachedCtx: CanvasRenderingContext2D | null = null;
+    private tierHeads = new Map<number, DrawOrderNode>();
+    private tierTails = new Map<number, DrawOrderNode>();
+    private registeredMap: leaflet.Map | null = null;
 
     /**
      * Create a new {@link CartographicCanvasRenderer}.
@@ -332,6 +339,15 @@ export class CartographicCanvasRenderer extends leaflet.Canvas {
         super(options);
         this.scopePrefix = options.scopePrefix ?? 'mv';
         this.sharedPatterns = options.sharedPatterns ?? null;
+    }
+
+    /**
+     * Record the owning Leaflet map whose `_paneRenderers` table points to this renderer so
+     * {@link onRemove} and {@link destroy} always delete stale `_paneRenderers` entries.
+     * @param map Active Leaflet map instance.
+     */
+    public attachPaneRendererMap(map: leaflet.Map): void {
+        this.registeredMap = map;
     }
 
     /**
@@ -382,18 +398,36 @@ export class CartographicCanvasRenderer extends leaflet.Canvas {
     }
 
     /**
-     * Tear down all pattern registrations, cached `CanvasPattern` tiles, and remove the
-     * renderer from its Leaflet map if still attached.
+     * Detach from `map`, deleting any `map._paneRenderers` entries pointing to `this` and
+     * clearing per-tier linked-list pointers and pattern caches.
+     * @param map Active Leaflet map instance.
+     * @returns `this` for Leaflet method chaining.
+     */
+    public onRemove(map: leaflet.Map): this {
+        this.clearPaneRendererRefs(map);
+        this.tierHeads.clear();
+        this.tierTails.clear();
+        this.clearPatterns();
+        return super.onRemove(map);
+    }
+
+    /**
+     * Tear down all pattern registrations, cached `CanvasPattern` tiles, `_paneRenderers`
+     * references, and remove the renderer from its Leaflet map if still attached.
      */
     public destroy(): void {
+        this.clearPaneRendererRefs();
+        this.tierHeads.clear();
+        this.tierTails.clear();
         this.clearPatterns();
         this.remove();
     }
 
     /**
-     * Override of Leaflet's `Canvas._initPath` that inserts layers into the `_drawFirst.._drawLast`
-     * doubly-linked list sorted by ascending `_mvDrawOrder` (`0` = polygons -> `1` = fov ->
-     * `2` = lines -> `3` = geojson-points) so ONE single `<canvas>` preserves strict z-ordering.
+     * Override of Leaflet's `Canvas._initPath` that inserts layers in $O(1)$ time into the
+     * `_drawFirst.._drawLast` doubly-linked list sorted by ascending `_mvDrawOrder`
+     * (`0` = polygons -> `1` = fov -> `2` = lines -> `3` = geojson-points) using per-tier
+     * head/tail pointers so ONE single `<canvas>` preserves strict z-ordering without $O(N \cdot M)$ scans.
      * @param layer Leaflet path layer being registered on this canvas.
      */
     public _initPath(layer: CanvasPathLayerLike): void {
@@ -405,13 +439,11 @@ export class CartographicCanvasRenderer extends leaflet.Canvas {
         self._layers[leaflet.Util.stamp(layer)] = layer;
 
         const tier = getLayerDrawOrder(layer);
-        let cursor = self._drawLast ?? null;
-        while (cursor && getLayerDrawOrder(cursor.layer) > tier) {
-            cursor = cursor.prev;
-        }
+        const cursor = this.findPredecessorForTier(tier);
 
         const order: DrawOrderNode = {
             layer,
+            tier,
             prev: null,
             next: null,
         };
@@ -435,11 +467,34 @@ export class CartographicCanvasRenderer extends leaflet.Canvas {
             }
             cursor.next = order;
         }
+
+        if (!this.tierHeads.has(tier)) {
+            this.tierHeads.set(tier, order);
+        }
+        this.tierTails.set(tier, order);
+    }
+
+    /**
+     * Override of Leaflet's `Canvas._removePath` that unlinks `layer._order` and updates
+     * per-tier head/tail pointers in $O(1)$ time.
+     * @param layer Leaflet path layer being removed from this canvas.
+     */
+    public _removePath(layer: CanvasPathLayerLike): void {
+        const self = this as unknown as LeafletCanvasInternals;
+        const order = layer._order;
+        if (order) {
+            this.unlinkOrderNode(self, order);
+            delete layer._order;
+        }
+        if (self._layers) {
+            delete self._layers[leaflet.Util.stamp(layer)];
+        }
+        self._requestRedraw?.(layer);
     }
 
     /**
      * Override of Leaflet's `Canvas._bringToFront` keeping the layer at the top of its
-     * own `_mvDrawOrder` tier so lower tiers (e.g. polygons) never paint above lines or points.
+     * own `_mvDrawOrder` tier in $O(1)$ time so lower tiers never paint above lines or points.
      * @param layer Leaflet path layer to raise within its tier.
      */
     public _bringToFront(layer: CanvasPathLayerLike): void {
@@ -447,18 +502,18 @@ export class CartographicCanvasRenderer extends leaflet.Canvas {
         const order = layer._order;
         if (!order) return;
 
-        const tier = getLayerDrawOrder(layer);
-        let target = order;
-        while (target.next && getLayerDrawOrder(target.next.layer) <= tier) {
-            target = target.next;
-        }
-        if (target === order) return;
+        const tier = order.tier;
+        const tail = this.tierTails.get(tier);
+        if (!tail || tail === order) return;
 
-        // Unlink `order`
-        if (order.prev) order.prev.next = order.next;
-        else self._drawFirst = order.next;
-        if (order.next) order.next.prev = order.prev;
-        else self._drawLast = order.prev;
+        this.unlinkOrderNode(self, order);
+        const target = this.tierTails.get(tier);
+        if (!target) {
+            // Defensive fallback if tier state was empty
+            this.tierHeads.set(tier, order);
+            this.tierTails.set(tier, order);
+            return;
+        }
 
         // Insert right after `target`
         order.prev = target;
@@ -466,13 +521,14 @@ export class CartographicCanvasRenderer extends leaflet.Canvas {
         if (target.next) target.next.prev = order;
         else self._drawLast = order;
         target.next = order;
+        this.tierTails.set(tier, order);
 
         self._requestRedraw?.(layer);
     }
 
     /**
      * Override of Leaflet's `Canvas._bringToBack` keeping the layer at the bottom of its
-     * own `_mvDrawOrder` tier.
+     * own `_mvDrawOrder` tier in $O(1)$ time.
      * @param layer Leaflet path layer to lower within its tier.
      */
     public _bringToBack(layer: CanvasPathLayerLike): void {
@@ -480,18 +536,17 @@ export class CartographicCanvasRenderer extends leaflet.Canvas {
         const order = layer._order;
         if (!order) return;
 
-        const tier = getLayerDrawOrder(layer);
-        let target = order;
-        while (target.prev && getLayerDrawOrder(target.prev.layer) >= tier) {
-            target = target.prev;
-        }
-        if (target === order) return;
+        const tier = order.tier;
+        const head = this.tierHeads.get(tier);
+        if (!head || head === order) return;
 
-        // Unlink `order`
-        if (order.prev) order.prev.next = order.next;
-        else self._drawFirst = order.next;
-        if (order.next) order.next.prev = order.prev;
-        else self._drawLast = order.prev;
+        this.unlinkOrderNode(self, order);
+        const target = this.tierHeads.get(tier);
+        if (!target) {
+            this.tierHeads.set(tier, order);
+            this.tierTails.set(tier, order);
+            return;
+        }
 
         // Insert right before `target`
         order.next = target;
@@ -499,6 +554,7 @@ export class CartographicCanvasRenderer extends leaflet.Canvas {
         if (target.prev) target.prev.next = order;
         else self._drawFirst = order;
         target.prev = order;
+        this.tierHeads.set(tier, order);
 
         self._requestRedraw?.(layer);
     }
@@ -669,13 +725,112 @@ export class CartographicCanvasRenderer extends leaflet.Canvas {
 
     /**
      * Override of Leaflet's `Canvas._destroyContainer` to drop context-bound `CanvasPattern`
-     * references and shared pattern maps before tearing down the canvas element.
+     * references, per-tier linked-list pointers, and shared pattern maps before tearing down the canvas element.
      */
     protected _destroyContainer(): void {
+        this.tierHeads.clear();
+        this.tierTails.clear();
         this.clearPatterns();
         const proto = leaflet.Canvas
             .prototype as unknown as LeafletCanvasInternals;
         proto._destroyContainer?.call(this);
+    }
+
+    /**
+     * Find the node immediately preceding a newly inserted node of `tier` in $O(1)$ time
+     * (bounded by the small constant number of distinct draw-order tiers).
+     * @param tier Numeric draw-order tier.
+     * @returns Tail node of `tier` or the highest populated tier below `tier`, or `null` to insert at head.
+     */
+    private findPredecessorForTier(tier: number): DrawOrderNode | null {
+        const ownTail = this.tierTails.get(tier);
+        if (ownTail) return ownTail;
+        let bestTier = -Infinity;
+        let bestTail: DrawOrderNode | null = null;
+        for (const [candidateTier, tailNode] of this.tierTails.entries()) {
+            if (candidateTier < tier && candidateTier > bestTier) {
+                bestTier = candidateTier;
+                bestTail = tailNode;
+            }
+        }
+        return bestTail;
+    }
+
+    /**
+     * Unlink `order` from the doubly-linked draw list and repair per-tier head/tail pointers in $O(1)$ time.
+     * @param self Internal Leaflet `Canvas` fields.
+     * @param order Draw-order node to unlink.
+     */
+    private unlinkOrderNode(
+        self: LeafletCanvasInternals,
+        order: DrawOrderNode,
+    ): void {
+        const tier = order.tier;
+        if (this.tierHeads.get(tier) === order) {
+            if (order.next && order.next.tier === tier) {
+                this.tierHeads.set(tier, order.next);
+            } else {
+                this.tierHeads.delete(tier);
+            }
+        }
+        if (this.tierTails.get(tier) === order) {
+            if (order.prev && order.prev.tier === tier) {
+                this.tierTails.set(tier, order.prev);
+            } else {
+                this.tierTails.delete(tier);
+            }
+        }
+        if (order.prev) order.prev.next = order.next;
+        else self._drawFirst = order.next;
+        if (order.next) order.next.prev = order.prev;
+        else self._drawLast = order.prev;
+        order.prev = null;
+        order.next = null;
+    }
+
+    /**
+     * Remove any `map._paneRenderers` entries pointing to `this` so detached renderers never
+     * leak across map lifecycles or re-provisioning.
+     * @param map Optional Leaflet map passed from `onRemove`.
+     */
+    private clearPaneRendererRefs(map?: leaflet.Map | null): void {
+        const candidates = [
+            map,
+            (this as unknown as LeafletCanvasInternals)._map,
+            this.registeredMap,
+        ];
+        for (const candidate of candidates) {
+            const paneRenderers = (
+                candidate as unknown as LeafletMapWithPaneRenderers | undefined
+            )?._paneRenderers;
+            if (!paneRenderers) continue;
+            for (const key of Object.keys(paneRenderers)) {
+                if (paneRenderers[key] === this) {
+                    delete paneRenderers[key];
+                }
+            }
+        }
+        this.registeredMap = null;
+    }
+
+    /**
+     * Store a cached `CanvasPattern` entry with bounded LRU eviction (`MAX_PATTERN_CACHE_ENTRIES`).
+     * @param key Deterministic pattern + DPR cache key.
+     * @param value Constructed `CanvasPattern` or `null` sentinel.
+     */
+    private setPatternCacheEntry(
+        key: string,
+        value: CanvasPattern | null,
+    ): void {
+        if (this.patternCache.has(key)) {
+            this.patternCache.delete(key);
+        } else if (this.patternCache.size >= MAX_PATTERN_CACHE_ENTRIES) {
+            for (const oldestKey of this.patternCache.keys()) {
+                this.patternCache.delete(oldestKey);
+                break;
+            }
+        }
+        this.patternCache.set(key, value);
     }
 
     /**
@@ -724,17 +879,20 @@ export class CartographicCanvasRenderer extends leaflet.Canvas {
         const patternId = buildPatternId(config, this.scopePrefix);
         const cacheKey = `${patternId}@${dpr}`;
         if (this.patternCache.has(cacheKey)) {
-            return this.patternCache.get(cacheKey) ?? null;
+            const hit = this.patternCache.get(cacheKey) ?? null;
+            this.patternCache.delete(cacheKey);
+            this.patternCache.set(cacheKey, hit);
+            return hit;
         }
 
         if (typeof ctx.createPattern !== 'function') {
-            this.patternCache.set(cacheKey, null);
+            this.setPatternCacheEntry(cacheKey, null);
             return null;
         }
 
         const tile = buildCanvasPatternTile(config, dpr, doc);
         if (!tile) {
-            this.patternCache.set(cacheKey, null);
+            this.setPatternCacheEntry(cacheKey, null);
             return null;
         }
 
@@ -746,7 +904,7 @@ export class CartographicCanvasRenderer extends leaflet.Canvas {
         }
 
         if (!pattern) {
-            this.patternCache.set(cacheKey, null);
+            this.setPatternCacheEntry(cacheKey, null);
             return null;
         }
 
@@ -762,7 +920,7 @@ export class CartographicCanvasRenderer extends leaflet.Canvas {
             }
         }
 
-        this.patternCache.set(cacheKey, pattern);
+        this.setPatternCacheEntry(cacheKey, pattern);
         return pattern;
     }
 }
@@ -815,6 +973,7 @@ export function createCartographicCanvasRenderer(
     mapWithPaneRenderers._paneRenderers[CARTOGRAPHY_PANES.LINES] = renderer;
     mapWithPaneRenderers._paneRenderers[CARTOGRAPHY_PANES.GEOJSON_POINTS] =
         renderer;
+    renderer.attachPaneRendererMap(map);
     return renderer;
 }
 

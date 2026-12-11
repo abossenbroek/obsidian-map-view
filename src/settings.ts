@@ -1346,16 +1346,79 @@ function matchGlobAnchored(text: string, pattern: string): boolean {
 }
 
 /**
+ * Polynomial $O(S \cdot P)$ dynamic-programming path-segment glob matcher supporting
+ * `**` (zero or more path segments), `*` (zero or more non-slash chars within a segment),
+ * and `?` (exactly one non-slash char within a segment) with zero exponential backtracking.
+ *
+ * @param pathSegments Lowercase vault-relative path split on `/`.
+ * @param patternSegments Lowercase glob pattern split on `/`.
+ * @returns `true` if `patternSegments` matches `pathSegments`.
+ */
+function matchPathSegmentsGlob(
+    pathSegments: string[],
+    patternSegments: string[],
+): boolean {
+    const m = patternSegments.length;
+    let dp = new Uint8Array(m + 1);
+    dp[0] = 1;
+    for (let j = 0; j < m; j++) {
+        if (isDoubleStarSegment(patternSegments[j]) && dp[j]) {
+            dp[j + 1] = 1;
+        }
+    }
+
+    let next = new Uint8Array(m + 1);
+    for (let i = 0; i < pathSegments.length; i++) {
+        const seg = pathSegments[i];
+        next.fill(0);
+        for (let j = 0; j < m; j++) {
+            const pat = patternSegments[j];
+            if (isDoubleStarSegment(pat)) {
+                if (dp[j] || dp[j + 1] || next[j]) {
+                    next[j + 1] = 1;
+                }
+            } else if (dp[j] && matchGlobAnchored(seg, pat)) {
+                next[j + 1] = 1;
+            }
+        }
+        const swap = dp;
+        dp = next;
+        next = swap;
+    }
+
+    return dp[m] === 1;
+}
+
+/**
+ * Check whether a glob path segment consists solely of two or more `*` wildcards (`**`).
+ * @param segment Normalized path pattern segment.
+ * @returns `true` if the segment acts as a multi-segment `**` wildcard.
+ */
+function isDoubleStarSegment(segment: string): boolean {
+    if (segment.length < 2) return false;
+    for (let i = 0; i < segment.length; i++) {
+        if (segment[i] !== '*') return false;
+    }
+    return true;
+}
+
+/**
  * Determine whether `filePath` matches any configured GeoJSON exclusion pattern.
  *
  * Normalizes Windows backslashes (`\`) to `/` and matches case-insensitively with
  * segment-aware semantics:
- * - Directory patterns ending in `/` (e.g. `'_sources/'`) match on path-segment boundaries
+ * - Glob patterns containing `*` or `?` are evaluated before literal directory rules:
+ *   - Trailing-slash glob directories without internal `/` (e.g. `'draft_*\/'`, `'202?/'`)
+ *     match against any directory segment (`segments.slice(0, -1)`).
+ *   - Trailing-slash multi-segment glob directories (e.g. `'**\/_sources/'`, `'*\/raw/'`)
+ *     match any file nested beneath a matching directory, with `**\/` matching zero or more
+ *     leading/intermediate segments.
+ *   - Multi-segment path globs (e.g. `'**\/_sources/*.geojson'`, `'research/*\/*.geojson'`)
+ *     use polynomial segment-level DP matching where `**` matches zero or more segments.
+ *   - Single-segment globs (e.g. `'*_raw.geojson'`) match against any path segment.
+ * - Literal directory patterns ending in `/` (e.g. `'_sources/'`) match on path-segment boundaries
  *   so `'_sources/'` matches `'1. Projects/.../_sources/gee/file.geojson'` without matching
  *   `'my_sources/file.geojson'`.
- * - Glob patterns containing `*` or `?` match against the full path when containing `/`
- *   (e.g. `'research/*\/*.geojson'`) or against any single path segment otherwise
- *   (e.g. `'*_raw.geojson'`).
  * - Plain multi-segment patterns without wildcards (e.g. `'4. Archive/raw_dump.geojson'` or
  *   `'research/_sources'`) match exact paths or slash-delimited prefixes/subpaths.
  * - Plain single-segment patterns without wildcards (e.g. `'_sources'` or `'dump.geojson'`)
@@ -1383,7 +1446,46 @@ export function isPathExcludedByPatterns(
             normalizeVaultPathForExclusion(rawPattern).toLowerCase();
         if (!normPattern) continue;
 
-        if (normPattern.endsWith('/')) {
+        const hasGlob = normPattern.includes('*') || normPattern.includes('?');
+        const endsWithSlash = normPattern.endsWith('/');
+
+        if (hasGlob) {
+            if (endsWithSlash) {
+                const dirGlob = normPattern.slice(0, -1);
+                if (!dirGlob) continue;
+                if (!dirGlob.includes('/')) {
+                    if (
+                        segments
+                            .slice(0, -1)
+                            .some((seg) => matchGlobAnchored(seg, dirGlob))
+                    ) {
+                        return true;
+                    }
+                } else if (
+                    matchPathSegmentsGlob(segments, [
+                        ...dirGlob.split('/'),
+                        '*',
+                        '**',
+                    ])
+                ) {
+                    return true;
+                }
+                continue;
+            }
+
+            if (normPattern.includes('/')) {
+                if (matchPathSegmentsGlob(segments, normPattern.split('/'))) {
+                    return true;
+                }
+            } else if (
+                segments.some((seg) => matchGlobAnchored(seg, normPattern))
+            ) {
+                return true;
+            }
+            continue;
+        }
+
+        if (endsWithSlash) {
             if (
                 normPath.startsWith(normPattern) ||
                 normPath.includes('/' + normPattern)
@@ -1393,21 +1495,7 @@ export function isPathExcludedByPatterns(
             continue;
         }
 
-        const hasGlob = normPattern.includes('*') || normPattern.includes('?');
-        const hasSlash = normPattern.includes('/');
-
-        if (hasGlob) {
-            if (hasSlash) {
-                if (matchGlobAnchored(normPath, normPattern)) return true;
-            } else if (
-                segments.some((seg) => matchGlobAnchored(seg, normPattern))
-            ) {
-                return true;
-            }
-            continue;
-        }
-
-        if (hasSlash) {
+        if (normPattern.includes('/')) {
             if (
                 normPath === normPattern ||
                 normPath.startsWith(normPattern + '/') ||

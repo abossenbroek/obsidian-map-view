@@ -115,6 +115,8 @@ const ALLOWED_ICON_ATTRS = new Set([
     'cx',
     'cy',
     'r',
+    'rx',
+    'ry',
     'x',
     'y',
     'x1',
@@ -124,6 +126,7 @@ const ALLOWED_ICON_ATTRS = new Set([
     'width',
     'height',
     'points',
+    'transform',
     'xmlns',
     'style',
 ]);
@@ -131,6 +134,10 @@ const ALLOWED_ICON_ATTRS = new Set([
 const ALLOWED_STYLE_PROPS = new Set([
     'color',
     'background-color',
+    'fill',
+    'stroke',
+    'font-size',
+    'line-height',
     'opacity',
     'transform',
     'top',
@@ -143,8 +150,33 @@ const ALLOWED_STYLE_PROPS = new Set([
 const SAFE_CSS_OPACITY_RE = /^(?:0|1|0?\.\d+)$/;
 const SAFE_CSS_LENGTH_RE =
     /^(?:auto|0|-?\d+(?:\.\d+)?(?:px|%|em|rem))(?:\s+(?:auto|0|-?\d+(?:\.\d+)?(?:px|%|em|rem))){0,3}$/i;
+const SAFE_CSS_LINE_HEIGHT_RE = /^(?:normal|0|\d+(?:\.\d+)?(?:px|%|em|rem)?)$/i;
 const SAFE_CSS_TRANSFORM_RE =
-    /^(?:none|(?:(?:translate[XY]?|scale[XY]?|rotate|matrix)\(\s*[-+\d.,\s%a-zA-Z]+\s*\)\s*)+)$/i;
+    /^(?:none|\s*(?:(?:translate[XY]?|scale[XY]?|rotate|skew[XY]|matrix)\(\s*[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:%|px|deg|rad|turn)?(?:\s*,\s*[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:%|px|deg|rad|turn)?|\s+[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:%|px|deg|rad|turn)?)*\s*\)\s*)+)$/i;
+const SAFE_SVG_VIEWBOX_RE = /^-?\d+(?:\.\d+)?(?:[\s,]+-?\d+(?:\.\d+)?){3}$/;
+const SAFE_SVG_PATH_D_RE = /^[MmLlHhVvCcSsQqTtAaZz0-9.,+\-\sEe]+$/;
+const SAFE_SVG_POINTS_RE = /^[-+\d.,\sEe]+$/;
+const SAFE_SVG_COORD_RE = /^-?\d+(?:\.\d+)?(?:px|%|em|rem)?$/i;
+const SAFE_SVG_LINECAP_RE = /^(?:butt|round|square)$/i;
+const SAFE_SVG_LINEJOIN_RE = /^(?:miter|round|bevel)$/i;
+const SAFE_CLASS_LIST_RE = /^[a-zA-Z0-9_\-\s]+$/;
+
+const SVG_NUMERIC_ATTRS = new Set([
+    'cx',
+    'cy',
+    'r',
+    'rx',
+    'ry',
+    'x',
+    'y',
+    'x1',
+    'y1',
+    'x2',
+    'y2',
+    'width',
+    'height',
+    'stroke-width',
+]);
 
 /**
  * Check whether a string contains ASCII control characters (`0x00`–`0x1F` or `0x7F`).
@@ -203,12 +235,18 @@ function sanitizeInlineStyle(styleValue: string): string {
         const prop = part.slice(0, colonIdx).trim().toLowerCase();
         const val = part.slice(colonIdx + 1).trim();
         if (!ALLOWED_STYLE_PROPS.has(prop) || !val) continue;
-        if (prop === 'color' || prop === 'background-color') {
+        if (
+            prop === 'color' ||
+            prop === 'background-color' ||
+            prop === 'fill' ||
+            prop === 'stroke'
+        ) {
             const lowerVal = val.toLowerCase();
             if (
                 lowerVal === 'transparent' ||
                 lowerVal === 'currentcolor' ||
-                lowerVal === 'inherit'
+                lowerVal === 'inherit' ||
+                ((prop === 'fill' || prop === 'stroke') && lowerVal === 'none')
             ) {
                 safeDeclarations.push(`${prop}: ${val}`);
             } else {
@@ -217,6 +255,10 @@ function sanitizeInlineStyle(styleValue: string): string {
             }
         } else if (prop === 'opacity') {
             if (SAFE_CSS_OPACITY_RE.test(val)) {
+                safeDeclarations.push(`${prop}: ${val}`);
+            }
+        } else if (prop === 'line-height') {
+            if (SAFE_CSS_LINE_HEIGHT_RE.test(val)) {
                 safeDeclarations.push(`${prop}: ${val}`);
             }
         } else if (prop === 'transform') {
@@ -246,13 +288,15 @@ function removeAttr(el: Element, attr: Attr) {
 /**
  * Recursively sanitize a DOM node inside an inert document before importing it into the live DOM.
  *
- * Keeps only text nodes and elements in `ALLOWED_ICON_TAGS`, strips attributes outside
- * `ALLOWED_ICON_ATTRS`, validates `style`, `fill`, `stroke`, and SVG `xmlns`, and removes any
- * remaining attribute containing control characters or dangerous CSS/script expressions.
+ * Uses a strict tag and attribute allowlist (`ALLOWED_ICON_TAGS` / `ALLOWED_ICON_ATTRS`) that
+ * drops rawtext/foreign-content mXSS vectors (`<template>`, `<math>`, `<mtext>`, `<mglyph>`,
+ * `<noembed>`, `<xmp>`, `<foreignObject>`, `<animate>`, `<use>`, `<img>`, `<script>`, `<style>`),
+ * strips namespaced attributes via `removeAttributeNS`, and strictly validates `style`, `fill`,
+ * `stroke`, `xmlns`, `transform`, `viewBox`, `d`, `points`, `class`, and SVG geometry coordinates.
  * @param node Detached or inert-document DOM node to sanitize in place.
  * @returns The sanitized `node`, or `null` if the node itself must be dropped.
  */
-function sanitizeImportedNode(node: Node): Node | null {
+export function sanitizeImportedNode(node: Node): Node | null {
     if (node.nodeType === Node.TEXT_NODE) {
         return node;
     }
@@ -267,16 +311,28 @@ function sanitizeImportedNode(node: Node): Node | null {
 
     for (const attr of Array.from(el.attributes)) {
         const lowerName = attr.name.toLowerCase();
+        // Reject all namespaced attributes (e.g. xlink:href, xml:base, xmlns:xlink) except plain `xmlns`
+        if (
+            attr.namespaceURI &&
+            !(
+                lowerName === 'xmlns' &&
+                attr.namespaceURI === 'http://www.w3.org/2000/xmlns/'
+            )
+        ) {
+            removeAttr(el, attr);
+            continue;
+        }
         if (!ALLOWED_ICON_ATTRS.has(lowerName)) {
             removeAttr(el, attr);
             continue;
         }
         const rawVal = attr.value;
-        if (hasControlChars(rawVal)) {
+        if (hasControlChars(rawVal) || DANGEROUS_VALUE_RE.test(rawVal)) {
             removeAttr(el, attr);
             continue;
         }
 
+        const trimmed = rawVal.trim();
         if (lowerName === 'style') {
             const safeStyle = sanitizeInlineStyle(rawVal);
             if (safeStyle) {
@@ -285,7 +341,6 @@ function sanitizeImportedNode(node: Node): Node | null {
                 removeAttr(el, attr);
             }
         } else if (lowerName === 'fill' || lowerName === 'stroke') {
-            const trimmed = rawVal.trim();
             const lowerVal = trimmed.toLowerCase();
             if (
                 lowerVal === 'none' ||
@@ -298,11 +353,57 @@ function sanitizeImportedNode(node: Node): Node | null {
                 removeAttr(el, attr);
             }
         } else if (lowerName === 'xmlns') {
-            if (rawVal.trim() !== 'http://www.w3.org/2000/svg') {
+            if (tag !== 'svg' || trimmed !== 'http://www.w3.org/2000/svg') {
                 removeAttr(el, attr);
             }
-        } else if (DANGEROUS_VALUE_RE.test(rawVal)) {
-            removeAttr(el, attr);
+        } else if (lowerName === 'transform') {
+            if (SAFE_CSS_TRANSFORM_RE.test(trimmed)) {
+                el.setAttribute(attr.name, trimmed);
+            } else {
+                removeAttr(el, attr);
+            }
+        } else if (lowerName === 'viewbox') {
+            if (SAFE_SVG_VIEWBOX_RE.test(trimmed)) {
+                el.setAttribute(attr.name, trimmed);
+            } else {
+                removeAttr(el, attr);
+            }
+        } else if (lowerName === 'd') {
+            if (SAFE_SVG_PATH_D_RE.test(trimmed)) {
+                el.setAttribute(attr.name, trimmed);
+            } else {
+                removeAttr(el, attr);
+            }
+        } else if (lowerName === 'points') {
+            if (SAFE_SVG_POINTS_RE.test(trimmed)) {
+                el.setAttribute(attr.name, trimmed);
+            } else {
+                removeAttr(el, attr);
+            }
+        } else if (SVG_NUMERIC_ATTRS.has(lowerName)) {
+            if (SAFE_SVG_COORD_RE.test(trimmed)) {
+                el.setAttribute(attr.name, trimmed);
+            } else {
+                removeAttr(el, attr);
+            }
+        } else if (lowerName === 'stroke-linecap') {
+            if (SAFE_SVG_LINECAP_RE.test(trimmed)) {
+                el.setAttribute(attr.name, trimmed);
+            } else {
+                removeAttr(el, attr);
+            }
+        } else if (lowerName === 'stroke-linejoin') {
+            if (SAFE_SVG_LINEJOIN_RE.test(trimmed)) {
+                el.setAttribute(attr.name, trimmed);
+            } else {
+                removeAttr(el, attr);
+            }
+        } else if (lowerName === 'class') {
+            if (!trimmed || SAFE_CLASS_LIST_RE.test(trimmed)) {
+                el.setAttribute(attr.name, trimmed);
+            } else {
+                removeAttr(el, attr);
+            }
         }
     }
 
@@ -312,6 +413,39 @@ function sanitizeImportedNode(node: Node): Node | null {
         }
     }
     return el;
+}
+
+/**
+ * Parse an untrusted icon HTML string inside an inert `DOMParser` document, apply the strict
+ * allowlist sanitizer {@link sanitizeImportedNode}, and import the resulting safe DOM nodes
+ * directly into a `DocumentFragment` owned by `targetDoc` (zero HTML re-serialization / zero mXSS).
+ *
+ * @param html Raw icon HTML markup (e.g. from a Leaflet `DivIcon`).
+ * @param targetDoc Target `Document` that will own the returned `DocumentFragment`.
+ * @returns Sanitized `DocumentFragment` ready to append or clone into `targetDoc`.
+ */
+export function sanitizeIconHtmlToDocumentFragment(
+    html: string,
+    targetDoc: Document,
+): DocumentFragment {
+    const obsidianDoc = targetDoc as Document & {
+        win?: { createFragment?: () => DocumentFragment };
+    };
+    const fragment =
+        typeof obsidianDoc.win?.createFragment === 'function'
+            ? obsidianDoc.win.createFragment()
+            : new DocumentFragment();
+    if (!html || !html.trim()) {
+        return fragment;
+    }
+    const parsed = new DOMParser().parseFromString(html, 'text/html');
+    for (const child of Array.from(parsed.body.childNodes)) {
+        const sanitized = sanitizeImportedNode(child);
+        if (sanitized) {
+            fragment.appendChild(targetDoc.importNode(sanitized, true));
+        }
+    }
+    return fragment;
 }
 
 /**
@@ -507,13 +641,7 @@ export function createIconElement(
         const html = icon.options.html;
         const doc = containerEl.ownerDocument;
         if (typeof html === 'string') {
-            const parsed = new DOMParser().parseFromString(html, 'text/html');
-            for (const child of Array.from(parsed.body.childNodes)) {
-                const sanitized = sanitizeImportedNode(child);
-                if (sanitized) {
-                    element.appendChild(doc.importNode(sanitized, true));
-                }
-            }
+            element.appendChild(sanitizeIconHtmlToDocumentFragment(html, doc));
         } else if (
             typeof html === 'object' &&
             html !== null &&

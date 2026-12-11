@@ -123,11 +123,11 @@ export interface LegendEntry {
  */
 export function formatVertexCount(count: number): string {
     if (!Number.isFinite(count) || count <= 0) return '0 verts';
-    if (count >= 1_000_000) {
+    if (count >= 999_500) {
         const millions = count / 1_000_000;
         return `${millions >= 10 ? Math.round(millions) : Number(millions.toFixed(1))}M verts`;
     }
-    if (count >= 1_000) {
+    if (count >= 999.5) {
         const thousands = count / 1_000;
         return `${thousands >= 10 ? Math.round(thousands) : Number(thousands.toFixed(1))}k verts`;
     }

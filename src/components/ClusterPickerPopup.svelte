@@ -1,12 +1,29 @@
 <script module lang="ts">
-    const MAX_SANITIZED_ICON_CACHE = 128;
-    // Store sanitized HTML strings (never detached DOM nodes) so popout windows are GC-safe.
-    const sanitizedIconHtmlCache = new Map<string, string>();
+    const MAX_SANITIZED_ICON_CACHE = 256;
+    // Cache sanitized DocumentFragments owned by a single inert Document (never a popout Window's
+    // live Document) so popout windows remain GC-safe with zero HTML re-parsing / zero mXSS risk.
+    const sanitizedIconFragmentCache = new Map<string, DocumentFragment>();
+    let sharedInertIconDoc: Document | null = null;
+    let nextListboxSeq = 0;
+
+    function getInertIconDocument(fallbackDoc: Document): Document {
+        if (!sharedInertIconDoc) {
+            const impl =
+                typeof document !== 'undefined' && document.implementation
+                    ? document.implementation
+                    : fallbackDoc.implementation;
+            sharedInertIconDoc = impl.createHTMLDocument('');
+        }
+        return sharedInertIconDoc;
+    }
 </script>
 
 <script lang="ts">
     import type { ClusterPickerItem } from '../cartography/clusterPickerTypes';
-    import { sanitizeCssColor } from '../markerIcons';
+    import {
+        sanitizeCssColor,
+        sanitizeIconHtmlToDocumentFragment,
+    } from '../markerIcons';
 
     let { items, onSelect, onHover, onContextMenu, onClose } = $props<{
         items: ClusterPickerItem[];
@@ -19,12 +36,12 @@
         onClose: () => void;
     }>();
 
+    const listboxId = `mv-cluster-picker-list-${++nextListboxSeq}`;
+
     let searchQuery = $state('');
     let activeIndex = $state(0);
     let rootEl: HTMLDivElement | undefined = $state(undefined);
     let listEl: HTMLDivElement | undefined = $state(undefined);
-    // Component-scoped template cache bound only to this mounted picker instance (GC'd on unmount).
-    const localDocTemplates = new Map<string, HTMLDivElement>();
 
     $effect(() => {
         if (rootEl && typeof rootEl.focus === 'function') {
@@ -58,6 +75,12 @@
         });
     });
 
+    const activeOptionId = $derived(
+        activeIndex >= 0 && activeIndex < filteredItems.length
+            ? `${listboxId}-opt-${activeIndex}`
+            : undefined,
+    );
+
     $effect(() => {
         if (filteredItems.length === 0) {
             activeIndex = -1;
@@ -66,156 +89,35 @@
         }
     });
 
-    const BLOCKED_ICON_TAGS = new Set([
-        'SCRIPT',
-        'STYLE',
-        'IFRAME',
-        'OBJECT',
-        'EMBED',
-        'LINK',
-        'META',
-        'BASE',
-        'FORM',
-        'INPUT',
-        'TEXTAREA',
-        'SELECT',
-        'OPTION',
-        'BUTTON',
-        'A',
-    ]);
-
-    const ALLOWED_SVG_ATTRS = new Set([
-        'viewbox',
-        'width',
-        'height',
-        'fill',
-        'stroke',
-        'stroke-width',
-        'stroke-linecap',
-        'stroke-linejoin',
-        'd',
-        'cx',
-        'cy',
-        'r',
-        'rx',
-        'ry',
-        'x',
-        'y',
-        'x1',
-        'y1',
-        'x2',
-        'y2',
-        'points',
-        'transform',
-        'xmlns',
-        'aria-hidden',
-    ]);
-
-    const ALLOWED_INLINE_STYLE_PROPS = new Set([
-        'color',
-        'background-color',
-        'fill',
-        'stroke',
-        'font-size',
-        'line-height',
-        'opacity',
-    ]);
-
-    function sanitizeStyleAttribute(rawStyle: string): string {
-        const declarations: string[] = [];
-        for (const part of rawStyle.split(';')) {
-            const colonIdx = part.indexOf(':');
-            if (colonIdx <= 0) continue;
-            const prop = part.slice(0, colonIdx).trim().toLowerCase();
-            const val = part.slice(colonIdx + 1).trim();
-            if (!ALLOWED_INLINE_STYLE_PROPS.has(prop)) continue;
-            if (!val || /url\s*\(|expression\s*\(|javascript:/i.test(val)) {
-                continue;
-            }
-            if (
-                prop === 'color' ||
-                prop === 'background-color' ||
-                prop === 'fill' ||
-                prop === 'stroke'
-            ) {
-                const safeColor = sanitizeCssColor(val);
-                if (safeColor) declarations.push(`${prop}:${safeColor}`);
-            } else if (/^[a-zA-Z0-9.%+\-,\s]+$/.test(val)) {
-                declarations.push(`${prop}:${val}`);
-            }
-        }
-        return declarations.join(';');
-    }
-
-    function sanitizeIconSubtree(node: Node): Node | null {
-        if (node.nodeType === Node.TEXT_NODE) {
-            return node;
-        }
-        if (node.nodeType !== Node.ELEMENT_NODE) {
-            return null;
-        }
-        const el = node as Element;
-        if (BLOCKED_ICON_TAGS.has(el.tagName.toUpperCase())) {
-            return null;
-        }
-        for (const attr of Array.from(el.attributes)) {
-            const name = attr.name.toLowerCase();
-            if (name.startsWith('on')) {
-                el.removeAttribute(attr.name);
-            } else if (name === 'style') {
-                const safeStyle = sanitizeStyleAttribute(attr.value);
-                if (safeStyle) {
-                    el.setAttribute('style', safeStyle);
-                } else {
-                    el.removeAttribute(attr.name);
-                }
-            } else if (name === 'class') {
-                // Keep icon class names (e.g. Font Awesome / ExtraMarkers)
-            } else if (!ALLOWED_SVG_ATTRS.has(name)) {
-                el.removeAttribute(attr.name);
-            }
-        }
-        for (const child of Array.from(el.childNodes)) {
-            if (!sanitizeIconSubtree(child)) {
-                child.parentNode?.removeChild(child);
-            }
-        }
-        return el;
-    }
-
-    function getOrBuildSanitizedIconTemplate(
+    function getOrBuildSanitizedIconFragment(
         raw: string,
-        doc: Document,
-    ): HTMLDivElement {
-        const local = localDocTemplates.get(raw);
-        if (local && local.ownerDocument === doc) return local;
-
-        const container = doc.createElement('div');
-        const cachedSafeHtml = sanitizedIconHtmlCache.get(raw);
-        if (cachedSafeHtml !== undefined) {
-            const parsedSafe = new DOMParser().parseFromString(
-                cachedSafeHtml,
-                'text/html',
-            );
-            for (const child of Array.from(parsedSafe.body.childNodes)) {
-                container.appendChild(doc.importNode(child, true));
-            }
-        } else {
-            const parsed = new DOMParser().parseFromString(raw, 'text/html');
-            for (const child of Array.from(parsed.body.childNodes)) {
-                const sanitized = sanitizeIconSubtree(child);
-                if (sanitized) {
-                    container.appendChild(doc.importNode(sanitized, true));
-                }
-            }
-            if (sanitizedIconHtmlCache.size >= MAX_SANITIZED_ICON_CACHE) {
-                const oldest = sanitizedIconHtmlCache.keys().next().value;
-                if (oldest !== undefined) sanitizedIconHtmlCache.delete(oldest);
-            }
-            sanitizedIconHtmlCache.set(raw, container.innerHTML);
+        targetDoc: Document,
+    ): DocumentFragment {
+        const cached = sanitizedIconFragmentCache.get(raw);
+        if (cached !== undefined) {
+            // Refresh LRU recency without ever re-parsing HTML
+            sanitizedIconFragmentCache.delete(raw);
+            sanitizedIconFragmentCache.set(raw, cached);
+            return targetDoc.importNode(
+                cached.cloneNode(true),
+                true,
+            ) as DocumentFragment;
         }
-        localDocTemplates.set(raw, container);
-        return container;
+
+        const inertDoc = getInertIconDocument(targetDoc);
+        const sanitizedFrag = sanitizeIconHtmlToDocumentFragment(raw, inertDoc);
+
+        if (sanitizedIconFragmentCache.size >= MAX_SANITIZED_ICON_CACHE) {
+            const oldest = sanitizedIconFragmentCache.keys().next().value;
+            if (oldest !== undefined) {
+                sanitizedIconFragmentCache.delete(oldest);
+            }
+        }
+        sanitizedIconFragmentCache.set(raw, sanitizedFrag);
+        return targetDoc.importNode(
+            sanitizedFrag.cloneNode(true),
+            true,
+        ) as DocumentFragment;
     }
 
     function renderSanitizedIconHtml(node: HTMLElement, html: string) {
@@ -223,10 +125,7 @@
             node.replaceChildren();
             if (!raw || !raw.trim()) return;
             const doc = node.ownerDocument ?? document;
-            const template = getOrBuildSanitizedIconTemplate(raw, doc);
-            for (const child of Array.from(template.childNodes)) {
-                node.appendChild(doc.importNode(child, true));
-            }
+            node.appendChild(getOrBuildSanitizedIconFragment(raw, doc));
         };
         apply(html);
         return {
@@ -241,12 +140,16 @@
         return `background-color:${safe || 'var(--interactive-accent)'}`;
     }
 
-    function scrollActiveIntoView(index: number) {
+    function syncActiveOption(index: number, moveFocus: boolean) {
         if (!listEl || index < 0) return;
         const optionEls = listEl.querySelectorAll('.mv-cluster-picker-item');
         const target = optionEls[index] as HTMLElement | undefined;
-        if (target && typeof target.scrollIntoView === 'function') {
+        if (!target) return;
+        if (typeof target.scrollIntoView === 'function') {
             target.scrollIntoView({ block: 'nearest' });
+        }
+        if (moveFocus && typeof target.focus === 'function') {
+            target.focus({ preventScroll: true });
         }
     }
 
@@ -259,13 +162,21 @@
         }
         if (filteredItems.length === 0) return;
 
+        const targetEl = ev.target as HTMLElement | null;
+        const inSearchInput = Boolean(
+            targetEl?.classList.contains('mv-cluster-picker-search'),
+        );
+        const onCloseButton = Boolean(
+            targetEl?.closest?.('.mv-cluster-picker-close'),
+        );
+
         if (ev.key === 'ArrowDown') {
             ev.preventDefault();
             ev.stopPropagation();
             const next =
                 activeIndex < 0 ? 0 : (activeIndex + 1) % filteredItems.length;
             activeIndex = next;
-            scrollActiveIntoView(next);
+            syncActiveOption(next, !inSearchInput);
             onHover?.(filteredItems[next] ?? null);
         } else if (ev.key === 'ArrowUp') {
             ev.preventDefault();
@@ -273,11 +184,10 @@
             const next =
                 activeIndex <= 0 ? filteredItems.length - 1 : activeIndex - 1;
             activeIndex = next;
-            scrollActiveIntoView(next);
+            syncActiveOption(next, !inSearchInput);
             onHover?.(filteredItems[next] ?? null);
-        } else if (ev.key === 'Enter') {
-            const targetEl = ev.target as HTMLElement | null;
-            if (targetEl?.classList.contains('mv-cluster-picker-close')) {
+        } else if (ev.key === 'Enter' || (ev.key === ' ' && !inSearchInput)) {
+            if (onCloseButton) {
                 return;
             }
             const activeItem = filteredItems[activeIndex];
@@ -293,14 +203,6 @@
         ev.preventDefault();
         ev.stopPropagation();
         onClose();
-    }
-
-    function handleCloseKeydown(ev: KeyboardEvent) {
-        if (ev.key === 'Enter' || ev.key === ' ') {
-            ev.preventDefault();
-            ev.stopPropagation();
-            onClose();
-        }
     }
 
     function handleItemClick(
@@ -364,15 +266,12 @@
             {items.length}
             {items.length === 1 ? 'pin' : 'pins'} at this location
         </span>
-        <!-- Using a focusable span (not <button> / role="button") so automated item queries for clickable pin buttons match only pin rows -->
-        <!-- svelte-ignore a11y_no_static_element_interactions, a11y_no_noninteractive_tabindex -->
-        <span
+        <button
+            type="button"
             class="mv-cluster-picker-close"
-            tabindex="0"
             aria-label="Close"
             title="Close"
             onclick={handleCloseClick}
-            onkeydown={handleCloseKeydown}
         >
             <svg
                 width="14"
@@ -388,7 +287,7 @@
                 <line x1="18" y1="6" x2="6" y2="18"></line>
                 <line x1="6" y1="6" x2="18" y2="18"></line>
             </svg>
-        </span>
+        </button>
     </div>
 
     {#if showSearch}
@@ -398,16 +297,20 @@
                 class="mv-cluster-picker-search"
                 placeholder="Filter pins..."
                 aria-label="Filter pins"
+                aria-controls={listboxId}
+                aria-activedescendant={activeOptionId}
                 bind:value={searchQuery}
             />
         </div>
     {/if}
 
     <div
+        id={listboxId}
         class="mv-cluster-picker-list"
         role="listbox"
         tabindex="-1"
         aria-label="Pins at this location"
+        aria-activedescendant={activeOptionId}
         bind:this={listEl}
         onmouseleave={() => onHover?.(null)}
     >
@@ -416,6 +319,7 @@
         {:else}
             {#each filteredItems as item, idx (item.id)}
                 <button
+                    id={`${listboxId}-opt-${idx}`}
                     type="button"
                     class="mv-cluster-picker-item"
                     class:is-active={idx === activeIndex}

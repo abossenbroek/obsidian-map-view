@@ -247,3 +247,41 @@ describe('INLINE_LOCATION_WITH_TAGS emoji tags', () => {
         expect(matches[0].groups?.tags).toContain('tag:☕️');
     });
 });
+
+describe('FRONT_MATTER_LOCATION ReDoS hardening & extractFrontMatterBlock', () => {
+    it('extractFrontMatterBlock extracts closed LF/CRLF blocks and returns null when unclosed', () => {
+        expect(
+            regex.extractFrontMatterBlock('---\nlocation: 1,2\n---\nbody'),
+        ).toBe('---\nlocation: 1,2\n---\n');
+        expect(
+            regex.extractFrontMatterBlock(
+                '---\r\nlocation: 1,2\r\n---\r\nbody',
+            ),
+        ).toBe('---\r\nlocation: 1,2\r\n---\r\n');
+        expect(
+            regex.extractFrontMatterBlock('---\nlocation: 1,2\nno close'),
+        ).toBeNull();
+        expect(regex.extractFrontMatterBlock('plain text')).toBeNull();
+    });
+
+    it('rejects 2,000+ unclosed location lines in linear time (< 25ms) across V1/V2/V3', () => {
+        const unclosedV1 = '---\n' + 'location: [12.34,56.78]\n'.repeat(2500);
+        const unclosedV2 = '---\n' + 'location: "12.34,56.78"\n'.repeat(2500);
+        const unclosedV3 =
+            '---\n' + 'location:\n  - "12.34,56.78"\n'.repeat(2500);
+        const longDigits = '---\nlocation: 12.34,' + '9'.repeat(50000) + '\n';
+
+        for (const [pattern, input] of [
+            [regex.FRONT_MATTER_LOCATION, unclosedV1],
+            [regex.FRONT_MATTER_LOCATION_V2, unclosedV2],
+            [regex.FRONT_MATTER_LOCATION_V3, unclosedV3],
+            [regex.FRONT_MATTER_LOCATION_V2, longDigits],
+        ] as const) {
+            const t0 = performance.now();
+            const res = input.match(pattern);
+            const elapsed = performance.now() - t0;
+            expect(res).toBeNull();
+            expect(elapsed).toBeLessThan(25);
+        }
+    });
+});

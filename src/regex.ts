@@ -133,26 +133,67 @@ export const INLINE_LOCATION_WITHOUT_TAGS =
     /(?<link>\[(?<name>[^\]]*?)\]\(geo:(?<lat>[+-]?([0-9]*[.])?[0-9]+),(?<lng>[+-]?([0-9]*[.])?[0-9]+)\))/gu;
 
 /**
+ * Extract the leading closed YAML frontmatter block (`---\n...\n---`) in strictly linear $O(N)$
+ * time without regex backtracking. Returns `null` if the document does not start with `---` or
+ * has no closing `---` delimiter line.
+ *
+ * @param content Full note or editor viewport text.
+ * @returns The slice from index `0` through the closing `---` line (inclusive of optional trailing newline), or `null`.
+ */
+export function extractFrontMatterBlock(content: string): string | null {
+    if (!content.startsWith('---')) return null;
+    let cursor = 3;
+    if (content[cursor] === '\r' && content[cursor + 1] === '\n') {
+        cursor += 2;
+    } else if (content[cursor] === '\n') {
+        cursor += 1;
+    } else {
+        return null;
+    }
+
+    const len = content.length;
+    while (cursor < len) {
+        const nlIdx = content.indexOf('\n', cursor);
+        const lineEnd = nlIdx === -1 ? len : nlIdx;
+        const rawEnd =
+            lineEnd > cursor && content[lineEnd - 1] === '\r'
+                ? lineEnd - 1
+                : lineEnd;
+        if (rawEnd - cursor === 3 && content.startsWith('---', cursor)) {
+            return content.slice(0, nlIdx === -1 ? len : nlIdx + 1);
+        }
+        if (nlIdx === -1) break;
+        cursor = nlIdx + 1;
+    }
+    return null;
+}
+
+/**
  * Matches YAML list-item front matter location syntax (`location:\n  - "lat,lng"`).
  * Named capture groups: `header`, `loc`, `lat`, `lng`.
- * Anchored to the opening YAML frontmatter block (`\A---`) and line-bounded to prevent ReDoS on large notes.
+ *
+ * Linear-time ReDoS-hardened (zero lookbehinds for iOS < 16.4): `header` refuses to step past
+ * the first matching `location:` entry and uses unambiguous decimal quantification
+ * `(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)` so unclosed frontmatter fails in a single $O(N)$ pass.
  */
 export const FRONT_MATTER_LOCATION_V3 =
-    /^(?<header>---\r?\n(?:(?!---(?:\r?\n|$))[^\r\n]*\r?\n)*?)(?<loc>location:[ \t]*\r?\n[ \t]*-[ \t]*"?(?<lat>[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)),(?<lng>[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+))"?)(?:(?!\r?\n---(?:\r?\n|$))[\s\S])*?\r?\n---(?:\r?\n|$)/;
+    /^(?<header>---\r?\n(?:(?!---(?:\r?\n|$)|location:[ \t]*\r?\n[ \t]*-[ \t]*"?[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+),[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))[^\r\n]*\r?\n)*)(?<loc>location:[ \t]*\r?\n[ \t]*-[ \t]*"?(?<lat>[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)),(?<lng>[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))(?![0-9.])"?)[^\r\n]*(?:\r?\n(?!---(?:\r?\n|$))[^\r\n]*)*\r?\n---(?:\r?\n|$)/;
 
 /**
  * Matches scalar YAML front matter location syntax (`location: "32.84,35.36"` or `location: 32.84,35.36`).
  * Named capture groups: `header`, `loc`, `lat`, `lng`.
+ * Linear-time ReDoS-hardened on unclosed frontmatter with zero lookbehinds.
  */
 export const FRONT_MATTER_LOCATION_V2 =
-    /^(?<header>---\r?\n(?:(?!---(?:\r?\n|$))[^\r\n]*\r?\n)*?)(?<loc>location:[ \t]*"?(?<lat>[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)),(?<lng>[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+))"?)(?:(?!\r?\n---(?:\r?\n|$))[\s\S])*?\r?\n---(?:\r?\n|$)/;
+    /^(?<header>---\r?\n(?:(?!---(?:\r?\n|$)|location:[ \t]*"?[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+),[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))[^\r\n]*\r?\n)*)(?<loc>location:[ \t]*"?(?<lat>[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)),(?<lng>[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))(?![0-9.])"?)[^\r\n]*(?:\r?\n(?!---(?:\r?\n|$))[^\r\n]*)*\r?\n---(?:\r?\n|$)/;
 
 /**
  * Matches bracketed YAML array front matter location syntax (`location: [32.8457,35.3607]`).
  * Named capture groups: `header`, `loc`, `lat`, `lng`.
+ * Linear-time ReDoS-hardened on unclosed frontmatter with zero lookbehinds.
  */
 export const FRONT_MATTER_LOCATION =
-    /^(?<header>---\r?\n(?:(?!---(?:\r?\n|$))[^\r\n]*\r?\n)*?)(?<loc>location:[ \t]*\[(?<lat>[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)),(?<lng>[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+))\])(?:(?!\r?\n---(?:\r?\n|$))[\s\S])*?\r?\n---(?:\r?\n|$)/;
+    /^(?<header>---\r?\n(?:(?!---(?:\r?\n|$)|location:[ \t]*\[[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+),[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\])[^\r\n]*\r?\n)*)(?<loc>location:[ \t]*\[(?<lat>[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)),(?<lng>[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))\])[^\r\n]*(?:\r?\n(?!---(?:\r?\n|$))[^\r\n]*)*\r?\n---(?:\r?\n|$)/;
 
 /**
  * Matches a fenced `` ```geojson `` code block and any trailing inline `tag:...` list.

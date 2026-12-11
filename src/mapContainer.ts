@@ -93,6 +93,7 @@ import { FloatingPath } from 'src/floatingPath';
 import {
     appendFeatureToGeoJsonFile,
     createGeoJsonInFile,
+    hasRenderableFiniteGeometry,
     editGeoJson,
     extractFirstFiniteGeoJsonCoord,
     GeoJsonFeatureHandle,
@@ -1783,8 +1784,10 @@ export class MapContainer {
             totalLayers++;
         }
         const markersToRemove: leaflet.Layer[] = [];
+        let removedAnyLayer = false;
         for (const layer of this.display.layers.layers) {
             if (!layer.touched) {
+                removedAnyLayer = true;
                 this.display.layers.delete(layer.id);
                 if (layer instanceof FileMarker) {
                     layer.removeEdges(this.display.polylines);
@@ -1797,6 +1800,11 @@ export class MapContainer {
                     if (geo) markersToRemove.push(geo);
                 }
             }
+        }
+        if (cartoStyleChanged || layersToAdd.length > 0 || removedAnyLayer) {
+            this.display.clusterPickerPriorHighlight = null;
+            this.closeClusterPicker();
+            this.closeClusterHoverTooltip();
         }
         if (markersToRemove.length > 0) {
             this.display.clusterGroup.removeLayers(markersToRemove);
@@ -2952,17 +2960,23 @@ export class MapContainer {
         );
         this.display.clusterPickerEl = overlay;
 
-        // Position near the clicked cluster, clamped neatly inside viewDiv
+        // Position near the clicked cluster, clamped neatly inside viewDiv (including narrow sidebars)
         const viewW = this.display.viewDiv.clientWidth || 800;
         const viewH = this.display.viewDiv.clientHeight || 600;
-        let left = 16;
-        let top = 16;
+        const pickerMaxW = Math.min(340, Math.max(0, viewW - 24));
+        let left = 12;
+        let top = 12;
         if (this.display.map && typeof cluster.getLatLng === 'function') {
             const pt = this.display.map.latLngToContainerPoint(
                 cluster.getLatLng(),
             );
-            left = clampNumber(pt.x + 16, 12, Math.max(12, viewW - 352), 16);
-            top = clampNumber(pt.y - 24, 12, Math.max(12, viewH - 360), 16);
+            left = clampNumber(
+                pt.x + 16,
+                12,
+                Math.max(12, viewW - pickerMaxW - 12),
+                12,
+            );
+            top = clampNumber(pt.y - 24, 12, Math.max(12, viewH - 360), 12);
         }
         overlay.style.setProperty('left', `${Math.round(left)}px`);
         overlay.style.setProperty('top', `${Math.round(top)}px`);
@@ -2971,6 +2985,7 @@ export class MapContainer {
             item: ClusterPickerItem,
             ev: MouseEvent | KeyboardEvent,
         ) => {
+            if (!this._isOpen || !this.display.map) return;
             // Selection establishes a new focus target, so do not revert to priorHighlight on close
             this.display.clusterPickerPriorHighlight = null;
             const geoLayer = item.geoLayer;
@@ -3036,12 +3051,14 @@ export class MapContainer {
         };
 
         const handleHover = (item: ClusterPickerItem | null) => {
+            if (!this._isOpen || !this.display.map) return;
             this.setHighlight(
                 item ? item.marker : this.display.clusterPickerPriorHighlight,
             );
         };
 
         const handleContextMenu = (item: ClusterPickerItem, ev: MouseEvent) => {
+            if (!this._isOpen || !this.display.map) return;
             if (
                 item.geoLayer instanceof FileMarker &&
                 item.marker instanceof leaflet.Marker
@@ -4113,85 +4130,6 @@ export class MapContainer {
             );
         };
 
-        const hasRenderableFiniteGeometry = (
-            geometry: Geometry | null | undefined,
-        ): boolean => {
-            if (!geometry || typeof geometry !== 'object') return false;
-            const stack: Geometry[] = [geometry];
-            const visited = new Set<object>();
-            let sawAnyValidCoord = false;
-            while (stack.length > 0) {
-                const g = stack.pop();
-                if (!g || typeof g !== 'object' || visited.has(g)) continue;
-                visited.add(g);
-                if (g.type === 'GeometryCollection') {
-                    if (!Array.isArray(g.geometries)) return false;
-                    for (let i = g.geometries.length - 1; i >= 0; i--) {
-                        const child = g.geometries[i];
-                        if (child && typeof child === 'object') {
-                            stack.push(child);
-                        }
-                    }
-                    continue;
-                }
-                if (!('coordinates' in g) || !Array.isArray(g.coordinates)) {
-                    return false;
-                }
-                const checkPos = (pos: unknown): boolean =>
-                    Array.isArray(pos) &&
-                    pos.length >= 2 &&
-                    typeof pos[0] === 'number' &&
-                    typeof pos[1] === 'number' &&
-                    Number.isFinite(pos[0]) &&
-                    Number.isFinite(pos[1]);
-
-                if (g.type === 'Point') {
-                    if (!checkPos(g.coordinates)) return false;
-                    sawAnyValidCoord = true;
-                } else if (g.type === 'MultiPoint' || g.type === 'LineString') {
-                    if (g.coordinates.length === 0) return false;
-                    for (let i = 0; i < g.coordinates.length; i++) {
-                        if (!checkPos(g.coordinates[i])) return false;
-                    }
-                    sawAnyValidCoord = true;
-                } else if (
-                    g.type === 'MultiLineString' ||
-                    g.type === 'Polygon'
-                ) {
-                    if (g.coordinates.length === 0) return false;
-                    for (let r = 0; r < g.coordinates.length; r++) {
-                        const ring = g.coordinates[r];
-                        if (!Array.isArray(ring) || ring.length === 0) {
-                            return false;
-                        }
-                        for (let i = 0; i < ring.length; i++) {
-                            if (!checkPos(ring[i])) return false;
-                        }
-                    }
-                    sawAnyValidCoord = true;
-                } else if (g.type === 'MultiPolygon') {
-                    if (g.coordinates.length === 0) return false;
-                    for (let p = 0; p < g.coordinates.length; p++) {
-                        const poly = g.coordinates[p];
-                        if (!Array.isArray(poly) || poly.length === 0) {
-                            return false;
-                        }
-                        for (let r = 0; r < poly.length; r++) {
-                            const ring = poly[r];
-                            if (!Array.isArray(ring) || ring.length === 0) {
-                                return false;
-                            }
-                            for (let i = 0; i < ring.length; i++) {
-                                if (!checkPos(ring[i])) return false;
-                            }
-                        }
-                    }
-                    sawAnyValidCoord = true;
-                }
-            }
-            return sawAnyValidCoord;
-        };
-
         let skippedMalformedCount = 0;
         const geoJsonLayer = leaflet.geoJSON(marker.geojson, {
             filter: (feature: Feature<Geometry>) => {
@@ -4560,3 +4498,5 @@ export class MapContainer {
         bar.createDiv('progress-bar-subline').addClass('mod-decrease');
     }
 }
+
+export { hasRenderableFiniteGeometry };
