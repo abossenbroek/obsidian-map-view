@@ -1,4 +1,4 @@
-import * as leaflet from 'leaflet';
+import { GeoLatLng } from 'src/geo/latLng';
 import {
     areStatesEqual,
     cloneMapState,
@@ -17,7 +17,7 @@ function baseState(): MapState {
     return {
         name: 'test',
         mapZoom: 10,
-        mapCenter: new leaflet.LatLng(32.0, 35.0),
+        mapCenter: new GeoLatLng(32.0, 35.0),
         query: '',
         queryError: false,
         chosenMapSource: 0,
@@ -123,6 +123,26 @@ describe('areStatesEqual', () => {
         expect(areStatesEqual(null as any, s)).toBe(false);
         expect(areStatesEqual(s, null as any)).toBe(false);
     });
+
+    it('compares mapCenter in pixels via MapProjectorLike.project within 5 px tolerance', () => {
+        const s1 = baseState();
+        const s2 = { ...baseState(), mapCenter: new GeoLatLng(32.001, 35.001) };
+        const closeMap = {
+            project: (ll: GeoLatLng) => ({
+                x: ll.lng * 1000,
+                y: ll.lat * 1000,
+            }),
+        };
+        expect(areStatesEqual(s1, s2, closeMap)).toBe(true);
+
+        const farMap = {
+            project: (ll: GeoLatLng) => ({
+                x: ll.lng * 10000,
+                y: ll.lat * 10000,
+            }),
+        };
+        expect(areStatesEqual(s1, s2, farMap)).toBe(false);
+    });
 });
 
 describe('stateToRawObject', () => {
@@ -162,12 +182,12 @@ describe('stateFromParsedUrl', () => {
         expect(typeof parsed.mapZoom).toBe('number');
     });
 
-    it('parses centerLat/centerLng as floats into mapCenter LatLng', () => {
+    it('parses centerLat/centerLng as floats into mapCenter GeoLatLng', () => {
         const parsed = stateFromParsedUrl({
             centerLat: '48.8566',
             centerLng: '2.3522',
         });
-        expect(parsed.mapCenter).toBeInstanceOf(leaflet.LatLng);
+        expect(parsed.mapCenter).toBeInstanceOf(GeoLatLng);
         expect(parsed.mapCenter?.lat).toBeCloseTo(48.8566);
         expect(parsed.mapCenter?.lng).toBeCloseTo(2.3522);
     });
@@ -219,7 +239,7 @@ describe('getCodeBlock', () => {
     it('handles Svelte 5 Proxy-wrapped MapState without throwing DataCloneError', () => {
         const proxiedHidden = new Proxy(['a.geojson', 'b.geojson::gas'], {});
         const proxiedOpacities = new Proxy({ 'a.geojson': 0.5 }, {});
-        const proxiedCenter = new Proxy(new leaflet.LatLng(-26.51, 29.18), {});
+        const proxiedCenter = new Proxy(new GeoLatLng(-26.51, 29.18), {});
         const proxiedState = new Proxy(
             {
                 ...baseState(),

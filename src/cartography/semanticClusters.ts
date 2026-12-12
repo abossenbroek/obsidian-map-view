@@ -1,16 +1,15 @@
 /**
  * @module semanticClusters
  *
- * Custom `L.MarkerClusterGroup` `iconCreateFunction` rendering crisp SVG donut-ring
- * cluster icons colored proportionally by child marker categories (`_mvColor`),
- * replacing Leaflet.MarkerCluster's undifferentiated green/yellow/orange defaults.
+ * Pure semantic color tallying and SVG donut-ring badge builders for marker
+ * clusters, coloring cluster rings proportionally by child marker categories.
  */
 
-import * as leaflet from 'leaflet';
 import { clampNumber } from 'src/cartography/geojsonStyleResolver';
 import { sanitizeCssColor } from 'src/markerIcons';
 
 const DEFAULT_CLUSTER_COLOR = '#2563eb';
+const MAX_CLUSTER_COLOR_SAMPLES = 200;
 
 /** A single color slice inside a semantic donut cluster ring. */
 export interface ClusterColorSlice {
@@ -21,19 +20,69 @@ export interface ClusterColorSlice {
 }
 
 /**
- * Resolve a child marker's semantic display color from `_mvColor` or its ExtraMarkers/icon options.
- * @param marker Leaflet marker belonging to a cluster.
+ * Plain marker color input accepted by semantic cluster color helpers.
+ */
+export interface SemanticClusterMarkerLike {
+    /** Primary semantic display color for this marker. */
+    color?: string;
+    /** Optional secondary icon/glyph color fallback. */
+    iconColor?: string;
+    /** Optional legacy marker color field. */
+    markerColor?: string;
+}
+
+/**
+ * Engine-agnostic semantic cluster badge specification returned by
+ * {@link buildSemanticClusterSpec}.
+ */
+export interface SemanticClusterSpec {
+    /** Aggregated proportional color slices for the donut ring. */
+    slices: ClusterColorSlice[];
+    /** Total marker count represented by this cluster. */
+    totalCount: number;
+    /** Compact human-readable count label (e.g. `'42'`, `'1.2k'`). */
+    formattedCount: string;
+    /** Recommended square badge diameter in pixels (`36`, `40`, or `44`). */
+    sizePx: number;
+    /** Self-contained inline `<svg>` donut-ring markup. */
+    svg: string;
+}
+
+/**
+ * Format a cluster marker count into a compact label (`'12'`, `'1.2k'`, `'12k'`).
+ * @param totalCount Raw cluster marker count.
+ * @returns Compact human-readable count string.
+ */
+export function formatClusterCount(totalCount: number): string {
+    const count = Math.max(
+        0,
+        Math.trunc(Number.isFinite(totalCount) ? totalCount : 0),
+    );
+    if (count >= 10_000) {
+        return `${Math.round(count / 1_000)}k`;
+    }
+    if (count >= 1_000) {
+        const formatted = (count / 1_000).toFixed(1).replace(/\.0$/, '');
+        return `${formatted}k`;
+    }
+    return String(count);
+}
+
+/**
+ * Resolve a child marker's semantic display color from `color`, `markerColor`, or `iconColor`.
+ * @param marker Plain marker color descriptor belonging to a cluster.
  * @returns Sanitized CSS color string (falls back to `#2563eb`).
  */
-export function extractMarkerSemanticColor(marker: leaflet.Marker): string {
-    const tagged = (marker as leaflet.Marker & { _mvColor?: string })._mvColor;
-    const safeTagged = sanitizeCssColor(tagged);
-    if (safeTagged) return safeTagged;
+export function extractMarkerSemanticColor(
+    marker: SemanticClusterMarkerLike | null | undefined,
+): string {
+    const safeColor = sanitizeCssColor(marker?.color);
+    if (safeColor) return safeColor;
 
-    const iconOpts = marker.options?.icon?.options as
-        | { markerColor?: string }
-        | undefined;
-    const safeIconColor = sanitizeCssColor(iconOpts?.markerColor);
+    const safeMarkerColor = sanitizeCssColor(marker?.markerColor);
+    if (safeMarkerColor) return safeMarkerColor;
+
+    const safeIconColor = sanitizeCssColor(marker?.iconColor);
     if (safeIconColor) return safeIconColor;
 
     return DEFAULT_CLUSTER_COLOR;
@@ -41,7 +90,7 @@ export function extractMarkerSemanticColor(marker: leaflet.Marker): string {
 
 /**
  * Tally child marker colors into at most `maxSlices` sorted color buckets (collapsing
- * tail colors into the last bucket or preserving top categories cleanly).
+ * tail colors into a muted slate bucket when distinct categories exceed `maxSlices`).
  * @param colors Array of raw CSS color strings from child markers.
  * @param maxSlices Maximum number of distinct ring segments (defaults to `4`).
  * @returns Descending-count list of {@link ClusterColorSlice} entries.
@@ -71,9 +120,57 @@ export function aggregateClusterColors(
 }
 
 /**
+ * Tally semantic colors from a list of plain `{ color?, iconColor? }` marker descriptors
+ * using bounded strided sampling (`<= 200` markers) and deduplicated CSS sanitization
+ * so large clusters aggregate in sub-millisecond time.
+ * @param markers Child marker color descriptors belonging to a cluster.
+ * @param maxSlices Maximum number of distinct ring segments (defaults to `4`).
+ * @returns Descending-count list of {@link ClusterColorSlice} entries.
+ */
+export function extractClusterColorSlices(
+    markers: ReadonlyArray<SemanticClusterMarkerLike>,
+    maxSlices = 4,
+): ClusterColorSlice[] {
+    const rawCounts = new Map<string, number>();
+    const step =
+        markers.length > MAX_CLUSTER_COLOR_SAMPLES
+            ? Math.ceil(markers.length / MAX_CLUSTER_COLOR_SAMPLES)
+            : 1;
+    for (let i = 0; i < markers.length; i += step) {
+        const m = markers[i];
+        const raw =
+            m?.color ?? m?.markerColor ?? m?.iconColor ?? DEFAULT_CLUSTER_COLOR;
+        const key = typeof raw === 'string' ? raw : DEFAULT_CLUSTER_COLOR;
+        rawCounts.set(key, (rawCounts.get(key) ?? 0) + 1);
+    }
+
+    const sanitizedCounts = new Map<string, number>();
+    for (const [raw, tally] of rawCounts.entries()) {
+        const safe = sanitizeCssColor(raw) || DEFAULT_CLUSTER_COLOR;
+        sanitizedCounts.set(safe, (sanitizedCounts.get(safe) ?? 0) + tally);
+    }
+
+    const sorted: ClusterColorSlice[] = [...sanitizedCounts.entries()]
+        .map(([color, tally]) => ({ color, count: tally }))
+        .sort((a, b) => b.count - a.count || a.color.localeCompare(b.color));
+
+    if (sorted.length <= maxSlices) {
+        return sorted;
+    }
+    const cap = Math.max(1, Math.trunc(maxSlices));
+    const top = sorted.slice(0, cap - 1);
+    let otherCount = 0;
+    for (let i = cap - 1; i < sorted.length; i++) {
+        otherCount += sorted[i].count;
+    }
+    top.push({ color: '#64748b', count: otherCount });
+    return top;
+}
+
+/**
  * Build a crisp inline SVG donut-ring (or solid single-color ring when homogeneous)
  * displaying `totalCount` in a high-contrast center badge.
- * @param slices Aggregated color slices produced by {@link aggregateClusterColors}.
+ * @param slices Aggregated color slices produced by {@link aggregateClusterColors} or {@link extractClusterColorSlices}.
  * @param totalCount Total number of markers in the cluster.
  * @param sizePx Overall square SVG dimension in pixels (clamped to `[32, 56]`).
  * @returns Self-contained `<svg>` markup string.
@@ -124,67 +221,35 @@ export function buildSemanticClusterSvg(
     return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" class="mv-semantic-cluster-svg" aria-hidden="true"><circle cx="${center}" cy="${center}" r="${(center - 0.5).toFixed(2)}" fill="var(--background-primary, #ffffff)" fill-opacity="0.92"/>${ringMarkup}<circle cx="${center}" cy="${center}" r="${innerRadius.toFixed(2)}" fill="var(--background-primary, #ffffff)" fill-opacity="0.95"/><text x="${center}" y="${(center + fontSize * 0.35).toFixed(2)}" text-anchor="middle" font-size="${fontSize}" font-weight="700" font-family="var(--font-interface, sans-serif)" fill="var(--text-normal, #1e293b)">${count}</text></svg>`;
 }
 
-const MAX_CLUSTER_COLOR_SAMPLES = 200;
-
 /**
- * Leaflet `MarkerClusterGroup` `iconCreateFunction` producing proportional SVG donut-ring
- * cluster icons derived from each child marker's resolved color.
- *
- * Uses single-pass raw-color tallying with bounded strided sampling (`<= 200` markers) and
- * deduplicated CSS color sanitization so 5,000-marker clusters render in sub-millisecond time.
- * @param cluster Active `leaflet.MarkerCluster` being rendered.
- * @returns `leaflet.DivIcon` containing the semantic donut SVG.
+ * Build a complete {@link SemanticClusterSpec} (color slices, formatted count, pixel size,
+ * and inline SVG donut ring) from plain child marker color descriptors.
+ * @param markers Child marker descriptors providing `color` / `iconColor`.
+ * @param totalCount Optional total cluster size override (defaults to `markers.length`).
+ * @param maxSlices Maximum number of distinct ring segments (defaults to `4`).
+ * @returns Resolved {@link SemanticClusterSpec} ready for GPU canvas/sprite or DOM rendering.
  */
-export function createSemanticClusterIcon(
-    cluster: leaflet.MarkerCluster,
-): leaflet.DivIcon {
-    const children = cluster.getAllChildMarkers();
-    const count = cluster.getChildCount();
-
-    const rawCounts = new Map<string, number>();
-    const step =
-        children.length > MAX_CLUSTER_COLOR_SAMPLES
-            ? Math.ceil(children.length / MAX_CLUSTER_COLOR_SAMPLES)
-            : 1;
-    for (let i = 0; i < children.length; i += step) {
-        const m = children[i] as leaflet.Marker & { _mvColor?: string };
-        const raw =
-            m._mvColor ??
-            (m.options?.icon?.options as { markerColor?: string } | undefined)
-                ?.markerColor ??
-            DEFAULT_CLUSTER_COLOR;
-        const key = typeof raw === 'string' ? raw : DEFAULT_CLUSTER_COLOR;
-        rawCounts.set(key, (rawCounts.get(key) ?? 0) + 1);
-    }
-
-    const sanitizedCounts = new Map<string, number>();
-    for (const [raw, tally] of rawCounts.entries()) {
-        const safe = sanitizeCssColor(raw) || DEFAULT_CLUSTER_COLOR;
-        sanitizedCounts.set(safe, (sanitizedCounts.get(safe) ?? 0) + tally);
-    }
-
-    const sorted: ClusterColorSlice[] = [...sanitizedCounts.entries()]
-        .map(([color, tally]) => ({ color, count: tally }))
-        .sort((a, b) => b.count - a.count || a.color.localeCompare(b.color));
-
-    let slices: ClusterColorSlice[];
-    if (sorted.length <= 4) {
-        slices = sorted;
-    } else {
-        slices = sorted.slice(0, 3);
-        let otherCount = 0;
-        for (let i = 3; i < sorted.length; i++) {
-            otherCount += sorted[i].count;
-        }
-        slices.push({ color: '#64748b', count: otherCount });
-    }
-
-    const size = count >= 100 ? 44 : count >= 10 ? 40 : 36;
-    const html = buildSemanticClusterSvg(slices, count, size);
-    return leaflet.divIcon({
-        html,
-        className: 'mv-semantic-cluster-icon',
-        iconSize: leaflet.point(size, size),
-        iconAnchor: leaflet.point(size / 2, size / 2),
-    });
+export function buildSemanticClusterSpec(
+    markers: ReadonlyArray<SemanticClusterMarkerLike>,
+    totalCount?: number,
+    maxSlices = 4,
+): SemanticClusterSpec {
+    const count = Math.max(
+        0,
+        Math.trunc(
+            totalCount !== undefined && Number.isFinite(totalCount)
+                ? totalCount
+                : markers.length,
+        ),
+    );
+    const slices = extractClusterColorSlices(markers, maxSlices);
+    const sizePx = count >= 100 ? 44 : count >= 10 ? 40 : 36;
+    const svg = buildSemanticClusterSvg(slices, count, sizePx);
+    return {
+        slices,
+        totalCount: count,
+        formattedCount: formatClusterCount(count),
+        sizePx,
+        svg,
+    };
 }

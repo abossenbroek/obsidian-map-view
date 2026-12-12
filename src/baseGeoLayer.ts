@@ -5,11 +5,9 @@
  * validation and shared inline-tag utilities.
  */
 
-import * as leaflet from 'leaflet';
 import { type BlockCache, type HeadingCache, TFile } from 'obsidian';
-import 'leaflet-extra-markers';
-import 'leaflet-extra-markers/dist/css/leaflet.extra-markers.min.css';
 import * as consts from 'src/consts';
+import { type GeoLatLngBounds, type LatLngLike } from 'src/geo/latLng';
 import * as regex from 'src/regex';
 import type MapViewPlugin from './main';
 
@@ -18,8 +16,8 @@ type MarkerId = string;
 /**
  * Plugin-global logical representation of a geographic feature linked to an Obsidian vault file.
  *
- * A single `BaseGeoLayer` instance may be rendered simultaneously across multiple open
- * `MapContainer` instances, each holding its own Leaflet layer keyed by container ID in {@link geoLayers}.
+ * Pure geographic data model consumed by Map View's WebGL GPU rendering layers
+ * (`MarkerClusterGpuLayer` and `GeoJsonGpuLayer`) without holding DOM layer state.
  */
 export abstract class BaseGeoLayer {
     /** Discriminant identifying the concrete geographic layer subclass. */
@@ -28,50 +26,42 @@ export abstract class BaseGeoLayer {
         | 'geojson'
         | 'floatingMarker'
         | 'floatingPath';
-    /** The file object on which this location was found */
+    /** The file object on which this location was found. */
     public file: TFile;
-    /** An ID to recognize the marker */
+    /** Deterministic identifier recognizing this geographic layer. */
     public id: MarkerId;
-    /** In the case of an inline location, the position within the file where the location was found */
+    /** In the case of an inline location, the position within the file where the location was found. */
     public fileLocation?: number;
-    /** The leaflet layer on the map; overriden by child classes.
-     * For every instance of Map View (specifically: every MapContainer), each logical layer has a different leaflet.Layer object.
-     * Some layers may not exist in some MapContainers at all (e.g. if their filter does not include them).
-     * Each map container has an ID, which it can use to find the leaflet.Layer object corresponding to a global BaseGeoLayer.
-     */
-    public abstract geoLayers: Map<number, leaflet.Layer>;
-    /** In case of an inline location, the line within the file where the geolocation was found */
+    /** In case of an inline location, the line within the file where the geolocation was found. */
     public fileLine?: number;
-    /** In case of an inline location, the file heading where the geolocation was found (if it's within a heading) */
+    /** In case of an inline location, the file heading where the geolocation was found (if within a heading). */
     public fileHeading?: HeadingCache;
-    /** In case of an inline location, the file block where the geolocation was found (if it's within a block) */
+    /** In case of an inline location, the file block where the geolocation was found (if within a block). */
     public fileBlock?: BlockCache;
-    /** In case of an inline location, geolocation match */
+    /** In case of an inline location, geolocation regex match. */
     public geolocationMatch?: RegExpMatchArray;
-    /** Optional extra name that can be set for geolocation links (this is the link name rather than the file name) */
+    /** Optional extra name that can be set for geolocation links (link label rather than file name). */
     public extraName?: string;
-    /** Optional plain-text note written adjacent to an inline geolocation on the same line */
+    /** Optional plain-text note written adjacent to an inline geolocation on the same line. */
     public inlineNote?: string;
-    /** Tags that this marker includes (inline + file-level tags) */
+    /** Tags that this marker includes (inline + file-level tags). */
     public tags: string[] = [];
-    /** Tags attached strictly to this inline marker line (excluding frontmatter/other-line file tags) */
+    /** Tags attached strictly to this inline marker line (excluding frontmatter/other-line file tags). */
     public inlineTags: string[] = [];
-    /** A custom field used for optimizations */
+    /** A custom flag used for cache-diffing optimizations. */
     public touched: boolean;
+    /** Optional arbitrary caller metadata attached to this geographic layer. */
+    public extraData?: Record<string, unknown>;
+    /** Cached or precomputed geographic bounding box for this layer, when available. */
+    public bounds?: GeoLatLngBounds;
 
     /**
-     * Construct a new BaseGeoLayer object.
+     * Construct a new `BaseGeoLayer` object.
      * @param file The vault file the geographic data comes from.
      */
     protected constructor(file: TFile) {
         this.file = file;
     }
-
-    // /**
-    //  * Init the leaflet geographic layer from the data
-    //  * @param map
-    //  */
-    // abstract initGeoLayer(map: MapView): void;
 
     /**
      * Generate and assign a deterministic identifier for this layer on {@link id}.
@@ -96,17 +86,17 @@ export abstract class BaseGeoLayer {
 
     /**
      * Determine whether this geographic layer is semantically equivalent to another layer.
-     * Used during cache diffing to avoid unnecessary Leaflet layer recreation.
+     * Used during cache diffing to avoid unnecessary GPU layer rebuilds.
      * @param other The other layer to compare against.
      * @returns `true` if both layers represent the same feature and visual styling; otherwise `false`.
      */
     abstract isSame(other: BaseGeoLayer): boolean;
 
     /**
-     * Compute representative coordinate points bounding this layer for map auto-fitting.
-     * @returns An array of WGS84 `LatLng` coordinates defining the layer's extent (may be empty).
+     * Compute the WGS84 geographic bounding box enclosing this layer for map auto-fitting.
+     * @returns A valid {@link GeoLatLngBounds} when coordinates exist, or `null` otherwise.
      */
-    abstract getBounds(): leaflet.LatLng[];
+    abstract getBounds(): GeoLatLngBounds | null;
 
     /**
      * Evaluate plugin display rules against this layer to populate visual styling properties.
@@ -122,16 +112,18 @@ export type LayersMap = Map<MarkerId, BaseGeoLayer>;
 /**
  * Validate that a coordinate lies within allowed WGS84 bounds
  * (`-90 <= lat <= 90` and `-180 <= lng <= 180`).
- * @param location The Leaflet latitude/longitude coordinate to validate.
- * @throws When latitude or longitude falls outside `consts.LAT_LIMITS` or `consts.LNG_LIMITS`.
+ * @param location WGS84 latitude/longitude coordinate to validate.
+ * @throws When latitude or longitude is non-finite or falls outside `consts.LAT_LIMITS` or `consts.LNG_LIMITS`.
  */
-export function verifyLocation(location: leaflet.LatLng) {
+export function verifyLocation(location: LatLngLike) {
     if (
+        !Number.isFinite(location.lng) ||
         location.lng < consts.LNG_LIMITS[0] ||
         location.lng > consts.LNG_LIMITS[1]
     )
         throw Error(`Lng ${location.lng} is outside the allowed limits`);
     if (
+        !Number.isFinite(location.lat) ||
         location.lat < consts.LAT_LIMITS[0] ||
         location.lat > consts.LAT_LIMITS[1]
     )

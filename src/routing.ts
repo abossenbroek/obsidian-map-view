@@ -9,7 +9,7 @@
  * - Redacts the GraphHopper API key (raw, URL-encoded, and `key=`/`api_key=` query parameters)
  *   from thrown `Error` messages, stack traces, and console logs before surfacing any failure.
  */
-import { type GeoJSON } from 'geojson';
+import type { GeoJSON } from 'geojson';
 import { Notice, request } from 'obsidian';
 import { type LatLngLike } from 'src/geo/latLng';
 import { MapContainer } from 'src/mapContainer';

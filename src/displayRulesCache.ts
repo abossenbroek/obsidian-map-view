@@ -5,10 +5,10 @@
  * and corner badges for any `BaseGeoLayer`.
  */
 
-import { type PathOptions } from 'leaflet';
 import { App } from 'obsidian';
 import { BaseGeoLayer } from 'src/baseGeoLayer';
-import { type IconOptions } from 'src/markerIcons';
+import type { MarkerIconOptions } from 'src/consts';
+import type { VectorPathStyle } from 'src/geo/pathStyle';
 import { Query } from 'src/query';
 import { type DisplayRule, type IconBadgeOptions } from 'src/settings';
 
@@ -51,15 +51,19 @@ export class DisplayRulesCache {
      * and initialize an empty badge list.
      * @returns A tuple `[iconDetails, pathOptions, badgeOptions]` starting with an empty badge array.
      */
-    public getDefaults(): [IconOptions, PathOptions, IconBadgeOptions[]] {
+    public getDefaults(): [
+        MarkerIconOptions,
+        VectorPathStyle,
+        IconBadgeOptions[],
+    ] {
         const defaultRule =
             this.defaultRule ??
             this.displayRules.find((rule) => rule.preset == true);
-        const iconDetails: IconOptions = Object.assign(
+        const iconDetails: MarkerIconOptions = Object.assign(
             {},
-            defaultRule.iconDetails as IconOptions,
+            defaultRule.iconDetails as MarkerIconOptions,
         );
-        const pathOptions: PathOptions = Object.assign(
+        const pathOptions: VectorPathStyle = Object.assign(
             {},
             defaultRule.pathOptions,
         );
@@ -79,7 +83,7 @@ export class DisplayRulesCache {
      */
     public runOn(
         layer: BaseGeoLayer,
-    ): [IconOptions, PathOptions, IconBadgeOptions[]] {
+    ): [MarkerIconOptions, VectorPathStyle, IconBadgeOptions[]] {
         const [iconDetails, pathOptions, badgeOptions] = this.getDefaults();
         if (this.displayRuleQueries.length != this.displayRules.length)
             throw new Error(
@@ -94,7 +98,7 @@ export class DisplayRulesCache {
                     if (rule.iconDetails) {
                         Object.assign(
                             iconDetails,
-                            rule.iconDetails as IconOptions,
+                            rule.iconDetails as MarkerIconOptions,
                         );
                     }
                     if (rule.pathOptions) {

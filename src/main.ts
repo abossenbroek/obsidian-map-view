@@ -8,7 +8,6 @@
  */
 
 import { ViewPlugin } from '@codemirror/view';
-import * as leaflet from 'leaflet';
 import {
     Editor,
     FileView,
@@ -52,6 +51,7 @@ import {
     getFrontMatterLocation,
     matchInlineLocation,
 } from 'src/fileMarker';
+import { GeoLatLng, type LatLngLike } from 'src/geo/latLng';
 import {
     buildGeoJsonLayers,
     GEOJSON_EVERYTHING,
@@ -77,6 +77,10 @@ import {
 } from 'src/mapState';
 import { IconFactory } from 'src/markerIcons';
 import * as menus from 'src/menus';
+import {
+    acquireOfflineProtocol,
+    releaseOfflineProtocol,
+} from 'src/offline/offlineProtocol';
 import { purgeTilesBySettings } from 'src/offlineTiles.svelte';
 import {
     appendPinToNote,
@@ -125,13 +129,13 @@ export default class MapViewPlugin extends Plugin {
     /** Reactive global plugin settings persisted via Obsidian's plugin data store. */
     settings: PluginSettings;
     /**
-     * Global repository of all layers (markers and paths) known to Map View.
-     * Layers are indexed by originating file and map each active `MapContainer` ID
-     * to its live `leaflet.Layer`. Remains `null` until `buildInitialLayersCache` finishes.
+     * Global repository of all geographic layers (markers and paths) known to Map View.
+     * Layers are indexed by deterministic ID and originating vault file path.
+     * Remains `null` until `buildInitialLayersCache` finishes.
      */
     public layerCache: LayerCache | null = null;
     private layerCacheInitStarted: boolean = false;
-    /** Shared factory generating cached Leaflet marker icons. */
+    /** Shared factory generating cached GPU pin sprites and UI icon previews. */
     public iconFactory: IconFactory;
     /** Compiled cache of user-configured marker/path display rules. */
     public displayRulesCache: DisplayRulesCache;
@@ -148,6 +152,7 @@ export default class MapViewPlugin extends Plugin {
     public allTags: Set<string>;
     private allMapContainers: MapContainer[] = [];
     private noteHeaderPinButtons = new Map<MarkdownView, HTMLElement>();
+    private offlineProtocolAcquired = false;
 
     /**
      * Obsidian plugin initialization hook.
@@ -168,6 +173,8 @@ export default class MapViewPlugin extends Plugin {
             mapSources: this.settings.mapSources?.length ?? 0,
         });
         await convertLegacySettings(this.settings, this);
+        acquireOfflineProtocol();
+        this.offlineProtocolAcquired = true;
         logDebug('plugin:onload', 'Settings loaded and migrated', {
             mapSources: this.settings.mapSources?.length ?? 0,
             loadLayersAhead: this.settings.loadLayersAhead,
@@ -227,7 +234,7 @@ export default class MapViewPlugin extends Plugin {
                     if (params.mvaction === 'showonmap') {
                         const location =
                             params.centerLat && params.centerLng
-                                ? new leaflet.LatLng(
+                                ? new GeoLatLng(
                                       parseFloat(params.centerLat),
                                       parseFloat(params.centerLng),
                                   )
@@ -1071,15 +1078,17 @@ export default class MapViewPlugin extends Plugin {
      * @returns Promise resolving once the map has opened and highlighted the target.
      */
     async openMapWithLocation(
-        location: leaflet.LatLng,
+        location: GeoLatLng | LatLngLike,
         openBehavior: OpenBehavior,
         file: TAbstractFile | null = null,
         fileLine: number = null,
         keepZoom: boolean = false,
         markerIdToHighlight: string = null,
     ) {
+        const targetLocation =
+            location instanceof GeoLatLng ? location : GeoLatLng.from(location);
         let newState = {
-            mapCenter: location,
+            mapCenter: targetLocation,
             query: '',
         } as MapState;
         if (!keepZoom)
@@ -1105,7 +1114,7 @@ export default class MapViewPlugin extends Plugin {
      * @param lineNumber Zero-based line number to inspect.
      * @param view Owning Obsidian `FileView` providing `view.file`.
      * @param alsoFrontMatter When `true`, falls back to frontmatter coordinates on a `location` line.
-     * @returns Tuple `[LatLng, name]` if a valid location is found, or `null` otherwise.
+     * @returns Tuple `[GeoLatLng, name]` if a valid location is found, or `null` otherwise.
      * @throws If `verifyLocation` rejects out-of-range coordinates.
      */
     private getLocationOnEditorLine(
@@ -1113,13 +1122,13 @@ export default class MapViewPlugin extends Plugin {
         lineNumber: number,
         view: FileView,
         alsoFrontMatter: boolean,
-    ): [leaflet.LatLng, string] {
+    ): [GeoLatLng, string] {
         const line = editor.getLine(lineNumber);
         const match = matchInlineLocation(line)[0];
-        let selectedLocation = null;
-        let name = null;
+        let selectedLocation: GeoLatLng | null = null;
+        let name: string | null = null;
         if (match) {
-            selectedLocation = new leaflet.LatLng(
+            selectedLocation = new GeoLatLng(
                 parseFloat(match.groups.lat),
                 parseFloat(match.groups.lng),
             );
@@ -1167,7 +1176,7 @@ export default class MapViewPlugin extends Plugin {
         event.preventDefault();
         // Special iOS behavior (https://github.com/esm7/obsidian-map-view/issues/301)
         if (!Platform.isIosApp) event.stopImmediatePropagation();
-        const location = new leaflet.LatLng(parsedLat, parsedLng);
+        const location = new GeoLatLng(parsedLat, parsedLng);
         const openMode =
             'button' in event
                 ? utils.mouseEventToOpenMode(this.settings, event, 'openMap')
@@ -1212,7 +1221,7 @@ export default class MapViewPlugin extends Plugin {
             return false;
         event.preventDefault();
         event.stopImmediatePropagation();
-        const location = new leaflet.LatLng(parsedLat, parsedLng);
+        const location = new GeoLatLng(parsedLat, parsedLng);
         this.closeGeoLinkPreview();
         const menu = new Menu();
         menus.addShowOnMap(
@@ -1343,8 +1352,9 @@ export default class MapViewPlugin extends Plugin {
 
     /**
      * Obsidian plugin teardown hook. Removes injected note-header buttons, closes
-     * hover previews and all tracked `MapContainer` instances, stops global
-     * real-time GPS watchers, and unregisters spatial file embed extensions.
+     * hover previews and all tracked `MapContainer` instances, disposes the shared
+     * WebGL context pool, releases the `mv-offline://` and vector protocols, stops
+     * global real-time GPS watchers, and unregisters spatial file embed extensions.
      */
     onunload() {
         this.removeAllNoteHeaderPinButtons();
@@ -1355,10 +1365,14 @@ export default class MapViewPlugin extends Plugin {
         this.allMapContainers = [];
         disposeSharedWebGLContextPool();
         clearRemoteStyleCache();
+        if (this.offlineProtocolAcquired) {
+            this.offlineProtocolAcquired = false;
+            releaseOfflineProtocol();
+        }
         void disposeVectorProtocols();
         cleanupRealTimeLocation();
         disposeDebugLogs(true);
-        if (this.settings.handlePathEmbeds) {
+        if (this.settings?.handlePathEmbeds) {
             const embedRegistry: EmbedRegistry = this.app.embedRegistry;
             if (embedRegistry) {
                 embedRegistry.unregisterExtensions(GEOJSON_FILE_FILTER);
@@ -1393,12 +1407,12 @@ export default class MapViewPlugin extends Plugin {
             typeof rawCenter.lng === 'number' &&
             Number.isFinite(rawCenter.lng)
         ) {
-            mergedDefaultState.mapCenter = new leaflet.LatLng(
+            mergedDefaultState.mapCenter = new GeoLatLng(
                 rawCenter.lat,
                 rawCenter.lng,
             );
         } else {
-            mergedDefaultState.mapCenter = new leaflet.LatLng(
+            mergedDefaultState.mapCenter = new GeoLatLng(
                 DEFAULT_SETTINGS.defaultState.mapCenter.lat,
                 DEFAULT_SETTINGS.defaultState.mapCenter.lng,
             );
@@ -1607,7 +1621,7 @@ export default class MapViewPlugin extends Plugin {
     geolocationsWithinSelection(
         editor: Editor,
         view: MarkdownView,
-    ): [number, number, leaflet.LatLng[]] {
+    ): [number, number, GeoLatLng[]] {
         const editorSelections = editor.listSelections();
         if (editorSelections && editorSelections.length > 0) {
             const anchorLine = editorSelections[0].anchor.line;
@@ -1615,7 +1629,7 @@ export default class MapViewPlugin extends Plugin {
             if (anchorLine != headLine) {
                 const fromLine = Math.min(anchorLine, headLine);
                 const toLine = Math.max(anchorLine, headLine);
-                const geolocations: leaflet.LatLng[] = [];
+                const geolocations: GeoLatLng[] = [];
                 for (let line = fromLine; line <= toLine; line++) {
                     const [geolocationOnLine, _] =
                         this.getLocationOnEditorLine(
@@ -2157,7 +2171,7 @@ export default class MapViewPlugin extends Plugin {
      * @returns Promise resolving once the note is created, opened, and cursor positioned.
      */
     async newFrontMatterNote(
-        location: leaflet.LatLng,
+        location: GeoLatLng | LatLngLike,
         ev: MouseEvent | KeyboardEvent | null,
         query: string,
         extraLocationData: utils.ExtraLocationData,
@@ -2505,7 +2519,7 @@ export default class MapViewPlugin extends Plugin {
     /**
      * Propagates global `settings.chosenMapMode` (`auto`/`light`/`dark`) updates
      * to every open `MapContainer`, swapping vector styles live without rebuilding
-     * Leaflet and refreshing raster layers as needed.
+     * the WebGL engine and refreshing raster layers as needed.
      */
     public notifyMapModeChangeAllViews() {
         for (const mapContainer of this.allMapContainers) {
@@ -2517,38 +2531,12 @@ export default class MapViewPlugin extends Plugin {
 
     /**
      * Prunes disconnected `MapContainer` instances (`!mapDiv?.isConnected`) from
-     * `allMapContainers` and deletes their `containerId` entries from every
-     * cached layer's `geoLayers` map to prevent detached-DOM memory leaks.
+     * `allMapContainers` to prevent retaining detached DOM references.
      */
     private maintainMapContainersList() {
-        const cleanedContainers = this.allMapContainers.filter(
-            (mapContainer) => {
-                return Boolean(mapContainer.display.mapDiv?.isConnected);
-            },
+        this.allMapContainers = this.allMapContainers.filter((mapContainer) =>
+            Boolean(mapContainer.display.mapDiv?.isConnected),
         );
-
-        // If containers were removed, remove their references from all geoLayers
-        if (cleanedContainers.length < this.allMapContainers.length) {
-            const remainingIds = new Set(
-                cleanedContainers.map(
-                    (container: MapContainer) => container.containerId,
-                ),
-            );
-            const removedContainerIds = this.allMapContainers
-                .filter((container) => !remainingIds.has(container.containerId))
-                .map((container) => container.containerId);
-
-            if (removedContainerIds.length > 0) {
-                for (const layer of this.layerCache.layers) {
-                    for (const containerId of removedContainerIds) {
-                        if (layer.geoLayers.has(containerId)) {
-                            layer.geoLayers.delete(containerId);
-                        }
-                    }
-                }
-            }
-        }
-        this.allMapContainers = cleanedContainers;
     }
 
     /**

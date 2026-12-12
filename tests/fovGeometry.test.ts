@@ -1,16 +1,16 @@
-import * as leaflet from 'leaflet';
 import {
+    buildFovOverlayGeometry,
     buildFovWedgeGeoJsonFeature,
     buildFovWedgePoints,
     buildRangeRingPoints,
     CAMERA_GATES,
     computeFrameWidthKm,
     computeHorizontalFovDeg,
-    createFovOverlayGroup,
     destinationPoint,
     extractFovSpecFromProperties,
     geodesicDistanceAndBearing,
 } from 'src/cartography/fovGeometry';
+import { GeoLatLng, geoLatLng } from 'src/geo/latLng';
 import { describe, expect, it } from 'vitest';
 
 describe('fovGeometry (4x5, 6x7, IQ3 100, 35mm optical & geodesic math)', () => {
@@ -130,7 +130,7 @@ describe('fovGeometry (4x5, 6x7, IQ3 100, 35mm optical & geodesic math)', () => 
         expect(Math.abs(backAzimuthDeg - 270.0)).toBeGreaterThan(5);
     });
 
-    it('rejects generic bare bearing, caps rangeRadiiKm at 8, and marks every overlay layer pmIgnore: true', () => {
+    it('rejects generic bare bearing, caps rangeRadiiKm at 8, and builds Leaflet-free FOV overlay geometry', () => {
         expect(extractFovSpecFromProperties({ bearing: 120 })).toBeNull();
 
         const capped = extractFovSpecFromProperties({
@@ -139,16 +139,17 @@ describe('fovGeometry (4x5, 6x7, IQ3 100, 35mm optical & geodesic math)', () => 
         });
         expect(capped?.rangeRadiiKm).toHaveLength(8);
 
-        const overlay = createFovOverlayGroup(
-            leaflet.latLng(-26.55, 29.18),
+        const overlay = buildFovOverlayGeometry(
+            geoLatLng(-26.55, 29.18),
             capped!,
         );
-        let layerCount = 0;
-        overlay.eachLayer((l) => {
-            layerCount++;
-            expect((l.options as { pmIgnore?: boolean }).pmIgnore).toBe(true);
-        });
-        expect(layerCount).toBeGreaterThan(2);
+        expect(overlay.wedgePoints.length).toBeGreaterThan(20);
+        expect(overlay.wedgePoints[0]).toBeInstanceOf(GeoLatLng);
+        expect(overlay.centerline).toHaveLength(2);
+        expect(overlay.rangeRings).toHaveLength(8);
+        expect(overlay.midpointBadge).not.toBeNull();
+        expect(overlay.midpointBadge?.location).toBeInstanceOf(GeoLatLng);
+        expect(overlay.midpointBadge?.html).toContain('mv-fov-badge');
     });
 
     it('auto-recognizes existing studio vault camera/sightline properties', () => {

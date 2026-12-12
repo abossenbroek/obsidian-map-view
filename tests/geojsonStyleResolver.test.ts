@@ -1,33 +1,16 @@
-import { describe, expect, it, vi } from 'vitest';
-
-vi.mock('leaflet', async (importOriginal) => {
-    const actual = await importOriginal<typeof import('leaflet')>();
-    return {
-        ...actual,
-        ExtraMarkers: {
-            icon: (options: any) => ({
-                createIcon: (): HTMLElement | null => null,
-                createShadow: (): HTMLElement | null => null,
-                options,
-            }),
-        },
-    };
-});
-
 import type { Feature, Geometry, Point } from 'geojson';
-import * as leaflet from 'leaflet';
 import { App } from 'obsidian';
 import {
     buildGeometricShapeSvg,
     CARTOGRAPHY_PANE_ZINDEX,
     CARTOGRAPHY_PANES,
     clampNumber,
-    createGeoJsonPointLayer,
     extractFeatureDescription,
     extractFeatureGroup,
     extractFeatureTitle,
     resolveFeaturePathOptions,
     resolveFeatureStyle,
+    resolveGeoJsonPointRenderSpec,
     sanitizeDashArray,
     sanitizeGoogleMapsUrl,
 } from 'src/cartography/geojsonStyleResolver';
@@ -36,9 +19,10 @@ import {
     buildLayerFileSummaries,
     isFeatureHiddenByState,
 } from 'src/cartography/layerSummary';
+import { GeoLatLng, geoLatLng } from 'src/geo/latLng';
 import { GeoJsonFeatureHandle, GeoJsonLayer } from 'src/geojsonLayer';
-import { IconFactory } from 'src/markerIcons';
 import { normalizePropertyValues, Query } from 'src/query';
+import { describe, expect, it } from 'vitest';
 import { makeApp, makeFile } from './testHelpers';
 
 describe('geojsonStyleResolver', () => {
@@ -400,70 +384,55 @@ describe('Query GeoJSON [prop:val] and geom: operators', () => {
     });
 });
 
-describe('Leaflet pointToLayer style isolation, pin symbols, z-index & Google Maps URL allowlist', () => {
-    it('preserves dot fillOpacity > 0 and none opacity === 0 when rendered through real L.geoJSON()', () => {
-        const fc = {
-            type: 'FeatureCollection' as const,
-            features: [
-                {
-                    type: 'Feature' as const,
-                    geometry: {
-                        type: 'Point' as const,
-                        coordinates: [29.18, -26.51],
-                    },
-                    properties: {
-                        role: 'trajectory_node',
-                        stroke: '#d9480f',
-                    },
-                },
-                {
-                    type: 'Feature' as const,
-                    geometry: {
-                        type: 'Point' as const,
-                        coordinates: [29.2, -26.52],
-                    },
-                    properties: {
-                        'marker-shape': 'none',
-                    },
-                },
-            ],
+describe('GeoJSON point render specs, pin symbols, z-index & Google Maps URL allowlist', () => {
+    it('preserves dot fillOpacity > 0 and none opacity === 0 via resolveGeoJsonPointRenderSpec', () => {
+        const dotFeature: Feature<Point> = {
+            type: 'Feature',
+            geometry: {
+                type: 'Point',
+                coordinates: [29.18, -26.51],
+            },
+            properties: {
+                role: 'trajectory_node',
+                stroke: '#d9480f',
+            },
         };
-        const iconFactory = new IconFactory({} as any);
-        const layers: leaflet.CircleMarker[] = [];
-
-        leaflet.geoJSON(fc, {
-            style: (feature) => {
-                const gType = feature?.geometry?.type;
-                if (gType === 'Point' || gType === 'MultiPoint') return {};
-                return resolveFeatureStyle(feature).pathOptions;
+        const noneFeature: Feature<Point> = {
+            type: 'Feature',
+            geometry: {
+                type: 'Point',
+                coordinates: [29.2, -26.52],
             },
-            pointToLayer: (feature: Feature<Point>, latlng: leaflet.LatLng) => {
-                const resolved = resolveFeatureStyle(feature);
-                const pt = createGeoJsonPointLayer(
-                    latlng,
-                    resolved,
-                    iconFactory,
-                );
-                layers.push(pt as leaflet.CircleMarker);
-                return pt;
+            properties: {
+                'marker-shape': 'none',
             },
-        });
+        };
 
-        expect(layers).toHaveLength(2);
+        const dotSpec = resolveGeoJsonPointRenderSpec(
+            geoLatLng(-26.51, 29.18),
+            resolveFeatureStyle(dotFeature),
+        );
+        const noneSpec = resolveGeoJsonPointRenderSpec(
+            geoLatLng(-26.52, 29.2),
+            resolveFeatureStyle(noneFeature),
+        );
+
         // trajectory_node dot keeps fillOpacity > 0 and radius 4.5
-        expect(layers[0].options.radius).toBe(4.5);
-        expect(layers[0].options.fillOpacity).toBeGreaterThan(0);
+        expect(dotSpec.kind).toBe('dot');
+        expect(dotSpec.location).toBeInstanceOf(GeoLatLng);
+        expect(dotSpec.sizePx).toBe(4.5);
+        expect(dotSpec.fillOpacity).toBeGreaterThan(0);
         // marker-shape: none stays completely hidden and non-interactive
-        expect(layers[1].options.opacity).toBe(0);
-        expect(layers[1].options.fillOpacity).toBe(0);
-        expect(layers[1].options.interactive).toBe(false);
+        expect(noneSpec.kind).toBe('none');
+        expect(noneSpec.opacity).toBe(0);
+        expect(noneSpec.fillOpacity).toBe(0);
+        expect(noneSpec.interactive).toBe(false);
         expect(CARTOGRAPHY_PANE_ZINDEX[CARTOGRAPHY_PANES.GEOJSON_POINTS]).toBe(
             550,
         );
     });
 
-    it('renders non-FA marker-symbol ("1", "B2", "🏭") on pin shape without falling back to ❓', () => {
-        const iconFactory = new IconFactory({} as any);
+    it('preserves non-FA marker-symbol ("1", "B2", "🏭") on pin shape without splitting UTF-16 pairs', () => {
         for (const sym of ['1', 'B2', '🏭']) {
             const feat: Feature<Point> = {
                 type: 'Feature',
@@ -475,17 +444,13 @@ describe('Leaflet pointToLayer style isolation, pin symbols, z-index & Google Ma
                 },
             };
             const resolved = resolveFeatureStyle(feat);
-            const marker = createGeoJsonPointLayer(
-                leaflet.latLng(-26.51, 29.18),
+            const spec = resolveGeoJsonPointRenderSpec(
+                geoLatLng(-26.51, 29.18),
                 resolved,
-                iconFactory,
-            ) as leaflet.Marker;
-            const inner = String(
-                (marker.options.icon?.options as { innerHTML?: string })
-                    ?.innerHTML ?? '',
             );
-            expect(inner).toContain(sym);
-            expect(inner).not.toContain('❓');
+            expect(spec.kind).toBe('pin');
+            expect(spec.pinSpec?.icon).toBe(sym);
+            expect(spec.pinSpec?.markerColor).toBe('#d9480f');
         }
     });
 

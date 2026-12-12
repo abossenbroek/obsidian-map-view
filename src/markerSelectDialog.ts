@@ -4,11 +4,11 @@
  * Modal picker and async helper for selecting an existing `FileMarker` from the
  * plugin's `layerCache`, optionally sorted by distance from a reference map center.
  */
-import * as leaflet from 'leaflet';
 import { App, type Instruction, SuggestModal } from 'obsidian';
 import { BaseGeoLayer } from 'src/baseGeoLayer';
 import * as consts from 'src/consts';
 import { FileMarker } from 'src/fileMarker';
+import { GeoLatLng, type LatLngLike } from 'src/geo/latLng';
 import MapViewPlugin from 'src/main';
 import { type PluginSettings } from 'src/settings';
 
@@ -26,7 +26,7 @@ import { type PluginSettings } from 'src/settings';
  * @returns Promise resolving to a `[layer, event]` tuple for the selected marker, or `null` if the chosen suggestion had no layer.
  */
 export async function getMarkerFromUser(
-    center: leaflet.LatLng | null,
+    center: LatLngLike | null,
     title: string,
     app: App,
     plugin: MapViewPlugin,
@@ -76,7 +76,7 @@ export class SuggestInfo {
  */
 export class MarkerSelectDialog extends SuggestModal<SuggestInfo> {
     private plugin: MapViewPlugin;
-    private sortByCenter: leaflet.LatLng | null;
+    private sortByCenter: LatLngLike | null;
 
     /** Callback invoked when a marker suggestion is chosen. */
     public customOnSelect: (
@@ -105,7 +105,7 @@ export class MarkerSelectDialog extends SuggestModal<SuggestInfo> {
             evt: MouseEvent | KeyboardEvent,
         ) => void,
         title: string,
-        sortByCenter: leaflet.LatLng | null = null,
+        sortByCenter: LatLngLike | null = null,
         customInstuctions: Instruction[] = [],
     ) {
         super(app);
@@ -164,10 +164,11 @@ export class MarkerSelectDialog extends SuggestModal<SuggestInfo> {
             }
         }
         if (this.sortByCenter) {
+            const center = GeoLatLng.from(this.sortByCenter);
             results.sort(
                 (a: SuggestInfo, b: SuggestInfo) =>
-                    a.layer.location.distanceTo(this.sortByCenter) -
-                    b.layer.location.distanceTo(this.sortByCenter),
+                    center.distanceTo(a.layer.location) -
+                    center.distanceTo(b.layer.location),
             );
         }
         return results.slice(0, consts.MAX_QUERY_SUGGESTIONS);

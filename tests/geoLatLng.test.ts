@@ -1,4 +1,3 @@
-import * as leaflet from 'leaflet';
 import * as obsidian from 'obsidian';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -93,28 +92,53 @@ describe('GeoLatLng', () => {
         expect(GeoLatLng.isFinite('52.37,4.9')).toBe(false);
     });
 
-    it('matches Leaflet Haversine distances on Highveld, global, zero, and antipodal pairs', () => {
+    it('computes accurate Haversine distances on Highveld, global, zero, and antipodal pairs', () => {
+        const refHaversine = (
+            lat1: number,
+            lng1: number,
+            lat2: number,
+            lng2: number,
+        ): number => {
+            const rad = Math.PI / 180;
+            const phi1 = lat1 * rad;
+            const phi2 = lat2 * rad;
+            const sinDLat = Math.sin(((lat2 - lat1) * rad) / 2);
+            const sinDLng = Math.sin(((lng2 - lng1) * rad) / 2);
+            const a =
+                sinDLat * sinDLat +
+                Math.cos(phi1) * Math.cos(phi2) * sinDLng * sinDLng;
+            return (
+                2 *
+                EARTH_MEAN_RADIUS_METERS *
+                Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)))
+            );
+        };
+
         // Highveld: Secunda Synfuels to Sasolburg (~136.4 km)
         const secunda = new GeoLatLng(-26.5514, 29.1667);
         const sasolburg = new GeoLatLng(-26.8136, 27.8269);
-        const leafletHighveld = new leaflet.LatLng(
+        const expectedHighveld = refHaversine(
             secunda.lat,
             secunda.lng,
-        ).distanceTo(new leaflet.LatLng(sasolburg.lat, sasolburg.lng));
+            sasolburg.lat,
+            sasolburg.lng,
+        );
         const geoHighveld = secunda.distanceTo(sasolburg);
-        expect(geoHighveld).toBeCloseTo(leafletHighveld, 6);
+        expect(geoHighveld).toBeCloseTo(expectedHighveld, 6);
         expect(geoHighveld).toBeGreaterThan(135_000);
         expect(geoHighveld).toBeLessThan(138_000);
 
         // Global: Amsterdam to New York (~5862 km)
         const amsterdam = new GeoLatLng(52.3676, 4.9041);
         const newYork = new GeoLatLng(40.7128, -74.006);
-        const leafletTransatlantic = new leaflet.LatLng(
+        const expectedTransatlantic = refHaversine(
             amsterdam.lat,
             amsterdam.lng,
-        ).distanceTo(new leaflet.LatLng(newYork.lat, newYork.lng));
+            newYork.lat,
+            newYork.lng,
+        );
         const geoTransatlantic = amsterdam.distanceTo(newYork);
-        expect(geoTransatlantic).toBeCloseTo(leafletTransatlantic, 4);
+        expect(geoTransatlantic).toBeCloseTo(expectedTransatlantic, 4);
         expect(geoTransatlantic).toBeGreaterThan(5_850_000);
         expect(geoTransatlantic).toBeLessThan(5_875_000);
 

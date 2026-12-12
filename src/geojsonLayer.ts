@@ -1,21 +1,18 @@
 /**
  * @module geojsonLayer
- * Vector track and shape layer model (`GeoJsonLayer`) supporting standalone `.geojson`,
- * `.gpx`, `.kml`, and `.tcx` vault files as well as inline fenced ```` ```geojson ````
- * blocks inside Markdown notes, plus XML-to-GeoJSON conversion and persistence helpers.
+ * Pure-WebGL vector track and shape layer model (`GeoJsonLayer`) supporting standalone
+ * `.geojson`, `.gpx`, `.kml`, and `.tcx` vault files as well as inline fenced ```` ```geojson ````
+ * blocks inside Markdown notes, plus XML-to-GeoJSON conversion, bounds calculation, and
+ * serialized persistence helpers.
  */
 
-import * as leaflet from 'leaflet';
-import { type PathOptions } from 'leaflet';
-import 'leaflet-extra-markers';
-import 'leaflet-extra-markers/dist/css/leaflet.extra-markers.min.css';
 import * as toGeoJson from '@tmcw/togeojson';
-import {
-    type Feature,
-    type FeatureCollection,
-    type GeoJSON,
-    type Geometry,
-    type Position,
+import type {
+    Feature,
+    FeatureCollection,
+    GeoJSON,
+    Geometry,
+    Position,
 } from 'geojson';
 import { App, Notice, TFile } from 'obsidian';
 
@@ -26,6 +23,8 @@ import {
     type ResolvedFeatureStyle,
     sanitizeGoogleMapsUrl,
 } from 'src/cartography/geojsonStyleResolver';
+import { GeoLatLng, GeoLatLngBounds } from 'src/geo/latLng';
+import { type VectorPathStyle } from 'src/geo/pathStyle';
 import type MapViewPlugin from 'src/main';
 import * as regex from 'src/regex';
 import { isPathExcludedByPatterns, type PluginSettings } from 'src/settings';
@@ -45,22 +44,159 @@ export const GEOJSON_FILE_FILTER = ['gpx', 'geojson', 'kml', 'tcx'];
 export const GEOJSON_EVERYTHING = GEOJSON_FILE_FILTER.concat(['md']);
 
 /**
+ * Structural interface for a single editable vector layer convertible to GeoJSON.
+ */
+export interface GeoJsonConvertibleLayer {
+    /** Serialize this editable layer to a GeoJSON payload. */
+    toGeoJSON?: () => GeoJSON;
+}
+
+/**
+ * Structural interface for a composite group of editable child layers convertible to GeoJSON.
+ */
+export interface GeoJsonConvertibleGroup {
+    /** Iterate over child editable layers belonging to this group. */
+    eachLayer: (
+        fn: (child: GeoJsonConvertibleLayer | GeoJsonConvertibleGroup) => void,
+    ) => void;
+    /** Optional direct GeoJSON serializer on the group itself. */
+    toGeoJSON?: () => GeoJSON;
+}
+
+/**
+ * Normalize an arbitrary GeoJSON payload (`FeatureCollection`, `Feature`, bare `Geometry`,
+ * or `null`/`undefined`) into a valid RFC 7946 `FeatureCollection`.
+ * @param geojson Source GeoJSON document or geometry.
+ * @returns Equivalent `FeatureCollection` (empty collection when `geojson` is absent).
+ */
+export function normalizeToFeatureCollection(
+    geojson: GeoJSON | null | undefined,
+): FeatureCollection {
+    if (!geojson || typeof geojson !== 'object') {
+        return { type: 'FeatureCollection', features: [] };
+    }
+    if (geojson.type === 'FeatureCollection') {
+        return {
+            ...geojson,
+            type: 'FeatureCollection',
+            features: Array.isArray(geojson.features) ? geojson.features : [],
+        };
+    }
+    if (geojson.type === 'Feature') {
+        return {
+            type: 'FeatureCollection',
+            features: [geojson],
+        };
+    }
+    return {
+        type: 'FeatureCollection',
+        features: [
+            {
+                type: 'Feature',
+                geometry: geojson,
+                properties: {},
+            },
+        ],
+    };
+}
+
+/**
+ * Iteratively compute the WGS84 {@link GeoLatLngBounds} enclosing all finite coordinates
+ * inside a GeoJSON `FeatureCollection`, `Feature`, or `Geometry` (including arbitrarily
+ * deep `GeometryCollection` trees) without risking call-stack overflow.
+ * @param geojson Source GeoJSON payload.
+ * @returns Valid {@link GeoLatLngBounds}, or `null` when no finite coordinates exist.
+ */
+export function computeGeoJsonBounds(
+    geojson: GeoJSON | null | undefined,
+): GeoLatLngBounds | null {
+    if (!geojson || typeof geojson !== 'object') return null;
+
+    const bounds = new GeoLatLngBounds();
+    const geomStack: Geometry[] = [];
+    const visited = new Set<object>();
+
+    if (geojson.type === 'FeatureCollection') {
+        if (Array.isArray(geojson.features)) {
+            for (let i = geojson.features.length - 1; i >= 0; i--) {
+                const feat = geojson.features[i];
+                if (feat?.geometry && typeof feat.geometry === 'object') {
+                    geomStack.push(feat.geometry);
+                }
+            }
+        }
+    } else if (geojson.type === 'Feature') {
+        if (geojson.geometry && typeof geojson.geometry === 'object') {
+            geomStack.push(geojson.geometry);
+        }
+    } else {
+        geomStack.push(geojson);
+    }
+
+    while (geomStack.length > 0) {
+        const g = geomStack.pop();
+        if (!g || typeof g !== 'object' || visited.has(g)) continue;
+        visited.add(g);
+
+        if (g.type === 'GeometryCollection') {
+            if (Array.isArray(g.geometries)) {
+                for (let i = g.geometries.length - 1; i >= 0; i--) {
+                    const child = g.geometries[i];
+                    if (child && typeof child === 'object') {
+                        geomStack.push(child);
+                    }
+                }
+            }
+            continue;
+        }
+        if (!('coordinates' in g)) continue;
+
+        const coordStack: unknown[] = [g.coordinates];
+        while (coordStack.length > 0) {
+            const curr = coordStack.pop();
+            if (!Array.isArray(curr) || curr.length === 0) continue;
+            if (
+                typeof curr[0] === 'number' &&
+                typeof curr[1] === 'number' &&
+                Number.isFinite(curr[0]) &&
+                Number.isFinite(curr[1]) &&
+                curr[1] >= -90 &&
+                curr[1] <= 90 &&
+                curr[0] >= -360 &&
+                curr[0] <= 360
+            ) {
+                bounds.extend(new GeoLatLng(curr[1], curr[0]));
+                continue;
+            }
+            for (let i = curr.length - 1; i >= 0; i--) {
+                if (Array.isArray(curr[i])) {
+                    coordStack.push(curr[i]);
+                }
+            }
+        }
+    }
+
+    return bounds.isValid() ? bounds : null;
+}
+
+/**
  * Geographic vector layer representing a GeoJSON path, polygon, or feature collection.
- * Individual features within the GeoJSON are surfaced at interaction time via {@link GeoJsonFeatureHandle} instances.
+ * Pure data model rendered by `GeoJsonGpuLayer`; individual features are surfaced at
+ * interaction time via {@link GeoJsonFeatureHandle} instances.
  */
 export class GeoJsonLayer extends BaseGeoLayer {
-    /** Per-`MapContainer` Leaflet GeoJSON layers keyed by container numeric ID. */
-    public geoLayers: Map<number, leaflet.Layer> = new Map();
     /** Optional representative coordinate for the layer. */
-    public location: leaflet.LatLng;
-    /** Parsed GeoJSON payload rendered by Leaflet. */
+    public location: GeoLatLng | null = null;
+    /** Parsed GeoJSON payload (`FeatureCollection`, `Feature`, or `Geometry`). */
     public geojson: GeoJSON;
-    /** Leaflet vector styling options produced by {@link runDisplayRules}. */
-    public pathOptions: PathOptions = {};
+    /** Engine-agnostic vector styling options produced by {@link runDisplayRules}. */
+    public pathOptions: VectorPathStyle = {};
     /** Optional feature description extracted from GeoJSON `properties.desc`. */
     public text: string = '';
     /** Underlying source format class (`'geojson'` for editable JSON/inline blocks, `'gpx'` for XML track formats). */
     public sourceType: 'geojson' | 'gpx';
+
+    private _boundsSourceRef: GeoJSON | undefined = undefined;
 
     /**
      * Construct a new `GeoJsonLayer` backed by a vault file and compute its initial ID.
@@ -70,6 +206,24 @@ export class GeoJsonLayer extends BaseGeoLayer {
         super(file);
         this.layerType = 'geojson';
         this.generateId();
+    }
+
+    /**
+     * Normalized `FeatureCollection` view of {@link geojson} for GPU overlay ingestion.
+     * @returns RFC 7946 `FeatureCollection` containing all features in this layer.
+     */
+    get geojsonData(): FeatureCollection {
+        return normalizeToFeatureCollection(this.geojson);
+    }
+
+    /**
+     * Assign a `FeatureCollection` payload directly onto {@link geojson} and refresh cached bounds.
+     * @param value Updated `FeatureCollection` payload.
+     */
+    set geojsonData(value: FeatureCollection) {
+        this.geojson = value;
+        this._boundsSourceRef = value;
+        this.bounds = computeGeoJsonBounds(value) ?? undefined;
     }
 
     /**
@@ -84,37 +238,16 @@ export class GeoJsonLayer extends BaseGeoLayer {
     }
 
     /**
-     * Extract the southwest and northeast corners from the Leaflet layer for `mapContainerId`
-     * (or the first bounded Leaflet layer in {@link geoLayers} when `mapContainerId` is omitted).
-     * @param mapContainerId Optional `MapContainer.containerId` to resolve container-specific visibility/bounds.
-     * @returns A two-element `[southWest, northEast]` coordinate array when valid bounds exist, or an empty array otherwise.
+     * Compute (and cache per {@link geojson} reference) the WGS84 {@link GeoLatLngBounds}
+     * enclosing all finite coordinates in this layer.
+     * @returns Valid {@link GeoLatLngBounds}, or `null` when the layer contains no finite coordinates.
      */
-    getBounds(mapContainerId?: number): leaflet.LatLng[] {
-        if (!this.geoLayers || this.geoLayers.size === 0) {
-            return [];
+    getBounds(): GeoLatLngBounds | null {
+        if (this.geojson !== this._boundsSourceRef) {
+            this._boundsSourceRef = this.geojson;
+            this.bounds = computeGeoJsonBounds(this.geojson) ?? undefined;
         }
-        const candidates: leaflet.Layer[] = [];
-        if (mapContainerId !== undefined) {
-            const exact = this.geoLayers.get(mapContainerId);
-            if (exact) candidates.push(exact);
-        } else {
-            for (const layer of this.geoLayers.values()) {
-                candidates.push(layer);
-            }
-        }
-        for (const candidate of candidates) {
-            if (
-                candidate &&
-                'getBounds' in candidate &&
-                typeof candidate.getBounds === 'function'
-            ) {
-                const bounds = (candidate as leaflet.FeatureGroup).getBounds();
-                if (bounds?.isValid()) {
-                    return [bounds.getSouthWest(), bounds.getNorthEast()];
-                }
-            }
-        }
-        return [];
+        return this.bounds && this.bounds.isValid() ? this.bounds : null;
     }
 
     /**
@@ -133,12 +266,12 @@ export class GeoJsonLayer extends BaseGeoLayer {
     }
 
     /**
-     * Evaluate plugin display rules against this layer and store the resolved Leaflet {@link pathOptions}.
+     * Evaluate plugin display rules against this layer and store the resolved {@link pathOptions}.
      * @param plugin Active `MapViewPlugin` providing `displayRulesCache`.
      */
     runDisplayRules(plugin: MapViewPlugin) {
         const [_, pathOptions] = plugin.displayRulesCache.runOn(this);
-        this.pathOptions = pathOptions;
+        this.pathOptions = pathOptions ?? {};
     }
 
     /**
@@ -181,22 +314,20 @@ export type FileWithGeoJsons = {
  * files from displaying feature `#0`'s metadata or elevation profile when inspecting sibling features.
  */
 export class GeoJsonFeatureHandle extends BaseGeoLayer {
-    /** Unused per-container map (`null` because a feature handle references a single Leaflet sub-layer). */
-    public geoLayers: Map<number, leaflet.Layer> = null;
     /** Parent `GeoJsonLayer` owning the containing file and full GeoJSON document. */
     public parentLayer: GeoJsonLayer;
     /** The specific GeoJSON `Feature` represented by this handle. */
     public feature: Feature<Geometry>;
     /** Zero-based index of {@link feature} inside `parentLayer.geojson.features` (or `0` for standalone `Feature`). */
     public featureIndex: number;
-    /** Resolved display title for this feature (`name` → `title` → `feature_id` → filename). */
+    /** Resolved display title for this feature (`name` -> `title` -> `feature_id` -> filename). */
     public header: string;
-    /** Resolved description text for this feature (`desc` → `description`). */
+    /** Resolved description text for this feature (`desc` -> `description`). */
     public description: string;
     /** Representative WGS84 coordinate for copy-coords and Google Maps actions (lazily resolved when deferred). */
-    private _location: leaflet.LatLng | null = null;
+    private _location: GeoLatLng | null = null;
     private _locationResolved = false;
-    private _locationResolver: (() => leaflet.LatLng | null) | null = null;
+    private _locationResolver: (() => GeoLatLng | null) | null = null;
     /** Optional epistemic/evidence tier badge (e.g. `'[EVIDENCE]'`, `'[INFERENCE]'`, `'[GAP]'`). */
     public evidenceTier: string;
     /** Optional unmodeled metrology/fieldwork residue note (`properties.unmodeled_residue`). */
@@ -207,9 +338,9 @@ export class GeoJsonFeatureHandle extends BaseGeoLayer {
     public resolvedStyle: ResolvedFeatureStyle | null;
 
     /**
-     * Construct a per-feature popup/inspection handle for a GeoJSON sub-layer.
+     * Construct a per-feature popup/inspection handle for a GeoJSON feature.
      * @param parentLayer Owning `GeoJsonLayer`.
-     * @param feature Specific GeoJSON `Feature` bound to the sub-layer.
+     * @param feature Specific GeoJSON `Feature` bound to the handle.
      * @param featureIndex Zero-based index of `feature` within the parent collection.
      * @param location Representative geographic anchor coordinate, a lazy resolver callback, or `null` if unavailable.
      * @param resolvedStyle Optional resolved cartographic style for the feature.
@@ -218,7 +349,7 @@ export class GeoJsonFeatureHandle extends BaseGeoLayer {
         parentLayer: GeoJsonLayer,
         feature: Feature<Geometry>,
         featureIndex: number,
-        location: leaflet.LatLng | (() => leaflet.LatLng | null) | null = null,
+        location: GeoLatLng | (() => GeoLatLng | null) | null = null,
         resolvedStyle: ResolvedFeatureStyle | null = null,
     ) {
         super(parentLayer.file);
@@ -265,9 +396,9 @@ export class GeoJsonFeatureHandle extends BaseGeoLayer {
      * Representative WGS84 coordinate for copy-coords and Google Maps actions.
      * Evaluates a deferred resolver at most once on first read so dense MultiPolygons
      * do not pay eager bounds-traversal costs at layer mount time.
-     * @returns Representative `leaflet.LatLng`, or `null` if unavailable.
+     * @returns Representative {@link GeoLatLng}, or `null` if unavailable.
      */
-    get location(): leaflet.LatLng | null {
+    get location(): GeoLatLng | null {
         if (!this._locationResolved && this._locationResolver) {
             this._locationResolved = true;
             try {
@@ -284,7 +415,7 @@ export class GeoJsonFeatureHandle extends BaseGeoLayer {
      * Override this feature's representative coordinate directly, clearing any pending lazy resolver.
      * @param value Explicit representative coordinate, or `null` to clear.
      */
-    set location(value: leaflet.LatLng | null) {
+    set location(value: GeoLatLng | null) {
         this._location = value;
         this._locationResolved = true;
         this._locationResolver = null;
@@ -298,11 +429,17 @@ export class GeoJsonFeatureHandle extends BaseGeoLayer {
     }
 
     /**
-     * Return this feature's representative coordinate when available.
-     * @returns Single-element `[location]` array, or `[]` when no representative coordinate exists.
+     * Compute the WGS84 {@link GeoLatLngBounds} for this feature (falling back to {@link location}).
+     * @returns Valid {@link GeoLatLngBounds}, or `null` when no coordinate exists.
      */
-    getBounds(): leaflet.LatLng[] {
-        return this.location ? [this.location] : [];
+    getBounds(): GeoLatLngBounds | null {
+        const featureBounds = computeGeoJsonBounds(this.feature);
+        if (featureBounds) {
+            return featureBounds;
+        }
+        return this.location && GeoLatLng.isFinite(this.location)
+            ? new GeoLatLngBounds(this.location, this.location)
+            : null;
     }
 
     /**
@@ -324,11 +461,11 @@ export class GeoJsonFeatureHandle extends BaseGeoLayer {
  * `Geometry` (including deeply nested `GeometryCollection`s) without risking call-stack overflow
  * or scanning thousands of vertices.
  * @param geometry Source GeoJSON geometry to inspect.
- * @returns First finite `leaflet.LatLng` coordinate, or `null` if none exists.
+ * @returns First finite {@link GeoLatLng} coordinate, or `null` if none exists.
  */
 export function extractFirstFiniteGeoJsonCoord(
     geometry: Geometry | null | undefined,
-): leaflet.LatLng | null {
+): GeoLatLng | null {
     if (!geometry || typeof geometry !== 'object') return null;
     const geomStack: Geometry[] = [geometry];
     const visited = new Set<object>();
@@ -362,7 +499,7 @@ export function extractFirstFiniteGeoJsonCoord(
                 curr[0] >= -360 &&
                 curr[0] <= 360
             ) {
-                return leaflet.latLng(curr[1], curr[0]);
+                return new GeoLatLng(curr[1], curr[0]);
             }
             for (let i = curr.length - 1; i >= 0; i--) {
                 if (Array.isArray(curr[i])) {
@@ -377,8 +514,8 @@ export function extractFirstFiniteGeoJsonCoord(
 /**
  * Iteratively verify that a GeoJSON `Geometry` (including arbitrarily deep `GeometryCollection`
  * trees) contains only recognized RFC 7946 geometry types with non-empty, finite `[lng, lat]`
- * coordinate tuples so passing the parent feature to `leaflet.geoJSON` can never throw
- * `Invalid GeoJSON object` or produce `NaN` projections.
+ * coordinate tuples so passing the parent feature to MapLibre GL or vector serializers can never
+ * throw or produce `NaN` projections.
  *
  * @param geometry Candidate GeoJSON geometry object (or `null`/`undefined`).
  * @returns `true` if every leaf geometry is a recognized type with finite coordinates and at least one coordinate exists; otherwise `false`.
@@ -476,7 +613,7 @@ const fileWriteQueues = new Map<string, Promise<unknown>>();
 
 /**
  * Serialize asynchronous vault writes targeting the same file path so overlapping
- * `pm:edit` or `appendFeatureToGeoJsonFile` operations execute strictly in order.
+ * edit or `appendFeatureToGeoJsonFile` operations execute strictly in order.
  * @param filePath Vault file path used as the serialization lock key.
  * @param task Async read-modify-write callback.
  * @returns Promise resolving to the callback's return value.
@@ -508,7 +645,7 @@ function withFileWriteLock<T>(
  * by the edit.
  * @param originalGeoJson Existing parsed GeoJSON document (`FeatureCollection` or `Feature`).
  * @param featureIndex Zero-based index of the edited feature inside `FeatureCollection.features`.
- * @param updatedFeature GeoJSON `Feature` produced by Leaflet `layer.toGeoJSON()`.
+ * @param updatedFeature Edited GeoJSON `Feature`.
  * @returns New GeoJSON object with only the targeted feature's geometry/properties updated.
  * @throws When `originalGeoJson` is missing/unsupported or `featureIndex` is out of range.
  */
@@ -581,37 +718,48 @@ export function spliceEditedFeature(
 }
 
 /**
- * Reconstruct a complete GeoJSON `Feature` from an edited Leaflet child layer, properly
- * preserving parent `MultiPoint` and `GeometryCollection` geometries when a user drags
- * or edits one child sub-layer.
+ * Type guard checking whether an object exposes an `eachLayer` group iterator.
+ * @param value Candidate layer or group.
+ * @returns `true` if `value` implements {@link GeoJsonConvertibleGroup}.
+ */
+function isConvertibleGroup(value: unknown): value is GeoJsonConvertibleGroup {
+    return (
+        Boolean(value) &&
+        typeof value === 'object' &&
+        'eachLayer' in (value as Record<string, unknown>) &&
+        typeof (value as GeoJsonConvertibleGroup).eachLayer === 'function'
+    );
+}
+
+/**
+ * Reconstruct a complete GeoJSON `Feature` from an edited vector child layer or GeoJSON feature,
+ * properly preserving parent `MultiPoint` and `GeometryCollection` geometries when a user drags
+ * or edits one child sub-geometry.
  *
  * Returns `null` if the edited layer cannot safely reconstruct the original geometry type
  * (preventing silent replacement of a `MultiPoint` or `GeometryCollection` by a single child).
- * @param editedLayer Leaflet layer emitted by Geoman `pm:edit`.
+ * @param editedLayer Edited layer exposing `toGeoJSON()` or a direct GeoJSON `Feature`.
  * @param originalFeature Original GeoJSON `Feature` at `featureIndex` before editing.
- * @param parentFeatureGroup Parent Leaflet `LayerGroup` owning all child layers of `originalFeature` (required for `MultiPoint` / `GeometryCollection`).
+ * @param parentFeatureGroup Parent group owning all child layers of `originalFeature` (required for `MultiPoint` / `GeometryCollection`).
  * @returns Reconstructed `Feature<Geometry>`, or `null` if unsafe to serialize.
  */
 export function reconstructEditedFeature(
-    editedLayer: leaflet.Layer,
+    editedLayer: GeoJsonConvertibleLayer | Feature<Geometry>,
     originalFeature: Feature<Geometry> | undefined,
-    parentFeatureGroup?: leaflet.LayerGroup,
+    parentFeatureGroup?: GeoJsonConvertibleGroup,
 ): Feature<Geometry> | null {
     const origType = originalFeature?.geometry?.type;
-    const toGeoJsonLayer = editedLayer as leaflet.Layer & {
-        toGeoJSON?: () => Feature<Geometry>;
-    };
 
     if (origType === 'MultiPoint') {
         if (!parentFeatureGroup) return null;
         const coordinates: Position[] = [];
         parentFeatureGroup.eachLayer((child) => {
-            const c = child as leaflet.Layer & {
-                toGeoJSON?: () => Feature<Geometry>;
-            };
-            if (typeof c.toGeoJSON === 'function') {
-                const feat = c.toGeoJSON();
-                if (feat?.geometry?.type === 'Point') {
+            if (typeof child.toGeoJSON === 'function') {
+                const feat = child.toGeoJSON();
+                if (
+                    feat?.type === 'Feature' &&
+                    feat.geometry?.type === 'Point'
+                ) {
                     coordinates.push(feat.geometry.coordinates);
                 }
             }
@@ -630,27 +778,21 @@ export function reconstructEditedFeature(
     if (origType === 'GeometryCollection') {
         if (!parentFeatureGroup) return null;
         const geometries: Geometry[] = [];
-        const collectGeoms = (group: leaflet.LayerGroup) => {
+        const collectGeoms = (group: GeoJsonConvertibleGroup) => {
             group.eachLayer((child) => {
-                if (child instanceof leaflet.LayerGroup) {
-                    const cGeo = child as leaflet.LayerGroup & {
-                        toGeoJSON?: () => GeoJSON;
-                    };
-                    if (typeof cGeo.toGeoJSON === 'function') {
-                        const gj = cGeo.toGeoJSON();
+                if (isConvertibleGroup(child)) {
+                    if (typeof child.toGeoJSON === 'function') {
+                        const gj = child.toGeoJSON();
                         if (gj?.type === 'Feature' && gj.geometry) {
                             geometries.push(gj.geometry);
                             return;
                         }
                     }
                     collectGeoms(child);
-                } else {
-                    const c = child as leaflet.Layer & {
-                        toGeoJSON?: () => Feature<Geometry>;
-                    };
-                    if (typeof c.toGeoJSON === 'function') {
-                        const feat = c.toGeoJSON();
-                        if (feat?.geometry) geometries.push(feat.geometry);
+                } else if (typeof child.toGeoJSON === 'function') {
+                    const feat = child.toGeoJSON();
+                    if (feat?.type === 'Feature' && feat.geometry) {
+                        geometries.push(feat.geometry);
                     }
                 }
             });
@@ -676,10 +818,22 @@ export function reconstructEditedFeature(
         };
     }
 
-    if (typeof toGeoJsonLayer.toGeoJSON !== 'function') {
+    if (
+        'type' in editedLayer &&
+        editedLayer.type === 'Feature' &&
+        'geometry' in editedLayer &&
+        editedLayer.geometry
+    ) {
+        return editedLayer;
+    }
+
+    if (
+        !('toGeoJSON' in editedLayer) ||
+        typeof editedLayer.toGeoJSON !== 'function'
+    ) {
         return null;
     }
-    const serialized = toGeoJsonLayer.toGeoJSON();
+    const serialized = editedLayer.toGeoJSON();
     if (!serialized || serialized.type !== 'Feature' || !serialized.geometry) {
         return null;
     }
@@ -1094,3 +1248,6 @@ export async function editGeoJson(
         }
     });
 }
+
+/** Alias for {@link editGeoJson} persisting GeoJSON feature/document edits to disk. */
+export const saveGeoJsonEdit = editGeoJson;

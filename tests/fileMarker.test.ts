@@ -1,11 +1,12 @@
-import * as leaflet from 'leaflet';
 import { getAllTags } from 'obsidian';
 import { verifyLocation } from 'src/baseGeoLayer';
 import {
+    FileMarker,
     getFrontMatterLocation,
     getMarkersFromFileContent,
     matchInlineLocation,
 } from 'src/fileMarker';
+import { GeoLatLng } from 'src/geo/latLng';
 import type { PluginSettings } from 'src/settings';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { makeApp, makeFile } from './testHelpers';
@@ -31,45 +32,68 @@ const defaultSettings = {
 
 describe('verifyLocation', () => {
     it('accepts a typical valid location', () => {
-        expect(() =>
-            verifyLocation(new leaflet.LatLng(32.0, 35.0)),
-        ).not.toThrow();
+        expect(() => verifyLocation(new GeoLatLng(32.0, 35.0))).not.toThrow();
     });
 
     it('accepts edge-case lat = 90', () => {
-        expect(() => verifyLocation(new leaflet.LatLng(90, 0))).not.toThrow();
+        expect(() => verifyLocation(new GeoLatLng(90, 0))).not.toThrow();
     });
 
     it('accepts edge-case lat = -90', () => {
-        expect(() => verifyLocation(new leaflet.LatLng(-90, 0))).not.toThrow();
+        expect(() => verifyLocation(new GeoLatLng(-90, 0))).not.toThrow();
     });
 
     it('accepts edge-case lng = 180', () => {
-        expect(() => verifyLocation(new leaflet.LatLng(0, 180))).not.toThrow();
+        expect(() => verifyLocation(new GeoLatLng(0, 180))).not.toThrow();
     });
 
     it('accepts edge-case lng = -180', () => {
-        expect(() => verifyLocation(new leaflet.LatLng(0, -180))).not.toThrow();
+        expect(() => verifyLocation(new GeoLatLng(0, -180))).not.toThrow();
     });
 
     it('throws for lat > 90', () => {
-        expect(() => verifyLocation(new leaflet.LatLng(90.001, 0))).toThrow(
-            /Lat/,
-        );
+        expect(() => verifyLocation(new GeoLatLng(90.001, 0))).toThrow(/Lat/);
     });
 
     it('throws for lat < -90', () => {
-        expect(() => verifyLocation(new leaflet.LatLng(-91, 0))).toThrow(/Lat/);
+        expect(() => verifyLocation(new GeoLatLng(-91, 0))).toThrow(/Lat/);
     });
 
     it('throws for lng > 180', () => {
-        expect(() => verifyLocation(new leaflet.LatLng(0, 181))).toThrow(/Lng/);
+        expect(() => verifyLocation(new GeoLatLng(0, 181))).toThrow(/Lng/);
     });
 
     it('throws for lng < -180', () => {
-        expect(() => verifyLocation(new leaflet.LatLng(0, -181))).toThrow(
-            /Lng/,
-        );
+        expect(() => verifyLocation(new GeoLatLng(0, -181))).toThrow(/Lng/);
+    });
+
+    it('computes single-point GeoLatLngBounds and pure display-rule options on FileMarker', () => {
+        const marker = new FileMarker(makeFile(), new GeoLatLng(32.5, 35.5));
+        const bounds = marker.getBounds();
+        expect(bounds).not.toBeNull();
+        expect(bounds!.isValid()).toBe(true);
+        expect(bounds!.getSouthWest().lat).toBeCloseTo(32.5);
+        expect(bounds!.getNorthEast().lng).toBeCloseTo(35.5);
+
+        const mockPlugin = {
+            displayRulesCache: {
+                runOn: vi.fn().mockReturnValue([
+                    {
+                        shape: 'square',
+                        markerColor: 'red',
+                        icon: 'fa-star',
+                        opacity: 0.75,
+                    },
+                    {},
+                    [{ badge: '★', backColor: 'gold' }],
+                ]),
+            },
+        } as any;
+        marker.runDisplayRules(mockPlugin);
+        expect(marker.icon?.shape).toBe('square');
+        expect(marker.icon?.markerColor).toBe('red');
+        expect(marker.badgeOptions).toHaveLength(1);
+        expect(marker.opacity).toBe(0.75);
     });
 });
 

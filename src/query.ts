@@ -8,10 +8,10 @@
 
 import * as parser from 'boon-js';
 import type { Feature, Geometry } from 'geojson';
-import * as leaflet from 'leaflet';
 import { App } from 'obsidian';
 import { BaseGeoLayer } from 'src/baseGeoLayer';
 import { isLayerLinkedFrom } from 'src/fileMarker';
+import { geoLatLng, type LatLngInput } from 'src/geo/latLng';
 import { GeoJsonFeatureHandle, GeoJsonLayer } from 'src/geojsonLayer';
 import { checkTagPatternMatch } from 'src/markerIcons';
 import * as regex from 'src/regex';
@@ -250,7 +250,7 @@ export class Query {
      * - `path:` — case-insensitive substring against `layer.file.path`
      * - `heading:` — exact case-insensitive match against `layer.fileHeading.heading` (unescaping `\"` and `\\`)
      * - `linkedto:` / `linkedfrom:` — Obsidian metadata link traversal (`linkedfrom:` also includes the source file itself)
-     * - `distancefrom:[lat,lng]<radius(km|mi|ft|m)` — spherical distance check via Leaflet `distanceTo`
+     * - `distancefrom:[lat,lng]<radius(km|mi|ft|m)` — spherical Haversine distance check via `GeoLatLng.distanceTo`
      * - `lines:from-to` — inclusive 0-based `layer.fileLine` range check
      * - `geom:polygon|line|point` — geometry class filter for GeoJSON features and point markers
      * - `[prop:val]` — frontmatter or GeoJSON `feature.properties` existence, substring, or exact (quoted) match
@@ -355,13 +355,10 @@ export class Query {
                         : radius;
             const location =
                 'location' in layer
-                    ? (layer as { location?: leaflet.LatLngExpression })
-                          .location
+                    ? (layer as { location?: LatLngInput }).location
                     : undefined;
             if (!location) return false;
-            return (
-                leaflet.latLng(lat, lng).distanceTo(location) <= radiusMeters
-            );
+            return geoLatLng(lat, lng).distanceTo(location) <= radiusMeters;
         } else if (value.startsWith('lines:')) {
             const linesQueryMatch = value.match(/(lines:)([0-9]+)-([0-9]+)/);
             if (linesQueryMatch && linesQueryMatch.length === 4) {

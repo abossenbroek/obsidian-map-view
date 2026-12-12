@@ -1,6 +1,6 @@
-import * as leaflet from 'leaflet';
 import { App, TFile } from 'obsidian';
 import { FileMarker } from 'src/fileMarker';
+import { GeoLatLng } from 'src/geo/latLng';
 import {
     appendPinToContent,
     buildEmbeddedListMapCodeBlock,
@@ -84,7 +84,7 @@ describe('pinListUtils — Markdown pin-list formatting & parsing', () => {
         const updated = replacePinInContent(
             content,
             1,
-            new leaflet.LatLng(-26.5123, 29.1876),
+            new GeoLatLng(-26.5123, 29.1876),
             {
                 lat: -26.5125,
                 lng: 29.1879,
@@ -102,7 +102,7 @@ describe('pinListUtils — Markdown pin-list formatting & parsing', () => {
         const deleted = deletePinInContent(
             updated?.updatedContent ?? '',
             2,
-            new leaflet.LatLng(-26.5125, 29.1879),
+            new GeoLatLng(-26.5125, 29.1879),
         );
         expect(deleted).not.toBeNull();
         expect(deleted?.updatedContent).toBe(
@@ -184,7 +184,7 @@ describe('pinListUtils — Markdown pin-list formatting & parsing', () => {
         file.name = 'Drive.md';
         file.basename = 'Drive';
 
-        const m1 = new FileMarker(file, new leaflet.LatLng(-26.51, 29.18));
+        const m1 = new FileMarker(file, new GeoLatLng(-26.51, 29.18));
         m1.fileHeading = {
             heading: 'Drive Log — R546',
             level: 2,
@@ -193,7 +193,7 @@ describe('pinListUtils — Markdown pin-list formatting & parsing', () => {
                 end: { line: 3, col: 20, offset: 40 },
             },
         };
-        const m2 = new FileMarker(file, new leaflet.LatLng(-26.55, 29.12));
+        const m2 = new FileMarker(file, new GeoLatLng(-26.55, 29.12));
         m2.fileHeading = {
             heading: 'Other Stops',
             level: 2,
@@ -217,7 +217,7 @@ describe('pinListUtils — Markdown pin-list formatting & parsing', () => {
         const res = replacePinInContent(
             line,
             0,
-            new leaflet.LatLng(-26.5, 29.1),
+            new GeoLatLng(-26.5, 29.1),
             {
                 lat: -26.5001,
                 lng: 29.1001,
@@ -242,7 +242,7 @@ describe('pinListUtils — Markdown pin-list formatting & parsing', () => {
         const res = replacePinInContent(
             content,
             1,
-            new leaflet.LatLng(-26.51234, 29.18764),
+            new GeoLatLng(-26.51234, 29.18764),
             {
                 lat: -26.51235,
                 lng: 29.18765,
@@ -290,7 +290,7 @@ describe('pinListUtils — Markdown pin-list formatting & parsing', () => {
         file.name = 'Day1.md';
         file.basename = 'Day1';
 
-        const m = new FileMarker(file, new leaflet.LatLng(-26.51, 29.18));
+        const m = new FileMarker(file, new GeoLatLng(-26.51, 29.18));
         m.fileHeading = {
             heading: 'Day "One" Stops',
             level: 2,
@@ -323,12 +323,12 @@ describe('pinListUtils — Markdown pin-list formatting & parsing', () => {
         file.name = 'Drive.md';
         file.basename = 'Drive';
 
-        const a = new FileMarker(file, new leaflet.LatLng(-26.51, 29.18));
+        const a = new FileMarker(file, new GeoLatLng(-26.51, 29.18));
         a.fileLine = 2;
         a.inlineTags = ['#vantage'];
         a.tags = ['#vantage', '#fieldwork'];
 
-        const b = new FileMarker(file, new leaflet.LatLng(-26.51, 29.18));
+        const b = new FileMarker(file, new GeoLatLng(-26.51, 29.18));
         b.fileLine = 2;
         b.inlineTags = ['#vantage', '#plume'];
         b.tags = ['#vantage', '#plume', '#fieldwork'];
@@ -346,7 +346,7 @@ describe('pinListUtils — Markdown pin-list formatting & parsing', () => {
         const res0 = replacePinInContent(
             content,
             undefined,
-            new leaflet.LatLng(-26.512345, 29.187654),
+            new GeoLatLng(-26.512345, 29.187654),
             {
                 lat: -26.512345,
                 lng: 29.187654,
@@ -362,7 +362,7 @@ describe('pinListUtils — Markdown pin-list formatting & parsing', () => {
         const resB = replacePinInContent(
             content,
             0,
-            new leaflet.LatLng(-26.512345, 29.187654),
+            new GeoLatLng(-26.512345, 29.187654),
             {
                 lat: -26.512345,
                 lng: 29.187654,
@@ -380,7 +380,7 @@ describe('pinListUtils — Markdown pin-list formatting & parsing', () => {
         const resShrink = replacePinInContent(
             content,
             10,
-            new leaflet.LatLng(-26.512345, 29.187654),
+            new GeoLatLng(-26.512345, 29.187654),
             {
                 lat: -26.512345,
                 lng: 29.187654,
@@ -414,7 +414,7 @@ describe('pinListUtils — Markdown pin-list formatting & parsing', () => {
         const del = deletePinInContent(
             indented,
             0,
-            new leaflet.LatLng(-26.5, 29.1),
+            new GeoLatLng(-26.5, 29.1),
             'A',
         );
         expect(del?.updatedContent).toBe(
@@ -427,8 +427,8 @@ describe('pinListUtils — Markdown pin-list formatting & parsing', () => {
         const res = updatePinCoordsInContent(
             line,
             0,
-            new leaflet.LatLng(-26.51, 29.18),
-            new leaflet.LatLng(-26.52, 29.19),
+            new GeoLatLng(-26.51, 29.18),
+            new GeoLatLng(-26.52, 29.19),
             'Old',
         );
         expect(res?.updatedContent).toBe(
@@ -443,7 +443,7 @@ describe('pinListUtils — Markdown pin-list formatting & parsing', () => {
         file.name = 'Tags.md';
         file.basename = 'Tags';
 
-        const m = new FileMarker(file, new leaflet.LatLng(-26.51, 29.18));
+        const m = new FileMarker(file, new GeoLatLng(-26.51, 29.18));
         m.fileHeading = {
             heading: 'Stops tag:#fieldwork',
             level: 2,

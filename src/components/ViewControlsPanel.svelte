@@ -1,5 +1,5 @@
 <script lang="ts">
-    import { untrack, onMount } from 'svelte';
+    import { untrack } from 'svelte';
     import { Notice, App, setIcon, TFile, type HeadingCache } from 'obsidian';
     import {
         inferStyleCategory,
@@ -11,8 +11,6 @@
     import MapViewPlugin from '../main';
     import ViewCollapsibleSection from './ViewCollapsibleSection.svelte';
     import QueryTextField from './QueryTextField.svelte';
-    import { SvelteModal } from 'src/svelte';
-    import TextBoxDialog from './TextBoxDialog.svelte';
     import { SimpleInputSuggest } from '../simpleInputSuggest';
     import {
         type MapState,
@@ -124,6 +122,17 @@
         previousState = copyState(snapshot);
     });
 
+    type ViewEditDrawHooks = {
+        setEditDrawStyle?: (options: {
+            color: string;
+            fillColor: string;
+            fillOpacity: number;
+            weight: number;
+        }) => void;
+        setEditSnapDistance?: (snapDistance: number) => void;
+        disableActiveDraw?: () => void;
+    };
+
     $effect(() => {
         editModeTools.noteHeading = noteHeading;
         editModeTools.tags = editTags;
@@ -143,16 +152,15 @@
         if (!editFovDrawMode || !mapState?.editMode) {
             view?.cancelFovDraw?.();
         }
-        if (view?.display?.map?.pm) {
-            view.display.map.pm.setGlobalOptions({
-                pathOptions: {
-                    color: editStrokeColor,
-                    fillColor: editStrokeColor,
-                    fillOpacity: 0.14,
-                    weight: 2.5,
-                },
-            });
-        }
+        const drawHooks = view as
+            | (MapContainer & ViewEditDrawHooks)
+            | undefined;
+        drawHooks?.setEditDrawStyle?.({
+            color: editStrokeColor,
+            fillColor: editStrokeColor,
+            fillOpacity: 0.14,
+            weight: 2.5,
+        });
     });
 
     $effect(() => {
@@ -896,7 +904,12 @@
                                     editFovDrawMode = !editFovDrawMode;
                                     if (editFovDrawMode) {
                                         mapState.editMode = true;
-                                        view?.display?.map?.pm?.disableDraw();
+                                        (
+                                            view as
+                                                | (MapContainer &
+                                                      ViewEditDrawHooks)
+                                                | undefined
+                                        )?.disableActiveDraw?.();
                                     }
                                 }}
                             >

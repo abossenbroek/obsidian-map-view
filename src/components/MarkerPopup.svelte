@@ -26,7 +26,7 @@
     } from './ElevationProfile.svelte';
     import * as utils from '../utils';
     import * as consts from '../consts';
-    import * as leaflet from 'leaflet';
+    import { type GeoLatLng } from '../geo/latLng';
 
     let {
         plugin,
@@ -34,7 +34,8 @@
         settings,
         view,
         layer,
-        leafletLayer,
+        onOpenMenu,
+        anchorElement,
         doClose,
         onScrubCoord,
     } = $props<{
@@ -43,7 +44,8 @@
         settings: PluginSettings;
         view: MapContainer;
         layer: BaseGeoLayer;
-        leafletLayer: leaflet.Layer;
+        onOpenMenu?: (ev: MouseEvent) => void;
+        anchorElement?: HTMLElement | null;
         doClose: () => void;
         onScrubCoord?: (coord: ElevationScrubCoord | null) => void;
     }>();
@@ -57,7 +59,7 @@
     let evidenceTier = $state('');
     let unmodeledResidue = $state('');
     let metadataChips = $state<MetadataChip[]>([]);
-    let coords = $state<leaflet.LatLng | null>(null);
+    let coords = $state<GeoLatLng | null>(null);
     let googleMapsUrl = $state('');
 
     let showSubHeader: boolean = $state(false);
@@ -228,7 +230,9 @@
             header = layer.header;
             coords = layer.location ?? null;
         } else if (layer instanceof FloatingPath) {
-            header = `Routing with ${layer.routingResult.profileUsed}`;
+            header = layer.routingResult
+                ? `Routing with ${layer.routingResult.profileUsed}`
+                : layer.header || 'Route';
             elevationSamples = extractElevationSamplesFromPositions(
                 extractLinePositions(layer.geojson),
             );
@@ -340,13 +344,12 @@
     });
 
     function openMenu(ev: MouseEvent) {
-        const markerElement = (
-            leafletLayer as leaflet.Layer & {
-                getElement?: () => HTMLElement | undefined;
-            }
-        ).getElement?.();
-        if (markerElement) {
-            markerElement.dispatchEvent(
+        if (onOpenMenu) {
+            onOpenMenu(ev);
+            return;
+        }
+        if (anchorElement) {
+            anchorElement.dispatchEvent(
                 new MouseEvent('contextmenu', {
                     bubbles: true,
                     cancelable: true,

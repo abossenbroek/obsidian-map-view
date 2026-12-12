@@ -114,7 +114,7 @@ export class MiniMapView extends BaseMapView {
     async onFileOpen(file: TFile) {
         if (!this.contentEl.isShown) return;
         await super.onFileOpen(file);
-        this.mapContainer.display.mapDiv.setCssProps({
+        this.mapContainer.display.mapDiv?.setCssProps({
             visibility: file ? 'visible' : 'hidden',
         });
     }

@@ -5,74 +5,56 @@ import type {
     MultiPolygon,
     Polygon,
 } from 'geojson';
-import * as leaflet from 'leaflet';
 import { App } from 'obsidian';
-import {
-    computePolylineArrowPlacements,
-    createFlowArrowDecorator,
-} from 'src/cartography/arrowDecorators';
+import type { ClusterPickerItem } from 'src/cartography/clusterPickerTypes';
 import { type FillPatternType } from 'src/cartography/geojsonStyleResolver';
+import {
+    GEOJSON_GPU_LAYER_IDS,
+    GEOJSON_GPU_SOURCE_IDS,
+} from 'src/engine/geojsonGpuLayer';
+import { OVERLAY_ANCHOR_LAYER_ID } from 'src/engine/mapEngine';
+import { GPU_SOURCE_IDS } from 'src/engine/markerClusterGpuLayer';
+import {
+    ProceduralHatchLayer,
+    triangulatePolygonWithHoles,
+} from 'src/engine/proceduralHatchLayer';
 import { FileMarker } from 'src/fileMarker';
+import { GeoLatLng } from 'src/geo/latLng';
 import { buildGeoJsonLayers, GeoJsonLayer } from 'src/geojsonLayer';
+import { LayerCache } from 'src/layerCache';
 import type MapViewPlugin from 'src/main';
-import { DEFAULT_SETTINGS, type PluginSettings } from 'src/settings';
-import { describe, expect, it, vi } from 'vitest';
-import { makeApp, makeFile } from './testHelpers';
+import {
+    DEFAULT_SETTINGS,
+    type PluginSettings,
+    type TileSource,
+} from 'src/settings';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createMockMapLibreFactory, makeApp, makeFile } from './testHelpers';
 
-const { hasTileMock, saveDownloadedTileMock, registerToLocationUpdatesMock } =
-    vi.hoisted(() => ({
-        hasTileMock: vi.fn<() => Promise<boolean>>(async () => false),
-        saveDownloadedTileMock: vi.fn(),
-        registerToLocationUpdatesMock: vi.fn(),
-    }));
+const { registerToLocationUpdatesMock, mapLibreFactory } = vi.hoisted(() => ({
+    registerToLocationUpdatesMock: vi.fn(),
+    mapLibreFactory: {
+        current: null as ReturnType<typeof createMockMapLibreFactory> | null,
+    },
+}));
 
-vi.mock('leaflet.offline', async (importOriginal) => {
-    const actual = await importOriginal<typeof import('leaflet.offline')>();
-    return {
-        ...actual,
-        hasTile: () => hasTileMock(),
-        tileLayerOffline: () => {
-            const layer = leaflet.gridLayer();
-            (layer as any)._getStorageKey = () => 'tile-key';
-            return layer;
+vi.mock('maplibre-gl', () => ({
+    default: {
+        Map: function MockMap(options: any) {
+            if (!mapLibreFactory.current) {
+                mapLibreFactory.current = createMockMapLibreFactory();
+            }
+            return mapLibreFactory.current.mapFactory(options);
         },
-    };
-});
-vi.mock('leaflet', async (importOriginal) => {
-    const actual = await importOriginal<typeof import('leaflet')>();
-    class MockMarkerClusterGroup extends actual.LayerGroup {
-        clusterOptions: Record<string, unknown>;
-        constructor(opts: Record<string, unknown> = {}) {
-            super();
-            this.clusterOptions = opts;
-        }
-        addLayers(layers: leaflet.Layer[]) {
-            for (const l of layers) this.addLayer(l);
-            return this;
-        }
-        removeLayers(layers: leaflet.Layer[]) {
-            for (const l of layers) this.removeLayer(l);
-            return this;
-        }
-    }
-    if (!(actual.Map.prototype as any).pm) {
-        (actual.Map.prototype as any).pm = {
-            setGlobalOptions: vi.fn(),
-            addControls: vi.fn(),
-            removeControls: vi.fn(),
-            disableDraw: vi.fn(),
-        };
-    }
-    return {
-        ...actual,
-        MarkerClusterGroup: MockMarkerClusterGroup,
-    };
-});
-vi.mock('leaflet.markercluster', () => ({}));
-vi.mock('leaflet-fullscreen', () => ({}));
+        addProtocol: vi.fn(),
+        removeProtocol: vi.fn(),
+    },
+    addProtocol: vi.fn(),
+    removeProtocol: vi.fn(),
+}));
 vi.mock('src/offlineTiles.svelte', () => ({
     openManagerDialog: vi.fn(),
-    saveDownloadedTile: saveDownloadedTileMock,
+    saveDownloadedTile: vi.fn(),
 }));
 vi.mock('src/components/MarkerPopup.svelte', () => ({ default: {} }));
 vi.mock('src/components/CartographicLegend.svelte', () => ({ default: {} }));
@@ -111,7 +93,8 @@ vi.mock('src/viewControls', () => ({
             return document.createElement('div');
         }
         onRemove() {}
-        update() {}
+        updateEntries() {}
+        setVisible() {}
     },
     LockControl: class {
         onAdd() {
@@ -149,19 +132,27 @@ vi.mock('src/viewControls', () => ({
         updateControlsToState() {}
         reload() {}
         refreshLayerSummaries() {}
+        destroy() {}
     },
 }));
 vi.mock('src/pinDropController', () => ({
     PinDropController: class {
         attachToMap() {}
         destroy() {}
+        hasActiveSession() {
+            return false;
+        }
         shouldSuppressContextMenu() {
             return false;
         }
     },
 }));
 vi.mock('src/realTimeLocation', () => ({
-    getAccuracyVisualStyle: vi.fn(),
+    getAccuracyVisualStyle: vi.fn(() => ({
+        color: '#2563eb',
+        label: 'High',
+        fillOpacity: 0.14,
+    })),
     isSame: vi.fn(() => false),
     registerToLocationUpdates: registerToLocationUpdatesMock,
     unregisterLocationUpdates: vi.fn(),
@@ -175,58 +166,23 @@ const EMBALENHLE_COORDS: [number, number] = [-26.546, 29.081];
 const SECUNDA_COORDS: [number, number] = [-26.505, 29.185];
 const SYNFUELS_COORDS: [number, number] = [-26.52, 29.15];
 
-/**
- * Compute geodesic ring vertices around a Highveld anchor coordinate.
- */
 function buildRegionalRingLatLngs(
     centerLat: number,
     centerLng: number,
     radiusKm: number,
     segments = 360,
-): leaflet.LatLng[] {
+): GeoLatLng[] {
     const latRad = (centerLat * Math.PI) / 180;
     const degPerKmLat = 1 / 111.32;
     const degPerKmLng = 1 / (111.32 * Math.cos(latRad));
-    const pts: leaflet.LatLng[] = [];
+    const pts: GeoLatLng[] = [];
     for (let i = 0; i <= segments; i++) {
         const theta = (i / segments) * 2 * Math.PI;
         const lat = centerLat + Math.sin(theta) * radiusKm * degPerKmLat;
         const lng = centerLng + Math.cos(theta) * radiusKm * degPerKmLng;
-        pts.push(leaflet.latLng(lat, lng));
+        pts.push(new GeoLatLng(lat, lng));
     }
     return pts;
-}
-
-/**
- * Project WGS84 coordinates into Web Mercator pixel space at zoom `z`, shifted so
- * `origin` sits at screen center `(640, 400)` of a 1280×800 viewport.
- */
-function projectToViewportPixels(
-    latlngs: leaflet.LatLng[],
-    zoom: number,
-    viewportOrigin: leaflet.LatLng,
-    viewportWidth = 1280,
-    viewportHeight = 800,
-): Array<{ x: number; y: number }> {
-    const scale = 256 * Math.pow(2, zoom);
-    const projectRaw = (ll: leaflet.LatLng) => {
-        const x = ((ll.lng + 180) / 360) * scale;
-        const sinLat = Math.sin((ll.lat * Math.PI) / 180);
-        const y =
-            (0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI)) *
-            scale;
-        return { x, y };
-    };
-    const originPx = projectRaw(viewportOrigin);
-    const halfW = viewportWidth / 2;
-    const halfH = viewportHeight / 2;
-    return latlngs.map((ll) => {
-        const p = projectRaw(ll);
-        return {
-            x: p.x - originPx.x + halfW,
-            y: p.y - originPx.y + halfH,
-        };
-    });
 }
 
 /**
@@ -361,7 +317,7 @@ function buildFlowPolylines(count = 128): FeatureCollection<LineString> {
     for (let i = ringRadii.length; i < count; i++) {
         const angle =
             ((i - ringRadii.length) / (count - ringRadii.length)) * Math.PI * 2;
-        const lengthKm = 50 + (i % 4) * 50; // 50, 100, 150, 200 km
+        const lengthKm = 50 + (i % 4) * 50;
         const steps = 40;
         const latRad = (SECUNDA_COORDS[0] * Math.PI) / 180;
         const degPerKmLat = 1 / 111.32;
@@ -400,7 +356,7 @@ function buildFlowPolylines(count = 128): FeatureCollection<LineString> {
 
 /**
  * Build 500 FileMarkers matching Anton's Secunda vault including co-located identical-coordinate
- * stacks of 7 (eMbalenhle), 18 (Secunda), and 50 (Synfuels Complex).
+ * stacks of 7 (eMbalenhle), 18 (Secunda), and 250 (Synfuels Mega-Stack) with multi-icon/badge styles.
  */
 function buildStackedVaultMarkers(total = 500): {
     allMarkers: FileMarker[];
@@ -408,7 +364,17 @@ function buildStackedVaultMarkers(total = 500): {
     secundaStack: FileMarker[];
     synfuelsStack: FileMarker[];
 } {
+    const shapes = ['circle', 'square', 'star', 'penta'] as const;
+    const colors = ['#dc2626', '#2563eb', '#16a34a', '#d97706', '#7c3aed'];
+    const icons = [
+        'lucide:camera',
+        'lucide:flame',
+        'lucide:wind',
+        'fa-industry',
+        'fa-map-pin',
+    ];
     const allMarkers: FileMarker[] = [];
+
     const makeStack = (
         prefix: string,
         lat: number,
@@ -420,8 +386,22 @@ function buildStackedVaultMarkers(total = 500): {
             const file = makeFile(
                 `1. Projects/Secunda/Field Logs/${prefix}-${i + 1}.md`,
             );
-            const fm = new FileMarker(file, leaflet.latLng(lat, lng));
+            const fm = new FileMarker(file, new GeoLatLng(lat, lng));
             fm.extraName = `${prefix} Note #${i + 1}`;
+            fm.tags = ['#secunda', `#${prefix.toLowerCase()}`];
+            fm.icon = {
+                shape: shapes[i % shapes.length],
+                markerColor: colors[i % colors.length],
+                iconColor: '#ffffff',
+                icon: icons[i % icons.length],
+            };
+            fm.badgeOptions = [
+                {
+                    badge: String((i % 9) + 1),
+                    textColor: '#ffffff',
+                    backColor: colors[(i + 1) % colors.length],
+                },
+            ];
             stack.push(fm);
             allMarkers.push(fm);
         }
@@ -444,7 +424,7 @@ function buildStackedVaultMarkers(total = 500): {
         'Synfuels-Gate',
         SYNFUELS_COORDS[0],
         SYNFUELS_COORDS[1],
-        50,
+        250,
     );
 
     const remaining = Math.max(0, total - allMarkers.length);
@@ -452,8 +432,14 @@ function buildStackedVaultMarkers(total = 500): {
         const lat = -26.7 + ((i * 37) % 1000) * 0.00035;
         const lng = 28.95 + ((i * 73) % 1000) * 0.0004;
         const file = makeFile(`1. Projects/Secunda/Notes/Site-${i + 1}.md`);
-        const fm = new FileMarker(file, leaflet.latLng(lat, lng));
+        const fm = new FileMarker(file, new GeoLatLng(lat, lng));
         fm.extraName = `Highveld Site #${i + 1}`;
+        fm.icon = {
+            shape: shapes[i % shapes.length],
+            markerColor: colors[i % colors.length],
+            iconColor: '#ffffff',
+            icon: icons[i % icons.length],
+        };
         allMarkers.push(fm);
     }
 
@@ -481,15 +467,23 @@ function attachObsidianDomHelpers<T extends HTMLElement>(el: T): T {
         return el;
     };
     anyEl.removeClass = (cls: string) => {
-        el.classList.remove(cls);
+        for (const part of cls.split(/\s+/).filter(Boolean)) {
+            el.classList.remove(part);
+        }
         return el;
     };
     anyEl.hasClass = (cls: string) => el.classList.contains(cls);
+    anyEl.setCssProps = (props: Record<string, string>) => {
+        for (const [k, v] of Object.entries(props)) {
+            el.style.setProperty(k, v);
+        }
+        return el;
+    };
     anyEl.createDiv = (opts?: string | { cls?: string; text?: string }) => {
         const div = attachObsidianDomHelpers(document.createElement('div'));
-        if (typeof opts === 'string' && opts) anyEl_addClass(div, opts);
+        if (typeof opts === 'string' && opts) (div as any).addClass(opts);
         else if (opts && typeof opts === 'object') {
-            if (opts.cls) anyEl_addClass(div, opts.cls);
+            if (opts.cls) (div as any).addClass(opts.cls);
             if (opts.text) div.textContent = opts.text;
         }
         el.appendChild(div);
@@ -500,9 +494,9 @@ function attachObsidianDomHelpers<T extends HTMLElement>(el: T): T {
         opts?: string | { cls?: string; text?: string },
     ) => {
         const child = attachObsidianDomHelpers(document.createElement(tag));
-        if (typeof opts === 'string' && opts) anyEl_addClass(child, opts);
+        if (typeof opts === 'string' && opts) (child as any).addClass(opts);
         else if (opts && typeof opts === 'object') {
-            if (opts.cls) anyEl_addClass(child, opts.cls);
+            if (opts.cls) (child as any).addClass(opts.cls);
             if (opts.text) child.textContent = opts.text;
         }
         el.appendChild(child);
@@ -513,24 +507,65 @@ function attachObsidianDomHelpers<T extends HTMLElement>(el: T): T {
     return el;
 }
 
-function anyEl_addClass(el: HTMLElement, cls: string) {
-    for (const part of cls.split(/\s+/).filter(Boolean)) {
-        el.classList.add(part);
-    }
+function makeMockCanvas2dContext() {
+    return {
+        clearRect: vi.fn(),
+        fillRect: vi.fn(),
+        strokeRect: vi.fn(),
+        fillText: vi.fn(),
+        measureText: vi.fn(() => ({ width: 10 })),
+        save: vi.fn(),
+        restore: vi.fn(),
+        beginPath: vi.fn(),
+        moveTo: vi.fn(),
+        lineTo: vi.fn(),
+        closePath: vi.fn(),
+        stroke: vi.fn(),
+        fill: vi.fn(),
+        arc: vi.fn(),
+        quadraticCurveTo: vi.fn(),
+        bezierCurveTo: vi.fn(),
+        rect: vi.fn(),
+        clip: vi.fn(),
+        scale: vi.fn(),
+        translate: vi.fn(),
+        rotate: vi.fn(),
+        setTransform: vi.fn(),
+        setLineDash: vi.fn(),
+        getImageData: vi.fn((_x: number, _y: number, w: number, h: number) => ({
+            width: w,
+            height: h,
+            data: new Uint8ClampedArray(Math.max(4, w * h * 4)),
+        })),
+        fillStyle: '',
+        strokeStyle: '',
+        globalAlpha: 1,
+        lineWidth: 1,
+        lineCap: 'round',
+        lineJoin: 'round',
+        font: '',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+    };
 }
 
-function makeTestMapContainer(settingsOverrides: Partial<PluginSettings> = {}) {
+async function openStressMapContainer(
+    settingsOverrides: Partial<PluginSettings> = {},
+) {
     const app = new App();
     (app.workspace as any).on = vi.fn(() => ({}));
     (app.workspace as any).offref = vi.fn();
     (app.workspace as any).getLeaf = vi.fn(() => ({
         openFile: vi.fn(async () => undefined),
     }));
+    const layerCache = new LayerCache();
     const pluginStub = {
+        app,
         registerMapContainer: vi.fn(),
-        layerCache: null,
+        layerCache,
+        waitForInitialization: vi.fn(async () => undefined),
         displayRulesCache: {
-            runOn: vi.fn().mockReturnValue([undefined, {}]),
+            runOn: vi.fn().mockReturnValue([undefined, {}, []]),
             getDefaults: vi
                 .fn()
                 .mockReturnValue([
@@ -538,22 +573,15 @@ function makeTestMapContainer(settingsOverrides: Partial<PluginSettings> = {}) {
                     {},
                 ]),
         },
-        iconFactory: {
-            getIcon: vi.fn(() => null),
-            getIconFromOptions: vi.fn(() =>
-                leaflet.divIcon({ html: '<i></i>' }),
-            ),
-            getIconFromOptionsWithCache: vi.fn(() =>
-                leaflet.divIcon({ html: '<i></i>' }),
-            ),
-        },
     } as any;
+
     const parentEl = attachObsidianDomHelpers(document.createElement('div'));
     document.body.appendChild(parentEl);
-    const settings = {
+    const settings: PluginSettings = {
         ...structuredClone(DEFAULT_SETTINGS),
         ...settingsOverrides,
     };
+
     const container = new MapContainer(
         parentEl,
         settings,
@@ -580,29 +608,66 @@ function makeTestMapContainer(settingsOverrides: Partial<PluginSettings> = {}) {
         pluginStub,
         app,
     );
-    (container as any)._isOpen = true;
-    container.state = structuredClone(container.defaultState);
-    container.display.viewDiv = attachObsidianDomHelpers(
-        document.createElement('div'),
-    );
-    container.display.mapDiv = attachObsidianDomHelpers(
-        document.createElement('div'),
-    );
-    parentEl.appendChild(container.display.viewDiv);
-    container.display.viewDiv.appendChild(container.display.mapDiv);
-    return { app, pluginStub, parentEl, container };
+
+    await container.onOpen();
+    Object.defineProperty(container.display.mapDiv, 'clientWidth', {
+        value: 1280,
+        configurable: true,
+    });
+    Object.defineProperty(container.display.mapDiv, 'clientHeight', {
+        value: 800,
+        configurable: true,
+    });
+    const harness = mapLibreFactory.current!.getLatestHarness()!;
+    return { app, pluginStub, parentEl, container, harness };
 }
 
-// ─── Heavy Stress Benchmark Suite (RC-1 through RC-4) ─────────────────────────
+function toPickerItems(markers: FileMarker[]): ClusterPickerItem[] {
+    return markers.map((fm) => ({
+        id: fm.id,
+        markerId: fm.id,
+        title: fm.extraName || fm.file.basename,
+        subtitle: fm.file.path,
+        tags: fm.tags ?? [],
+        color: fm.icon?.markerColor ?? '#2563eb',
+        location: fm.location,
+        fileMarker: fm,
+        geoLayer: fm,
+    }));
+}
 
-describe('Heavy Map Stress Harness (Secunda Vault Scale: RC-1..RC-4)', () => {
+// ─── Heavy Stress Benchmark Suite (Pure-WebGL Secunda Vault Scale) ────────────
+
+describe('Heavy Map Stress Harness (Pure-WebGL Secunda Vault Scale)', () => {
+    let origGetContext: typeof HTMLCanvasElement.prototype.getContext;
+    let origToDataURL: typeof HTMLCanvasElement.prototype.toDataURL;
+
+    beforeEach(() => {
+        mapLibreFactory.current = createMockMapLibreFactory();
+        origGetContext = HTMLCanvasElement.prototype.getContext;
+        origToDataURL = HTMLCanvasElement.prototype.toDataURL;
+        HTMLCanvasElement.prototype.getContext = vi.fn(() =>
+            makeMockCanvas2dContext(),
+        ) as any;
+        HTMLCanvasElement.prototype.toDataURL = vi.fn(
+            () => 'data:image/png;base64,MOCK_SPRITE',
+        );
+    });
+
+    afterEach(() => {
+        HTMLCanvasElement.prototype.getContext = origGetContext;
+        HTMLCanvasElement.prototype.toDataURL = origToDataURL;
+        document.body.innerHTML = '';
+        vi.restoreAllMocks();
+    });
+
     it('sanity-checks synthetic Secunda production dataset dimensions (350 MultiPolygons / ~100k vertices, 20 hatched, 128 flow polylines, 500 markers)', () => {
         const { collection: polys, totalVertices } =
             buildComplexMultiPolygons();
         const hatched = buildHatchedPolygons();
         const flows = buildFlowPolylines();
         const { allMarkers, embalenhleStack, secundaStack, synfuelsStack } =
-            buildStackedVaultMarkers();
+            buildStackedVaultMarkers(500);
 
         expect(polys.features).toHaveLength(350);
         expect(totalVertices).toBeGreaterThanOrEqual(100_000);
@@ -611,104 +676,38 @@ describe('Heavy Map Stress Harness (Secunda Vault Scale: RC-1..RC-4)', () => {
         expect(allMarkers).toHaveLength(500);
         expect(embalenhleStack).toHaveLength(7);
         expect(secundaStack).toHaveLength(18);
-        expect(synfuelsStack).toHaveLength(50);
+        expect(synfuelsStack).toHaveLength(250);
     });
 
-    it('RC-1: bounds flow arrow placements (<= 400) and stays under 10ms for a 200 km ring projected at z19 (~0.27 m/px)', () => {
-        const ring200km = buildRegionalRingLatLngs(
-            SECUNDA_COORDS[0],
-            SECUNDA_COORDS[1],
-            200,
-            360,
-        );
-        // Place viewport right on the eastern arc of the 200 km ring at z19 (~0.267 m/px)
-        const viewportCenter = ring200km[0];
-        const projectedZ19 = projectToViewportPixels(
-            ring200km,
-            19,
-            viewportCenter,
-            1280,
-            800,
-        );
-
-        const t0 = performance.now();
-        const placements = computePolylineArrowPlacements(
-            ring200km,
-            projectedZ19,
-            {
-                direction: 'forward',
-                spacingPx: 80,
-            },
-        );
-        const elapsedMs = performance.now() - t0;
-
-        console.info(
-            `[RC-1 BASELINE] 200 km ring @ z19: placements=${placements.length}, computeMs=${elapsedMs.toFixed(2)}`,
-        );
-
-        // Also test createFlowArrowDecorator with a viewport-bounded map at z17 (safe from Node OOM)
-        const projectedZ17 = projectToViewportPixels(
-            ring200km,
-            17,
-            viewportCenter,
-            1280,
-            800,
-        );
-        const pointByKey = new Map<string, leaflet.Point>();
-        for (let i = 0; i < ring200km.length; i++) {
-            pointByKey.set(
-                `${ring200km[i].lat.toFixed(6)},${ring200km[i].lng.toFixed(6)}`,
-                leaflet.point(projectedZ17[i].x, projectedZ17[i].y),
+    it('RC-1: GeoJsonGpuLayer partitions 128 flow-decorated regional polylines (50/100/200 km rings + 125 pipelines) cleanly into GPU line + flow sources with zero SVG DOM nodes', async () => {
+        const { container, parentEl, harness } = await openStressMapContainer();
+        try {
+            const flows = buildFlowPolylines(128);
+            const flowLayer = new GeoJsonLayer(
+                makeFile('1. Projects/Secunda/flow_corridors_128.geojson'),
             );
+            flowLayer.geojson = flows;
+            flowLayer.sourceType = 'geojson';
+
+            const t0 = performance.now();
+            container.updateMapLayers([flowLayer]);
+            const elapsedMs = performance.now() - t0;
+
+            const lineSrc = harness.sources.get(GEOJSON_GPU_SOURCE_IDS.LINES);
+            // 128 polylines: 41 with flow-direction='both' emit a companion 180° arrow-only feature -> 169 total
+            expect(lineSrc?.data?.features?.length).toBe(169);
+            const flowFeatures = (lineSrc?.data?.features ?? []).filter(
+                (f: any) => f?.properties?._mvHasArrows === true,
+            );
+            expect(flowFeatures.length).toBe(169);
+            expect(
+                container.display.mapDiv.querySelectorAll('svg path').length,
+            ).toBe(0);
+            expect(elapsedMs).toBeLessThan(250);
+        } finally {
+            container.onClose();
+            parentEl.remove();
         }
-        const zoomHandlers: Array<() => void> = [];
-        const fakeMap = {
-            getSize: () => leaflet.point(1280, 800),
-            getZoom: () => 17,
-            getPixelBounds: () =>
-                leaflet.bounds(leaflet.point(0, 0), leaflet.point(1280, 800)),
-            getBounds: () =>
-                leaflet.latLngBounds(
-                    leaflet.latLng(
-                        viewportCenter.lat - 0.01,
-                        viewportCenter.lng - 0.01,
-                    ),
-                    leaflet.latLng(
-                        viewportCenter.lat + 0.01,
-                        viewportCenter.lng + 0.01,
-                    ),
-                ),
-            latLngToLayerPoint: (ll: leaflet.LatLng) =>
-                pointByKey.get(`${ll.lat.toFixed(6)},${ll.lng.toFixed(6)}`) ??
-                leaflet.point(0, 0),
-            latLngToContainerPoint: (ll: leaflet.LatLng) =>
-                pointByKey.get(`${ll.lat.toFixed(6)},${ll.lng.toFixed(6)}`) ??
-                leaflet.point(0, 0),
-            on: (evt: string, fn: () => void) => {
-                if (evt === 'zoomend') zoomHandlers.push(fn);
-            },
-            off: vi.fn(),
-        } as unknown as leaflet.Map;
-
-        const d0 = performance.now();
-        const decorator = createFlowArrowDecorator(fakeMap, [ring200km], {
-            direction: 'forward',
-            color: '#dc2626',
-            opacity: 0.9,
-            spacingPx: 80,
-            sizePx: 8,
-        });
-        const decoratorMs = performance.now() - d0;
-        const decoratorMarkers = decorator.layerGroup.getLayers().length;
-        decorator.destroy();
-
-        console.info(
-            `[RC-1 BASELINE] createFlowArrowDecorator 200 km ring @ z17: markers=${decoratorMarkers}, ms=${decoratorMs.toFixed(2)}`,
-        );
-
-        expect(placements.length).toBeLessThanOrEqual(400);
-        expect(elapsedMs).toBeLessThan(10);
-        expect(decoratorMarkers).toBeLessThanOrEqual(400);
     });
 
     it('RC-2a: excludedGeoJsonPaths skips raw _sources/ archival GeoJSON dumps while keeping curated overlays', async () => {
@@ -738,10 +737,10 @@ describe('Heavy Map Stress Harness (Secunda Vault Scale: RC-1..RC-4)', () => {
             },
         } as unknown as MapViewPlugin;
 
-        const settingsWithExclude = {
+        const settingsWithExclude: PluginSettings = {
             ...structuredClone(DEFAULT_SETTINGS),
             excludedGeoJsonPaths: ['_sources/'],
-        } as unknown as PluginSettings;
+        };
 
         const layers = await buildGeoJsonLayers(
             [rawCadastre, rawArchive, curatedOverlay],
@@ -750,404 +749,281 @@ describe('Heavy Map Stress Harness (Secunda Vault Scale: RC-1..RC-4)', () => {
             plugin,
         );
 
-        const defaultExcluded = (DEFAULT_SETTINGS as Record<string, unknown>)
-            .excludedGeoJsonPaths;
-        console.info(
-            `[RC-2a BASELINE] DEFAULT_SETTINGS.excludedGeoJsonPaths=${JSON.stringify(defaultExcluded)}, loadedLayers=${layers.length}/3 (${layers.map((l) => l.file.path).join(', ')})`,
-        );
-
-        expect(Array.isArray(defaultExcluded)).toBe(true);
-        expect(defaultExcluded).toEqual([]);
+        expect(Array.isArray(DEFAULT_SETTINGS.excludedGeoJsonPaths)).toBe(true);
+        expect(DEFAULT_SETTINGS.excludedGeoJsonPaths).toEqual([]);
         expect(layers).toHaveLength(1);
         expect(layers[0].file.path).toBe(curatedOverlay.path);
     });
 
-    it('RC-2b: renders 350 complex MultiPolygons (~100k vertices) via Canvas without creating 350 SVG <path> DOM nodes while preserving 20 hatched SVG polygons', async () => {
-        const { container, parentEl } = makeTestMapContainer();
+    it('RC-2b: partitions 350 complex MultiPolygons (~100k vertices) + 20 hatched polygons on GPU with ProceduralHatchLayer triangulation and zero SVG vector paths', async () => {
+        const { container, parentEl, harness } = await openStressMapContainer();
         try {
-            // Mock Canvas 2D context in jsdom so leaflet.Canvas & createErrorTile initialize cleanly
-            const origGetContext = HTMLCanvasElement.prototype.getContext;
-            const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
-            HTMLCanvasElement.prototype.getContext = vi.fn(() => ({
-                clearRect: vi.fn(),
-                fillRect: vi.fn(),
-                strokeRect: vi.fn(),
-                fillText: vi.fn(),
-                measureText: vi.fn(() => ({ width: 10 })),
-                save: vi.fn(),
-                restore: vi.fn(),
-                beginPath: vi.fn(),
-                moveTo: vi.fn(),
-                lineTo: vi.fn(),
-                closePath: vi.fn(),
-                stroke: vi.fn(),
-                fill: vi.fn(),
-                arc: vi.fn(),
-                rect: vi.fn(),
-                clip: vi.fn(),
-                scale: vi.fn(),
-                translate: vi.fn(),
-                setLineDash: vi.fn(),
-                fillStyle: '',
-                strokeStyle: '',
-                font: '',
-                textAlign: 'left',
-                textBaseline: 'alphabetic',
-            })) as any;
-            HTMLCanvasElement.prototype.toDataURL = vi.fn(
-                () => 'data:image/png;base64,',
+            const { collection: multiPolys, totalVertices } =
+                buildComplexMultiPolygons(350);
+            const hatchedPolys = buildHatchedPolygons(20);
+            expect(totalVertices).toBeGreaterThanOrEqual(100_000);
+
+            const heavyLayer = new GeoJsonLayer(
+                makeFile('1. Projects/Secunda/cadastre_350.geojson'),
             );
+            heavyLayer.geojson = multiPolys;
+            heavyLayer.sourceType = 'geojson';
 
-            try {
-                // Attach a real Leaflet map onto mapDiv (with synthetic viewport dimensions)
-                Object.defineProperty(container.display.mapDiv, 'clientWidth', {
-                    value: 1280,
-                    configurable: true,
-                });
-                Object.defineProperty(
-                    container.display.mapDiv,
-                    'clientHeight',
-                    {
-                        value: 800,
-                        configurable: true,
-                    },
+            const hatchedLayer = new GeoJsonLayer(
+                makeFile('1. Projects/Secunda/plumes_hatched_20.geojson'),
+            );
+            hatchedLayer.geojson = hatchedPolys;
+            hatchedLayer.sourceType = 'geojson';
+
+            const t0 = performance.now();
+            container.updateMapLayers([heavyLayer, hatchedLayer]);
+            const renderMs = performance.now() - t0;
+
+            const polySrc = harness.sources.get(GEOJSON_GPU_SOURCE_IDS.POLYS);
+            expect(polySrc?.data?.features?.length).toBe(370);
+            expect(
+                container.display.mapDiv.querySelectorAll('svg path').length,
+            ).toBe(0);
+
+            // Independently verify ProceduralHatchLayer earcut triangulation across all 20 hatched polygons
+            const hatchLayer = new ProceduralHatchLayer();
+            let totalTriangles = 0;
+            for (const feat of hatchedPolys.features) {
+                const tri = triangulatePolygonWithHoles(
+                    feat.geometry.coordinates,
                 );
-
-                await container.createMap();
-                const map = container.display.map;
-                expect(map).toBeTruthy();
-
-                const { collection: multiPolys, totalVertices } =
-                    buildComplexMultiPolygons(350);
-                const hatchedPolys = buildHatchedPolygons(20);
-
-                const heavyLayer = new GeoJsonLayer(
-                    makeFile('1. Projects/Secunda/cadastre_350.geojson'),
-                );
-                heavyLayer.geojson = multiPolys;
-                heavyLayer.sourceType = 'geojson';
-
-                const hatchedLayer = new GeoJsonLayer(
-                    makeFile('1. Projects/Secunda/plumes_hatched_20.geojson'),
-                );
-                hatchedLayer.geojson = hatchedPolys;
-                hatchedLayer.sourceType = 'geojson';
-
-                const t0 = performance.now();
-                container.updateMapLayers([heavyLayer, hatchedLayer]);
-                const renderMs = performance.now() - t0;
-
-                const svgPaths = container.display.mapDiv.querySelectorAll(
-                    '.leaflet-pane svg path',
-                );
-                const renderedVectorSvgPaths = Array.from(svgPaths).filter(
-                    (el) => !el.closest('svg.mv-svg-pattern-host'),
-                );
-                const canvasEls =
-                    container.display.mapDiv.querySelectorAll('canvas');
-                const patternCount =
-                    container.display.patternRegistry?.size ?? 0;
-
-                console.info(
-                    `[RC-2b BASELINE] 350 MultiPolygons (${totalVertices} verts) + 20 hatched: preferCanvas=${Boolean(map.options.preferCanvas)}, vectorSvgPaths=${renderedVectorSvgPaths.length}, canvasEls=${canvasEls.length}, svgPatterns=${patternCount}, renderMs=${renderMs.toFixed(1)}`,
-                );
-
-                // Hatched polygons keep pattern registrations intact for legend swatches
-                expect(patternCount).toBeGreaterThanOrEqual(3);
-                // 350 MultiPolygons + 20 hatched polygons render on ONE shared Canvas (0 vector SVG paths)
-                expect(renderedVectorSvgPaths.length).toBe(0);
-                // 1 cartography Canvas + 1 flow-arrow Canvas (iOS 16.7 MP safe; preferCanvas stays false for SVG link edges)
-                expect(canvasEls.length).toBeGreaterThanOrEqual(1);
-                expect(canvasEls.length).toBeLessThanOrEqual(2);
-                expect(Boolean(map.options.preferCanvas)).toBe(false);
-            } finally {
-                HTMLCanvasElement.prototype.getContext = origGetContext;
-                HTMLCanvasElement.prototype.toDataURL = origToDataURL;
+                expect(tri.vertices.length).toBeGreaterThan(0);
+                expect(tri.indices.length).toBeGreaterThan(0);
+                expect(tri.indices.length % 3).toBe(0);
+                totalTriangles += tri.indices.length / 3;
             }
+            expect(totalTriangles).toBeGreaterThanOrEqual(20 * 20);
+            expect(hatchLayer.id).toBeTruthy();
+            expect(renderMs).toBeLessThan(800);
         } finally {
             container.onClose();
             parentEl.remove();
         }
     });
 
-    it('RC-3 & RC-4: 7-pin identical-coordinate eMbalenhle cluster exposes all 7/7 clickable markers with zero bindPopup collision and zero orphan viewDiv nodes', async () => {
-        const { container, parentEl } = makeTestMapContainer({
+    it('RC-3 & RC-4: identical-coordinate stacks (7 eMbalenhle, 18 Secunda, 250 Synfuels) expose every pin interactively in ClusterPickerPopup with zero orphan overlays', async () => {
+        const { container, parentEl } = await openStressMapContainer({
             showClusterPreview: true,
         });
-        const origGetContext = HTMLCanvasElement.prototype.getContext;
-        const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
-        HTMLCanvasElement.prototype.getContext = vi.fn(() => ({
-            clearRect: vi.fn(),
-            fillRect: vi.fn(),
-            strokeRect: vi.fn(),
-            fillText: vi.fn(),
-            measureText: vi.fn(() => ({ width: 10 })),
-            save: vi.fn(),
-            restore: vi.fn(),
-            beginPath: vi.fn(),
-            moveTo: vi.fn(),
-            lineTo: vi.fn(),
-            closePath: vi.fn(),
-            stroke: vi.fn(),
-            fill: vi.fn(),
-            arc: vi.fn(),
-            rect: vi.fn(),
-            clip: vi.fn(),
-            scale: vi.fn(),
-            translate: vi.fn(),
-            setLineDash: vi.fn(),
-            fillStyle: '',
-            strokeStyle: '',
-            font: '',
-            textAlign: 'left',
-            textBaseline: 'alphabetic',
-        })) as any;
-        HTMLCanvasElement.prototype.toDataURL = vi.fn(
-            () => 'data:image/png;base64,',
-        );
         try {
-            Object.defineProperty(container.display.mapDiv, 'clientWidth', {
-                value: 1280,
-                configurable: true,
-            });
-            Object.defineProperty(container.display.mapDiv, 'clientHeight', {
-                value: 800,
-                configurable: true,
-            });
-            await container.createMap();
-
-            const { embalenhleStack } = buildStackedVaultMarkers();
-            expect(embalenhleStack).toHaveLength(7);
+            const { allMarkers, embalenhleStack, secundaStack, synfuelsStack } =
+                buildStackedVaultMarkers(500);
+            container.updateMapLayers(allMarkers);
 
             const goToMarkerSpy = vi
                 .spyOn(container, 'goToMarker')
                 .mockResolvedValue(undefined);
 
-            // Build 7 real Leaflet markers at identical coordinates (-26.546, 29.081)
-            const childLeafletMarkers = embalenhleStack.map((fm) => {
-                const m = leaflet.marker(fm.location, {
-                    icon: leaflet.divIcon({
-                        html: `<span class="test-pin">${fm.extraName}</span>`,
-                        className: 'test-pin-icon',
-                    }),
-                });
-                (m as any)._mvFileMarker = fm;
-                (m as any)._mvLayer = fm;
-                fm.geoLayers.set(container.containerId, m);
-                container.display.layers.add(fm);
-                return m;
-            });
-
-            const bindPopupSpy = vi.fn().mockReturnThis();
-            const openPopupSpy = vi.fn().mockReturnThis();
-            const closePopupSpy = vi.fn().mockReturnThis();
-            const fakeCluster = {
-                getAllChildMarkers: () => childLeafletMarkers,
-                getChildCount: () => childLeafletMarkers.length,
-                getLatLng: () =>
-                    leaflet.latLng(EMBALENHLE_COORDS[0], EMBALENHLE_COORDS[1]),
-                getBounds: () =>
-                    leaflet.latLngBounds(
-                        leaflet.latLng(
-                            EMBALENHLE_COORDS[0],
-                            EMBALENHLE_COORDS[1],
-                        ),
-                        leaflet.latLng(
-                            EMBALENHLE_COORDS[0],
-                            EMBALENHLE_COORDS[1],
-                        ),
-                    ),
-                bindPopup: bindPopupSpy,
-                openPopup: openPopupSpy,
-                closePopup: closePopupSpy,
-            };
-
-            const viewDivChildrenBefore =
-                container.display.viewDiv.children.length;
-
-            // Exercise hover tooltip (clustermouseover) then click (clusterclick)
-            container.display.clusterGroup.fire('clustermouseover', {
-                layer: fakeCluster,
-                propagatedFrom: fakeCluster,
-            } as any);
-            container.display.clusterGroup.fire('clusterclick', {
-                layer: fakeCluster,
-                propagatedFrom: fakeCluster,
-                originalEvent: new MouseEvent('click'),
-            } as any);
-
-            const orphanContainersInViewDiv =
+            // 1. 7-pin eMbalenhle stack: all 7/7 exposed and clickable
+            container.openClusterPicker(
+                toPickerItems(embalenhleStack),
+                new GeoLatLng(EMBALENHLE_COORDS[0], EMBALENHLE_COORDS[1]),
+            );
+            const items7 = Array.from(
                 container.display.viewDiv.querySelectorAll(
-                    '.clusterPreviewContainer',
-                ).length;
-            const viewDivChildrenDelta =
-                container.display.viewDiv.children.length -
-                viewDivChildrenBefore;
+                    '.mv-cluster-picker-item',
+                ),
+            );
+            expect(items7).toHaveLength(7);
 
-            // Inspect whatever preview / stacked picker DOM was rendered
-            const renderedPopupContent: HTMLElement | null =
-                bindPopupSpy.mock.calls[0]?.[0] ??
-                container.display.viewDiv.querySelector(
-                    '.mv-stacked-cluster-picker, .mv-cluster-picker, .clusterPreviewContainer',
-                ) ??
-                document.body.querySelector(
-                    '.mv-stacked-cluster-picker, .mv-cluster-picker',
+            // Re-open between clicks because selecting an item closes the picker
+            let clickedCount = 0;
+            for (let idx = 0; idx < embalenhleStack.length; idx++) {
+                container.openClusterPicker(
+                    toPickerItems(embalenhleStack),
+                    new GeoLatLng(EMBALENHLE_COORDS[0], EMBALENHLE_COORDS[1]),
                 );
-
-            const renderedItems = renderedPopupContent
-                ? Array.from(
-                      renderedPopupContent.querySelectorAll(
-                          '.mv-cluster-picker-item, .clusterPreviewIcon',
-                      ),
-                  )
-                : [];
-
-            // Attempt clicking every rendered item to see how many open a marker/note
-            let clickableOpenedCount = 0;
-            for (const item of renderedItems) {
+                const btns = container.display.viewDiv.querySelectorAll(
+                    '.mv-cluster-picker-item',
+                );
                 const before = goToMarkerSpy.mock.calls.length;
-                (item as HTMLElement).click();
+                (btns[idx] as HTMLButtonElement).click();
                 if (goToMarkerSpy.mock.calls.length > before) {
-                    clickableOpenedCount++;
+                    clickedCount++;
                 }
             }
+            expect(clickedCount).toBe(7);
 
-            console.info(
-                `[RC-3/RC-4 BASELINE] 7-pin eMbalenhle stack: bindPopupCalls=${bindPopupSpy.mock.calls.length}, orphanViewDivContainers=${orphanContainersInViewDiv} (delta=${viewDivChildrenDelta}), renderedItems=${renderedItems.length}/7, clickableOpened=${clickableOpenedCount}/7`,
+            // 2. 18-pin Secunda stack: exposes all 18 + search input
+            container.openClusterPicker(
+                toPickerItems(secundaStack),
+                new GeoLatLng(SECUNDA_COORDS[0], SECUNDA_COORDS[1]),
             );
+            expect(
+                container.display.viewDiv.querySelectorAll(
+                    '.mv-cluster-picker-item',
+                ),
+            ).toHaveLength(18);
+            expect(
+                container.display.viewDiv.querySelector(
+                    '.mv-cluster-picker-search',
+                ),
+            ).not.toBeNull();
 
-            // RC-3 assertions:
-            // 1. Zero bindPopup collision directly on the cluster marker
-            expect(bindPopupSpy).not.toHaveBeenCalled();
-            // 2. Zero orphan .clusterPreviewContainer nodes leaked into viewDiv
-            expect(orphanContainersInViewDiv).toBe(0);
-            // 3. Every single stacked marker (7/7) exposed & clickable (RC-3 + RC-4)
-            expect(renderedItems.length).toBe(7);
-            expect(clickableOpenedCount).toBe(7);
+            // 3. 250-pin Synfuels mega-stack: mounts all 250 cleanly, still <= 1 overlay
+            container.openClusterPicker(
+                toPickerItems(synfuelsStack),
+                new GeoLatLng(SYNFUELS_COORDS[0], SYNFUELS_COORDS[1]),
+            );
+            expect(
+                container.display.viewDiv.querySelectorAll(
+                    '.mv-cluster-picker-item',
+                ),
+            ).toHaveLength(250);
+            expect(
+                container.display.viewDiv.querySelectorAll(
+                    '.mv-cluster-picker-overlay',
+                ),
+            ).toHaveLength(1);
+            expect(
+                container.display.viewDiv.querySelectorAll(
+                    '.clusterPreviewContainer',
+                ),
+            ).toHaveLength(0);
+
+            container.closeClusterPicker();
+            expect(
+                container.display.viewDiv.querySelectorAll(
+                    '.mv-cluster-picker-overlay',
+                ),
+            ).toHaveLength(0);
         } finally {
-            HTMLCanvasElement.prototype.getContext = origGetContext;
-            HTMLCanvasElement.prototype.toDataURL = origToDataURL;
             container.onClose();
             parentEl.remove();
         }
     });
 
-    it('RC-4: clicking an identical-coordinate stacked cluster (7 / 18 / 50 pins) does not blindly force max-zoom spiderfy and exposes all stacked pins interactively', async () => {
-        const { container, parentEl } = makeTestMapContainer({
-            showClusterPreview: true,
-        });
-        const origGetContext = HTMLCanvasElement.prototype.getContext;
-        const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
-        HTMLCanvasElement.prototype.getContext = vi.fn(() => ({
-            clearRect: vi.fn(),
-            fillRect: vi.fn(),
-            strokeRect: vi.fn(),
-            fillText: vi.fn(),
-            measureText: vi.fn(() => ({ width: 10 })),
-            save: vi.fn(),
-            restore: vi.fn(),
-            beginPath: vi.fn(),
-            moveTo: vi.fn(),
-            lineTo: vi.fn(),
-            closePath: vi.fn(),
-            stroke: vi.fn(),
-            fill: vi.fn(),
-            arc: vi.fn(),
-            rect: vi.fn(),
-            clip: vi.fn(),
-            scale: vi.fn(),
-            translate: vi.fn(),
-            setLineDash: vi.fn(),
-            fillStyle: '',
-            strokeStyle: '',
-            font: '',
-            textAlign: 'left',
-            textBaseline: 'alphabetic',
-        })) as any;
-        HTMLCanvasElement.prototype.toDataURL = vi.fn(
-            () => 'data:image/png;base64,',
-        );
+    it('preserves all GPU overlays, multi-icon sprites, and single WebGL context across rapid Satellite / OSM / PMTiles Vector / Hybrid / Dark-Mode live basemap switches', async () => {
+        const multiBasemaps: TileSource[] = [
+            {
+                name: 'OSM Standard',
+                urlLight: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                currentMode: 'auto',
+                type: 'raster',
+                styleCategory: 'light',
+            },
+            {
+                name: 'Esri Satellite',
+                urlLight:
+                    'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+                currentMode: 'auto',
+                type: 'raster',
+                styleCategory: 'satellite',
+            },
+            {
+                name: 'Protomaps Vector',
+                urlLight: 'opfs://secunda.pmtiles',
+                currentMode: 'auto',
+                type: 'pmtiles',
+                vectorFlavor: 'light',
+            },
+            {
+                name: 'Hybrid Satellite + Vector',
+                urlLight:
+                    'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+                hybridLabelStyleUrl:
+                    'https://tiles.openfreemap.org/styles/bright',
+                currentMode: 'auto',
+                type: 'raster',
+                styleCategory: 'satellite',
+            },
+        ];
+
+        const { container, pluginStub, parentEl, harness } =
+            await openStressMapContainer({
+                mapSources: multiBasemaps,
+            });
         try {
-            Object.defineProperty(container.display.mapDiv, 'clientWidth', {
-                value: 1280,
-                configurable: true,
-            });
-            Object.defineProperty(container.display.mapDiv, 'clientHeight', {
-                value: 800,
-                configurable: true,
-            });
-            await container.createMap();
+            const { collection: multiPolys } = buildComplexMultiPolygons(50);
+            const hatchedPolys = buildHatchedPolygons(10);
+            const flows = buildFlowPolylines(20);
+            const { allMarkers } = buildStackedVaultMarkers(300);
 
-            const { allMarkers, embalenhleStack } =
-                buildStackedVaultMarkers(500);
-            expect(allMarkers).toHaveLength(500);
+            const polyLayer = new GeoJsonLayer(
+                makeFile('Secunda/cadastre.geojson'),
+            );
+            polyLayer.geojson = multiPolys;
+            polyLayer.sourceType = 'geojson';
 
-            const clusterGroupOpts =
-                (container.display.clusterGroup as any)?.clusterOptions ??
-                (container.display.clusterGroup as any)?.options ??
-                {};
+            const hatchLayer = new GeoJsonLayer(
+                makeFile('Secunda/plumes.geojson'),
+            );
+            hatchLayer.geojson = hatchedPolys;
+            hatchLayer.sourceType = 'geojson';
 
-            // Build the 7-pin identical-coordinate cluster event and fire clusterclick
-            const childLeafletMarkers = embalenhleStack.map((fm) => {
-                const m = leaflet.marker(fm.location, {
-                    icon: leaflet.divIcon({
-                        html: `<span>${fm.extraName}</span>`,
-                    }),
+            const flowLayer = new GeoJsonLayer(
+                makeFile('Secunda/flows.geojson'),
+            );
+            flowLayer.geojson = flows;
+            flowLayer.sourceType = 'geojson';
+
+            const allLoaded = [polyLayer, hatchLayer, flowLayer, ...allMarkers];
+            for (const l of allLoaded) {
+                pluginStub.layerCache.add(l);
+            }
+            container.updateMapLayers(allLoaded);
+
+            const initialHarnessCount =
+                mapLibreFactory.current!.harnesses.length;
+            expect(
+                harness.sources.get(GPU_SOURCE_IDS.MARKERS)?.data?.features
+                    ?.length,
+            ).toBe(300);
+            expect(
+                harness.sources.get(GEOJSON_GPU_SOURCE_IDS.POLYS)?.data
+                    ?.features?.length,
+            ).toBe(60);
+
+            // Rapidly cycle OSM -> Satellite -> PMTiles Vector -> Hybrid -> Dark Mode -> OSM
+            const sequence = [1, 2, 3, 0, 3, 1, 2, 0];
+            for (let i = 0; i < sequence.length; i++) {
+                const sourceIdx = sequence[i];
+                await container.internalSetViewState({
+                    ...container.state,
+                    chosenMapSource: sourceIdx,
                 });
-                (m as any)._mvFileMarker = fm;
-                (m as any)._mvLayer = fm;
-                fm.geoLayers.set(container.containerId, m);
-                container.display.layers.add(fm);
-                return m;
-            });
+                if (sourceIdx === 3) {
+                    container.setHybridOverlayOpacity(0.5 + (i % 4) * 0.1);
+                }
+                if (i % 2 === 1) {
+                    container.settings.chosenMapMode =
+                        container.settings.chosenMapMode === 'dark'
+                            ? 'light'
+                            : 'dark';
+                    container.onMapModeChange();
+                }
+                await Promise.resolve();
+            }
 
-            const zoomToBoundsSpy = vi.fn();
-            const spiderfySpy = vi.fn();
-            const fakeCluster = {
-                getAllChildMarkers: () => childLeafletMarkers,
-                getChildCount: () => childLeafletMarkers.length,
-                getLatLng: () =>
-                    leaflet.latLng(EMBALENHLE_COORDS[0], EMBALENHLE_COORDS[1]),
-                getBounds: () =>
-                    leaflet.latLngBounds(
-                        leaflet.latLng(
-                            EMBALENHLE_COORDS[0],
-                            EMBALENHLE_COORDS[1],
-                        ),
-                        leaflet.latLng(
-                            EMBALENHLE_COORDS[0],
-                            EMBALENHLE_COORDS[1],
-                        ),
-                    ),
-                zoomToBounds: zoomToBoundsSpy,
-                spiderfy: spiderfySpy,
-                bindPopup: vi.fn().mockReturnThis(),
-                openPopup: vi.fn().mockReturnThis(),
-                closePopup: vi.fn().mockReturnThis(),
-            };
-
-            container.display.clusterGroup.fire('clusterclick', {
-                layer: fakeCluster,
-                propagatedFrom: fakeCluster,
-                originalEvent: new MouseEvent('click'),
-            } as any);
-
-            const pickerNodes = document.body.querySelectorAll(
-                '.mv-stacked-cluster-picker button, .mv-cluster-picker-item, .mv-cluster-list li, .leaflet-popup-content button, .leaflet-popup-content a, .leaflet-popup-content li',
+            // ZERO leaked WebGL contexts (all live switches stayed on the single persistent MapEngine)
+            expect(mapLibreFactory.current!.harnesses.length).toBe(
+                initialHarnessCount,
             );
+            expect(harness.removed).toBe(false);
 
-            console.info(
-                `[RC-4 BASELINE] 500-marker clusterGroup options: zoomToBoundsOnClick=${String(clusterGroupOpts.zoomToBoundsOnClick ?? 'default(true)')}, spiderfyOnMaxZoom=${String(clusterGroupOpts.spiderfyOnMaxZoom ?? 'default(true)')}; clusterclick on 7-pin identical stack opened pickerNodes=${pickerNodes.length}`,
+            // Overlay anchor + GeoJSON + Marker sources survive every single basemap swap intact
+            expect(harness.layers.has(OVERLAY_ANCHOR_LAYER_ID)).toBe(true);
+            expect(harness.layers.has(GEOJSON_GPU_LAYER_IDS.POLYS_FILL)).toBe(
+                true,
             );
-
-            // On a fixed implementation, clicking an identical-coordinate stack must surface
-            // an interactive picker/list for all 7 co-located markers (without blind max-zoom explosion)
-            expect(zoomToBoundsSpy).not.toHaveBeenCalled();
-            expect(spiderfySpy).not.toHaveBeenCalled();
-            expect(pickerNodes.length).toBeGreaterThanOrEqual(7);
+            expect(
+                harness.sources.get(GEOJSON_GPU_SOURCE_IDS.POLYS)?.data
+                    ?.features?.length,
+            ).toBe(60);
+            expect(
+                harness.sources.get(GEOJSON_GPU_SOURCE_IDS.LINES)?.data
+                    ?.features?.length,
+            ).toBeGreaterThanOrEqual(20);
+            expect(
+                harness.sources.get(GPU_SOURCE_IDS.MARKERS)?.data?.features
+                    ?.length,
+            ).toBe(300);
         } finally {
-            HTMLCanvasElement.prototype.getContext = origGetContext;
-            HTMLCanvasElement.prototype.toDataURL = origToDataURL;
             container.onClose();
             parentEl.remove();
         }

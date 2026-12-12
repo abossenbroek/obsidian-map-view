@@ -13,7 +13,6 @@
  * - Redacts API keys and user email addresses from error logs before printing to console.
  */
 /// <reference types="google.maps" />
-import type * as leaflet from 'leaflet';
 import { App, Notice, requestUrl } from 'obsidian';
 import * as consts from 'src/consts';
 import { FileMarker } from 'src/fileMarker';
@@ -66,8 +65,8 @@ export interface SearchAreaLike {
 export class GeoSearchResult {
     /** Display label presented in suggestion lists and CLI output. */
     name: string;
-    /** Geographic coordinate of the result (runtime {@link GeoLatLng}; accepts legacy `leaflet.LatLng` during staged transition). */
-    location: GeoLatLng | leaflet.LatLng;
+    /** Geographic coordinate of the result. */
+    location: GeoLatLng;
     /** Origin category distinguishing external geocoder hits, parsed URLs, and existing vault markers. */
     resultType: 'searchResult' | 'url' | 'existingMarker';
     /** Reference to the matched vault marker when `resultType` is `'existingMarker'`. */

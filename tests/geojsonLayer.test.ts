@@ -1,6 +1,6 @@
 import type { GeoJSON } from 'geojson';
-import * as leaflet from 'leaflet';
 import { FileMarker } from 'src/fileMarker';
+import { GeoLatLng } from 'src/geo/latLng';
 import {
     buildGeoJsonLayers,
     convertToGeoJson,
@@ -905,7 +905,7 @@ describe('excludedGeoJsonPaths filtering', () => {
         );
         const markerInSources = new FileMarker(
             makeFile('1. Projects/Secunda/_sources/note.md'),
-            leaflet.latLng(-26.5, 29.1),
+            new GeoLatLng(-26.5, 29.1),
         );
 
         cache.add(excludedGeo);
@@ -937,7 +937,7 @@ describe('excludedGeoJsonPaths filtering', () => {
         expect(cache.get(archiveGeo.id)).toBeUndefined();
     });
 
-    it('rejects unknown geometry types and null children inside GeometryCollection without crashing Leaflet', () => {
+    it('rejects unknown geometry types and null children inside GeometryCollection and computes valid GeoLatLngBounds', () => {
         const mixedUnknownCollection = {
             type: 'GeometryCollection',
             geometries: [
@@ -990,18 +990,25 @@ describe('excludedGeoJsonPaths filtering', () => {
                     properties: { name: 'valid-point' },
                 },
             ],
-        } as unknown as GeoJSON;
+        };
 
-        let mountedCount = 0;
-        expect(() => {
-            const gj = leaflet.geoJSON(fc, {
-                filter: (feature) =>
-                    hasRenderableFiniteGeometry(feature?.geometry),
-            });
-            gj.eachLayer(() => {
-                mountedCount++;
-            });
-        }).not.toThrow();
-        expect(mountedCount).toBe(1);
+        const renderable = fc.features.filter((feature) =>
+            hasRenderableFiniteGeometry(
+                feature?.geometry as unknown as Parameters<
+                    typeof hasRenderableFiniteGeometry
+                >[0],
+            ),
+        );
+        expect(renderable).toHaveLength(1);
+        expect(renderable[0].properties.name).toBe('valid-point');
+
+        const layer = new GeoJsonLayer(makeFile('bounds.geojson'));
+        layer.geojson = LINE_GEOJSON;
+        const bounds = layer.getBounds();
+        expect(bounds).not.toBeNull();
+        expect(bounds!.getSouthWest().lat).toBeCloseTo(32.0);
+        expect(bounds!.getSouthWest().lng).toBeCloseTo(35.0);
+        expect(bounds!.getNorthEast().lat).toBeCloseTo(32.1);
+        expect(bounds!.getNorthEast().lng).toBeCloseTo(35.1);
     });
 });

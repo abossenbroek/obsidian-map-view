@@ -5,20 +5,31 @@
  * serialization, and parsing.
  */
 
-import * as leaflet from 'leaflet';
+import { GeoLatLng, type GeoPoint2D } from 'src/geo/latLng';
 import type { ViewSettings } from './mapContainer';
 
 /**
- * Serializable logical state of a map view, decoupled from the live Leaflet
- * display objects in `MapContainer.display`.
+ * Minimal map projection interface accepted by {@link areStatesEqual} to compare
+ * two `mapCenter` coordinates in screen/layer pixels.
+ */
+export interface MapProjectorLike {
+    /** MapEngine pixel projection returning screen coordinates `{ x, y }`. */
+    project?: (latLng: GeoLatLng) => GeoPoint2D;
+    /** Optional legacy layer-point projection returning `{ x, y }`. */
+    latLngToLayerPoint?: (latLng: GeoLatLng) => GeoPoint2D;
+}
+
+/**
+ * Serializable logical state of a map view, decoupled from the live rendering
+ * objects in `MapContainer.display`.
  */
 export type MapState = {
     /** Optional human-readable preset name. */
     name: string;
-    /** Active Leaflet zoom level. */
+    /** Active canonical 256 px zoom level. */
     mapZoom: number;
     /** Geographic center of the viewport. */
-    mapCenter: leaflet.LatLng;
+    mapCenter: GeoLatLng;
     /** Filter query string entered by the user or generated from a template. */
     query: string;
     /** True when the last evaluation of `query` threw a parse/runtime error. */
@@ -49,7 +60,7 @@ export type MapState = {
     linkColor: string;
     /** Permanent marker tooltip placement, or `'off'` to hide labels. */
     markerLabels: 'off' | 'left' | 'right';
-    /** Whether Leaflet-Geoman drawing/editing controls are currently enabled. */
+    /** Whether interactive vector drawing/editing controls are currently enabled. */
     editMode: boolean;
     /** Interactive Google-Maps-style list mode bound to the containing note. */
     listMode?: boolean;
@@ -114,7 +125,7 @@ export function cloneMapState(state: MapState): MapState {
         Number.isFinite(rawCenter.lat) &&
         typeof rawCenter.lng === 'number' &&
         Number.isFinite(rawCenter.lng)
-            ? new leaflet.LatLng(rawCenter.lat, rawCenter.lng)
+            ? new GeoLatLng(rawCenter.lat, rawCenter.lng)
             : null;
     const cloned: MapState = {
         ...state,
@@ -197,38 +208,49 @@ function areNumberMapsEqual(
  * Determines whether two `MapState` objects represent visually and logically
  * equivalent map states.
  *
- * When `map` is provided, `mapCenter` coordinates are projected to Leaflet layer
+ * When `map` is provided, `mapCenter` coordinates are projected to screen/layer
  * pixels at the current zoom and considered equal when within 5 pixels, avoiding
  * spurious state updates from floating-point or sub-pixel drift.
  *
  * @param state1 First map state to compare.
  * @param state2 Second map state to compare.
- * @param map Optional Leaflet map used to project `mapCenter` to pixel coordinates.
+ * @param map Optional map projector used to convert `mapCenter` to pixel coordinates.
  * @returns `true` if both states are equivalent; `false` if either is falsy or any tracked field differs.
  */
 export function areStatesEqual(
     state1: MapState,
     state2: MapState,
-    map?: leaflet.Map,
+    map?: MapProjectorLike,
 ) {
     if (!state1 || !state2) return false;
     if (xor(state1.mapCenter, state2.mapCenter)) return false;
     if (state1.mapCenter && map) {
-        // To compare locations we need to construct an actual LatLng object because state1 may just
-        // be a simple dict and not an actual LatLng.
-        // Then, we want to compare their distance in *layer points* and not in meters, because what
-        // we care about is how different the two centers look like at the current zoom level.
-        const mapCenter1 = new leaflet.LatLng(
+        // Construct canonical GeoLatLng objects because state1/state2 may carry plain
+        // `{ lat, lng }` records, then compare screen/layer pixel distance so equivalence
+        // matches visible movement at the active zoom level.
+        const mapCenter1 = new GeoLatLng(
             state1.mapCenter.lat,
             state1.mapCenter.lng,
         );
-        const mapCenter2 = new leaflet.LatLng(
+        const mapCenter2 = new GeoLatLng(
             state2.mapCenter.lat,
             state2.mapCenter.lng,
         );
-        const p1 = map.latLngToLayerPoint(mapCenter1);
-        const p2 = map.latLngToLayerPoint(mapCenter2);
-        if (p1.distanceTo(p2) > 5) return false;
+        const p1 =
+            typeof map.latLngToLayerPoint === 'function'
+                ? map.latLngToLayerPoint(mapCenter1)
+                : typeof map.project === 'function'
+                  ? map.project(mapCenter1)
+                  : null;
+        const p2 =
+            typeof map.latLngToLayerPoint === 'function'
+                ? map.latLngToLayerPoint(mapCenter2)
+                : typeof map.project === 'function'
+                  ? map.project(mapCenter2)
+                  : null;
+        if (p1 && p2 && Math.hypot(p1.x - p2.x, p1.y - p2.y) > 5) {
+            return false;
+        }
     }
     return (
         state1.query === state2.query &&
@@ -451,7 +473,7 @@ export function stateFromParsedUrl(obj: Record<string, unknown>): MapState {
             lng !== null &&
             !Number.isNaN(lat) &&
             !Number.isNaN(lng)
-                ? new leaflet.LatLng(lat, lng)
+                ? new GeoLatLng(lat, lng)
                 : null,
         query: typeof obj?.query === 'string' ? obj.query : undefined,
         chosenMapSource:

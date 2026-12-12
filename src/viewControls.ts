@@ -1,13 +1,19 @@
 /**
  * @module viewControls
  *
- * Map View UI control panel host and Leaflet map toolbar controls.
- * Mounts the Svelte `ViewControlsPanel` and defines custom `leaflet.Control`
- * buttons for marker search, real-time GPS centering, map locking, edit mode,
- * KML/GPX/GeoJSON import, routing, and GPS/thumb pin dropping.
+ * Map View UI control panel host and MapLibre GL `IControl` toolbar controls.
+ * Mounts the Svelte `ViewControlsPanel` and defines Obsidian-native MapLibre
+ * controls built on {@link MvSvelteHostControl} and {@link isolateMapEvents}
+ * for marker search, real-time GPS centering, map locking, edit mode,
+ * KML/GPX/GeoJSON import, routing, GPS/thumb pin dropping, and the floating
+ * cartographic legend.
  */
-import * as leaflet from 'leaflet';
-import { App, getIcon, Menu, MenuItem, Notice, TFile } from 'obsidian';
+import type {
+    ControlPosition,
+    IControl,
+    Map as MapLibreMap,
+} from 'maplibre-gl';
+import { App, Menu, MenuItem, Notice, setIcon, TFile } from 'obsidian';
 import type { CameraFormat } from 'src/cartography/fovGeometry';
 import type {
     FillPatternType,
@@ -15,12 +21,18 @@ import type {
     StrokeDashPreset,
 } from 'src/cartography/geojsonStyleResolver';
 import type { LegendEntry } from 'src/cartography/layerSummary';
+import {
+    isolateMapEvents,
+    MvSvelteHostControl,
+} from 'src/engine/mapHudControls';
 import { FileMarker } from 'src/fileMarker';
+import type { GeoLatLngBounds } from 'src/geo/latLng';
 import { convertToGeoJson, createGeoJsonInFile } from 'src/geojsonLayer';
 import { LayerCache } from 'src/layerCache';
 import { LocationSearchDialog, SuggestInfo } from 'src/locationSearchDialog';
 import MapViewPlugin from 'src/main';
 import { MapContainer, type ViewSettings } from 'src/mapContainer';
+import type { IconOptions } from 'src/markerIcons';
 import { getMarkerFromUser } from 'src/markerSelectDialog';
 import * as menus from 'src/menus';
 import { type PluginSettings } from 'src/settings';
@@ -29,6 +41,18 @@ import { mount, unmount } from 'svelte';
 import CartographicLegend from './components/CartographicLegend.svelte';
 import ImportDialog from './components/ImportDialog.svelte';
 import ViewControlsPanel from './components/ViewControlsPanel.svelte';
+
+/**
+ * Corner positioning and optional styling options for Map View HUD controls.
+ */
+export interface MapHudControlOptions {
+    /** MapLibre control corner (defaults to `'top-right'` unless noted). */
+    position?: ControlPosition;
+    /** Optional extra space-separated CSS class names added to the control container. */
+    className?: string;
+    /** Optional accessible landmark label for the control wrapper. */
+    ariaLabel?: string;
+}
 
 /**
  * Shared mutable target state for Edit Mode, specifying which note or `.geojson` file,
@@ -50,7 +74,7 @@ export type EditModeTools = {
     fillPattern: FillPatternType;
     /** Active geometric marker shape applied to newly drawn GeoJSON points. */
     markerShape: MarkerShapeType;
-    /** When `true`, two map clicks place a geodesic Camera FOV Wedge instead of standard Geoman draw. */
+    /** When `true`, two map clicks place a geodesic Camera FOV Wedge instead of standard vector drawing. */
     fovDrawMode: boolean;
     /** Camera format used by FOV wedge drawing mode. */
     fovCameraFormat: CameraFormat;
@@ -66,13 +90,221 @@ type ViewControlsPanelInstance = {
     refreshLayerSummaries?: () => void;
 };
 
+type CartographicLegendInstance = {
+    updateEntries: (entries: LegendEntry[]) => void;
+};
+
+/**
+ * Creates an HTML element in `doc`, preferring Obsidian's popout-safe
+ * `doc.win.createEl()` helper when available and falling back to standard DOM
+ * `doc.createElement()` in headless/test environments.
+ *
+ * @param doc Owning `Document` of the map container.
+ * @param tag HTML tag name to create.
+ * @returns Newly created HTML element owned by `doc`.
+ */
+function createDocElement<K extends keyof HTMLElementTagNameMap>(
+    doc: Document,
+    tag: K,
+): HTMLElementTagNameMap[K] {
+    const obsidianDoc = doc as Document & {
+        win?: { createEl?: (tagName: K) => HTMLElementTagNameMap[K] };
+    };
+    if (typeof obsidianDoc.win?.createEl === 'function') {
+        return obsidianDoc.win.createEl(tag);
+    }
+    return doc.createElement(tag);
+}
+
+/**
+ * Popout-safe helper to create an accessible MapLibre HUD toolbar button
+ * with standard `.mv-hud-btn` and `.mv-icon-button` classes.
+ *
+ * @param container Owning control container element.
+ * @param title Button tooltip and `aria-label`.
+ * @param iconName Optional Lucide icon identifier rendered via Obsidian `setIcon`.
+ * @param extraClasses Optional additional CSS classes.
+ * @returns Newly created and appended `HTMLButtonElement`.
+ */
+function createToolbarButton(
+    container: HTMLElement,
+    title: string,
+    iconName?: string,
+    extraClasses?: string[],
+): HTMLButtonElement {
+    const doc = container.ownerDocument;
+    const btn = createDocElement(doc, 'button');
+    btn.type = 'button';
+    btn.classList.add('mv-hud-btn', 'mv-icon-button');
+    if (extraClasses) {
+        for (const cls of extraClasses) {
+            if (cls) btn.classList.add(cls);
+        }
+    }
+    btn.title = title;
+    btn.setAttribute('aria-label', title);
+    if (iconName) {
+        applyToolbarIcon(btn, iconName);
+    }
+    container.appendChild(btn);
+    return btn;
+}
+
+/**
+ * Renders a Lucide icon into `target` using Obsidian's `setIcon` in a popout-
+ * and JSDOM-safe manner.
+ *
+ * @param target Element receiving the icon SVG.
+ * @param iconName Lucide icon identifier.
+ */
+function applyToolbarIcon(target: HTMLElement, iconName: string): void {
+    target.replaceChildren();
+    target.dataset.mvIcon = iconName;
+    if (typeof setIcon === 'function') {
+        setIcon(target, iconName);
+    }
+}
+
+/**
+ * Extracts `IconOptions` from a `FileMarker` regardless of whether `marker.icon`
+ * is a structured options object or wraps `.options`.
+ *
+ * @param marker File marker whose icon metadata should be read.
+ * @returns Resolved `IconOptions`, or `undefined` if unset.
+ */
+function resolveMarkerIconOptions(marker: FileMarker): IconOptions | undefined {
+    const rawIcon = marker.icon as
+        | { options?: IconOptions }
+        | IconOptions
+        | undefined;
+    if (!rawIcon) return undefined;
+    if ('options' in rawIcon && rawIcon.options) {
+        return rawIcon.options;
+    }
+    return rawIcon as IconOptions;
+}
+
+/**
+ * Shared MapLibre `IControl` base class delegating container creation,
+ * pointer/wheel isolation, popout-window safety, and teardown to
+ * {@link MvSvelteHostControl}.
+ */
+abstract class BaseHudControl implements IControl {
+    protected readonly controlOptions: MapHudControlOptions;
+    protected map: MapLibreMap | null = null;
+    private hostControl: MvSvelteHostControl | null = null;
+
+    /**
+     * Initializes shared control options.
+     *
+     * @param options Control positioning and CSS class options.
+     */
+    constructor(options: MapHudControlOptions = {}) {
+        this.controlOptions = options;
+    }
+
+    /**
+     * Returns the default MapLibre control corner for this control.
+     *
+     * @returns Configured corner position or `'top-right'`.
+     */
+    public getDefaultPosition(): ControlPosition {
+        return this.controlOptions.position ?? 'top-right';
+    }
+
+    /**
+     * Mounts the control into `map` via {@link MvSvelteHostControl}, automatically
+     * attaching {@link isolateMapEvents} on the container.
+     *
+     * @param map Owning MapLibre map instance.
+     * @returns Control container element.
+     */
+    public onAdd(map: MapLibreMap): HTMLElement {
+        this.map = map;
+        const extraClasses = [
+            this.getContainerClassName(),
+            this.controlOptions.className ?? '',
+        ]
+            .filter(Boolean)
+            .join(' ');
+        this.hostControl = new MvSvelteHostControl({
+            defaultPosition: this.getDefaultPosition(),
+            className: extraClasses,
+            ariaLabel: this.controlOptions.ariaLabel,
+            isolateEvents: true,
+            mount: (container, activeMap) =>
+                this.mountContent(container, activeMap),
+            onUnmount: () => this.onControlUnmount(),
+        });
+        return this.hostControl.onAdd(map);
+    }
+
+    /**
+     * Detaches event listeners, runs subclass cleanup, and removes the DOM node.
+     *
+     * @param map Optional MapLibre map instance passed by `map.removeControl()`.
+     */
+    public onRemove(map?: MapLibreMap): void {
+        this.hostControl?.onRemove(map ?? this.map ?? undefined);
+        this.hostControl = null;
+        this.map = null;
+    }
+
+    /**
+     * Convenience method to remove this control from its owning MapLibre map
+     * (or run cleanup directly when already detached).
+     */
+    public remove(): void {
+        if (this.map && typeof this.map.removeControl === 'function') {
+            try {
+                this.map.removeControl(this);
+                return;
+            } catch {
+                // Fall through to direct cleanup if already removed from map.
+            }
+        }
+        this.onRemove();
+    }
+
+    /**
+     * Returns the subclass container CSS class string (defaults to `'mv-hud-group'`).
+     *
+     * @returns Space-separated CSS classes applied to the host container.
+     */
+    protected getContainerClassName(): string {
+        return 'mv-hud-group';
+    }
+
+    /**
+     * Hook invoked when `onRemove` unmounts the control so subclasses can clear DOM references.
+     */
+    protected onControlUnmount(): void {
+        // Optional subclass hook.
+    }
+
+    /**
+     * Populates `container` with control buttons or Svelte components.
+     *
+     * @param container Isolated control container created by {@link MvSvelteHostControl}.
+     * @param map Owning MapLibre map instance.
+     * @returns Optional teardown function invoked during `onRemove`.
+     */
+    protected abstract mountContent(
+        container: HTMLElement,
+        map: MapLibreMap,
+    ): (() => void) | void;
+}
+
 /**
  * Lifecycle wrapper around the Svelte `ViewControlsPanel` component rendered
  * inside a `MapContainer`. Holds shared `editModeTools` state and bridges
- * imperative calls from Leaflet/TypeScript code into the Svelte component.
+ * imperative calls from TypeScript code into the Svelte component.
+ *
+ * Supports both direct mounting into a host container (`createControls()`) and
+ * mounting as a MapLibre `IControl` via `mapEngine.addControl(controls, pos)`.
  */
-export class ViewControls {
-    private parentElement: HTMLElement;
+export class ViewControls implements IControl {
+    private parentElement: HTMLElement | null;
     private settings: PluginSettings;
     private viewSettings: ViewSettings;
     private app: App;
@@ -80,6 +312,9 @@ export class ViewControls {
     private plugin: MapViewPlugin;
 
     private controlPanel: ViewControlsPanelInstance | null = null;
+    private cleanupIsolation: (() => void) | null = null;
+    private hostControl: MvSvelteHostControl | null = null;
+    private map: MapLibreMap | null = null;
 
     /** Active Edit Mode target note, heading, tags, and cartographic drawing studio options. */
     public editModeTools: EditModeTools = {
@@ -96,10 +331,10 @@ export class ViewControls {
     };
 
     /**
-     * Creates a controls host bound to `parentElement` and `view`.
-     * Call `createControls()` to mount the Svelte panel.
+     * Creates a controls host bound to `parentElement` (optional when mounted
+     * via `mapEngine.addControl`) and `view`.
      *
-     * @param parentElement Container element into which `ViewControlsPanel` will be mounted.
+     * @param parentElement Container element into which `ViewControlsPanel` will be mounted, or `null` when mounted as an `IControl`.
      * @param settings Plugin settings passed to the Svelte controls panel.
      * @param viewSettings Per-view UI visibility flags (e.g. embedded vs. full map view).
      * @param app Obsidian application instance.
@@ -107,7 +342,7 @@ export class ViewControls {
      * @param plugin Active Map View plugin instance.
      */
     constructor(
-        parentElement: HTMLElement,
+        parentElement: HTMLElement | null,
         settings: PluginSettings,
         viewSettings: ViewSettings,
         app: App,
@@ -123,30 +358,87 @@ export class ViewControls {
     }
 
     /**
-     * Unmounts any existing `ViewControlsPanel` instance and mounts a fresh one.
+     * Returns the default MapLibre control corner (`'top-left'`).
+     *
+     * @returns `'top-left'`.
      */
-    public reload() {
-        if (this.controlPanel) {
-            void unmount(this.controlPanel);
-        }
-        this.createControls();
+    public getDefaultPosition(): ControlPosition {
+        return 'top-left';
     }
 
     /**
-     * Mounts the Svelte `ViewControlsPanel` into `parentElement`.
+     * Mounts `ViewControlsPanel` as a MapLibre `IControl` hosted inside
+     * {@link MvSvelteHostControl} with full pointer/wheel event isolation.
+     *
+     * @param map Owning MapLibre map instance.
+     * @returns Control container element.
      */
-    createControls() {
-        this.controlPanel = mount(ViewControlsPanel, {
-            target: this.parentElement,
-            props: {
-                app: this.app,
-                plugin: this.plugin,
-                settings: this.settings,
-                view: this.view,
-                viewSettings: this.viewSettings,
-                editModeTools: this.editModeTools,
+    public onAdd(map: MapLibreMap): HTMLElement {
+        this.map = map;
+        this.hostControl = new MvSvelteHostControl({
+            defaultPosition: 'top-left',
+            className: 'mv-view-controls-host',
+            ariaLabel: 'Map view controls',
+            isolateEvents: true,
+            mount: (container) => {
+                this.mountPanelInto(container, false);
+                return () => this.unmountPanel();
             },
-        }) as ViewControlsPanelInstance;
+        });
+        return this.hostControl.onAdd(map);
+    }
+
+    /**
+     * Unmounts the `IControl`-hosted `ViewControlsPanel` cleanly.
+     *
+     * @param map Optional MapLibre map instance passed by `map.removeControl()`.
+     */
+    public onRemove(map?: MapLibreMap): void {
+        this.hostControl?.onRemove(map ?? this.map ?? undefined);
+        this.hostControl = null;
+        this.map = null;
+    }
+
+    /**
+     * Unmounts any existing `ViewControlsPanel` instance and mounts a fresh one.
+     */
+    public reload(): void {
+        this.unmountPanel();
+        const hostContainer = this.hostControl?.getContainer();
+        if (hostContainer) {
+            this.mountPanelInto(hostContainer, false);
+        } else {
+            this.createControls();
+        }
+    }
+
+    /**
+     * Mounts the Svelte `ViewControlsPanel` into `parentElement` and attaches
+     * {@link isolateMapEvents} on the rendered control bar element.
+     */
+    public createControls(): void {
+        if (!this.parentElement) return;
+        this.unmountPanel();
+        this.mountPanelInto(this.parentElement, true);
+    }
+
+    /**
+     * Cleanly unmounts the Svelte panel and detaches any event isolation listeners.
+     */
+    public destroy(): void {
+        if (this.hostControl) {
+            if (this.map && typeof this.map.removeControl === 'function') {
+                try {
+                    this.map.removeControl(this);
+                    return;
+                } catch {
+                    // Fall through to direct teardown.
+                }
+            }
+            this.onRemove();
+            return;
+        }
+        this.unmountPanel();
     }
 
     /**
@@ -154,14 +446,14 @@ export class ViewControls {
      *
      * @param newSettings Partial view settings overrides to apply.
      */
-    setViewSettings(newSettings: Partial<ViewSettings>) {
+    public setViewSettings(newSettings: Partial<ViewSettings>): void {
         Object.assign(this.viewSettings, newSettings);
     }
 
     /**
      * Synchronizes the mounted Svelte control panel with the latest `MapContainer` state.
      */
-    public updateControlsToState() {
+    public updateControlsToState(): void {
         if (this.controlPanel) this.controlPanel.updateControlsToState();
     }
 
@@ -171,41 +463,78 @@ export class ViewControls {
      *
      * @param file Optional note to set as the active Edit Mode destination.
      */
-    public openEditSection(file?: TFile) {
+    public openEditSection(file?: TFile): void {
         if (this.controlPanel) this.controlPanel.openEditSection(file);
     }
 
     /**
      * Refreshes the Layer Manager file/sub-group summary tree in the control panel.
      */
-    public refreshLayerSummaries() {
+    public refreshLayerSummaries(): void {
         this.controlPanel?.refreshLayerSummaries?.();
+    }
+
+    private mountPanelInto(target: HTMLElement, isolatePanelEl: boolean): void {
+        this.controlPanel = mount(ViewControlsPanel, {
+            target,
+            props: {
+                app: this.app,
+                plugin: this.plugin,
+                settings: this.settings,
+                view: this.view,
+                viewSettings: this.viewSettings,
+                editModeTools: this.editModeTools,
+            },
+        }) as ViewControlsPanelInstance;
+        if (isolatePanelEl) {
+            const panelEl = target.querySelector<HTMLElement>(
+                '.map-view-graph-controls',
+            );
+            if (panelEl) {
+                this.cleanupIsolation = isolateMapEvents(panelEl);
+            }
+        }
+    }
+
+    private unmountPanel(): void {
+        this.cleanupIsolation?.();
+        this.cleanupIsolation = null;
+        if (this.controlPanel) {
+            void unmount(this.controlPanel);
+            this.controlPanel = null;
+        }
     }
 }
 
 /**
- * Leaflet toolbar control providing a place/marker search trigger and a button
+ * MapLibre toolbar control providing a place/marker search trigger and a button
  * to clear the temporary search-result marker from the map.
  */
-export class SearchControl extends leaflet.Control {
-    view: MapContainer;
-    app: App;
-    plugin: MapViewPlugin;
-    settings: PluginSettings;
-    searchButton: HTMLAnchorElement;
-    clearButton: HTMLAnchorElement;
+export class SearchControl extends BaseHudControl {
+    /** Owning map container. */
+    public view: MapContainer;
+    /** Obsidian application instance. */
+    public app: App;
+    /** Active Map View plugin instance. */
+    public plugin: MapViewPlugin;
+    /** Active plugin settings. */
+    public settings: PluginSettings;
+    /** Search trigger button rendered inside the control group. */
+    public searchButton: HTMLButtonElement | null = null;
+    /** Clear-search-result button (hidden until a search marker is placed). */
+    public clearButton: HTMLButtonElement | null = null;
 
     /**
      * Creates a search toolbar control.
      *
-     * @param options Leaflet control positioning and configuration options.
+     * @param options Control positioning and configuration options.
      * @param view Owning `MapContainer`.
      * @param app Obsidian application instance.
      * @param plugin Active Map View plugin instance.
      * @param settings Plugin settings forwarded to `LocationSearchDialog`.
      */
     constructor(
-        options: leaflet.ControlOptions,
+        options: MapHudControlOptions,
         view: MapContainer,
         app: App,
         plugin: MapViewPlugin,
@@ -218,34 +547,27 @@ export class SearchControl extends leaflet.Control {
         this.settings = settings;
     }
 
-    /**
-     * Builds the Leaflet control bar containing the Search and Clear buttons.
-     *
-     * @param _map Leaflet map instance to which this control is being added (unused).
-     * @returns Control container element mounted by Leaflet.
-     */
-    onAdd(_map: leaflet.Map) {
-        const div = leaflet.DomUtil.create(
-            'div',
-            'leaflet-bar leaflet-control',
-        );
-
-        this.searchButton = div.createEl('a', 'mv-icon-button');
-        this.searchButton.title = 'Search';
-        this.searchButton.appendChild(getIcon('search'));
-        this.searchButton.addEventListener('click', (_ev: MouseEvent) => {
+    protected override mountContent(container: HTMLElement): void {
+        this.searchButton = createToolbarButton(container, 'Search', 'search');
+        this.searchButton.addEventListener('click', () => {
             this.openSearch(this.view.getMarkers());
         });
-        this.clearButton = div.createEl('a', 'mv-icon-button');
-        this.clearButton.title = 'Clear search result';
-        this.clearButton.appendChild(getIcon('trash'));
-        this.clearButton.addClass('mv-hidden');
-        this.clearButton.addEventListener('click', (_ev: MouseEvent) => {
-            this.view.removeSearchResultMarker();
-            this.clearButton.addClass('mv-hidden');
-        });
 
-        return div;
+        this.clearButton = createToolbarButton(
+            container,
+            'Clear search result',
+            'trash',
+            ['mv-hidden'],
+        );
+        this.clearButton.addEventListener('click', () => {
+            this.view.removeSearchResultMarker();
+            this.clearButton?.classList.add('mv-hidden');
+        });
+    }
+
+    protected override onControlUnmount(): void {
+        this.searchButton = null;
+        this.clearButton = null;
     }
 
     /**
@@ -256,7 +578,7 @@ export class SearchControl extends leaflet.Control {
      *
      * @param existingLayers Layer cache supplying existing map markers to include alongside remote geocoding results.
      */
-    openSearch(existingLayers: LayerCache) {
+    public openSearch(existingLayers: LayerCache): void {
         const markerSearchResults: SuggestInfo[] = [];
         for (const marker of existingLayers.layers) {
             if (marker instanceof FileMarker) {
@@ -267,19 +589,18 @@ export class SearchControl extends leaflet.Control {
                     location: marker.location,
                     resultType: 'existingMarker',
                     existingMarker: marker,
-                    icon: marker.icon.options,
+                    icon: resolveMarkerIconOptions(marker),
                 });
             }
         }
-        const markersByDistanceToCenter = markerSearchResults.sort(
-            (item1: SuggestInfo, item2: SuggestInfo) => {
-                const center = this.view.state.mapCenter;
-                const d1 = item1.location.distanceTo(center);
-                const d2 = item2.location.distanceTo(center);
-                if (d1 < d2) return -1;
-                else return 1;
-            },
-        );
+        const center = this.view.state.mapCenter;
+        const markersByDistanceToCenter = center
+            ? markerSearchResults.sort(
+                  (item1: SuggestInfo, item2: SuggestInfo) =>
+                      item1.location.distanceTo(center) -
+                      item2.location.distanceTo(center),
+              )
+            : markerSearchResults;
 
         const searchDialog = new LocationSearchDialog(
             this.app,
@@ -307,34 +628,46 @@ export class SearchControl extends leaflet.Control {
                 );
             } else if (selection?.location) {
                 this.view.addSearchResultMarker(selection, keepZoom);
-                this.clearButton.removeClass('mv-hidden');
+                this.clearButton?.classList.remove('mv-hidden');
             }
         };
-        searchDialog.searchArea = this.view.display.map.getBounds();
+        const viewportHost = this.view as MapContainer & {
+            engine?: { getBounds?: () => GeoLatLngBounds };
+        };
+        const rawBounds =
+            viewportHost.engine?.getBounds?.() ??
+            this.view.display?.map?.getBounds?.() ??
+            null;
+        searchDialog.searchArea = rawBounds;
         searchDialog.open();
     }
 }
 
 /**
- * Leaflet toolbar control that centers the map on the user's real-time GPS
+ * MapLibre toolbar control that centers the map on the user's real-time GPS
  * position and toggles its icon/tooltip to reflect location availability.
  */
-export class RealTimeControl extends leaflet.Control {
-    view: MapContainer;
-    app: App;
-    settings: PluginSettings;
-    locateButton: HTMLAnchorElement;
+export class RealTimeControl extends BaseHudControl {
+    /** Owning map container. */
+    public view: MapContainer;
+    /** Obsidian application instance. */
+    public app: App;
+    /** Active plugin settings. */
+    public settings: PluginSettings;
+    /** Locate trigger button rendered inside the control group. */
+    public locateButton: HTMLButtonElement | null = null;
+    private available = false;
 
     /**
      * Creates a real-time geolocation centering control.
      *
-     * @param options Leaflet control positioning and configuration options.
+     * @param options Control positioning and configuration options.
      * @param view Owning `MapContainer`.
      * @param app Obsidian application instance.
      * @param settings Plugin settings.
      */
     constructor(
-        options: leaflet.ControlOptions,
+        options: MapHudControlOptions,
         view: MapContainer,
         app: App,
         settings: PluginSettings,
@@ -345,66 +678,78 @@ export class RealTimeControl extends leaflet.Control {
         this.settings = settings;
     }
 
-    /**
-     * Builds the locate button (initially in the disabled/unavailable state).
-     *
-     * @param _map Leaflet map instance to which this control is being added (unused).
-     * @returns Control container element mounted by Leaflet.
-     */
-    onAdd(_map: leaflet.Map) {
-        const div = leaflet.DomUtil.create(
-            'div',
-            'leaflet-bar leaflet-control',
+    protected override mountContent(container: HTMLElement): void {
+        this.locateButton = createToolbarButton(
+            container,
+            'Location unavailable',
+            'locate-off',
+            ['mv-location-button'],
         );
-        this.locateButton = div.createEl('a', 'mv-icon-button');
-        this.locateButton.addClass('mv-location-button');
-        this.locateButton.addEventListener('click', (_ev: MouseEvent) => {
+        this.locateButton.addEventListener('click', () => {
             this.view.goToRealTimeLocation();
         });
-        this.disable();
+        if (this.available) {
+            this.enable();
+        } else {
+            this.disable();
+        }
+    }
 
-        return div;
+    protected override onControlUnmount(): void {
+        this.locateButton = null;
     }
 
     /**
      * Switches the button icon and tooltip to indicate an active GPS fix.
      */
-    enable() {
-        this.locateButton.empty();
-        this.locateButton.appendChild(getIcon('locate'));
+    public enable(): void {
+        this.available = true;
+        if (!this.locateButton) return;
+        applyToolbarIcon(this.locateButton, 'locate');
         this.locateButton.title = 'Go to current location';
+        this.locateButton.setAttribute('aria-label', 'Go to current location');
     }
 
     /**
      * Switches the button icon and tooltip to indicate that GPS location is unavailable.
      */
-    disable() {
-        this.locateButton.empty();
-        this.locateButton.appendChild(getIcon('locate-off'));
+    public disable(): void {
+        this.available = false;
+        if (!this.locateButton) return;
+        applyToolbarIcon(this.locateButton, 'locate-off');
         this.locateButton.title = 'Location unavailable';
+        this.locateButton.setAttribute('aria-label', 'Location unavailable');
     }
 }
 
+/** Alias for {@link RealTimeControl} for Pure-WebGL MapContainer wiring. */
+export const RealTimeLocationControl = RealTimeControl;
+
 /**
- * Leaflet toolbar control that toggles map pan/zoom locking (`view.setLock`).
+ * MapLibre toolbar control that toggles map pan/zoom locking (`view.setLock`).
  */
-export class LockControl extends leaflet.Control {
-    view: MapContainer;
-    app: App;
-    settings: PluginSettings;
-    lockButton: HTMLAnchorElement;
-    locked: boolean = false;
+export class LockControl extends BaseHudControl {
+    /** Owning map container. */
+    public view: MapContainer;
+    /** Obsidian application instance. */
+    public app: App;
+    /** Active plugin settings. */
+    public settings: PluginSettings;
+    /** Lock toggle button rendered inside the control group. */
+    public lockButton: HTMLButtonElement | null = null;
+    /** Whether map interaction is currently locked. */
+    public locked: boolean = false;
 
     /**
      * Creates a map lock toggle control.
      *
-     * @param options Leaflet control positioning and configuration options.
+     * @param options Control positioning and configuration options.
      * @param view Owning `MapContainer`.
      * @param app Obsidian application instance.
      * @param settings Plugin settings.
      */
     constructor(
-        options: leaflet.ControlOptions,
+        options: MapHudControlOptions,
         view: MapContainer,
         app: App,
         settings: PluginSettings,
@@ -415,27 +760,18 @@ export class LockControl extends leaflet.Control {
         this.settings = settings;
     }
 
-    /**
-     * Builds the lock toggle button and wires click events to `view.setLock`.
-     *
-     * @param _map Leaflet map instance to which this control is being added (unused).
-     * @returns Control container element mounted by Leaflet.
-     */
-    onAdd(_map: leaflet.Map) {
-        const div = leaflet.DomUtil.create(
-            'div',
-            'leaflet-bar leaflet-control',
-        );
-        this.lockButton = div.createEl('a', 'mv-icon-button');
-        const icon = getIcon('lock');
-        this.lockButton.appendChild(icon);
-        this.lockButton.addEventListener('click', (_ev: MouseEvent) => {
+    protected override mountContent(container: HTMLElement): void {
+        this.lockButton = createToolbarButton(container, 'Lock map', 'lock');
+        this.lockButton.addEventListener('click', () => {
             this.locked = !this.locked;
             this.updateIcon();
             this.view.setLock(this.locked);
         });
+        this.updateIcon();
+    }
 
-        return div;
+    protected override onControlUnmount(): void {
+        this.lockButton = null;
     }
 
     /**
@@ -443,40 +779,50 @@ export class LockControl extends leaflet.Control {
      *
      * @param locked Whether the map is currently locked.
      */
-    updateFromState(locked: boolean) {
+    public updateFromState(locked: boolean): void {
         this.locked = locked;
         this.updateIcon();
     }
 
     /**
-     * Toggles the `'on'` CSS class on `lockButton` to reflect `this.locked`.
+     * Toggles the `'on'` and `'is-active'` CSS classes on `lockButton` to reflect `this.locked`.
      */
-    updateIcon() {
-        if (this.locked) this.lockButton.addClass('on');
-        else this.lockButton.removeClass('on');
+    public updateIcon(): void {
+        if (!this.lockButton) return;
+        this.lockButton.classList.toggle('on', this.locked);
+        this.lockButton.classList.toggle('is-active', this.locked);
+        this.lockButton.setAttribute(
+            'aria-pressed',
+            this.locked ? 'true' : 'false',
+        );
     }
 }
 
 /**
- * Leaflet toolbar control that toggles Edit Mode on the map and expands the
+ * MapLibre toolbar control that toggles Edit Mode on the map and expands the
  * control panel's Edit section when activated.
  */
-export class EditControl extends leaflet.Control {
-    view: MapContainer;
-    app: App;
-    settings: PluginSettings;
-    editButton: HTMLAnchorElement;
+export class EditControl extends BaseHudControl {
+    /** Owning map container. */
+    public view: MapContainer;
+    /** Obsidian application instance. */
+    public app: App;
+    /** Active plugin settings. */
+    public settings: PluginSettings;
+    /** Edit Mode toggle button rendered inside the control group. */
+    public editButton: HTMLButtonElement | null = null;
+    private active = false;
 
     /**
      * Creates an Edit Mode toggle control.
      *
-     * @param options Leaflet control positioning and configuration options.
+     * @param options Control positioning and configuration options.
      * @param view Owning `MapContainer`.
      * @param app Obsidian application instance.
      * @param settings Plugin settings.
      */
     constructor(
-        options: leaflet.ControlOptions,
+        options: MapHudControlOptions,
         view: MapContainer,
         app: App,
         settings: PluginSettings,
@@ -487,32 +833,20 @@ export class EditControl extends leaflet.Control {
         this.settings = settings;
     }
 
-    /**
-     * Builds the Edit Mode button that toggles `view.state.editMode` and opens
-     * the Edit controls section when entering Edit Mode.
-     *
-     * @param _map Leaflet map instance to which this control is being added (unused).
-     * @returns Control container element mounted by Leaflet.
-     */
-    onAdd(_map: leaflet.Map) {
-        const div = leaflet.DomUtil.create(
-            'div',
-            'leaflet-bar leaflet-control',
-        );
-        this.editButton = div.createEl('a', 'mv-icon-button');
-        this.editButton.title = 'Edit Mode';
-        const icon = getIcon('pencil');
-        this.editButton.appendChild(icon);
-        this.editButton.addEventListener('click', (_ev: MouseEvent) => {
+    protected override mountContent(container: HTMLElement): void {
+        this.editButton = createToolbarButton(container, 'Edit mode', 'pencil');
+        this.editButton.addEventListener('click', () => {
             const newEditMode = !this.view.state.editMode;
             this.view.highLevelSetViewState({ editMode: newEditMode });
             if (newEditMode) {
-                // Open the 'edit' view pane
-                this.view.display.controls.openEditSection();
+                this.view.display.controls?.openEditSection();
             }
         });
+        this.updateIcon(this.active);
+    }
 
-        return div;
+    protected override onControlUnmount(): void {
+        this.editButton = null;
     }
 
     /**
@@ -520,44 +854,58 @@ export class EditControl extends leaflet.Control {
      *
      * @param editMode Whether Edit Mode is currently active.
      */
-    updateFromState(editMode: boolean) {
+    public updateFromState(editMode: boolean): void {
         this.updateIcon(editMode);
     }
 
     /**
-     * Toggles the `'on'` CSS class on `editButton` according to `editMode`.
+     * Toggles the `'on'` and `'is-active'` CSS classes on `editButton` according to `editMode`.
      *
      * @param editMode Whether Edit Mode is currently active.
      */
-    updateIcon(editMode: boolean) {
-        if (editMode) this.editButton.addClass('on');
-        else this.editButton.removeClass('on');
+    public updateIcon(editMode: boolean): void {
+        this.active = editMode;
+        if (!this.editButton) return;
+        this.editButton.classList.toggle('on', editMode);
+        this.editButton.classList.toggle('is-active', editMode);
+        this.editButton.setAttribute(
+            'aria-pressed',
+            editMode ? 'true' : 'false',
+        );
     }
 }
 
+/** Alias for {@link EditControl} for Pure-WebGL MapContainer wiring. */
+export const EditModeControl = EditControl;
+
 /**
- * Leaflet toolbar control shown during Edit Mode that opens a menu to import
+ * MapLibre toolbar control shown during Edit Mode that opens a menu to import
  * geolocations from KML or import GPX/KML/GeoJSON paths either inline into the
  * active Edit Mode note or as a vault attachment.
  */
-export class AddFileControl extends leaflet.Control {
-    view: MapContainer;
-    app: App;
-    plugin: MapViewPlugin;
-    settings: PluginSettings;
-    addFileButton: HTMLAnchorElement;
+export class AddFileControl extends BaseHudControl {
+    /** Owning map container. */
+    public view: MapContainer;
+    /** Obsidian application instance. */
+    public app: App;
+    /** Active Map View plugin instance. */
+    public plugin: MapViewPlugin;
+    /** Active plugin settings. */
+    public settings: PluginSettings;
+    /** File-import trigger button rendered inside the control group. */
+    public addFileButton: HTMLButtonElement | null = null;
 
     /**
      * Creates an Edit Mode file-import toolbar control.
      *
-     * @param options Leaflet control positioning and configuration options.
+     * @param options Control positioning and configuration options.
      * @param view Owning `MapContainer`.
      * @param app Obsidian application instance.
      * @param plugin Active Map View plugin instance.
      * @param settings Plugin settings.
      */
     constructor(
-        options: leaflet.ControlOptions,
+        options: MapHudControlOptions,
         view: MapContainer,
         app: App,
         plugin: MapViewPlugin,
@@ -576,30 +924,20 @@ export class AddFileControl extends leaflet.Control {
      *
      * @returns `true` if `editModeTools.noteToEdit` is set; `false` otherwise.
      */
-    verifyNoteSelected() {
-        if (!this.view.display.controls.editModeTools.noteToEdit) {
+    public verifyNoteSelected(): boolean {
+        if (!this.view.display.controls?.editModeTools.noteToEdit) {
             new Notice('You must first select a note.');
             return false;
         }
         return true;
     }
 
-    /**
-     * Builds the import button and attaches the popup menu for KML marker
-     * import, inline GeoJSON path import, and vault attachment import.
-     *
-     * @param _map Leaflet map instance to which this control is being added (unused).
-     * @returns Control container element mounted by Leaflet.
-     */
-    onAdd(_map: leaflet.Map) {
-        const div = leaflet.DomUtil.create(
-            'div',
-            'leaflet-bar leaflet-control',
+    protected override mountContent(container: HTMLElement): void {
+        this.addFileButton = createToolbarButton(
+            container,
+            'Add from file...',
+            'file-plus',
         );
-        this.addFileButton = div.createEl('a', 'mv-icon-button');
-        this.addFileButton.title = 'Add from file...';
-        const icon = getIcon('file-plus');
-        this.addFileButton.appendChild(icon);
         this.addFileButton.addEventListener('click', (ev: MouseEvent) => {
             const menu = new Menu();
             menu.addItem((item: MenuItem) => {
@@ -631,10 +969,10 @@ export class AddFileControl extends leaflet.Control {
             });
             menu.addItem((item: MenuItem) => {
                 item.setTitle(
-                    'Import a path and add to Edit Mode note (as inline)...',
+                    'Import a path and add to edit mode note (as inline)...',
                 );
                 item.onClick(async () => {
-                    const result = await getFileFromUser();
+                    const result = await pickLocalGeoFile(container);
                     if (result) {
                         const [fileName, fileContent] = result;
                         if (fileName && fileContent) {
@@ -666,9 +1004,11 @@ export class AddFileControl extends leaflet.Control {
                                         this.settings,
                                     );
                                     new Notice(
-                                        'The path was saved as an inline GeoJSON in the selected Edit Mode file.',
+                                        'The path was saved as an inline GeoJSON in the selected edit mode file.',
                                     );
-                                } else new Notice('Error converting file');
+                                } else {
+                                    new Notice('Error converting file');
+                                }
                             } catch (e) {
                                 console.error('Error converting file:', e);
                                 new Notice('Error converting file');
@@ -680,7 +1020,7 @@ export class AddFileControl extends leaflet.Control {
             menu.addItem((item: MenuItem) => {
                 item.setTitle('Import a path as vault attachment...');
                 item.onClick(async () => {
-                    const result = await getFileFromUser();
+                    const result = await pickLocalGeoFile(container);
                     if (result) {
                         const [fileName, fileContent] = result;
                         if (fileName && fileContent) {
@@ -701,68 +1041,95 @@ export class AddFileControl extends leaflet.Control {
             });
             menu.showAtMouseEvent(ev);
         });
+    }
 
-        async function getFileFromUser(): Promise<[string, string] | null> {
-            return new Promise((resolve) => {
-                const fileInput = div.createEl('input');
-                fileInput.type = 'file';
-                fileInput.addClass('mv-hidden');
-                fileInput.accept = '.gpx,.kml,.geojson';
-
-                fileInput.addEventListener('change', (event) => {
-                    const target = event.target as HTMLInputElement;
-                    if (target.files && target.files.length > 0) {
-                        const inputFile = target.files[0];
-                        void inputFile
-                            .text()
-                            .then((content) => {
-                                resolve([inputFile.name, content]);
-                            })
-                            .catch(() => {
-                                resolve(null);
-                            });
-                    } else {
-                        resolve(null);
-                    }
-                });
-
-                // Handle cancel case
-                fileInput.addEventListener('cancel', () => {
-                    resolve(null);
-                });
-
-                fileInput.click();
-            });
-        }
-
-        return div;
+    protected override onControlUnmount(): void {
+        this.addFileButton = null;
     }
 }
 
 /**
- * Leaflet toolbar control for selecting a routing source marker, picking a
+ * Prompts the user for a `.gpx`, `.kml`, or `.geojson` file using a temporary
+ * hidden `<input type="file">` owned by `container.ownerDocument`.
+ *
+ * @param container Control element whose `ownerDocument` hosts the file input.
+ * @returns Promise resolving to `[fileName, content]` or `null` if cancelled.
+ */
+function pickLocalGeoFile(
+    container: HTMLElement,
+): Promise<[string, string] | null> {
+    return new Promise((resolve) => {
+        const doc = container.ownerDocument;
+        const fileInput = createDocElement(doc, 'input');
+        fileInput.type = 'file';
+        fileInput.classList.add('mv-hidden');
+        fileInput.accept = '.gpx,.kml,.geojson';
+        container.appendChild(fileInput);
+
+        const cleanup = () => {
+            fileInput.remove();
+        };
+
+        fileInput.addEventListener('change', (event) => {
+            const target = event.target as HTMLInputElement;
+            if (target.files && target.files.length > 0) {
+                const inputFile = target.files[0];
+                void inputFile
+                    .text()
+                    .then((content) => {
+                        cleanup();
+                        resolve([inputFile.name, content]);
+                    })
+                    .catch(() => {
+                        cleanup();
+                        resolve(null);
+                    });
+            } else {
+                cleanup();
+                resolve(null);
+            }
+        });
+
+        fileInput.addEventListener('cancel', () => {
+            cleanup();
+            resolve(null);
+        });
+
+        fileInput.click();
+    });
+}
+
+/**
+ * MapLibre toolbar control for selecting a routing source marker, picking a
  * routing destination marker, and clearing active routing overlays.
  */
-export class RoutingControl extends leaflet.Control {
-    view: MapContainer;
-    app: App;
-    plugin: MapViewPlugin;
-    settings: PluginSettings;
-    sourceButton: HTMLAnchorElement;
-    clearButton: HTMLAnchorElement;
-    destinationButton: HTMLAnchorElement;
+export class RoutingControl extends BaseHudControl {
+    /** Owning map container. */
+    public view: MapContainer;
+    /** Obsidian application instance. */
+    public app: App;
+    /** Active Map View plugin instance. */
+    public plugin: MapViewPlugin;
+    /** Active plugin settings. */
+    public settings: PluginSettings;
+    /** Routing source trigger button. */
+    public sourceButton: HTMLButtonElement | null = null;
+    /** Clear-routing trigger button. */
+    public clearButton: HTMLButtonElement | null = null;
+    /** Routing destination trigger button. */
+    public destinationButton: HTMLButtonElement | null = null;
 
     /**
      * Creates a routing toolbar control.
      *
-     * @param options Leaflet control positioning and configuration options.
+     * @param options Control positioning and configuration options.
      * @param view Owning `MapContainer`.
      * @param app Obsidian application instance.
      * @param plugin Active Map View plugin instance.
      * @param settings Plugin settings supplying external routing and GraphHopper profiles.
      */
     constructor(
-        options: leaflet.ControlOptions,
+        options: MapHudControlOptions,
         view: MapContainer,
         app: App,
         plugin: MapViewPlugin,
@@ -775,24 +1142,13 @@ export class RoutingControl extends leaflet.Control {
         this.settings = settings;
     }
 
-    /**
-     * Builds the routing source, destination, and clear buttons.
-     * Selecting a source marker pans/zooms to it unless Shift+Enter is used;
-     * destination and clear buttons remain hidden until a routing source is set.
-     *
-     * @param _map Leaflet map instance to which this control is being added (unused).
-     * @returns Control container element mounted by Leaflet.
-     */
-    onAdd(_map: leaflet.Map) {
-        const div = leaflet.DomUtil.create(
-            'div',
-            'leaflet-bar leaflet-control',
+    protected override mountContent(container: HTMLElement): void {
+        this.sourceButton = createToolbarButton(
+            container,
+            'Select a routing source',
+            'flag',
         );
-
-        this.sourceButton = div.createEl('a', 'mv-icon-button');
-        this.sourceButton.title = 'Select a routing source';
-        this.sourceButton.appendChild(getIcon('flag'));
-        this.sourceButton.addEventListener('click', (_ev: MouseEvent) => {
+        this.sourceButton.addEventListener('click', () => {
             void (async () => {
                 const result = await getMarkerFromUser(
                     this.view.getState().mapCenter,
@@ -827,9 +1183,11 @@ export class RoutingControl extends leaflet.Control {
             })();
         });
 
-        this.destinationButton = div.createEl('a', 'mv-icon-button');
-        this.destinationButton.title = 'Select a routing destination';
-        this.destinationButton.appendChild(getIcon('milestone'));
+        this.destinationButton = createToolbarButton(
+            container,
+            'Select a routing destination',
+            'milestone',
+        );
         this.destinationButton.addEventListener('click', (ev: MouseEvent) => {
             void (async () => {
                 if (
@@ -862,76 +1220,73 @@ export class RoutingControl extends leaflet.Control {
             })();
         });
 
-        this.clearButton = div.createEl('a', 'mv-icon-button');
-        this.clearButton.title = 'Clear all routing';
-        this.clearButton.appendChild(getIcon('trash'));
-        this.clearButton.addEventListener('click', (_ev: MouseEvent) => {
+        this.clearButton = createToolbarButton(
+            container,
+            'Clear all routing',
+            'trash',
+        );
+        this.clearButton.addEventListener('click', () => {
             this.view.clearAllRouting(true);
         });
 
         this.updateControlsToState();
+    }
 
-        return div;
+    protected override onControlUnmount(): void {
+        this.sourceButton = null;
+        this.destinationButton = null;
+        this.clearButton = null;
     }
 
     /**
      * Shows or hides the destination and clear buttons based on whether
      * `view.display.routingSource` is currently set.
      */
-    public updateControlsToState() {
-        if (!this.view.display.routingSource) {
-            this.destinationButton.addClass('mv-hidden');
-            this.clearButton.addClass('mv-hidden');
-        } else {
-            this.destinationButton.removeClass('mv-hidden');
-            this.clearButton.removeClass('mv-hidden');
-        }
+    public updateControlsToState(): void {
+        const hasSource = Boolean(this.view.display?.routingSource);
+        this.destinationButton?.classList.toggle('mv-hidden', !hasSource);
+        this.clearButton?.classList.toggle('mv-hidden', !hasSource);
     }
 }
 
 /**
- * Leaflet toolbar control for dropping a quick pin at the device's current GPS
+ * MapLibre toolbar control for dropping a quick pin at the device's current GPS
  * coordinates directly into the active note.
  */
-export class GpsPinDropControl extends leaflet.Control {
-    view: MapContainer;
-    button: HTMLAnchorElement;
+export class GpsPinDropControl extends BaseHudControl {
+    /** Owning map container. */
+    public view: MapContainer;
+    /** GPS pin-drop button rendered inside the control group. */
+    public button: HTMLButtonElement | null = null;
+    private busy = false;
 
     /**
      * Creates a GPS pin-drop control.
      *
-     * @param options Leaflet control positioning and configuration options.
+     * @param options Control positioning and configuration options.
      * @param view Owning `MapContainer` that handles `dropPinAtGps()`.
      */
-    constructor(options: leaflet.ControlOptions, view: MapContainer) {
+    constructor(options: MapHudControlOptions, view: MapContainer) {
         super(options);
         this.view = view;
     }
 
-    /**
-     * Builds the GPS pin-drop button. Calls `leaflet.DomEvent.disableClickPropagation`
-     * on the control container and stops event propagation on click so tapping
-     * the button never leaks through to Leaflet map click or drag handlers.
-     *
-     * @param _map Leaflet map instance to which this control is being added (unused).
-     * @returns Control container element mounted by Leaflet.
-     */
-    onAdd(_map: leaflet.Map) {
-        const div = leaflet.DomUtil.create(
-            'div',
-            'leaflet-bar leaflet-control',
+    protected override mountContent(container: HTMLElement): void {
+        this.button = createToolbarButton(
+            container,
+            'Drop GPS pin into note',
+            'locate-fixed',
         );
-        leaflet.DomEvent.disableClickPropagation(div);
-        this.button = div.createEl('a', 'mv-icon-button');
-        this.button.title = 'Drop GPS pin into note';
-        const icon = getIcon('locate-fixed');
-        if (icon) this.button.appendChild(icon);
         this.button.addEventListener('click', (ev: MouseEvent) => {
             ev.preventDefault();
             ev.stopPropagation();
             void this.view.dropPinAtGps();
         });
-        return div;
+        this.setBusy(this.busy);
+    }
+
+    protected override onControlUnmount(): void {
+        this.button = null;
     }
 
     /**
@@ -939,143 +1294,129 @@ export class GpsPinDropControl extends leaflet.Control {
      *
      * @param busy `true` to show the busy indicator; `false` to clear it.
      */
-    setBusy(busy: boolean) {
+    public setBusy(busy: boolean): void {
+        this.busy = busy;
         if (!this.button) return;
-        if (busy) this.button.addClass('mv-busy');
-        else this.button.removeClass('mv-busy');
+        this.button.classList.toggle('mv-busy', busy);
     }
 }
 
 /**
- * Leaflet toolbar control for toggling the pan-and-aim crosshair pin-drop mode
+ * MapLibre toolbar control for toggling the pan-and-aim crosshair pin-drop mode
  * on the map.
  */
-export class ThumbPinDropControl extends leaflet.Control {
-    view: MapContainer;
-    button: HTMLAnchorElement;
+export class ThumbPinDropControl extends BaseHudControl {
+    /** Owning map container. */
+    public view: MapContainer;
+    /** Crosshair pin-drop toggle button rendered inside the control group. */
+    public button: HTMLButtonElement | null = null;
+    private active = false;
 
     /**
      * Creates a crosshair (thumb) pin-drop toggle control.
      *
-     * @param options Leaflet control positioning and configuration options.
+     * @param options Control positioning and configuration options.
      * @param view Owning `MapContainer` that handles `toggleCrosshairPinDrop()`.
      */
-    constructor(options: leaflet.ControlOptions, view: MapContainer) {
+    constructor(options: MapHudControlOptions, view: MapContainer) {
         super(options);
         this.view = view;
     }
 
-    /**
-     * Builds the crosshair pin-drop toggle button. Calls
-     * `leaflet.DomEvent.disableClickPropagation` on the control container and
-     * prevents/stops click events so toggling the mode does not trigger map
-     * clicks underneath the button.
-     *
-     * @param _map Leaflet map instance to which this control is being added (unused).
-     * @returns Control container element mounted by Leaflet.
-     */
-    onAdd(_map: leaflet.Map) {
-        const div = leaflet.DomUtil.create(
-            'div',
-            'leaflet-bar leaflet-control',
+    protected override mountContent(container: HTMLElement): void {
+        this.button = createToolbarButton(
+            container,
+            'Drop pin on map (pan & aim)',
+            'map-pin-plus',
         );
-        leaflet.DomEvent.disableClickPropagation(div);
-        this.button = div.createEl('a', 'mv-icon-button');
-        this.button.title = 'Drop pin on map (pan & aim)';
-        const icon = getIcon('map-pin-plus');
-        if (icon) this.button.appendChild(icon);
         this.button.addEventListener('click', (ev: MouseEvent) => {
             ev.preventDefault();
             ev.stopPropagation();
             this.view.toggleCrosshairPinDrop();
         });
-        return div;
+        this.updateIcon(this.active);
+    }
+
+    protected override onControlUnmount(): void {
+        this.button = null;
     }
 
     /**
-     * Toggles the `'on'` CSS class on `button` to reflect whether crosshair
-     * pin-drop mode is active.
+     * Toggles the `'on'` and `'is-active'` CSS classes on `button` to reflect
+     * whether crosshair pin-drop mode is active.
      *
      * @param active `true` when crosshair pin-drop mode is active; `false` otherwise.
      */
-    updateIcon(active: boolean) {
+    public updateIcon(active: boolean): void {
+        this.active = active;
         if (!this.button) return;
-        if (active) this.button.addClass('on');
-        else this.button.removeClass('on');
+        this.button.classList.toggle('on', active);
+        this.button.classList.toggle('is-active', active);
+        this.button.setAttribute('aria-pressed', active ? 'true' : 'false');
     }
 }
 
-type CartographicLegendInstance = {
-    updateEntries: (entries: LegendEntry[]) => void;
-};
-
 /**
- * Floating collapsible Leaflet control mounting {@link CartographicLegend} in the
- * bottom-left corner of the map to summarize active styled vector layers.
+ * Floating collapsible MapLibre `IControl` mounting {@link CartographicLegend}
+ * in the bottom-left corner of the map via {@link MvSvelteHostControl} to
+ * summarize active styled vector layers.
  */
-export class LegendControl extends leaflet.Control {
+export class LegendControl extends BaseHudControl {
     private entries: LegendEntry[];
     private onClose?: () => void;
     private component: CartographicLegendInstance | null = null;
-    private hostDiv: HTMLDivElement | null = null;
 
     /**
      * Create a new cartographic legend control.
-     * @param options Leaflet control positioning options (defaults to `bottomleft`).
+     *
+     * @param options Control positioning options (defaults to `'bottom-left'`).
      * @param initialEntries Initial deduplicated legend entries.
      * @param onClose Optional callback invoked when the user clicks the legend close button.
      */
     constructor(
-        options: leaflet.ControlOptions,
+        options: MapHudControlOptions,
         initialEntries: LegendEntry[],
         onClose?: () => void,
     ) {
-        super(options);
+        super({
+            position: 'bottom-left',
+            ariaLabel: 'Cartographic legend',
+            ...options,
+        });
         this.entries = initialEntries;
         this.onClose = onClose;
     }
 
-    /**
-     * Mount the Svelte `CartographicLegend` component into a Leaflet control container.
-     * @param _map Leaflet map instance (unused).
-     * @returns Control container element mounted by Leaflet.
-     */
-    onAdd(_map: leaflet.Map): HTMLElement {
-        const div = leaflet.DomUtil.create(
-            'div',
-            'leaflet-control mv-legend-control-host',
-        );
-        leaflet.DomEvent.disableClickPropagation(div);
-        leaflet.DomEvent.disableScrollPropagation(div);
-        this.hostDiv = div;
+    protected override getContainerClassName(): string {
+        return 'mv-legend-control-host';
+    }
+
+    protected override mountContent(container: HTMLElement): () => void {
         this.component = mount(CartographicLegend, {
-            target: div,
+            target: container,
             props: {
                 initialEntries: this.entries,
                 onClose: this.onClose,
             },
         }) as CartographicLegendInstance;
-        return div;
-    }
-
-    /**
-     * Unmount the Svelte `CartographicLegend` component cleanly when removed from the map.
-     * @param _map Leaflet map instance (unused).
-     */
-    onRemove(_map: leaflet.Map) {
-        if (this.component) {
-            void unmount(this.component);
-            this.component = null;
-        }
-        this.hostDiv = null;
+        return () => {
+            if (this.component) {
+                void unmount(this.component);
+                this.component = null;
+            }
+        };
     }
 
     /**
      * Push updated deduplicated legend entries into the mounted Svelte component.
+     *
      * @param nextEntries Updated array of visible legend rows.
      */
-    public updateEntries(nextEntries: LegendEntry[]) {
+    public updateEntries(nextEntries: LegendEntry[]): void {
         this.entries = nextEntries;
         this.component?.updateEntries(nextEntries);
     }
 }
+
+/** Alias for {@link LegendControl} for Pure-WebGL MapContainer wiring. */
+export const CartographicLegendControl = LegendControl;

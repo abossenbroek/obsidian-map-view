@@ -1,12 +1,6 @@
 import type { GeoJSON } from 'geojson';
 import { describe, expect, it, vi } from 'vitest';
 
-vi.mock('leaflet.markercluster', () => ({}));
-vi.mock('leaflet-fullscreen', () => ({}));
-vi.mock('leaflet.offline', () => ({
-    hasTile: vi.fn(async () => false),
-    tileLayerOffline: vi.fn(),
-}));
 vi.mock('src/offlineTiles.svelte', () => ({
     openManagerDialog: vi.fn(),
     saveDownloadedTile: vi.fn(),

@@ -1,5 +1,8 @@
 <script lang="ts">
-    import { purgeOldTiles } from '../offlineTiles.svelte';
+    import {
+        formatSourceHostname,
+        purgeOldTiles,
+    } from '../offlineTiles.svelte';
     import { Notice } from 'obsidian';
 
     let { urlTemplate, close, beforeClose } = $props<{
@@ -15,10 +18,11 @@
         if (purged > 0) {
             new Notice(`Purged ${purged} old tiles.`);
             beforeClose();
-        } else
+        } else {
             new Notice(
                 `No tiles older than ${maxAgeMonths} months found in this layer.`,
             );
+        }
         close();
     }
 </script>
@@ -28,7 +32,9 @@
         <div class="setting-item-info">
             <div class="setting-item-name"><b>Purge Old Tiles</b></div>
             <div class="setting-item-description">
-                <p>Purge old tiles of '{new URL(urlTemplate).hostname}'.</p>
+                <p>
+                    Purge old tiles of '{formatSourceHostname(urlTemplate)}'.
+                </p>
                 <p>
                     There is currently no way to differentiate between tiles
                     downloaded explicitly via the dialog or automatic cache.

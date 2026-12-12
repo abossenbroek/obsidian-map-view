@@ -6,10 +6,15 @@
  * debounced asynchronous geocoding lookups, supporting note creation,
  * front-matter insertion, and custom map-search callbacks.
  */
-import * as leaflet from 'leaflet';
 import { App, Editor, type Instruction, SuggestModal, TFile } from 'obsidian';
 import * as consts from 'src/consts';
-import { GeoSearcher, GeoSearchResult, searchDelayMs } from 'src/geosearch';
+import type { GeoLatLngBounds, LatLngLike } from 'src/geo/latLng';
+import {
+    GeoSearcher,
+    GeoSearchResult,
+    type SearchAreaLike,
+    searchDelayMs,
+} from 'src/geosearch';
 import MapViewPlugin from 'src/main';
 import {
     createIconElement,
@@ -33,7 +38,7 @@ interface SuggestModalInternal<T> {
  * rendered alongside results when `hasIcons` is enabled.
  */
 export class SuggestInfo extends GeoSearchResult {
-    /** Optional Leaflet ExtraMarkers/icon options used to render a marker badge next to the suggestion. */
+    /** Optional marker icon options used to render a marker badge next to the suggestion. */
     icon?: IconOptions;
 }
 
@@ -65,7 +70,7 @@ export class LocationSearchDialog extends SuggestModal<SuggestInfo> {
         evt: MouseEvent | KeyboardEvent,
     ) => void;
     /** Optional map viewport bounds forwarded to geocoding providers to bias results near the current view. */
-    public searchArea: leaflet.LatLngBounds | null = null;
+    public searchArea: GeoLatLngBounds | SearchAreaLike | null = null;
 
     /**
      * Creates a location search modal configured for the specified action mode.
@@ -236,7 +241,7 @@ export class LocationSearchDialog extends SuggestModal<SuggestInfo> {
      * @param _query Selected place name (unused).
      */
     async addToNote(
-        location: leaflet.LatLng,
+        location: LatLngLike,
         _ev: MouseEvent | KeyboardEvent,
         _query: string,
     ) {

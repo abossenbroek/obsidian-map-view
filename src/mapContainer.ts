@@ -1,14 +1,23 @@
 /**
  * @module mapContainer
- * Core Leaflet map controller (`MapContainer`) shared across all Map View
+ *
+ * Pure-WebGL v7.0 map controller (`MapContainer`) shared across all Map View
  * surfaces (`MainMapView`, `MiniMapView`, `BasesMapView`, `EmbeddedMap`, and
- * `MapPreviewPopup`). Manages Leaflet initialization, tile sources and offline
- * tile caching, marker clustering, query/Bases filtering, link and ordered-route
- * polylines, marker popups, Leaflet-Geoman editing, routing, real-time GPS
- * overlays, pin-drop delegation, and lock state.
+ * `MapPreviewPopup`).
+ *
+ * Composes {@link MapEngine} (MapLibre GL JS v5 + {@link WebGLContextPool}),
+ * {@link GeoJsonGpuLayer}, {@link MarkerClusterGpuLayer},
+ * {@link InteractionController}, {@link MapDrawController}, and Obsidian-native
+ * HUD controls with zero legacy DOM tile-renderer dependencies.
  */
 
-import * as leaflet from 'leaflet';
+import {
+    createPopper,
+    type Instance as PopperInstance,
+    type VirtualElement,
+} from '@popperjs/core';
+import type { Feature, GeoJSON, Geometry, Point, Position } from 'geojson';
+import type { IControl } from 'maplibre-gl';
 import {
     App,
     BasesQueryResult,
@@ -22,83 +31,81 @@ import {
     Vault,
     WorkspaceLeaf,
 } from 'obsidian';
-// Ugly hack for obsidian-leaflet compatability, see https://github.com/esm7/obsidian-map-view/issues/6
-import 'leaflet-fullscreen';
-import '@geoman-io/leaflet-geoman-free';
-import '@geoman-io/leaflet-geoman-free/dist/leaflet-geoman.css';
-import type { Feature, Geometry, Point, Polygon } from 'geojson';
-
-import 'leaflet/dist/leaflet.css';
-import 'leaflet-geosearch/dist/geosearch.css';
-import 'leaflet.markercluster/dist/MarkerCluster.css';
-import 'leaflet.markercluster/dist/MarkerCluster.Default.css';
-import 'leaflet.markercluster';
-import {
-    createPopper,
-    type Instance as PopperInstance,
-    type VirtualElement,
-} from '@popperjs/core';
-import {
-    hasTile,
-    type TileLayerOffline,
-    tileLayerOffline,
-} from 'leaflet.offline';
 import { BaseGeoLayer } from 'src/baseGeoLayer';
-import { logDebug, logWarn } from 'src/debugLog';
+import type { ClusterPickerItem } from 'src/cartography/clusterPickerTypes';
+import { extractFovSpecFromProperties } from 'src/cartography/fovGeometry';
 import {
-    createEdgeLabelMarker,
-    FlowArrowManager,
-} from 'src/cartography/arrowDecorators';
-import {
-    type CartographicCanvasRenderer,
-    type CartographicPathOptions,
-    computeAdaptiveSmoothFactor,
-    countGeoJsonVertices,
-    createCartographicCanvasRenderer,
-    resolveDrawOrderForPane,
-} from 'src/cartography/canvasRenderer';
-import { type ClusterPickerItem } from 'src/cartography/clusterPickerTypes';
-import {
-    buildFovWedgeGeoJsonFeature,
-    buildRangeRingPoints,
-    computeHorizontalFovDeg,
-    createFovOverlayGroup,
-    extractFovSpecFromProperties,
-    geodesicDistanceAndBearing,
-} from 'src/cartography/fovGeometry';
-import {
-    CARTOGRAPHY_PANE_ZINDEX,
-    CARTOGRAPHY_PANES,
     clampNumber,
-    createGeoJsonPointLayer,
-    extractFeatureGroup,
-    type ResolvedFeatureStyle,
-    resolveFeatureStyle,
+    extractLinePositions,
 } from 'src/cartography/geojsonStyleResolver';
 import {
     buildCartographicLegendEntries,
     buildLayerFileSummaries,
-    extractLayerFeatures,
-    isFeatureHiddenByState,
     type LayerFileSummary,
 } from 'src/cartography/layerSummary';
-import {
-    createSemanticClusterIcon,
-    extractMarkerSemanticColor,
-} from 'src/cartography/semanticClusters';
-import { SvgPatternRegistry } from 'src/cartography/svgPatterns';
 import * as consts from 'src/consts';
+import { logDebug, logError, logWarn } from 'src/debugLog';
+import {
+    type DrawShapeMode,
+    type EditableGeometry,
+    MapDrawController,
+} from 'src/edit/mapDrawController';
+import {
+    GeoJsonGpuLayer,
+    type GeoJsonGpuInput,
+    type GeoJsonGpuStyleOverride,
+} from 'src/engine/geojsonGpuLayer';
+import {
+    type ClusterHoverPreview,
+    createMapVirtualAnchor,
+    type HitTarget,
+    InteractionController,
+    type InteractionEventMeta,
+} from 'src/engine/interactionController';
+import {
+    type BasemapLayerBundle,
+    type CameraAnimationOptions,
+    type EngineFitBoundsOptions,
+    MapEngine,
+} from 'src/engine/mapEngine';
+import {
+    MvBasemapQuickSwitcherControl,
+    MvFullscreenControl,
+    MvScaleBarControl,
+    MvZoomCompassControl,
+} from 'src/engine/mapHudControls';
+import {
+    type GpuClusterPickerItem,
+    type GpuLinkEdgeInput,
+    type GpuMarkerInput,
+    type GpuPinDropState,
+    type GpuRouteInput,
+    MarkerClusterGpuLayer,
+    ROUTING_ORIGIN_PIN_ID,
+    SEARCH_RESULT_PIN_ID,
+} from 'src/engine/markerClusterGpuLayer';
 import { addEdgesToMarkers, FileMarker, moveFileMarker } from 'src/fileMarker';
+import { FloatingMarker } from 'src/floatingMarker';
 import { FloatingPath } from 'src/floatingPath';
 import {
+    geoLatLng,
+    GeoLatLng,
+    GeoLatLngBounds,
+    type LatLngBoundsInput,
+    type LatLngInput,
+    type LatLngLike,
+} from 'src/geo/latLng';
+import type { VectorPathStyle } from 'src/geo/pathStyle';
+import {
     appendFeatureToGeoJsonFile,
+    computeGeoJsonBounds,
     createGeoJsonInFile,
-    hasRenderableFiniteGeometry,
     editGeoJson,
     extractFirstFiniteGeoJsonCoord,
     GeoJsonFeatureHandle,
     GeoJsonLayer,
-    reconstructEditedFeature,
+    hasRenderableFiniteGeometry,
+    normalizeToFeatureCollection,
 } from 'src/geojsonLayer';
 import { GeoSearchResult } from 'src/geosearch';
 import { LayerCache } from 'src/layerCache';
@@ -112,10 +119,14 @@ import {
     stateToUrl,
 } from 'src/mapState';
 import { createMarkerInFile } from 'src/markerActions';
-import { getIconFromOptions, type IconOptions } from 'src/markerIcons';
+import { toPinSpriteSpec } from 'src/markerIcons';
 import { getMarkerFromUser } from 'src/markerSelectDialog';
 import * as menus from 'src/menus';
-import * as offlineTiles from 'src/offlineTiles.svelte';
+import {
+    acquireOfflineProtocol,
+    registerOfflineTileSource,
+    releaseOfflineProtocol,
+} from 'src/offline/offlineProtocol';
 import { PinDropController } from 'src/pinDropController';
 import { Query } from 'src/query';
 import {
@@ -125,21 +136,26 @@ import {
     registerToLocationUpdates,
     unregisterLocationUpdates,
 } from 'src/realTimeLocation';
-import { type RoutingResult } from 'src/routing';
+import type { RoutingResult } from 'src/routing';
 import {
     DEFAULT_SETTINGS,
+    getMapSourceType,
     getTileSubdomains,
-    isVectorTileSource,
     type OpenBehavior,
     type PluginSettings,
     type TileSource,
 } from 'src/settings';
-import {
-    shouldSuppressDarkModeCssInvert,
-    VectorBasemapLayer,
-} from 'src/vector/vectorBasemapLayer';
-import { resolveTileSourceAttribution } from 'src/vector/vectorStyleBuilder';
 import * as utils from 'src/utils';
+import {
+    registerLocalGlyphRootTemplate,
+    registerPMTilesArchive,
+} from 'src/vector/pmtilesSource';
+import {
+    buildPersistentBasemapBundle,
+    createOfflineTransformRequest,
+    resolvePersistentBasemapBundle,
+} from 'src/vector/vectorStyleBuilder';
+import { getSharedWebGLContextPool } from 'src/vector/webglPool';
 import {
     AddFileControl,
     EditControl,
@@ -156,32 +172,20 @@ import { mount, unmount } from 'svelte';
 import ClusterPickerPopup from './components/ClusterPickerPopup.svelte';
 import MarkerPopup from './components/MarkerPopup.svelte';
 
-interface MarkerClusterEvent extends Omit<
-    leaflet.LeafletEvent,
-    'propagatedFrom' | 'layer'
-> {
-    layer?: leaflet.MarkerCluster;
-    propagatedFrom?: leaflet.MarkerCluster;
-    originalEvent?: MouseEvent;
-}
-
-interface TaggedLeafletLayer extends leaflet.Layer {
-    _mvLayer?: BaseGeoLayer;
-    _mvFileMarker?: FileMarker;
-    _mvColor?: string;
-}
-
 type VaultWithConfig = Vault & { getConfig?: (key: string) => unknown };
 type WorkspaceLeafWithParent = WorkspaceLeaf & { parent?: unknown };
 
+const NOTE_FOV_VIRTUAL_LAYER_ID = '__mv-note-fovs__';
+const HOVER_POPUP_CLOSE_DELAY_MS = 140;
+
 /**
- * Per-view UI and behavior configuration supplied when instantiating a `MapContainer`.
- * Controls which map controls are mounted and how auto-zoom/animations behave.
+ * Per-view UI and behavior configuration supplied when instantiating a {@link MapContainer}.
+ * Controls which HUD controls are mounted and how auto-zoom, animations, and pooling behave.
  */
 export type ViewSettings = {
     /** Show the collapse/minimize button on the top control bar. */
     showMinimizeButton: boolean;
-    /** Show Leaflet `+`/`-` zoom controls when the map is unlocked. */
+    /** Show Zoom / Compass / 2D-3D tilt controls when the map is unlocked. */
     showZoomButtons: boolean;
     /** Mount the top `ViewControls` toolbar panel. */
     showMapControls: boolean;
@@ -197,7 +201,7 @@ export type ViewSettings = {
     showEmbeddedControls: boolean;
     /** Show saved-presets selector inside `ViewControls`. */
     showPresets: boolean;
-    /** Show edit-mode toggle and Leaflet-Geoman drawing tools. */
+    /** Show edit-mode toggle and GPU draw/edit tools. */
     showEdit: boolean;
     /** Show the map search control. */
     showSearch: boolean;
@@ -211,7 +215,8 @@ export type ViewSettings = {
     showPinDropControls?: boolean;
     /** Show the lock/unlock button; views without this flag refuse to enter locked state. */
     showLockButton: boolean;
-
+    /** Explicit flag indicating an embedded map surface eligible for WebGL pool lazy mounting. */
+    embedded?: boolean;
     /**
      * Override the global `autoZoom` setting for this view.
      * Unlike the global option, view-level `autoZoom` also re-fits on `setState`
@@ -220,16 +225,209 @@ export type ViewSettings = {
     autoZoom?: boolean;
     /** When `true`, `autoFitMapToMarkers` resets to `defaultState` if zero markers match. */
     emptyFitRevertsToDefault?: boolean;
-    /** Disable Leaflet pan/zoom animations (used by hover previews). */
+    /** Disable smooth pan/zoom animations (used by hover previews). */
     skipAnimations?: boolean;
 };
 
 /**
- * Self-contained Leaflet map controller mounted inside an arbitrary `HTMLElement`.
+ * Live DOM elements, Pure-WebGL engine handles, HUD controls, and active overlays
+ * owned by a {@link MapContainer} instance.
+ */
+export class MapContainerDisplay {
+    /** Main HTML container element holding the entire view (map and controls). */
+    public viewDiv: HTMLDivElement;
+    /** HTML element hosting the MapLibre GL WebGL canvas. */
+    public mapDiv: HTMLDivElement;
+    /** Indeterminate loading progress bar overlay shown during initial vault indexing. */
+    public loadAnimationDiv: HTMLDivElement;
+    /** Managed popover element hosting `MarkerPopup.svelte`. */
+    public popupDiv: HTMLDivElement;
+    /** Active Popper.js v2 instance anchoring `popupDiv` to a virtual map coordinate. */
+    public popperInstance: PopperInstance | null = null;
+    /** Currently active logical layer shown in `MarkerPopup.svelte`. */
+    public popupLayer: BaseGeoLayer | null = null;
+    /** Unmount callback for the active `MarkerPopup.svelte` component. */
+    public popupElementUnmount: (() => void) | null = null;
+    /** Sole Pure-WebGL MapLibre GL v5 engine host. */
+    public engine: MapEngine | null = null;
+    /** Alias to {@link engine} for `ViewControlsPanel` and viewport-source callers. */
+    public map: MapEngine | null = null;
+    /** Batched GPU GeoJSON/GPX/KML/FOV overlay controller. */
+    public geojsonGpu: GeoJsonGpuLayer | null = null;
+    /** Batched GPU marker, Supercluster donut, link, route, GPS, and PinDrop layer. */
+    public markersGpu: MarkerClusterGpuLayer | null = null;
+    /** Pure-WebGL rAF-coalesced hit-testing, hover tooltip, and keyboard controller. */
+    public interaction: InteractionController | null = null;
+    /** Pure-WebGL interactive shape drawing, vertex editing, and marker dragging controller. */
+    public drawController: MapDrawController | null = null;
+    /** Managed overlay host element for the interactive stacked-cluster picker. */
+    public clusterPickerEl: HTMLDivElement | null = null;
+    /** Active Popper.js v2 instance anchoring `clusterPickerEl`. */
+    public clusterPickerPopper: PopperInstance | null = null;
+    /** Unmount callback for the active `ClusterPickerPopup.svelte` component. */
+    public clusterPickerUnmount: (() => void) | null = null;
+    /** Document `Escape` keydown listener teardown callback for the active cluster picker. */
+    public clusterPickerKeydownCleanup: (() => void) | null = null;
+    /** Highlighted layer active before opening the cluster picker (restored on dismiss). */
+    public clusterPickerPriorHighlight: BaseGeoLayer | null = null;
+    /** Floating collapsible cartographic legend control. */
+    public legendControl: LegendControl | null = null;
+    /** Filtered layers currently active on this map container. */
+    public layers: LayerCache = new LayerCache();
+    /** Top `ViewControls` toolbar panel host. */
+    public controls: ViewControls | null = null;
+    /** Alias to {@link controls} for callers referencing `display.viewControls`. */
+    public viewControls: ViewControls | null = null;
+    /** Zoom, live rotating compass, and 2D/3D tilt HUD control. */
+    public zoomCompassControl: MvZoomCompassControl | null = null;
+    /** Native Fullscreen API HUD control. */
+    public fullscreenControl: MvFullscreenControl | null = null;
+    /** Dynamic metric/imperial scale bar HUD control. */
+    public scaleBarControl: MvScaleBarControl | null = null;
+    /** Glassmorphic 1-click Basemap Quick-Switcher + Hybrid opacity HUD control. */
+    public basemapSwitcherControl: MvBasemapQuickSwitcherControl | null = null;
+    /** Map search toolbar control. */
+    public searchControls: SearchControl | null = null;
+    /** Routing toolbar control. */
+    public routingControls: RoutingControl | null = null;
+    /** Real-time geolocation centering toolbar control. */
+    public realTimeControls: RealTimeControl | null = null;
+    /** One-tap GPS pin-drop toolbar control. */
+    public gpsPinControl: GpsPinDropControl | null = null;
+    /** Thumb / crosshair pan-and-drop pin toolbar control. */
+    public thumbPinControl: ThumbPinDropControl | null = null;
+    /** Edit Mode toggle toolbar control. */
+    public editControl: EditControl | null = null;
+    /** "Add from file..." toolbar control mounted while Edit Mode is active. */
+    public addFileControl: AddFileControl | null = null;
+    /** Map lock toggle toolbar control. */
+    public lockControl: LockControl | null = null;
+    /** Active temporary search-result floating marker descriptor, if any. */
+    public searchResult: FloatingMarker | null = null;
+    /** Currently highlighted logical layer, if any. */
+    public highlight: BaseGeoLayer | null = null;
+    /** Active routing origin floating marker descriptor, if any. */
+    public routingSource: FloatingMarker | null = null;
+    /** Currently displayed calculated route `FloatingPath` overlays. */
+    public calculatedRoutes: FloatingPath[] = [];
+}
+
+/**
+ * Coerce any `GeoLatLng` or `LatLngLike` coordinate into a fresh {@link GeoLatLng}.
  *
- * Separates logical `state` (`MapState`) from live Leaflet/DOM objects (`display`),
+ * @param input Coordinate instance or `{ lat, lng, alt? }` object.
+ * @returns Validated {@link GeoLatLng} copy.
+ */
+function toGeoLatLng(input: LatLngInput): GeoLatLng {
+    return input instanceof GeoLatLng ? input.clone() : GeoLatLng.from(input);
+}
+
+/**
+ * Extract the parent folder path of a vault file for subtitle display.
+ *
+ * @param filePath Vault-relative file path.
+ * @returns Parent folder substring, or `undefined` for vault-root files.
+ */
+function extractParentFolder(filePath: string | undefined): string | undefined {
+    if (!filePath) return undefined;
+    const lastSlash = filePath.lastIndexOf('/');
+    return lastSlash > 0 ? filePath.slice(0, lastSlash) : undefined;
+}
+
+/**
+ * Check whether a GeoJSON geometry type is directly editable by {@link MapDrawController}.
+ *
+ * @param geom Candidate GeoJSON geometry.
+ * @returns `true` if `geom` is a `Point`, `LineString`, or `Polygon`.
+ */
+function isEditableGeometry(
+    geom: Geometry | null | undefined,
+): geom is EditableGeometry {
+    return (
+        geom?.type === 'Point' ||
+        geom?.type === 'LineString' ||
+        geom?.type === 'Polygon'
+    );
+}
+
+/**
+ * Extract one or more {@link GpuRouteInput} polylines from a {@link FloatingPath}.
+ *
+ * @param floatingPath Calculated route descriptor carrying a normalized `FeatureCollection`.
+ * @param routeIdPrefix Unique ID prefix assigned to this route.
+ * @returns Array of renderable GPU route polylines.
+ */
+function buildGpuRoutesFromFloatingPath(
+    floatingPath: FloatingPath,
+    routeIdPrefix: string,
+): GpuRouteInput[] {
+    const routes: GpuRouteInput[] = [];
+    const style = floatingPath.pathOptions ?? consts.ROUTING_PATH_OPTIONS;
+    const color = style.color || consts.ROUTING_PATH_OPTIONS.color || '#2563eb';
+    const width =
+        typeof style.weight === 'number' && Number.isFinite(style.weight)
+            ? style.weight
+            : (consts.ROUTING_PATH_OPTIONS.weight ?? 5);
+    const opacity =
+        typeof style.opacity === 'number' && Number.isFinite(style.opacity)
+            ? style.opacity
+            : 0.85;
+    const label = floatingPath.routingResult
+        ? `Route (${floatingPath.routingResult.profileUsed})`
+        : floatingPath.header || 'Route';
+
+    const pushLine = (positions: Position[], idx: number) => {
+        const coords: GeoLatLng[] = [];
+        for (const pos of positions) {
+            if (
+                Array.isArray(pos) &&
+                pos.length >= 2 &&
+                Number.isFinite(pos[0]) &&
+                Number.isFinite(pos[1])
+            ) {
+                coords.push(new GeoLatLng(pos[1], pos[0]));
+            }
+        }
+        if (coords.length >= 2) {
+            routes.push({
+                id: `${routeIdPrefix}-${idx}`,
+                coordinates: coords,
+                color,
+                width,
+                opacity,
+                label,
+            });
+        }
+    };
+
+    const fc = normalizeToFeatureCollection(floatingPath.geojson);
+    let lineIdx = 0;
+    for (const feature of fc.features) {
+        const geom = feature?.geometry;
+        if (!geom) continue;
+        if (geom.type === 'LineString') {
+            pushLine(geom.coordinates, lineIdx++);
+        } else if (geom.type === 'MultiLineString') {
+            for (const part of geom.coordinates) {
+                pushLine(part, lineIdx++);
+            }
+        }
+    }
+    if (routes.length === 0) {
+        const fallbackPositions = extractLinePositions(floatingPath.geojson);
+        if (fallbackPositions.length >= 2) {
+            pushLine(fallbackPositions, 0);
+        }
+    }
+    return routes;
+}
+
+/**
+ * Self-contained Pure-WebGL map controller mounted inside an arbitrary `HTMLElement`.
+ *
+ * Separates logical `state` ({@link MapState}) from live WebGL/DOM objects ({@link display}),
  * coordinates concurrency guards (`freezeMap`, `ongoingChanges`) during user
- * interactions, and registers itself with `MapViewPlugin` for incremental file updates.
+ * interactions, and registers itself with {@link MapViewPlugin} for incremental vault updates.
  */
 export class MapContainer {
     private app: App;
@@ -241,111 +439,29 @@ export class MapContainer {
     /** If this container is backed by an Obsidian Bases query, the active query result. */
     public basesQueryResult: BasesQueryResult | null = null;
     /**
-     * Current logical state of the map, kept separate from live Leaflet display
+     * Current logical state of the map, kept separate from live WebGL display
      * objects. Should only be replaced inside `updateMarkersToState` or
      * `updateStateAfterMapChange`.
      */
     public state: MapState;
-    /** Live DOM elements, Leaflet instances, controls, and active overlays for this map. */
-    public display = new (class {
-        /** The main HTML element holding the entire view (map and controls) */
-        viewDiv: HTMLDivElement;
-        /** The HTML element holding the map */
-        mapDiv: HTMLDivElement;
-        /** The load animation div */
-        loadAnimationDiv: HTMLDivElement;
-        /** The element holding map marker popups */
-        popupDiv: HTMLDivElement;
-        popperInstance: PopperInstance;
-        popupElement: leaflet.Layer;
-        popupElementUnmount: () => void;
-        popupClickEventListener: (ev: MouseEvent) => void;
-        /** The leaflet map instance */
-        map: leaflet.Map;
-        tileLayer: TileLayerOffline | VectorBasemapLayer;
-        /** The cluster management class */
-        clusterGroup: leaflet.MarkerClusterGroup;
-        /** Dedicated non-clustered overlay group for GeoJSON polygons, lines, and trajectory points */
-        geojsonOverlayGroup: leaflet.LayerGroup = null;
-        /** Dedicated overlay group for camera sightlines and FOV wedges */
-        fovOverlayGroup: leaflet.LayerGroup = null;
-        /** Single shared z-ordered Canvas2D vector renderer (`polygons -> fov -> lines -> points`) */
-        cartographicRenderer: CartographicCanvasRenderer | null = null;
-        /** Shared per-container SVG `<defs><pattern>` hatch/stipple registry (legend swatches & edit mode) */
-        patternRegistry: SvgPatternRegistry = null;
-        /** Single shared Canvas2D flow-arrow overlay manager for all flow-decorated polylines */
-        flowArrowManager: FlowArrowManager | null = null;
-        /** Registered `FlowArrowManager` entry keys grouped by owning `GeoJsonLayer.id` */
-        flowEntryKeys: Map<string, string[]> = new Map();
-        /** Single reusable non-blocking hover tooltip element for marker clusters */
-        clusterHoverTooltip: HTMLDivElement | null = null;
-        /** Managed overlay host element for the interactive stacked-cluster picker */
-        clusterPickerEl: HTMLDivElement | null = null;
-        /** Unmount callback for the active `ClusterPickerPopup` Svelte component */
-        clusterPickerUnmount: (() => void) | null = null;
-        /** Document `Escape` keydown listener teardown callback for the active cluster picker */
-        clusterPickerKeydownCleanup: (() => void) | null = null;
-        /** Highlighted layer active before opening the cluster picker (restored on hover-out / dismiss) */
-        clusterPickerPriorHighlight: leaflet.Layer | null = null;
-        /** DOM marker/cluster elements currently carrying `mv-fade-marker-shown` for O(deg) hover teardown */
-        highlightedElements: Set<HTMLElement> = new Set();
-        /** Edge polylines currently carrying `mv-fade-edge-shown` for O(deg) hover teardown */
-        highlightedEdges: Set<leaflet.Polyline> = new Set();
-        /** GeoJSON point markers explicitly opted into `marker-cluster: 'always'`, keyed by `GeoJsonLayer.id` */
-        clusteredGeoJsonMarkers: Map<string, leaflet.Layer[]> = new Map();
-        /** Floating collapsible cartographic legend control */
-        legendControl: LegendControl = null;
-        /** First-click tripod coordinate when drawing a 2-click Camera FOV Wedge in Edit Mode */
-        fovDrawOrigin: leaflet.LatLng = null;
-        /** Temporary origin preview marker while drawing a 2-click Camera FOV Wedge */
-        fovDrawPreview: leaflet.Layer = null;
-        /** The layers currently on the map */
-        layers: LayerCache = new LayerCache();
-        /** The polylines currently on the map */
-        polylines: leaflet.Polyline[] = [];
-        /** Ordered list route polylines (when state.connectOrder is enabled) */
-        orderPolylines: leaflet.Polyline[] = [];
-        /** The view controls */
-        controls: ViewControls;
-        /** The zoom controls */
-        zoomControls: leaflet.Control.Zoom;
-        /** The search controls (search & clear buttons) */
-        searchControls: SearchControl = null;
-        /** The routing controls */
-        routingControls: RoutingControl = null;
-        /** The real-time geolocation controls */
-        realTimeControls: RealTimeControl = null;
-        /** One-tap GPS pin-drop control */
-        gpsPinControl: GpsPinDropControl = null;
-        /** Thumb / crosshair pan-and-drop pin control */
-        thumbPinControl: ThumbPinDropControl = null;
-        /** The pencil button for showing edit controls */
-        editControl: EditControl = null;
-        /** The "add file" button that appears in Edit Mode below the edit tools */
-        addFileControl: AddFileControl = null;
-        /** The lock control */
-        lockControl: LockControl = null;
-        /** A marker of the last search result */
-        searchResult: leaflet.Marker = null;
-        /** The currently highlighted marker (if any) */
-        highlight: leaflet.Layer = null;
-        /** The actual entity that is highlighted, which is either equal to the above, or the cluster group that it belongs to */
-        actualHighlight: leaflet.Marker = null;
-        /** The marker used to denote a routing source if any */
-        routingSource: leaflet.Marker = null;
-        /** The routes added to the map */
-        calculatedRoutes: leaflet.GeoJSON[] = [];
-        realTimeLocationMarker: leaflet.Layer = null;
-        realTimeLocationRadius: leaflet.Circle = null;
-        /** Part of an ugly mechanism that's required to cache loaded tiles */
-        offlineHelperCanvas: HTMLCanvasElement = null;
-    })();
+    /** Sole Pure-WebGL MapLibre GL v5 engine host owned by this container. */
+    public engine: MapEngine | null = null;
+    /** Batched GPU GeoJSON/GPX/KML/FOV overlay controller owned by this container. */
+    public geojsonGpu: GeoJsonGpuLayer | null = null;
+    /** Batched GPU marker, Supercluster, link, route, GPS, and PinDrop layer. */
+    public markersGpu: MarkerClusterGpuLayer | null = null;
+    /** Pure-WebGL hit-testing, cursor, hover tooltip, and keyboard shortcut controller. */
+    public interaction: InteractionController | null = null;
+    /** Pure-WebGL interactive draw, vertex-editing, and marker-dragging controller. */
+    public drawController: MapDrawController | null = null;
+    /** Live DOM elements, WebGL engine instances, HUD controls, and active overlays. */
+    public display: MapContainerDisplay = new MapContainerDisplay();
     /**
      * Queue of one-shot callbacks executed once the map has finished updating and
      * reports a non-zero pixel size. Drained and cleared by `doPostUpdateActions`.
      */
     public postUpdateActions: (() => void)[] = [];
-    /** Reference count of in-flight Leaflet pan/zoom interactions used to suppress competing state writes. */
+    /** Reference count of in-flight pan/zoom interactions suppressing competing state writes. */
     public ongoingChanges = 0;
     /** When `true`, suppresses programmatic `setView` / marker updates while syncing user-driven map movement. */
     public freezeMap: boolean = false;
@@ -353,53 +469,56 @@ export class MapContainer {
     /** Baseline fallback state initialized from plugin settings or overridden by an embedded view. */
     public defaultState: MapState;
     /** Most recent real-time GPS reading rendered on this map, or `null` if unavailable. */
-    public lastRealTimeLocation: RealTimeLocation = null;
-    /**
-     * The Workspace Leaf that a note was last opened in when a new pane was created.
-     * This is saved so the same leaf can be reused when opening subsequent notes, making the flow consistent & predictable for the user.
-     */
-    private lastPaneLeaf: WorkspaceLeaf;
-    /**
-     * Same as above, but saved separately for when a new tab was created.
-     */
-    private lastTabLeaf: WorkspaceLeaf;
-    /** Is the view currently open */
+    public lastRealTimeLocation: RealTimeLocation | null = null;
+    private lastPaneLeaf: WorkspaceLeaf | null = null;
+    private lastTabLeaf: WorkspaceLeaf | null = null;
     private _isOpen: boolean = false;
-
-    /**
-     * Returns whether this `MapContainer` is currently open and mounted.
-     *
-     * @returns `true` while open; `false` before `onOpen()` or after `onClose()`.
-     */
-    public get isOpen(): boolean {
-        return this._isOpen;
-    }
-    // MapContainer objects have an increasing ID for the purpose of being able to identify themselves in the BaseGeoLayer.geoLayers
-    // maps
     private mapContainerId: number;
     private static staticMaxMapContainerId: number = 0;
     /** On an embedded map view, the note file containing this embed (used by listMode pin-drop). */
     public sourceFile: TFile | null = null;
     /** Optional heading scoping an embedded listMode map. */
     public sourceHeading: string | null = null;
-    /** Controller for Google-Maps-style GPS & thumb pin dropping with zoom-scale accuracy rings */
+    /** Controller for GPS & thumb pin dropping with zoom-scale accuracy rings. */
     public pinDropController: PinDropController | null = null;
-    /** On an embedded map view, this is set by the parent view object so the relevant button can call it. */
+    /** On an embedded map view, set by the parent view so the Save button can persist changes. */
     public updateCodeBlockCallback: () => Promise<void>;
-    /** On an embedded map view, this is set by the parent view object so the relevant button can call it. */
+    /** On an embedded map view, set by the parent view to sync from Map View. */
     public updateCodeBlockFromMapViewCallback: () => Promise<void>;
-    /** On a Bases map view, this is set by the parent view object so it can update view properties according to user-led state changs. */
+    /** On a Bases map view, invoked to persist user-led camera changes into `.base` config. */
     public onStateChangedByUserCallback: (newState: MapState) => void;
+
     private inDragMode = false;
+    private awaitingFeaturePickForEdit = false;
     private touchMoveListener: ((ev: TouchEvent) => void) | null = null;
-    private popupCheckInterval: number | null = null;
     private cssChangeEventRef: EventRef | null = null;
-    private cachedErrorTileUrl: string | null = null;
+    private offlineProtocolAcquired = false;
+    private hybridOverlayOpacity = 0.9;
+    private animatedFlowEnabled = false;
+    private activeBasemapKey = '';
+    private basemapRequestSeq = 0;
+    private clusterClickSeq = 0;
+    private routeSeq = 0;
+    private popupPinned = false;
+    private isPointerOverPopup = false;
+    private hoverCloseTimer: number | null = null;
+    private popupMouseEnterListener: (() => void) | null = null;
+    private popupMouseLeaveListener: (() => void) | null = null;
+    private mapReadyPromise: Promise<void> | null = null;
+    private resolveMapReady: (() => void) | null = null;
+    private readonly layerVisibilityOverrides = new Map<string, boolean>();
+    private readonly layerStyleOverrides = new Map<
+        string,
+        GeoJsonGpuStyleOverride
+    >();
+    private layerOrderOverride: string[] = [];
+    private editDrawAccentColor: string = '#d9480f';
+    private editSnapDistancePx: number = 12;
 
     /**
      * Constructs a new `MapContainer`, assigns a unique monotonically increasing
      * `containerId`, registers with `MapViewPlugin`, and subscribes to Obsidian
-     * `css-change` events so theme switches refresh tiles automatically.
+     * `css-change` events so theme switches update the WebGL basemap and sprites automatically.
      *
      * @param parentEl Host DOM element into which the map and controls will be mounted on `onOpen`.
      * @param settings Global plugin settings.
@@ -419,15 +538,16 @@ export class MapContainer {
         this.plugin = plugin;
         this.app = app;
         this.plugin.registerMapContainer(this);
-        this.mapContainerId = MapContainer.staticMaxMapContainerId;
-        MapContainer.staticMaxMapContainerId++;
-        // Create the default state by the configuration. Since state fields can be added on new plugin versions,
-        // we start by applying the state from DEFAULT_SETTINGS, so new fields can get default vaules
+        this.mapContainerId = MapContainer.staticMaxMapContainerId++;
         this.defaultState = mergeStates(
             DEFAULT_SETTINGS.defaultState,
             this.settings.defaultState,
         );
         this.parentEl = parentEl;
+        this.display.layers = new LayerCache(
+            undefined,
+            this.settings.excludedGeoJsonPaths,
+        );
 
         this.cssChangeEventRef = this.app.workspace.on('css-change', () => {
             this.onMapModeChange();
@@ -435,19 +555,61 @@ export class MapContainer {
     }
 
     /**
+     * Returns whether this `MapContainer` is currently open and mounted.
+     *
+     * @returns `true` while open; `false` before `onOpen()` or after `onClose()`.
+     */
+    public get isOpen(): boolean {
+        return this._isOpen;
+    }
+
+    /**
+     * Unique numeric identifier assigned to this `MapContainer`.
+     *
+     * @returns Monotonically assigned container ID.
+     */
+    public get containerId(): number {
+        return this.mapContainerId;
+    }
+
+    /**
      * Returns the current logical `MapState` for this container.
      *
      * @returns Current `MapState` instance.
      */
-    getState(): MapState {
+    public getState(): MapState {
         return this.state;
+    }
+
+    /**
+     * Applies a partial `MapState` update asynchronously and resolves with the merged state.
+     *
+     * @param state Partial state fields to merge onto `this.state`.
+     * @param forceUpdate When `true`, forces an update even when `state` is empty.
+     * @returns Promise resolving to the updated `MapState`.
+     */
+    public async setState(
+        state: Partial<MapState>,
+        forceUpdate: boolean = false,
+    ): Promise<MapState> {
+        return this.highLevelSetViewStateAsync(state, forceUpdate);
+    }
+
+    /**
+     * Resolves once the underlying {@link MapEngine} has initialized its initial style
+     * (or immediately when already ready or closed).
+     *
+     * @returns Promise resolving when the WebGL map is ready.
+     */
+    public waitForMapReady(): Promise<void> {
+        return this.mapReadyPromise ?? Promise.resolve();
     }
 
     /**
      * Copies an `obsidian://mapview?do=open&...` deep link representing the
      * current map state to the system clipboard and displays a confirmation notice.
      */
-    copyStateUrl() {
+    public copyStateUrl(): void {
         const params = stateToUrl(this.state);
         const url = `obsidian://mapview?do=open&${params}`;
         void navigator.clipboard.writeText(url);
@@ -458,7 +620,7 @@ export class MapContainer {
      * Copies a fenced ```` ```mapview ```` code block representing the current
      * map state to the system clipboard and displays a confirmation notice.
      */
-    copyCodeBlock() {
+    public copyCodeBlock(): void {
         const block = getCodeBlock(this.state);
         void navigator.clipboard.writeText(block);
         new Notice(
@@ -471,50 +633,140 @@ export class MapContainer {
      *
      * @returns Active `LayerCache` stored in `this.display.layers`.
      */
-    getMarkers() {
+    public getMarkers(): LayerCache {
         return this.display.layers;
     }
 
     /**
-     * Determines whether tiles and UI should use dark mode based on explicit
-     * settings or Obsidian's vault theme (checking `this.parentEl.doc.body` for
-     * popout-window safety when `theme === 'system'`).
+     * Determines whether basemaps and GPU UI sprites should use dark mode based on
+     * explicit settings or Obsidian's vault theme (popout-window safe).
      *
-     * @param settings Plugin settings providing `chosenMapMode`.
+     * @param settings Plugin settings providing `chosenMapMode` (defaults to `this.settings`).
      * @returns `true` if dark mode is active; `false` otherwise.
      */
-    isDarkMode(settings: PluginSettings): boolean {
+    public isDarkMode(settings: PluginSettings = this.settings): boolean {
         if (settings.chosenMapMode === 'dark') return true;
         if (settings.chosenMapMode === 'light') return false;
 
-        // Auto mode - check if the theme is dark
         const theme = (this.app.vault as VaultWithConfig).getConfig?.('theme');
         if (theme === 'obsidian') return true;
-        else if (theme === 'moonstone') return false;
-        else if (theme === 'system')
-            return !this.parentEl.doc.body.classList.contains('theme-light');
-
+        if (theme === 'moonstone') return false;
+        if (theme === 'system') {
+            const body = this.getOwnerDocument()?.body;
+            return body ? !body.classList.contains('theme-light') : false;
+        }
         return false;
     }
 
     /**
-     * Mounts the map DOM tree (`viewDiv`, `controls`, `mapDiv`, hidden offline
-     * helper canvas, popup container), registers the popout-safe `touchmove`
-     * propagation guard, creates the Leaflet map, subscribes to real-time GPS
-     * updates if enabled, and initializes Popper.js on desktop.
+     * Returns the current geographic center of the viewport.
      *
-     * @returns Promise resolving once Leaflet and controls have been initialized.
+     * @returns Current {@link GeoLatLng} center (falls back to `state.mapCenter` or `defaultState.mapCenter`).
      */
-    async onOpen() {
+    public getMapCenter(): GeoLatLng {
+        if (this.engine) {
+            return this.engine.getCenter();
+        }
+        return (
+            this.state?.mapCenter?.clone() ??
+            this.defaultState?.mapCenter?.clone() ??
+            new GeoLatLng(0, 0)
+        );
+    }
+
+    /**
+     * Returns the current canonical 256 px zoom level.
+     *
+     * @returns Canonical 256 px zoom level.
+     */
+    public getMapZoom(): number {
+        if (this.engine) {
+            return this.engine.getZoom();
+        }
+        return this.state?.mapZoom ?? this.defaultState?.mapZoom ?? 2;
+    }
+
+    /**
+     * Returns the current geographic viewport bounds, or `null` when unavailable.
+     *
+     * @returns Valid {@link GeoLatLngBounds}, or `null` when the engine is closed or uninitialized.
+     */
+    public getBounds(): GeoLatLngBounds | null {
+        if (!this.engine) return null;
+        const bounds = this.engine.getBounds();
+        return bounds.isValid() ? bounds : null;
+    }
+
+    /**
+     * Moves the camera to `center` and optional canonical 256 px `zoom`.
+     *
+     * @param center Target WGS84 coordinate.
+     * @param zoom Optional canonical 256 px zoom level (preserves current zoom when omitted).
+     * @param opts Optional camera animation settings.
+     */
+    public setView(
+        center: LatLngLike,
+        zoom?: number,
+        opts?: CameraAnimationOptions,
+    ): void {
+        if (!this.engine) return;
+        const targetZoom =
+            typeof zoom === 'number' && Number.isFinite(zoom)
+                ? zoom
+                : this.engine.getZoom();
+        this.engine.setView(center, targetZoom, opts);
+    }
+
+    /**
+     * Fits the camera viewport to enclose `bounds`.
+     *
+     * @param bounds Geographic bounding box to frame.
+     * @param opts Optional padding, max canonical zoom, and animation controls.
+     */
+    public fitBounds(
+        bounds: GeoLatLngBounds | LatLngBoundsInput,
+        opts?: EngineFitBoundsOptions,
+    ): void {
+        if (!this.engine) return;
+        this.engine.fitBounds(bounds, opts);
+    }
+
+    /**
+     * Notifies the WebGL engine to recalculate viewport dimensions after layout changes.
+     */
+    public resize(): void {
+        if (!this._isOpen || !this.engine) return;
+        this.engine.resize();
+        this.doPostUpdateActions();
+    }
+
+    /**
+     * Mounts the DOM shell, acquires the `mv-offline://` protocol lease, instantiates
+     * the Pure-WebGL `MapEngine` stack and HUD controls, subscribes to real-time GPS
+     * updates when enabled, and prepares the Popper v2 popup host.
+     *
+     * @returns Promise resolving once the WebGL engine and controls have initialized.
+     */
+    public async onOpen(): Promise<void> {
         const startTime = this.settings.debug ? performance.now() : 0;
         this._isOpen = true;
         this.state = cloneMapState(this.defaultState);
-        logDebug('map:open', 'MapContainer.onOpen started', {
+        this.display.layers.setExcludedGeoJsonPaths(
+            this.settings.excludedGeoJsonPaths,
+        );
+
+        if (!this.offlineProtocolAcquired) {
+            acquireOfflineProtocol();
+            this.offlineProtocolAcquired = true;
+        }
+
+        logDebug('map:open', 'MapContainer.onOpen started (Pure-WebGL v7.0)', {
             containerId: this.mapContainerId,
             showMapControls: this.viewSettings.showMapControls,
             viewTabType: this.viewSettings.viewTabType,
             chosenMapSource: this.state.chosenMapSource,
         });
+
         this.display.viewDiv = this.parentEl.createDiv('map-view-main');
         if (this.viewSettings.showMapControls) {
             this.display.controls = new ViewControls(
@@ -525,65 +777,33 @@ export class MapContainer {
                 this,
                 this.plugin,
             );
+            this.display.viewControls = this.display.controls;
             this.display.controls.createControls();
         }
         this.parentEl.addClass('mv-map-parent');
         this.display.mapDiv = this.display.viewDiv.createDiv({ cls: 'map' });
-        // Make touch move nicer on mobile.
-        // See here a discussion of why this was done the way it was:
-        // https://github.com/Leaflet/Leaflet/discussions/8972
+
+        // Keep mobile touch panning inside the map container without triggering Obsidian swipe-back
+        const ownerDoc = this.getOwnerDocument();
         this.touchMoveListener = (ev: TouchEvent) => {
             const mapDiv = this.display.mapDiv;
+            if (!mapDiv) return;
             const targetNode = ev.target as Node;
             const isEventOnMap =
                 ev.target === mapDiv || mapDiv.contains(targetNode);
             if (isEventOnMap) ev.stopPropagation();
         };
-        this.parentEl.doc.addEventListener('touchmove', this.touchMoveListener);
-
-        this.display.offlineHelperCanvas =
-            this.display.mapDiv.createEl('canvas');
-        this.display.offlineHelperCanvas.addClass('mv-hidden');
+        ownerDoc.addEventListener('touchmove', this.touchMoveListener);
 
         await this.createMap();
-        if (!this._isOpen || !this.display.map) return;
+        if (!this._isOpen || !this.engine) return;
 
-        if (this.settings.supportRealTimeGeolocation)
+        if (this.settings.supportRealTimeGeolocation) {
             registerToLocationUpdates(this.app, this.settings, this);
-
-        // Prepare marker popups
-        this.display.popupDiv = this.display.viewDiv.createDiv();
-        this.display.popupDiv.addClasses([
-            'mv-marker-popup-container',
-            'popover',
-            'hover-popup',
-        ]);
-        this.createErrorTile();
-        const dummyPopperElement = this.display.viewDiv.createDiv();
-        // Popper doesn't work well under mobile
-        if (!utils.isMobile(this.app)) {
-            this.display.popperInstance = createPopper(
-                dummyPopperElement,
-                this.display.popupDiv,
-                {
-                    placement: 'top', // Initial preferred placement
-                    modifiers: [
-                        {
-                            name: 'flip',
-                            options: {
-                                fallbackPlacements: ['bottom', 'right', 'left'], // Other placements to consider if 'top' is not suitable
-                            },
-                        },
-                        {
-                            name: 'offset',
-                            options: {
-                                offset: [0, 8],
-                            },
-                        },
-                    ],
-                },
-            );
         }
+
+        this.initPopupHost();
+
         logDebug('map:open', 'MapContainer.onOpen complete', {
             containerId: this.mapContainerId,
             elapsedMs: this.settings.debug
@@ -592,83 +812,63 @@ export class MapContainer {
         });
     }
 
-    private lastCartographyOverlayKey: string = '';
-
     /**
-     * Responds to Obsidian theme (`css-change`) or Map View light/dark mode
-     * toggles. Swaps styles in-place on an active {@link VectorBasemapLayer}
-     * without destroying Leaflet, or falls back to {@link refreshMap} for raster
-     * tile layers.
+     * Responds to Obsidian theme (`css-change`) or Map View light/dark mode toggles.
+     * Updates GPU cluster/label dark styling and swaps the basemap in place below
+     * `mv-overlay-anchor` with zero flicker and zero context destruction.
      */
-    public onMapModeChange() {
-        if (!this.isOpen) return;
-        if (this.display?.tileLayer instanceof VectorBasemapLayer) {
-            this.display.tileLayer.setStyleSource(
-                this.getMapSource(),
-                this.isDarkMode(this.settings),
-            );
-            return;
-        }
-        void this.refreshMap();
+    public onMapModeChange(): void {
+        if (!this._isOpen || !this.engine) return;
+        const isDark = this.isDarkMode(this.settings);
+        this.markersGpu?.setDarkMode(isDark);
+        this.activeBasemapKey = '';
+        void this.applyBasemapForState(this.state, true);
     }
 
     /**
-     * Tears down all container-owned resources: `css-change` workspace listener,
-     * `parentEl.doc` touchmove listener, stale-popup polling interval, active
-     * Svelte marker popup, ordered polylines, flow decorators, SVG pattern registry,
-     * cartographic legend control, `PinDropController`, active basemap tile/WebGL
-     * layer, Leaflet map instance, and real-time GPS update registration.
+     * Tears down all container-owned resources with zero leaks: cancels async basemap/cluster
+     * operations, detaches Obsidian and DOM listeners, closes popups/pickers, disposes
+     * `PinDropController`, `MapDrawController`, `InteractionController`, `MarkerClusterGpuLayer`,
+     * `GeoJsonGpuLayer`, all HUD controls, `MapEngine`, and releases the offline protocol lease.
      */
-    onClose() {
+    public onClose(): void {
         this._isOpen = false;
+        this.basemapRequestSeq++;
+        this.clusterClickSeq++;
+        this.clearHoverCloseTimer();
+        this.resolvePendingMapReady();
+
         if (this.cssChangeEventRef) {
             this.app.workspace.offref(this.cssChangeEventRef);
             this.cssChangeEventRef = null;
         }
         if (this.touchMoveListener) {
-            this.parentEl.doc.removeEventListener(
+            this.getOwnerDocument().removeEventListener(
                 'touchmove',
                 this.touchMoveListener,
             );
             this.touchMoveListener = null;
         }
-        if (this.popupCheckInterval !== null) {
-            window.clearInterval(this.popupCheckInterval);
-            this.popupCheckInterval = null;
-        }
-        if (this.display.popupDiv) {
-            this.closeMarkerPopup(true);
-        }
-        if (this.display.popperInstance) {
-            this.display.popperInstance.destroy();
-            this.display.popperInstance = null;
-        }
+
         this.closeClusterPicker();
-        this.destroyClusterHoverTooltip();
-        this.display.highlightedElements.clear();
-        this.display.highlightedEdges.clear();
-        this.clearAllCartographyResources();
-        this.clearOrderPolylines();
-        this.releaseOwnedGeoLayers();
-        for (const poly of this.display.polylines) {
-            poly.remove();
-        }
-        this.display.polylines.length = 0;
-        this.display.clusterGroup?.clearLayers();
-        this.display.clusterGroup = null;
-        this.display.geojsonOverlayGroup = null;
-        this.display.fovOverlayGroup = null;
+        this.closeMarkerPopup(true);
+        this.destroyPopupHost();
+
         this.pinDropController?.destroy();
         this.pinDropController = null;
-        if (this.display.tileLayer) {
-            this.display.tileLayer.remove();
-            this.display.tileLayer = null;
-        }
-        if (this.display.map) {
-            this.display.map.off();
-            this.display.map.remove();
-            this.display.map = null;
-        }
+
+        this.teardownEngineStack();
+
+        this.display.controls?.destroy();
+        this.display.controls = null;
+        this.display.viewControls = null;
+
+        this.display.layers.clear();
+        this.display.calculatedRoutes = [];
+        this.display.searchResult = null;
+        this.display.routingSource = null;
+        this.display.highlight = null;
+
         if (this.display.viewDiv) {
             this.display.viewDiv.remove();
             this.display.viewDiv = undefined;
@@ -676,166 +876,70 @@ export class MapContainer {
         this.display.mapDiv = undefined;
         this.display.popupDiv = undefined;
         this.display.loadAnimationDiv = undefined;
-        this.display.offlineHelperCanvas = null;
-        this.display.zoomControls = null;
-        this.display.addFileControl = null;
-        this.display.highlight = null;
-        this.display.actualHighlight = null;
+
         unregisterLocationUpdates(this);
+
+        if (this.offlineProtocolAcquired) {
+            releaseOfflineProtocol();
+            this.offlineProtocolAcquired = false;
+        }
     }
 
     /**
-     * Detaches this container's Leaflet layer references from shared `BaseGeoLayer.geoLayers`
-     * maps and clears `this.display.layers` so closed/refreshed maps never retain memory on
-     * plugin-global `LayerCache` instances.
-     */
-    private releaseOwnedGeoLayers() {
-        if (!this.display?.layers) return;
-        for (const layer of this.display.layers.layers) {
-            layer.geoLayers?.delete(this.mapContainerId);
-        }
-        this.display.layers.clear();
-    }
-
-    /**
-     * Tears down cartographic overlay groups, shared Canvas flow-arrow overlay, shared
-     * Canvas cartographic renderer, SVG pattern definitions, temporary FOV draw previews,
-     * cluster picker/tooltip overlays, and the legend control.
-     */
-    private clearAllCartographyResources() {
-        this.closeClusterPicker();
-        this.closeClusterHoverTooltip();
-        this.display.flowArrowManager?.destroy();
-        this.display.flowArrowManager = null;
-        this.display.flowEntryKeys.clear();
-        if (this.display.cartographicRenderer) {
-            const renderer = this.display.cartographicRenderer;
-            renderer.clearPatterns();
-            if (
-                this.display.map &&
-                typeof this.display.map.hasLayer === 'function' &&
-                this.display.map.hasLayer(renderer)
-            ) {
-                this.display.map.removeLayer(renderer);
-            } else {
-                renderer.destroy();
-            }
-            this.display.cartographicRenderer = null;
-        }
-        this.display.clusteredGeoJsonMarkers.clear();
-        this.display.patternRegistry?.destroy();
-        this.display.patternRegistry = null;
-        if (this.display.legendControl) {
-            this.display.legendControl.remove();
-            this.display.legendControl = null;
-        }
-        if (this.display.fovDrawPreview) {
-            this.display.fovDrawPreview.remove();
-            this.display.fovDrawPreview = null;
-        }
-        this.display.fovDrawOrigin = null;
-        this.display.fovOverlayGroup?.clearLayers();
-        this.display.geojsonOverlayGroup?.clearLayers();
-    }
-
-    /**
-     * Applies `state` directly to tiles, markers, lock state, Geoman edit tools,
-     * and UI controls WITHOUT pushing an entry onto Obsidian's navigation history.
-     *
-     * Respects `freezeMap`, `this.freezeMap`, and `this.ongoingChanges > 0`
-     * concurrency guards so programmatic updates do not fight active user pan/zoom
-     * gestures. For history-tracked updates on full views, use `highLevelSetViewState`.
+     * Applies `state` directly to the basemap, GPU layers, camera, lock state,
+     * GPU draw toolbar, and UI controls without pushing onto Obsidian's navigation history.
      *
      * @param state Target `MapState` merged onto `this.state`.
      * @param _updateControls Reserved flag (controls are always synced when present).
-     * @param considerAutoFit When `true`, also honors global/view `autoZoom` in addition to `state.autoFit`.
-     * @param freezeMap When `true`, skips marker/viewport updates (used while echoing user gestures).
-     * @returns Promise resolving once markers, optional auto-fit, and controls have synced.
+     * @param considerAutoFit When `true`, honors global/view `autoZoom` in addition to `state.autoFit`.
+     * @param freezeMap When `true`, skips marker/camera updates while echoing user gestures.
+     * @returns Promise resolving once layers, optional auto-fit, and controls have synced.
      */
     public async internalSetViewState(
         state: MapState,
         _updateControls: boolean = false,
         considerAutoFit: boolean = false,
         freezeMap: boolean = false,
-    ) {
-        if (!this._isOpen || !this.display.map) return;
-        if (state) {
-            const newState = mergeStates(this.state, state);
-            this.updateTileLayerByState(newState);
-            // This is delicate stuff and I've been working tediously to get to the best version of it.
-            // We are doing our best to prevent updating the map while it is being interacted with, but
-            // we cannot prevent this completely because there are async scenarios that can still unfreeze
-            // the map during ongoing changes (especially in fast zooms and pans).
-            // There are therefore multiple layers of safeguards here, i.e. both the freezeMap boolean,
-            // the ongoingChanges counter, and inside updateMarkersToState there are additional safeguards
-            if (!freezeMap && !this.freezeMap && this.ongoingChanges <= 0) {
-                const willAutoFit =
-                    state.autoFit || // State auto-fit
-                    (considerAutoFit && // Global auto-fit
-                        (this.settings.autoZoom || this.viewSettings.autoZoom));
-                await this.updateMarkersToState(newState, false, willAutoFit);
-                if (!this._isOpen || !this.display.map) return;
-                if (willAutoFit) {
-                    await this.autoFitMapToMarkers();
-                    if (!this._isOpen || !this.display.map) return;
-                }
-                this.applyLock();
+    ): Promise<void> {
+        if (!this._isOpen || !this.engine || !state) return;
+        const newState = mergeStates(this.state, state);
+        void this.applyBasemapForState(newState, false);
+
+        if (!freezeMap && !this.freezeMap && this.ongoingChanges <= 0) {
+            const willAutoFit =
+                Boolean(state.autoFit) ||
+                (considerAutoFit &&
+                    Boolean(
+                        this.settings.autoZoom || this.viewSettings.autoZoom,
+                    ));
+            await this.updateMarkersToState(newState, false, willAutoFit);
+            if (!this._isOpen || !this.engine) return;
+            if (willAutoFit) {
+                await this.autoFitMapToMarkers();
+                if (!this._isOpen || !this.engine) return;
             }
-            if (!this._isOpen || !this.display.map) return;
-            if (this.display.controls) {
-                this.display.controls.updateControlsToState();
-                if (newState.editMode) {
-                    this.display.map.pm.addControls({
-                        position: 'topright',
-                        drawCircleMarker: true,
-                        drawCircle: true,
-                        drawText: false,
-                        removalMode: false,
-                    });
-                    if (!this.display.addFileControl) {
-                        this.display.addFileControl = new AddFileControl(
-                            { position: 'topright' },
-                            this,
-                            this.app,
-                            this.plugin,
-                            this.settings,
-                        );
-                        this.display.map.addControl(
-                            this.display.addFileControl,
-                        );
-                    }
-                } else {
-                    this.display.map.pm.removeControls();
-                    this.cancelFovDraw();
-                    if (this.display.controls?.editModeTools) {
-                        this.display.controls.editModeTools.fovDrawMode = false;
-                        this.display.controls.editModeTools.onFovDrawModeChange?.(
-                            false,
-                        );
-                    }
-                    if (this.display.addFileControl) {
-                        this.display.addFileControl.remove();
-                        this.display.addFileControl = null;
-                    }
-                }
-            }
-            if (this.display.lockControl)
-                this.display.lockControl.updateFromState(state.lock);
-            if (this.display.editControl)
-                this.display.editControl.updateFromState(newState.editMode);
+            this.applyLock();
+        } else {
+            this.state = cloneMapState(newState);
         }
+
+        if (!this._isOpen || !this.engine) return;
+        this.syncEditModeUi(Boolean(newState.editMode));
+        this.display.controls?.updateControlsToState();
+        this.display.lockControl?.updateFromState(Boolean(newState.lock));
+        this.display.editControl?.updateFromState(Boolean(newState.editMode));
+        this.display.basemapSwitcherControl?.setActiveIndex(
+            newState.chosenMapSource ?? 0,
+        );
     }
 
     /**
      * Merges `partialState` into the current state and triggers an update.
-     *
-     * Overridden by `BaseMapView` to route through `WorkspaceLeaf.setViewState`
-     * so Obsidian tracks navigation history. Intentionally synchronous so callers
-     * like `updateStateAfterMapChange` can bracket it with `this.freezeMap = true`.
+     * Overridden by `BaseMapView` to route through `WorkspaceLeaf.setViewState`.
      *
      * @param partialState Partial state fields to apply.
      * @param forceUpdate When `true`, runs an update even if `partialState` has no keys.
-     * @returns Merged `MapState`, `undefined` when skipped as empty, or `null` if no current state exists.
+     * @returns Merged `MapState`, `undefined` when skipped as empty, or `null` if no state exists.
      */
     public highLevelSetViewState(
         partialState: Partial<MapState>,
@@ -852,8 +956,7 @@ export class MapContainer {
     }
 
     /**
-     * Awaitable counterpart to `highLevelSetViewState` that awaits
-     * `internalSetViewState` completion before resolving.
+     * Awaitable counterpart to {@link highLevelSetViewState}.
      *
      * @param partialState Partial state fields to merge.
      * @param forceUpdate When `true`, runs an update even if `partialState` is empty.
@@ -874,23 +977,21 @@ export class MapContainer {
     }
 
     /**
-     * Records a viewport change that already occurred in Leaflet (e.g. user pan
-     * or zoom) into `this.state` and Obsidian history without causing Leaflet to
-     * re-apply the viewport.
-     *
-     * Brackets `highLevelSetViewState` with `this.freezeMap = true` synchronously
-     * and notifies `onStateChangedByUserCallback` (used by `BasesMapView`).
+     * Records a user-initiated viewport change into `this.state` and Obsidian history
+     * without echoing a programmatic camera update back to MapLibre.
      *
      * @param partialState Updated viewport fields (typically `mapZoom` and `mapCenter`).
      */
-    public updateStateAfterMapChange(partialState: Partial<MapState>) {
+    public updateStateAfterMapChange(partialState: Partial<MapState>): void {
+        if (!this.state) return;
         const mergedState = mergeStates(this.state, partialState);
-        if (!areStatesEqual(this.state, mergedState, this.display?.map)) {
+        if (!areStatesEqual(this.state, mergedState, this.engine)) {
             this.state = mergedState;
             this.freezeMap = true;
             this.highLevelSetViewState(partialState);
-            if (this.onStateChangedByUserCallback)
+            if (this.onStateChangedByUserCallback) {
                 this.onStateChangedByUserCallback(this.state);
+            }
         }
         if (this.ongoingChanges <= 0) {
             this.freezeMap = false;
@@ -902,757 +1003,126 @@ export class MapContainer {
      * Resolves the active `TileSource` for `this.state.chosenMapSource`, falling
      * back to the first configured source or `DEFAULT_SETTINGS.mapSources[0]`.
      *
+     * @param stateOverride Optional state providing `chosenMapSource`.
      * @returns Resolved `TileSource` descriptor.
      */
-    public getMapSource(): TileSource {
+    public getMapSource(stateOverride?: MapState): TileSource {
+        const idx =
+            stateOverride?.chosenMapSource ?? this.state?.chosenMapSource ?? 0;
         return (
-            this.settings.mapSources[this.state.chosenMapSource] ??
+            this.settings.mapSources[idx] ??
             this.settings.mapSources[0] ??
             DEFAULT_SETTINGS.mapSources[0]
         );
     }
 
     /**
-     * Computes tile server subdomains for the given URL template.
+     * Adjusts the Hybrid basemap vector overlay opacity in place with zero flicker.
      *
-     * @param mapSourceUrl Tile URL template.
-     * @returns Array of subdomain identifiers for Leaflet.
+     * @param opacity Target overlay opacity clamped to `[0, 1]`.
      */
-    private getTileSubdomains(mapSourceUrl: string): string[] {
-        return getTileSubdomains(mapSourceUrl);
+    public setHybridOverlayOpacity(opacity: number): void {
+        const clamped = clampNumber(opacity, 0, 1, 0.9);
+        this.hybridOverlayOpacity = clamped;
+        this.engine?.setHybridOverlayOpacity(clamped);
+        this.display.basemapSwitcherControl?.setHybridOpacity(clamped);
     }
 
     /**
-     * Returns required HTML attribution markup for known FOSS vector, offline
-     * Protomaps, and raster tile hosts, or an empty string otherwise.
+     * Rebuilds the Pure-WebGL map stack and controls while preserving `this.state`
+     * (called after global plugin settings updates).
      *
-     * @param source Active {@link TileSource} descriptor.
-     * @param mapSourceUrl Effective tile or style URL currently active.
-     * @returns Attribution HTML string, or `''` for unknown/unparseable URLs.
+     * @returns Promise resolving once the refreshed map finishes syncing layers.
      */
-    private getTileAttribution(
-        source: TileSource,
-        mapSourceUrl: string,
-    ): string {
-        return resolveTileSourceAttribution(source, mapSourceUrl);
-    }
-
-    /**
-     * Ensures the active basemap layer (either a raster `TileLayerOffline` or a
-     * WebGL {@link VectorBasemapLayer}) matches `newState.chosenMapSource` and
-     * the current light/dark mode, recreating the layer if the source changed or
-     * none is mounted yet.
-     *
-     * Vector, PMTiles, hybrid-label, dark-category, and satellite sources never
-     * receive the legacy `.dark-mode` CSS `invert()` filter.
-     *
-     * @param newState Target state providing `chosenMapSource`.
-     */
-    updateTileLayerByState(newState: MapState) {
-        if (!this._isOpen || !this.display.map) return;
-        if (
-            this.display.tileLayer &&
-            this.state.chosenMapSource != newState.chosenMapSource
-        ) {
-            this.display.tileLayer.remove();
-            this.display.tileLayer = null;
-        }
-        this.state.chosenMapSource = newState.chosenMapSource;
-        if (!this.display.tileLayer) {
-            const isDark = this.isDarkMode(this.settings);
-            const chosenMapSource = this.getMapSource();
-            const maxNativeZoom =
-                chosenMapSource.maxZoom ?? consts.DEFAULT_MAX_TILE_ZOOM;
-            const effectiveMaxZoom = this.settings.letZoomBeyondMax
-                ? consts.MAX_ZOOM
-                : maxNativeZoom;
-
-            if (isVectorTileSource(chosenMapSource)) {
-                logDebug('map:tileLayer', 'Mounting VectorBasemapLayer', {
-                    containerId: this.mapContainerId,
-                    sourceName: chosenMapSource.name,
-                    sourceType: chosenMapSource.type ?? 'vector',
-                    isDark,
-                    effectiveMaxZoom,
-                });
-                this.display.tileLayer = new VectorBasemapLayer({
-                    source: chosenMapSource,
-                    isDark,
-                    app: this.app,
-                    isEmbedded: this.viewSettings.viewTabType === 'mini',
-                    maxZoom: effectiveMaxZoom,
-                });
-                this.display.map.addLayer(this.display.tileLayer);
-                return;
-            }
-
-            let revertMap = false;
-            let mapSourceUrl = chosenMapSource.urlLight;
-            if (isDark) {
-                if (chosenMapSource.urlDark)
-                    mapSourceUrl = chosenMapSource.urlDark;
-                else if (!shouldSuppressDarkModeCssInvert(chosenMapSource))
-                    revertMap = true;
-            }
-            const attribution = this.getTileAttribution(
-                chosenMapSource,
-                mapSourceUrl,
-            );
-            const subdomains = this.getTileSubdomains(mapSourceUrl);
-            const neededClassName = revertMap ? 'dark-mode' : '';
-            logDebug('map:tileLayer', 'Mounting raster tile layer', {
-                containerId: this.mapContainerId,
-                sourceName: chosenMapSource.name,
-                url: mapSourceUrl,
-                isDark,
-                revertMap,
-                maxNativeZoom,
-                effectiveMaxZoom,
-            });
-            this.display.tileLayer = this.createTileLayer(mapSourceUrl, {
-                maxZoom: effectiveMaxZoom,
-                maxNativeZoom: maxNativeZoom,
-                subdomains: subdomains,
-                attribution: attribution,
-                className: neededClassName,
-                errorTileUrl: this.createErrorTile(),
-            });
-            this.display.map.addLayer(this.display.tileLayer);
-        }
-    }
-
-    /**
-     * Generates a retina-scaled fallback PNG data URL rendered by Leaflet when a
-     * map tile fails to load.
-     *
-     * @returns Data URL (`image/png`) displaying a "Tile unavailable" placeholder tile.
-     */
-    createErrorTile() {
-        if (this.cachedErrorTileUrl) return this.cachedErrorTileUrl;
-        const dpr = window.devicePixelRatio || 1;
-        const tileSize = 256;
-        const canvas = this.display.viewDiv.createEl('canvas');
-        canvas.addClass('mv-hidden');
-
-        try {
-            // Set actual size in memory (scaled for retina)
-            canvas.width = tileSize * dpr;
-            canvas.height = tileSize * dpr;
-
-            const ctx = canvas.getContext('2d');
-            if (!ctx) return '';
-
-            // Scale all drawing operations by dpr
-            ctx.scale(dpr, dpr);
-
-            // Fill with light gray background
-            ctx.fillStyle = '#f0f0f0';
-            ctx.fillRect(0, 0, tileSize, tileSize);
-
-            // Add error text
-            ctx.fillStyle = '#666666';
-            ctx.font = `${Math.round(14 * (dpr / 2))}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
-            ctx.textAlign = 'center';
-            ctx.fillText('Tile unavailable', tileSize / 2, tileSize / 2);
-
-            this.cachedErrorTileUrl = canvas.toDataURL();
-            return this.cachedErrorTileUrl;
-        } finally {
-            canvas.remove();
-        }
-    }
-
-    /**
-     * Destroys and recreates the Leaflet map, tile layer, controls, and rendered
-     * layers while preserving `this.state` (called on theme/CSS or settings changes).
-     *
-     * @returns Promise resolving after the recreated map finishes rendering markers.
-     */
-    async refreshMap() {
+    public async refreshMap(): Promise<void> {
         if (!this._isOpen) return;
-        this.clearAllCartographyResources();
-        this.clearOrderPolylines();
-        this.releaseOwnedGeoLayers();
-        for (const poly of this.display.polylines) {
-            poly.remove();
-        }
-        this.display.polylines.length = 0;
-        this.display?.tileLayer?.remove();
-        this.display.tileLayer = null;
-        this.display?.map?.off();
-        this.display?.map?.remove();
-        this.display.map = null;
-        this.display.zoomControls = null;
-        this.display.addFileControl = null;
-        this.display?.controls?.reload();
+        this.display.layers.setExcludedGeoJsonPaths(
+            this.settings.excludedGeoJsonPaths,
+        );
+        this.closeClusterPicker();
+        this.closeMarkerPopup(true);
+        this.pinDropController?.destroy();
+        this.pinDropController = null;
+        this.teardownEngineStack();
+        this.display.controls?.reload();
         await this.createMap();
-        if (!this._isOpen || !this.display.map) return;
+        if (!this._isOpen || !this.engine) return;
         await this.updateMarkersToState(this.state, true);
-        if (!this._isOpen || !this.display.map) return;
-        this.display?.controls?.updateControlsToState();
+        if (!this._isOpen || !this.engine) return;
+        this.display.controls?.updateControlsToState();
+        this.updateRealTimeLocationMarkers();
+        this.syncCalculatedRoutesToGpu();
+        this.syncSpecialPinsToGpu();
     }
 
     /**
-     * Instantiates the Leaflet map, tile layer, marker cluster group, map controls
-     * (lock, zoom, search, routing, real-time GPS, pin-drop, edit), `PinDropController`,
-     * Leaflet-Geoman event hooks, cluster preview popups, right-click context menu,
-     * and the stale-popup safety interval.
+     * Re-filters and re-renders all layers from `this.plugin.layerCache` against the
+     * current `this.state` without rebuilding the WebGL context.
      *
-     * @returns Promise resolving once the map and controls are attached.
+     * @returns Promise resolving after all GPU layers have been synchronized.
      */
-    async createMap() {
-        if (!this._isOpen) return;
-        logDebug('map:open', 'Creating Leaflet map instance', {
-            containerId: this.mapContainerId,
-            zoom: this.defaultState.mapZoom,
-            hasCenter: Boolean(this.defaultState.mapCenter),
-            chosenMapSource: this.state.chosenMapSource,
-        });
-        // Obsidian Leaflet compatability: disable tree-shaking for the full-screen module
-        // Keep Leaflet's default SVG overlayPane for note-link polylines (hover dimming/highlighting)
-        // while routing dense GeoJSON & FOV cartography explicitly to one z-ordered Canvas renderer.
-        this.display.map = new leaflet.Map(this.display.mapDiv, {
-            center: this.defaultState.mapCenter,
-            zoom: this.defaultState.mapZoom,
-            zoomControl: false,
-            worldCopyJump: true,
-            maxBoundsViscosity: 1.0,
-        });
-        this.createLoadAnimationDiv();
-
-        if (this.viewSettings.showLockButton) {
-            this.display.lockControl = new LockControl(
-                { position: 'topright' },
-                this,
-                this.app,
-                this.settings,
-            );
-            this.display.map.addControl(this.display.lockControl);
-        }
-
-        this.addZoomButtons();
-        this.updateTileLayerByState(this.state);
-
-        // Create z-ordered cartography panes and ONE shared z-ordered Canvas2D renderer so
-        // dense polygons/FOVs/lines/dots render without SVG bloat, stacked canvases never
-        // swallow lower mouse events, and canvas memory stays within iOS Safari's 16.7 MP budget.
-        for (const [paneName, zIndex] of Object.entries(
-            CARTOGRAPHY_PANE_ZINDEX,
-        )) {
-            const pane = this.display.map.createPane(paneName);
-            pane.style.setProperty('z-index', String(zIndex));
-        }
-
-        this.display.cartographicRenderer = createCartographicCanvasRenderer(
-            this.display.map,
-            { scopePrefix: `mv${this.mapContainerId}` },
+    public async refreshAllLayers(): Promise<void> {
+        if (!this._isOpen || !this.engine || !this.state) return;
+        this.display.layers.setExcludedGeoJsonPaths(
+            this.settings.excludedGeoJsonPaths,
         );
-        this.display.flowArrowManager = new FlowArrowManager(this.display.map);
-
-        this.display.patternRegistry = new SvgPatternRegistry(
-            this.mapContainerId,
-        );
-        this.display.patternRegistry.attachToMap(this.display.map);
-        this.display.geojsonOverlayGroup = leaflet
-            .layerGroup()
-            .addTo(this.display.map);
-        this.display.fovOverlayGroup = leaflet
-            .layerGroup()
-            .addTo(this.display.map);
-
-        this.display.clusterGroup = new leaflet.MarkerClusterGroup({
-            maxClusterRadius:
-                this.settings.maxClusterRadiusPixels ??
-                DEFAULT_SETTINGS.maxClusterRadiusPixels,
-            animate: false,
-            chunkedLoading: true,
-            zoomToBoundsOnClick: false,
-            spiderfyOnMaxZoom: false,
-            pmIgnore: true,
-            iconCreateFunction: createSemanticClusterIcon,
-            polygonOptions: {
-                pmIgnore: true,
-            },
-        });
-        this.display.map.addLayer(this.display.clusterGroup);
-
-        this.display.map.on('zoomend', (_event: leaflet.LeafletEvent) => {
-            this.ongoingChanges = Math.max(0, this.ongoingChanges - 1);
-            this.updateStateAfterMapChange({
-                mapZoom: this.display.map.getZoom(),
-                mapCenter: this.display.map.getCenter(),
-            });
-            this.setHighlight(this.display.highlight);
-            this.updateRealTimeLocationMarkers();
-            this.doPostUpdateActions();
-        });
-        this.display.map.on('moveend', (_event: leaflet.LeafletEvent) => {
-            this.ongoingChanges = Math.max(0, this.ongoingChanges - 1);
-            this.updateStateAfterMapChange({
-                mapZoom: this.display.map.getZoom(),
-                mapCenter: this.display.map.getCenter(),
-            });
-            this.setHighlight(this.display.highlight);
-            this.updateRealTimeLocationMarkers();
-            this.doPostUpdateActions();
-        });
-        this.display.map.on('movestart', (_event: leaflet.LeafletEvent) => {
-            this.ongoingChanges += 1;
-            this.closeClusterHoverTooltip();
-            this.closeClusterPicker();
-        });
-        this.display.map.on('zoomstart', (_event: leaflet.LeafletEvent) => {
-            this.ongoingChanges += 1;
-            this.closeClusterHoverTooltip();
-            this.closeClusterPicker();
-        });
-        this.display.map.on(
-            'doubleClickZoom',
-            (_event: leaflet.LeafletEvent) => {
-                this.ongoingChanges += 1;
-            },
-        );
-
-        const [defaultIcon, defaultPathOptions] =
-            this.plugin.displayRulesCache.getDefaults();
-        this.display.map.pm.setGlobalOptions({
-            snapDistance: 10,
-            markerStyle: {
-                icon: getIconFromOptions(
-                    defaultIcon,
-                    [],
-                    this.plugin.iconFactory,
-                ),
-            },
-            pathOptions: defaultPathOptions,
-            limitMarkersToCount: 20,
-            continueDrawing: false,
-        });
-        this.display.map.on('pm:drawstart', () => {
-            if (!this.display.controls.editModeTools.noteToEdit) {
-                new Notice('You must first select a note.');
-                this.display.map.pm.disableDraw();
-                this.display.controls.openEditSection();
-            }
-        });
-        this.display.map.on('pm:dragenable', () => {
-            this.inDragMode = true;
-        });
-        this.display.map.on('pm:dragdisable', () => {
-            this.inDragMode = false;
-        });
-        this.display.map.on(
-            'pm:create',
-            (e: {
-                shape: leaflet.PM.SUPPORTED_SHAPES;
-                layer: leaflet.Layer;
-            }) => {
-                const tools = this.display.controls.editModeTools;
-                const file = tools.noteToEdit;
-                const heading = tools.noteHeading;
-                const tags = tools.tags;
-                const isStandaloneGeoJson = file?.extension === 'geojson';
-
-                const applyDrawnStyleProps = (
-                    feature: {
-                        type: 'Feature';
-                        geometry: Geometry;
-                        properties?: unknown;
-                    },
-                    isPolygon: boolean,
-                    isPoint: boolean,
-                ): Feature<Geometry> => {
-                    const existingProps =
-                        feature.properties &&
-                        typeof feature.properties === 'object'
-                            ? (feature.properties as Record<string, unknown>)
-                            : {};
-                    const props: Record<string, unknown> = {
-                        ...existingProps,
-                    };
-                    if (isPoint) {
-                        props['marker-color'] = tools.strokeColor;
-                        props['marker-shape'] = tools.markerShape;
-                    } else {
-                        props.stroke = tools.strokeColor;
-                        if (tools.strokeDash && tools.strokeDash !== 'solid') {
-                            props['stroke-dasharray'] = tools.strokeDash;
-                        }
-                        if (isPolygon) {
-                            props.fill = tools.strokeColor;
-                            props['fill-opacity'] = 0.14;
-                            if (
-                                tools.fillPattern &&
-                                tools.fillPattern !== 'none'
-                            ) {
-                                props['fill-pattern'] = tools.fillPattern;
-                            }
-                        }
-                    }
-                    return {
-                        type: 'Feature',
-                        geometry: feature.geometry,
-                        properties: props,
-                    };
-                };
-
-                const persistFeature = (feature: Feature<Geometry>) => {
-                    const savePromise = isStandaloneGeoJson
-                        ? appendFeatureToGeoJsonFile(feature, file, this.app)
-                        : createGeoJsonInFile(
-                              feature,
-                              file,
-                              heading,
-                              tags,
-                              this.app,
-                              this.settings,
-                          );
-                    void savePromise.catch((err: unknown) => {
-                        const msg =
-                            err instanceof Error
-                                ? err.message
-                                : typeof err === 'string'
-                                  ? err
-                                  : 'Unknown error';
-                        console.error('Failed to save drawn annotation:', err);
-                        new Notice(`Could not save annotation: ${msg}`);
-                    });
-                };
-
-                if (
-                    e.shape === 'Line' ||
-                    e.shape === 'Rectangle' ||
-                    e.shape === 'Polygon'
-                ) {
-                    const isPoly =
-                        e.shape === 'Rectangle' || e.shape === 'Polygon';
-                    const feature = applyDrawnStyleProps(
-                        (e.layer as leaflet.Polyline).toGeoJSON(),
-                        isPoly,
-                        false,
-                    );
-                    persistFeature(feature);
-                } else if (
-                    e.shape === 'Circle' &&
-                    e.layer instanceof leaflet.Circle
-                ) {
-                    const center = e.layer.getLatLng();
-                    const radiusKm = e.layer.getRadius() / 1000;
-                    const ring = buildRangeRingPoints(
-                        center.lat,
-                        center.lng,
-                        radiusKm,
-                        72,
-                    );
-                    const polygonFeature: Feature<Polygon> = {
-                        type: 'Feature',
-                        geometry: {
-                            type: 'Polygon',
-                            coordinates: [
-                                ring.map((pt) => [
-                                    Number(pt.lng.toFixed(6)),
-                                    Number(pt.lat.toFixed(6)),
-                                ]),
-                            ],
-                        },
-                        properties: {
-                            radius_km: Number(radiusKm.toFixed(3)),
-                        },
-                    };
-                    persistFeature(
-                        applyDrawnStyleProps(polygonFeature, true, false),
-                    );
-                } else if (
-                    e.shape === 'CircleMarker' &&
-                    e.layer instanceof leaflet.CircleMarker
-                ) {
-                    const ptFeature = applyDrawnStyleProps(
-                        e.layer.toGeoJSON(),
-                        false,
-                        true,
-                    );
-                    persistFeature(ptFeature);
-                } else if (
-                    e.shape === 'Marker' &&
-                    e.layer instanceof leaflet.Marker
-                ) {
-                    if (isStandaloneGeoJson) {
-                        const ptFeature = applyDrawnStyleProps(
-                            e.layer.toGeoJSON(),
-                            false,
-                            true,
-                        );
-                        persistFeature(ptFeature);
-                    } else {
-                        void createMarkerInFile(
-                            e.layer.getLatLng(),
-                            file,
-                            heading,
-                            tags,
-                            this.app,
-                            this.settings,
-                            this.plugin,
-                        );
-                    }
-                } else {
-                    console.warn('Unsupported shape:', e);
-                }
-                // This temporary layer doesn't truly represent a Map View marker -- remove it as it will soon be replaced by the
-                // newly-picked-up geolocation
-                e.layer.remove();
-            },
-        );
-
-        this.display.map.on('viewreset', () => {
-            this.setHighlight(this.display.highlight);
-            this.updateRealTimeLocationMarkers();
-            this.doPostUpdateActions();
-        });
-
-        if (this.viewSettings.showSearch) {
-            this.display.searchControls = new SearchControl(
-                { position: 'topright' },
-                this,
-                this.app,
-                this.plugin,
-                this.settings,
-            );
-            this.display.map.addControl(this.display.searchControls);
-        }
-
-        if (this.viewSettings.showRouting) {
-            this.display.routingControls = new RoutingControl(
-                { position: 'topright' },
-                this,
-                this.app,
-                this.plugin,
-                this.settings,
-            );
-            this.display.map.addControl(this.display.routingControls);
-        }
-
-        if (
-            this.viewSettings.showRealTimeButton &&
-            this.settings.supportRealTimeGeolocation
-        ) {
-            this.display.realTimeControls = new RealTimeControl(
-                { position: 'topright' },
-                this,
-                this.app,
-                this.settings,
-            );
-            this.display.map.addControl(this.display.realTimeControls);
-        }
-
-        if (this.viewSettings.showPinDropControls) {
-            if (this.settings.supportRealTimeGeolocation) {
-                this.display.gpsPinControl = new GpsPinDropControl(
-                    { position: 'topright' },
-                    this,
-                );
-                this.display.map.addControl(this.display.gpsPinControl);
-            }
-            this.display.thumbPinControl = new ThumbPinDropControl(
-                { position: 'topright' },
-                this,
-            );
-            this.display.map.addControl(this.display.thumbPinControl);
-        }
-
-        if (this.pinDropController) {
-            this.pinDropController.destroy();
-        }
-        this.pinDropController = new PinDropController(
-            this.app,
-            this.plugin,
-            this.settings,
-            this,
-        );
-        this.pinDropController.attachToMap();
-
-        if (this.viewSettings.showEdit && !this.state.editMode) {
-            this.display.editControl = new EditControl(
-                { position: 'topright' },
-                this,
-                this.app,
-                this.settings,
-            );
-            this.display.map.addControl(this.display.editControl);
-        }
-
-        // Always manage cluster clicks explicitly (zoomToBoundsOnClick & spiderfyOnMaxZoom are false)
-        this.display.clusterGroup.on(
-            'clusterclick',
-            (event: MarkerClusterEvent) => {
-                this.handleClusterClick(event);
-            },
-        );
-
-        if (this.settings.showClusterPreview) {
-            this.display.clusterGroup.on(
-                'clustermouseover',
-                (event: MarkerClusterEvent) => {
-                    if (!utils.isMobile(this.app)) {
-                        const cluster = event.layer ?? event.propagatedFrom;
-                        if (cluster) this.showClusterHoverTooltip(cluster);
-                    }
-                },
-            );
-            this.display.clusterGroup.on(
-                'clustercontextmenu',
-                (event: MarkerClusterEvent) => {
-                    if (utils.isMobile(this.app)) {
-                        const cluster = event.layer ?? event.propagatedFrom;
-                        if (cluster) this.openClusterPicker(cluster);
-                    }
-                },
-            );
-            this.display.clusterGroup.on('clustermouseout', () => {
-                this.closeClusterHoverTooltip();
-            });
-        }
-
-        this.display.map.on('click', (event: leaflet.LeafletMouseEvent) => {
-            const tools = this.display.controls?.editModeTools;
-            if (this.state.editMode && tools?.fovDrawMode) {
-                this.handleFovDrawClick(event.latlng);
-                return;
-            }
-            this.closeClusterHoverTooltip();
-            this.closeClusterPicker();
-            this.setHighlight(null);
-            this.closeMarkerPopup(false);
-        });
-
-        // Build the map right-click context menu
-        this.display.map.on(
-            'contextmenu',
-            (event: leaflet.LeafletMouseEvent) => {
-                if (this.pinDropController?.shouldSuppressContextMenu()) {
-                    return;
-                }
-                const mapPopup = new Menu();
-                menus.addMapContextMenuItems(
-                    mapPopup,
-                    event.latlng,
-                    this,
-                    this.settings,
-                    this.app,
-                    this.plugin,
-                    event.originalEvent,
-                );
-                mapPopup.showAtPosition(event.originalEvent);
-            },
-        );
-
-        // This is an ugly work-around for an issue of marker popups sometimes not closing when they should,
-        // seemingly due to a race condition of closing and opening the popup from multiple layers upon
-        // rapid mouse movements.
-        // I couldn't find a better solution to this edge case rather than check once in a while if a popup
-        // happens to be open when it shouldn't.
-        if (this.popupCheckInterval !== null) {
-            window.clearInterval(this.popupCheckInterval);
-        }
-        this.popupCheckInterval = window.setInterval(() => {
-            void this.checkStaleMarkerPopup();
-        }, 500);
-    }
-
-    /**
-     * Periodically verifies on desktop that an open hover popup still has the
-     * cursor over its owning marker, closing stale popups left behind by rapid
-     * mouseover/mouseout races.
-     *
-     * @returns Promise resolving after the check completes.
-     */
-    private async checkStaleMarkerPopup() {
-        if (!this._isOpen || !this.display.map) return;
-        if (this.display.popupDiv?.hasClass('visible')) {
-            if (utils.isMobile(this.app)) return;
-            // If the popup is displayed, we're not on mobile (so it should be only displayed on hover) but
-            // there's no popup element, close the popup
-            if (!this.display.popupElement) this.closeMarkerPopup(false);
-            if (this.display.popupElement instanceof leaflet.Marker) {
-                // This is doable only for markers and not paths
-                const mousePosition = await utils.getMousePosition();
-                if (!this._isOpen || !this.display.map) return;
-                const element = this.display.popupElement?.getElement();
-                const rect = element?.getBoundingClientRect();
-                if (
-                    rect &&
-                    !(
-                        mousePosition.x >= rect.left &&
-                        mousePosition.x <= rect.right &&
-                        mousePosition.y >= rect.top &&
-                        mousePosition.y <= rect.bottom
-                    )
-                ) {
-                    // The mouse position is not inside the marker the popup belongs to, seems like we missed
-                    // an event to close the popup
-                    this.closeMarkerPopup(false);
-                }
-            }
-        }
+        await this.updateMarkersToState(this.state, true, true);
     }
 
     /**
      * Waits for global `layerCache` initialization, filters layers for `state`,
-     * diffs them onto the Leaflet cluster group, and pans/zooms the viewport
-     * unless suppressed by `freezeMap`, `this.freezeMap`, or `ongoingChanges > 0`.
-     *
-     * Forces full layer recreation when `markerLabels` placement changes.
+     * syncs all GPU overlays, and moves the camera unless suppressed by concurrency guards.
      *
      * @param state Target `MapState` to render.
-     * @param _force Reserved flag from earlier versions (currently unused).
-     * @param freezeMap When `true`, skips calling `leaflet.Map.setView` (e.g. when `autoFitMapToMarkers` will immediately follow).
-     * @returns Promise resolving once markers and viewport have been synchronized.
+     * @param _force Reserved flag preserved for caller parity.
+     * @param freezeMap When `true`, skips programmatic camera movement (e.g. before `autoFitMapToMarkers`).
+     * @returns Promise resolving once GPU layers and viewport have synchronized.
      */
-    async updateMarkersToState(
+    public async updateMarkersToState(
         state: MapState,
         _force: boolean = false,
         freezeMap: boolean = false,
-    ) {
+    ): Promise<void> {
         const startTime = this.settings.debug ? performance.now() : 0;
-        if (!this._isOpen || !this.display?.map) {
+        if (!this._isOpen || !this.engine) {
             logDebug('map:markers', 'Skipping closed map container', {
                 containerId: this.mapContainerId,
             });
             return;
         }
         await this.plugin.waitForInitialization();
-        if (!this._isOpen || !this.display?.map) return;
-        if (this.display.loadAnimationDiv)
+        if (!this._isOpen || !this.engine) return;
+
+        if (this.display.loadAnimationDiv) {
             this.display.loadAnimationDiv.addClass('mv-hidden');
+        }
+
         const allLayers = this.filterAndPrepareMarkers(
             this.plugin.layerCache.layers,
             state,
         );
-        const forceRecreate = state.markerLabels != this.state.markerLabels;
         this.state = cloneMapState(state);
-
-        // forceRecreate means we want to reset the layers before calling the real updateMapLayers
-        if (forceRecreate) this.updateMapLayers([]);
         this.updateMapLayers(allLayers);
-        // There are multiple layers of safeguards here, in an attempt to minimize the cases where a series
-        // of interactions and async updates compete over the map.
-        // See the comment in internalSetViewState to get more context
+
         if (
             !freezeMap &&
             !this.freezeMap &&
             this.ongoingChanges <= 0 &&
-            (this.display.map.getCenter().distanceTo(this.state.mapCenter) >
-                1 ||
-                this.display.map.getZoom() != this.state.mapZoom)
+            this.state.mapCenter &&
+            GeoLatLng.isFinite(this.state.mapCenter)
         ) {
-            // We want to call setView only if there was an actual change, because even the tiniest (epsilon) change can
-            // cause Leaflet to think it's worth triggering map center change callbacks.
-            // Also, in the case that we know the view is about to be changed immediately (e.g. due to a fitBounds call
-            // that would follow this method), we want to skip the change too
-            this.display.map.setView(this.state.mapCenter, this.state.mapZoom, {
-                animate: !this.viewSettings.skipAnimations,
-                duration: 0.1,
-            });
+            const currentCenter = this.engine.getCenter();
+            const currentZoom = this.engine.getZoom();
+            const distMeters = currentCenter.distanceTo(this.state.mapCenter);
+            const zoomDiff = Math.abs(currentZoom - this.state.mapZoom);
+            if (distMeters > 1 || zoomDiff > 1e-4) {
+                this.engine.setView(this.state.mapCenter, this.state.mapZoom, {
+                    animate: !this.viewSettings.skipAnimations,
+                    duration: 120,
+                });
+            }
         }
+
         if (this.settings.debug) {
             logDebug('map:markers', 'updateMarkersToState complete', {
                 containerId: this.mapContainerId,
@@ -1664,14 +1134,14 @@ export class MapContainer {
 
     /**
      * Filters `layers` against `state.query` and `this.basesQueryResult`, updates
-     * `state.queryError` on parse failure, and computes note-link edges between
-     * surviving markers when `state.showLinks` is enabled.
+     * `state.queryError` on parse failure, and computes logical note-link edges when
+     * `state.showLinks` is enabled.
      *
      * @param layers Candidate layers to evaluate.
-     * @param state Map state whose `query`, `queryError`, and `showLinks` control filtering and edge creation.
+     * @param state Map state controlling `query`, `queryError`, and `showLinks`.
      * @returns Array of matching `BaseGeoLayer` objects ready for `updateMapLayers`.
      */
-    filterAndPrepareMarkers(
+    public filterAndPrepareMarkers(
         layers: Iterable<BaseGeoLayer>,
         state: MapState,
     ): BaseGeoLayer[] {
@@ -1680,19 +1150,14 @@ export class MapContainer {
             filteredLayers = this.filterMarkers(
                 layers,
                 state.query,
-                this.basesQueryResult,
+                this.basesQueryResult ?? undefined,
             );
             state.queryError = false;
         } catch {
             filteredLayers = [];
             state.queryError = true;
         }
-        addEdgesToMarkers(
-            filteredLayers,
-            this.app,
-            state.showLinks,
-            this.display.polylines,
-        );
+        addEdgesToMarkers(filteredLayers, this.app, Boolean(state.showLinks));
         return filteredLayers;
     }
 
@@ -1706,182 +1171,215 @@ export class MapContainer {
      * @returns Array of layers passing both Bases and query filters.
      * @throws If `queryString` fails to parse in `Query`.
      */
-    filterMarkers(
+    public filterMarkers(
         allMarkers: Iterable<BaseGeoLayer>,
         queryString: string,
         basesQueryResult: BasesQueryResult | undefined,
-    ) {
+    ): BaseGeoLayer[] {
         const results: BaseGeoLayer[] = [];
         const filesSet = basesQueryResult
             ? new Set(basesQueryResult.data.map((item) => item.file.path))
             : null;
         const query = new Query(this.app, queryString);
-        for (const marker of allMarkers)
+        for (const marker of allMarkers) {
             if (
                 (!filesSet || filesSet.has(marker.file.path)) &&
                 query.testLayer(marker)
-            )
+            ) {
                 results.push(marker);
+            }
+        }
         return results;
     }
 
     /**
-     * Incrementally reconciles the Leaflet `clusterGroup`, `geojsonOverlayGroup`,
-     * and `this.display.layers` against `newLayers`: keeps unchanged layers in place,
-     * instantiates Leaflet markers/GeoJSON for new layers, removes disappeared layers
-     * and their link edges/decorators, rebuilds link and ordered-route polylines,
-     * and refreshes FOV overlays, Cartographic Legend, and Layer Manager summaries.
+     * Alias for {@link updateMapLayers} used by Wave D2b callers.
+     *
+     * @param layers Complete iterable of logical layers to display.
+     */
+    public updateMapToLayers(layers: Iterable<BaseGeoLayer>): void {
+        this.updateMapLayers(layers);
+    }
+
+    /**
+     * Synchronizes `this.display.layers` and all GPU layers (`GeoJsonGpuLayer` and
+     * `MarkerClusterGpuLayer`) with `newLayers`: markers, semantic clusters, link edges,
+     * document-order routes, GeoJSON tracks/polygons/FOVs/hatches/arrows, legend, and
+     * Layer Manager summaries.
      *
      * @param newLayers Complete iterable of logical layers that should be displayed.
      */
-    updateMapLayers(newLayers: Iterable<BaseGeoLayer>) {
-        if (!this.isOpen || !this.display?.map) return;
-        const cartoKey = JSON.stringify({
-            hidden: this.state?.hiddenLayers ?? [],
-            opacities: this.state?.layerOpacities ?? {},
-            hidePts: Boolean(this.state?.hideGeoJsonPoints),
-            query: this.state?.query ?? '',
-        });
-        const cartoStyleChanged = cartoKey !== this.lastCartographyOverlayKey;
-        this.lastCartographyOverlayKey = cartoKey;
+    public updateMapLayers(newLayers: Iterable<BaseGeoLayer>): void {
+        if (!this._isOpen || !this.engine) return;
 
-        if (cartoStyleChanged) {
-            this.display.patternRegistry?.clear();
-            this.display.cartographicRenderer?.clearPatterns();
-        }
+        // Always close stale cluster overlays before mutating rendered layers
+        this.display.clusterPickerPriorHighlight = null;
+        this.closeClusterPicker();
+        this.interaction?.hideClusterHoverTooltip();
 
-        for (const layer of this.display.layers.layers) layer.touched = false;
-        const layersToAdd: BaseGeoLayer[] = [];
-        let totalLayers = 0;
+        this.display.layers.setExcludedGeoJsonPaths(
+            this.settings.excludedGeoJsonPaths,
+        );
+        this.display.layers.clear();
+
+        const fileMarkers: FileMarker[] = [];
+        const floatingMarkers: FloatingMarker[] = [];
+        const geoJsonLayers: GeoJsonLayer[] = [];
+
         for (const layer of newLayers) {
-            const existingLayer = this.display.layers.get(layer.id);
-            const reuseExisting =
-                existingLayer?.isSame(layer) &&
-                !(cartoStyleChanged && layer instanceof GeoJsonLayer);
-            if (reuseExisting) {
-                // This layer exists and its cartographic visibility/opacity is unchanged
-                existingLayer.touched = true;
-            } else {
-                // If recreating an existing GeoJsonLayer due to opacity/visibility change,
-                // dispose its old overlay instance first
-                if (existingLayer && existingLayer instanceof GeoJsonLayer) {
-                    this.removeGeoJsonFromMap(existingLayer);
-                    this.display.layers.delete(existingLayer.id);
-                }
-                // New layer - create it
-                if (layer instanceof FileMarker)
-                    layer.geoLayers.set(
-                        this.mapContainerId,
-                        this.newLeafletMarker(layer),
-                    );
-                else if (layer instanceof GeoJsonLayer)
-                    layer.geoLayers.set(
-                        this.mapContainerId,
-                        this.newLeafletGeoJson(layer),
-                    );
-                layersToAdd.push(layer);
-            }
-            totalLayers++;
-        }
-        const markersToRemove: leaflet.Layer[] = [];
-        let removedAnyLayer = false;
-        for (const layer of this.display.layers.layers) {
-            if (!layer.touched) {
-                removedAnyLayer = true;
-                this.display.layers.delete(layer.id);
-                if (layer instanceof FileMarker) {
-                    layer.removeEdges(this.display.polylines);
-                    const geo = this.getGeoLayer(layer);
-                    if (geo) markersToRemove.push(geo);
-                } else if (layer instanceof GeoJsonLayer) {
-                    this.removeGeoJsonFromMap(layer);
-                } else {
-                    const geo = this.getGeoLayer(layer);
-                    if (geo) markersToRemove.push(geo);
-                }
-            }
-        }
-        if (cartoStyleChanged || layersToAdd.length > 0 || removedAnyLayer) {
-            this.display.clusterPickerPriorHighlight = null;
-            this.closeClusterPicker();
-            this.closeClusterHoverTooltip();
-        }
-        if (markersToRemove.length > 0) {
-            this.display.clusterGroup.removeLayers(markersToRemove);
-        }
-        const markersToAdd: leaflet.Layer[] = [];
-        for (const layer of layersToAdd) {
+            if (!layer) continue;
             this.display.layers.add(layer);
-            if (layer instanceof GeoJsonLayer) {
-                const geo = this.getGeoLayer(layer);
-                if (geo && this.display.geojsonOverlayGroup) {
-                    this.display.geojsonOverlayGroup.addLayer(geo);
-                }
-                const clusteredPts = this.display.clusteredGeoJsonMarkers.get(
-                    layer.id,
-                );
-                if (clusteredPts && clusteredPts.length > 0) {
-                    markersToAdd.push(...clusteredPts);
-                }
-            } else {
-                const geo = this.getGeoLayer(layer);
-                if (geo) markersToAdd.push(geo);
+            // Only render layers that survived LayerCache exclusion filters
+            if (!this.display.layers.get(layer.id)) continue;
+            if (layer instanceof FileMarker) {
+                fileMarkers.push(layer);
+            } else if (layer instanceof GeoJsonLayer) {
+                geoJsonLayers.push(layer);
+            } else if (layer instanceof FloatingMarker) {
+                floatingMarkers.push(layer);
             }
         }
-        if (markersToAdd.length > 0) {
-            this.display.clusterGroup.addLayers(markersToAdd);
+
+        // 1. Sync GeoJSON, GPX, KML, TCX, and Note-Frontmatter FOV wedges onto GeoJsonGpuLayer
+        this.syncGeoJsonLayersToGpu(geoJsonLayers, fileMarkers);
+
+        // 2. Sync FileMarkers + FloatingMarkers, clustering settings, and label modes onto MarkerClusterGpuLayer
+        if (this.markersGpu) {
+            const radius =
+                this.settings.maxClusterRadiusPixels ??
+                DEFAULT_SETTINGS.maxClusterRadiusPixels;
+            this.markersGpu.setClusteringEnabled(
+                radius > 0,
+                radius > 0 ? radius : undefined,
+            );
+            this.markersGpu.setMarkerLabelsMode(
+                this.state?.markerLabels || 'off',
+            );
+            this.markersGpu.setDarkMode(this.isDarkMode(this.settings));
+
+            const gpuMarkers: GpuMarkerInput[] = [];
+            for (const fm of fileMarkers) {
+                gpuMarkers.push(this.fileMarkerToGpuInput(fm));
+            }
+            for (const flm of floatingMarkers) {
+                const input = this.floatingMarkerToGpuInput(flm);
+                if (input) gpuMarkers.push(input);
+            }
+            this.markersGpu.syncMarkers(gpuMarkers);
+
+            // 3. Sync inter-note link edges (deduplicated undirected edges)
+            const gpuLinks = this.buildGpuLinksFromMarkers(fileMarkers);
+            this.markersGpu.setLinks(gpuLinks);
+
+            // 4. Sync document-order routes (`connectOrder`)
+            const orderRoutes = this.buildOrderRoutesFromMarkers(fileMarkers);
+            this.markersGpu.setOrderRoutes(orderRoutes);
         }
-        this.buildPolylines();
-        this.syncFovOverlays();
+
+        // 5. Refresh Cartographic Legend and Layer Manager summaries
         this.syncLegendControl();
         this.display.controls?.refreshLayerSummaries();
-        // Just a cheap sanity check
-        if (totalLayers != this.display.layers.size)
-            console.error(
-                'Something went wrong building the map, it has',
-                this.display.layers.size,
-                'items instead of',
-                totalLayers,
-            );
     }
 
     /**
-     * Removes a rendered `GeoJsonLayer` from `geojsonOverlayGroup`, removes any
-     * `marker-cluster: 'always'` points it contributed to `clusterGroup`, and
-     * unregisters any flow-arrow entries from the shared `FlowArrowManager`.
+     * Technique #4 incremental single-marker upsert directly into `MarkerClusterGpuLayer`
+     * without rebuilding the entire layer set.
      *
-     * @param layer Logical `GeoJsonLayer` being removed or refreshed.
+     * @param marker Newly created or modified `FileMarker` or `FloatingMarker`.
      */
-    private removeGeoJsonFromMap(layer: GeoJsonLayer) {
-        const geo = this.getGeoLayer(layer);
-        if (geo && this.display.geojsonOverlayGroup) {
-            this.display.geojsonOverlayGroup.removeLayer(geo);
+    public upsertSingleMarker(marker: FileMarker | FloatingMarker): void {
+        if (!this._isOpen || !this.markersGpu || !marker) return;
+        if (marker instanceof FileMarker) {
+            this.display.layers.delete(marker.id);
+            this.display.layers.add(marker);
+            this.markersGpu.upsertMarker(this.fileMarkerToGpuInput(marker));
+            return;
         }
-        const clusteredPts = this.display.clusteredGeoJsonMarkers.get(layer.id);
-        if (clusteredPts && clusteredPts.length > 0) {
-            this.display.clusterGroup?.removeLayers(clusteredPts);
-        }
-        this.display.clusteredGeoJsonMarkers.delete(layer.id);
-        const flowKeys = this.display.flowEntryKeys.get(layer.id);
-        if (flowKeys) {
-            for (const key of flowKeys) {
-                this.display.flowArrowManager?.unregister(key);
+        const input = this.floatingMarkerToGpuInput(marker);
+        if (input) {
+            if (marker.id) {
+                this.display.layers.delete(marker.id);
+                this.display.layers.add(marker);
             }
-            this.display.flowEntryKeys.delete(layer.id);
+            this.markersGpu.upsertMarker(input);
         }
     }
 
     /**
-     * Collect all currently loaded `GeoJsonLayer` instances in this container.
+     * Technique #4 incremental single-marker removal directly from `MarkerClusterGpuLayer`
+     * and `this.display.layers`.
      *
-     * @returns Array of active `GeoJsonLayer` objects.
+     * @param markerId Identifier of the marker to remove.
+     * @returns `true` if a marker with `markerId` was removed; `false` otherwise.
      */
-    private getActiveGeoJsonLayers(): GeoJsonLayer[] {
-        const list: GeoJsonLayer[] = [];
-        for (const layer of this.display.layers.layers) {
-            if (layer instanceof GeoJsonLayer) list.push(layer);
+    public removeSingleMarker(markerId: string): boolean {
+        if (!this._isOpen || !markerId) return false;
+        this.display.layers.delete(markerId);
+        if (this.display.highlight?.id === markerId) {
+            this.setHighlight(null);
         }
-        return list;
+        if (this.display.popupLayer?.id === markerId) {
+            this.closePopup();
+        }
+        return this.markersGpu?.removeMarker(markerId) ?? false;
+    }
+
+    /**
+     * Toggles visibility of a single logical GeoJSON layer on the GPU without
+     * disturbing basemaps or marker clusters.
+     *
+     * @param layerId Target `GeoJsonLayer.id`.
+     * @param visible Whether the layer should be rendered.
+     */
+    public setLayerVisibility(layerId: string, visible: boolean): void {
+        this.layerVisibilityOverrides.set(layerId, Boolean(visible));
+        this.geojsonGpu?.setLayerVisibility(layerId, Boolean(visible));
+        this.syncLegendControl();
+    }
+
+    /**
+     * Updates the bottom-to-top stacking order of managed GeoJSON layers.
+     *
+     * @param ids Layer IDs ordered bottom-to-top.
+     */
+    public setLayerOrder(ids: readonly string[]): void {
+        this.layerOrderOverride = [...ids];
+        this.geojsonGpu?.setLayerOrder(ids);
+    }
+
+    /**
+     * Applies or clears (`null`) a runtime style override for a specific GeoJSON layer
+     * and re-syncs GeoJSON GPU overlays immediately.
+     *
+     * @param layerId Target `GeoJsonLayer.id`.
+     * @param override Partial style/opacity/visibility override, or `null` to clear.
+     */
+    public setLayerStyleOverride(
+        layerId: string,
+        override: GeoJsonGpuStyleOverride | null,
+    ): void {
+        if (override === null) {
+            this.layerStyleOverrides.delete(layerId);
+        } else {
+            this.layerStyleOverrides.set(layerId, { ...override });
+        }
+        if (this._isOpen && this.geojsonGpu) {
+            this.syncGeoJsonLayersToGpu(
+                this.getActiveGeoJsonLayers(),
+                this.getActiveFileMarkers(),
+            );
+        }
+    }
+
+    /**
+     * Enables or disables reduced-motion-aware animated flow pulses on flow-decorated
+     * GeoJSON polylines.
+     *
+     * @param enabled `true` to animate flow lines; `false` for static chevrons.
+     */
+    public setAnimatedFlowEnabled(enabled: boolean): void {
+        this.animatedFlowEnabled = Boolean(enabled);
+        this.geojsonGpu?.setAnimatedFlowEnabled(this.animatedFlowEnabled);
     }
 
     /**
@@ -1894,115 +1392,19 @@ export class MapContainer {
     }
 
     /**
-     * Zooms and pans the map to fit the geographic bounds of the specified loaded `GeoJsonLayer`.
+     * Zooms and pans the viewport to fit the geographic bounds of a loaded `GeoJsonLayer`.
      *
      * @param layerId Deterministic `GeoJsonLayer.id` to fit.
      */
-    public fitToGeoJsonLayer(layerId: string) {
-        if (!this._isOpen || !this.display.map) return;
+    public fitToGeoJsonLayer(layerId: string): void {
+        if (!this._isOpen || !this.engine) return;
         const target = this.display.layers.get(layerId);
         if (!target || !(target instanceof GeoJsonLayer)) return;
-        const pts = target.getBounds(this.mapContainerId);
-        if (pts.length >= 2) {
-            const bounds = leaflet.latLngBounds(pts[0], pts[1]);
-            if (bounds.isValid()) {
-                this.display.map.fitBounds(bounds, {
-                    padding: [24, 24],
-                });
-            }
-        }
-    }
-
-    /**
-     * Cancels any in-progress two-click Camera FOV Wedge placement and removes its temporary origin marker.
-     */
-    public cancelFovDraw() {
-        this.display.fovDrawOrigin = null;
-        if (this.display.fovDrawPreview) {
-            this.display.fovDrawPreview.remove();
-            this.display.fovDrawPreview = null;
-        }
-    }
-
-    /**
-     * Rebuilds camera sightline / FOV wedge overlays inside `fovOverlayGroup` when
-     * `state.showCameraFovs` is enabled, automatically reading optical properties from
-     * visible GeoJSON point features and Markdown note frontmatter (deduplicated per note).
-     */
-    public syncFovOverlays() {
-        if (!this.display.fovOverlayGroup) return;
-        this.display.fovOverlayGroup.clearLayers();
-        if (!this.state?.showCameraFovs) return;
-
-        const hiddenSet = new Set(this.state.hiddenLayers ?? []);
-        const hideGeoJsonPoints = Boolean(this.state.hideGeoJsonPoints);
-        const seenNoteFovs = new Set<string>();
-        const fovRenderers = this.display.cartographicRenderer
-            ? {
-                  fov: this.display.cartographicRenderer,
-                  lines: this.display.cartographicRenderer,
-              }
-            : undefined;
-
-        for (const layer of this.display.layers.layers) {
-            if (
-                layer instanceof FileMarker &&
-                layer.location &&
-                layer.fileLocation === undefined
-            ) {
-                const noteKey = layer.file?.path;
-                if (!noteKey || seenNoteFovs.has(noteKey)) continue;
-                const fm = this.app.metadataCache.getFileCache(layer.file)
-                    ?.frontmatter as Record<string, unknown> | undefined;
-                const spec = extractFovSpecFromProperties(fm);
-                if (spec) {
-                    seenNoteFovs.add(noteKey);
-                    this.display.fovOverlayGroup.addLayer(
-                        createFovOverlayGroup(
-                            layer.location,
-                            spec,
-                            true,
-                            fovRenderers,
-                        ),
-                    );
-                }
-            } else if (layer instanceof GeoJsonLayer) {
-                const filePath = layer.file?.path ?? layer.id;
-                if (hiddenSet.has(filePath)) continue;
-                for (const feature of extractLayerFeatures(layer)) {
-                    if (feature.geometry?.type !== 'Point') continue;
-                    const groupKey = extractFeatureGroup(feature);
-                    if (
-                        isFeatureHiddenByState(
-                            filePath,
-                            groupKey,
-                            feature.geometry.type,
-                            hiddenSet,
-                            hideGeoJsonPoints,
-                        )
-                    ) {
-                        continue;
-                    }
-                    const coords = feature.geometry.coordinates;
-                    if (!Array.isArray(coords) || coords.length < 2) continue;
-                    const props = (feature.properties ?? {}) as Record<
-                        string,
-                        unknown
-                    >;
-                    const spec = extractFovSpecFromProperties(props);
-                    if (spec) {
-                        const origin = leaflet.latLng(coords[1], coords[0]);
-                        this.display.fovOverlayGroup.addLayer(
-                            createFovOverlayGroup(
-                                origin,
-                                spec,
-                                true,
-                                fovRenderers,
-                            ),
-                        );
-                    }
-                }
-            }
+        const bounds = target.getBounds();
+        if (bounds && bounds.isValid()) {
+            this.engine.fitBounds(bounds, {
+                padding: 24,
+            });
         }
     }
 
@@ -2010,12 +1412,12 @@ export class MapContainer {
      * Mounts, updates, or removes the floating bottom-left Cartographic Legend control
      * based on `state.showLegend` and currently visible styled GeoJSON features.
      */
-    public syncLegendControl() {
-        if (!this.display.map) return;
+    public syncLegendControl(): void {
+        if (!this.engine) return;
         const shouldShow = Boolean(this.state?.showLegend);
         if (!shouldShow) {
             if (this.display.legendControl) {
-                this.display.legendControl.remove();
+                this.engine.removeControl(this.display.legendControl);
                 this.display.legendControl = null;
             }
             return;
@@ -2027,968 +1429,221 @@ export class MapContainer {
         );
         if (!this.display.legendControl) {
             this.display.legendControl = new LegendControl(
-                { position: 'bottomleft' },
+                { position: 'bottom-left' },
                 entries,
                 () => {
                     this.highLevelSetViewState({ showLegend: false });
                 },
             );
-            this.display.map.addControl(this.display.legendControl);
+            this.engine.addControl(this.display.legendControl, 'bottom-left');
         } else {
             this.display.legendControl.updateEntries(entries);
         }
     }
 
     /**
-     * Handles the two-click interactive Camera FOV Wedge drawing flow in Edit Mode:
-     * first click records the tripod origin; second click computes bearing & range,
-     * builds an RFC 7946 FOV wedge feature, and persists it into the selected note or `.geojson` file.
+     * Fits the viewport to the combined bounds of all currently displayed layers,
+     * capped at `min(zoomOnGoFromNote, tileSource.maxZoom)`.
      *
-     * @param latlng Clicked map coordinate.
+     * Queues a deferred retry in `postUpdateActions` if the container currently has
+     * zero pixel dimensions.
+     *
+     * @returns Promise resolving after `fitBounds` or `setView` has been invoked.
      */
-    private handleFovDrawClick(latlng: leaflet.LatLng) {
-        const tools = this.display.controls?.editModeTools;
-        if (!tools?.noteToEdit) {
-            new Notice('You must first select a note or GeoJSON file.');
-            this.display.controls?.openEditSection();
+    public async autoFitMapToMarkers(): Promise<void> {
+        if (!this._isOpen || !this.engine) return;
+        const mapSize = this.getMapContainerPixelSize();
+        if (mapSize.x <= 0 || mapSize.y <= 0) {
+            this.postUpdateActions.push(() => {
+                void this.autoFitMapToMarkers();
+            });
             return;
         }
-        if (!this.display.fovDrawOrigin) {
-            this.display.fovDrawOrigin = latlng;
-            if (this.display.fovDrawPreview) {
-                this.display.fovDrawPreview.remove();
+        if (this.display.layers.size > 0) {
+            const combined = new GeoLatLngBounds();
+            for (const layer of this.display.layers.layers) {
+                const layerBounds = layer.getBounds();
+                if (layerBounds && layerBounds.isValid()) {
+                    combined.extend(layerBounds);
+                }
             }
-            this.display.fovDrawPreview = leaflet
-                .circleMarker(latlng, {
-                    radius: 6,
-                    color: tools.strokeColor,
-                    fillColor: tools.strokeColor,
-                    fillOpacity: 0.7,
-                    pane: CARTOGRAPHY_PANES.FOV,
-                })
-                .addTo(this.display.map);
-            new Notice(
-                'FOV tripod origin set. Click target point to place camera sightline wedge.',
+            if (combined.isValid()) {
+                const maxZoom = Math.min(
+                    this.settings.zoomOnGoFromNote,
+                    this.getMapSource().maxZoom ?? consts.DEFAULT_MAX_TILE_ZOOM,
+                );
+                this.engine.fitBounds(combined, {
+                    padding: 36,
+                    maxZoom,
+                    animate: !this.viewSettings.skipAnimations,
+                });
+            }
+        } else if (
+            this.viewSettings.emptyFitRevertsToDefault &&
+            this.defaultState.mapCenter
+        ) {
+            this.engine.setView(
+                this.defaultState.mapCenter,
+                this.defaultState.mapZoom,
+                { animate: !this.viewSettings.skipAnimations },
             );
+        }
+    }
+
+    /**
+     * Highlights a logical geographic layer (or clears the highlight when `null`)
+     * via zero-CPU GPU `feature-state`.
+     *
+     * @param layer Logical layer to highlight, or `null` to clear.
+     */
+    public setHighlight(layer: BaseGeoLayer | null): void {
+        this.display.highlight = layer ?? null;
+        if (!layer) {
+            this.markersGpu?.setHoveredMarker(null);
+            this.geojsonGpu?.setHoveredFeature(null);
             return;
         }
-
-        const origin = this.display.fovDrawOrigin;
-        this.cancelFovDraw();
-
-        const { distanceKm, bearingDeg } = geodesicDistanceAndBearing(
-            origin.lat,
-            origin.lng,
-            latlng.lat,
-            latlng.lng,
-        );
-        const safeFocalMm = clampNumber(tools.fovFocalLengthMm, 10, 2000, 150);
-        const fovAngleDeg = computeHorizontalFovDeg(
-            tools.fovCameraFormat,
-            safeFocalMm,
-        );
-        const feature = buildFovWedgeGeoJsonFeature(
-            origin.lat,
-            origin.lng,
-            {
-                bearingDeg,
-                fovAngleDeg,
-                rangeKm: Math.max(0.2, distanceKm),
-                cameraFormat: tools.fovCameraFormat,
-                focalLengthMm: safeFocalMm,
-                color: tools.strokeColor,
-            },
-            {
-                name: `FOV ${tools.fovCameraFormat} ${safeFocalMm}mm (${Math.round(bearingDeg)}° · ${distanceKm.toFixed(1)} km)`,
-                ...(tools.fillPattern && tools.fillPattern !== 'none'
-                    ? { 'fill-pattern': tools.fillPattern }
-                    : {}),
-            },
-        );
-        tools.fovDrawMode = false;
-        tools.onFovDrawModeChange?.(false);
-
-        const savePromise =
-            tools.noteToEdit.extension === 'geojson'
-                ? appendFeatureToGeoJsonFile(
-                      feature,
-                      tools.noteToEdit,
-                      this.app,
-                  )
-                : createGeoJsonInFile(
-                      feature,
-                      tools.noteToEdit,
-                      tools.noteHeading,
-                      tools.tags,
-                      this.app,
-                      this.settings,
-                  );
-        void savePromise
-            .then(() => {
-                new Notice(
-                    `Saved ${tools.fovCameraFormat} ${safeFocalMm}mm FOV wedge (${Math.round(bearingDeg)}°, ${distanceKm.toFixed(1)} km).`,
-                );
-            })
-            .catch((err: unknown) => {
-                const msg =
-                    err instanceof Error
-                        ? err.message
-                        : typeof err === 'string'
-                          ? err
-                          : 'Unknown error';
-                console.error('Failed to save FOV wedge:', err);
-                new Notice(`Could not save FOV wedge: ${msg}`);
-            });
-    }
-
-    /**
-     * Removes all ordered-list route polylines (`connectOrder`) from the Leaflet map.
-     */
-    private clearOrderPolylines() {
-        for (const poly of this.display.orderPolylines) {
-            poly.remove();
-        }
-        this.display.orderPolylines.length = 0;
-    }
-
-    /**
-     * Builds missing note-link edge polylines (when `state.showLinks` is enabled)
-     * and redraws dashed document-order polylines per file (when `state.connectOrder`
-     * is enabled).
-     */
-    private buildPolylines() {
-        if (this.state.showLinks) {
-            for (const layer of this.display.layers.layers) {
-                if (layer instanceof FileMarker) {
-                    // Draw edges between layers
-                    for (const edge of layer.edges) {
-                        // Since an edge is linked from both of its sides, we want to make sure we create
-                        // the polyline just once
-                        if (edge.polyline) {
-                            continue;
-                        }
-                        const polyline = leaflet.polyline(
-                            [edge.marker1.location, edge.marker2.location],
-                            {
-                                color: this.state.linkColor,
-                                weight: 1,
-                            },
-                        );
-                        edge.polyline = polyline;
-                        polyline.addTo(this.display.map);
-                        this.display.polylines.push(polyline);
-                    }
-                }
+        if (layer instanceof FileMarker || layer instanceof FloatingMarker) {
+            this.geojsonGpu?.setHoveredFeature(null);
+            if (layer.id) {
+                this.markersGpu?.setHoveredMarker(layer.id);
             }
-        }
-        this.clearOrderPolylines();
-        if (this.state.connectOrder) {
-            const byFile = new Map<string, FileMarker[]>();
-            for (const layer of this.display.layers.layers) {
-                if (
-                    layer instanceof FileMarker &&
-                    layer.file &&
-                    layer.fileLine !== undefined
-                ) {
-                    const list = byFile.get(layer.file.path) ?? [];
-                    list.push(layer);
-                    byFile.set(layer.file.path, list);
-                }
-            }
-            for (const markers of byFile.values()) {
-                if (markers.length < 2) continue;
-                markers.sort(
-                    (a, b) =>
-                        (a.fileLine ?? 0) - (b.fileLine ?? 0) ||
-                        (a.fileLocation ?? 0) - (b.fileLocation ?? 0),
-                );
-                const points = markers.map((m) => m.location);
-                const poly = leaflet
-                    .polyline(points, {
-                        color: this.state.linkColor || '#2563eb',
-                        weight: 3,
-                        opacity: 0.72,
-                        dashArray: '6 6',
-                        interactive: false,
-                    })
-                    .addTo(this.display.map);
-                this.display.orderPolylines.push(poly);
-            }
+        } else if (layer instanceof GeoJsonFeatureHandle) {
+            this.markersGpu?.setHoveredMarker(null);
+            const key = `${layer.parentLayer.id}#f${layer.featureIndex}`;
+            this.geojsonGpu?.setHoveredFeature(key);
         }
     }
 
     /**
-     * Attaches hover (desktop) and tap (mobile) popup event listeners to a
-     * Leaflet marker or path layer. On mobile in unlocked `listMode`, defers
-     * inline `FileMarker` taps to `PinDropController.openExistingMarker`.
+     * Alias for {@link setHighlight} highlighting a logical `BaseGeoLayer` on the GPU.
      *
-     * @param leafletLayer Live Leaflet layer receiving DOM events.
-     * @param layer Backing logical `BaseGeoLayer`.
-     * @param popupPlacement Anchor strategy (`'element'` for markers, `'mouse'` for paths).
+     * @param layer Logical layer to highlight, or `null` to clear.
      */
-    private addPopupHandlingEvents(
-        leafletLayer: leaflet.Layer,
+    public highLightGeoLayer(layer: BaseGeoLayer | null): void {
+        this.setHighlight(layer);
+    }
+
+    /**
+     * Opens `MarkerPopup.svelte` anchored to `layer`'s geographic coordinate using
+     * {@link createMapVirtualAnchor} and wires live `ElevationProfile` scrub highlighting.
+     *
+     * @param layer Logical layer (`FileMarker`, `GeoJsonFeatureHandle`, `GeoJsonLayer`, `FloatingMarker`, or `FloatingPath`).
+     * @param coordOverride Optional explicit geographic coordinate anchor.
+     * @param pinned When `true`, keeps the popup open until explicitly dismissed.
+     */
+    public openPopupForLayer(
         layer: BaseGeoLayer,
-        popupPlacement: 'element' | 'mouse',
-    ) {
-        leafletLayer.on('mouseover', (event: leaflet.LeafletMouseEvent) => {
-            if (!utils.isMobile(this.app))
-                this.showMarkerPopups(
-                    layer,
-                    leafletLayer,
-                    event,
-                    popupPlacement,
-                );
-        });
-        leafletLayer.on('mouseout', (_event: leaflet.LeafletMouseEvent) => {
-            if (!utils.isMobile(this.app)) {
-                this.closeMarkerPopup(false);
-            }
-        });
-        if (utils.isMobile(this.app)) {
-            leafletLayer.on('click', (event: leaflet.LeafletMouseEvent) => {
-                if (
-                    this.state.listMode &&
-                    !this.state.lock &&
-                    layer instanceof FileMarker &&
-                    layer.fileLine !== undefined
-                ) {
-                    return;
-                }
-                if (
-                    layer.layerType === 'fileMarker' ||
-                    layer.layerType === 'floatingMarker'
-                )
-                    this.setHighlight(layer);
-                // We need to stop the click event here so the popup won't accidentally get clicked
-                event.originalEvent.stopPropagation();
-                event.originalEvent.preventDefault();
-                this.showMarkerPopups(
-                    layer,
-                    leafletLayer,
-                    event,
-                    popupPlacement,
-                );
-            });
-        }
+        coordOverride?: LatLngInput,
+        pinned: boolean = true,
+    ): void {
+        if (!this._isOpen || !this.engine || !this.display.popupDiv) return;
+        const coord = this.resolveCoordForLayer(layer, coordOverride);
+        if (!coord) return;
+        this.showMarkerPopup(layer, coord, pinned);
     }
 
     /**
-     * Creates a configured `leaflet.Marker` for a `FileMarker`, binding permanent
-     * label tooltips (popout-safe via `this.parentEl.doc.win`), click/middle-click
-     * navigation (or `PinDropController.openExistingMarker` in unlocked `listMode`),
-     * context menus, popup events, and Leaflet-Geoman `pm:edit` drag persistence.
-     *
-     * @param marker Logical `FileMarker` to instantiate.
-     * @returns Configured `leaflet.Marker` ready to add to `clusterGroup`.
+     * Closes any open `MarkerPopup.svelte` and clears any active elevation scrub dot.
      */
-    private newLeafletMarker(marker: FileMarker): leaflet.Marker {
-        let icon: leaflet.Icon<IconOptions> | leaflet.DivIcon;
-        if (marker.icon) {
-            icon = marker.icon;
-        } else {
-            icon = new leaflet.Icon.Default();
-        }
-
-        const newMarker = leaflet.marker(marker.location, {
-            icon: icon,
-            autoPan: true,
-            opacity: marker.opacity,
-        });
-        const taggedMarker = newMarker as TaggedLeafletLayer;
-        taggedMarker._mvLayer = marker;
-        taggedMarker._mvFileMarker = marker;
-        const iconColor = (icon.options as IconOptions)?.markerColor;
-        if (typeof iconColor === 'string' && iconColor.length > 0) {
-            taggedMarker._mvColor = iconColor;
-        }
-
-        if (this.state.markerLabels && this.state.markerLabels != 'off') {
-            const labelEl = this.parentEl.doc.win.createSpan({
-                text: marker.name,
-            });
-            newMarker.bindTooltip(labelEl, {
-                permanent: true,
-                direction: this.state.markerLabels,
-                className: 'mv-marker-label',
-            });
-        }
-
-        newMarker.on('click', (event: leaflet.LeafletMouseEvent) => {
-            if (
-                this.state.listMode &&
-                !this.state.lock &&
-                marker.fileLine !== undefined &&
-                this.pinDropController
-            ) {
-                event.originalEvent.stopPropagation();
-                this.closeMarkerPopup(true);
-                this.pinDropController.openExistingMarker(marker);
-                return;
-            }
-            if (!utils.isMobile(this.app)) {
-                void this.goToMarker(
-                    marker,
-                    utils.mouseEventToOpenMode(
-                        this.settings,
-                        event.originalEvent,
-                        'openNote',
-                    ),
-                    true,
-                );
-            }
-            // The other case, of a click while in mobile, is handled in addPopupHandlingEvents
-        });
-        newMarker.on('mousedown', (event: leaflet.LeafletMouseEvent) => {
-            // Middle click is supported only on mousedown and not on click, so we're checking for it here
-            if (event.originalEvent.button === 1)
-                void this.goToMarker(
-                    marker,
-                    utils.mouseEventToOpenMode(
-                        this.settings,
-                        event.originalEvent,
-                        'openNote',
-                    ),
-                    true,
-                );
-        });
-
-        this.addPopupHandlingEvents(newMarker, marker, 'element');
-        // Bind stable DOM listeners once per mounted element and detach on remove
-        // so cluster-to-map reentry cycles never accumulate duplicate listeners.
-        let attachedEl: HTMLElement | null = null;
-        const onContextMenu = (ev: MouseEvent) => {
-            this.openMarkerContextMenu(marker, newMarker, ev);
-            ev.stopPropagation();
-        };
-        const onTouchSuppressClick = (ev: Event) => {
-            // For non-mobile devices, don't let the touch events trigger a 'click' event.
-            // This way a popup is displayed as part of a "mouse hover", but stays on.
-            if (!utils.isMobile(this.app)) {
-                ev.stopPropagation();
-                ev.preventDefault();
-            }
-        };
-        const detachDomListeners = () => {
-            if (!attachedEl) return;
-            attachedEl.removeEventListener('contextmenu', onContextMenu);
-            attachedEl.removeEventListener('touchstart', onTouchSuppressClick);
-            attachedEl.removeEventListener('touchend', onTouchSuppressClick);
-            attachedEl = null;
-        };
-        newMarker.on('remove', (_event: leaflet.LeafletMouseEvent) => {
-            detachDomListeners();
-            this.closeMarkerPopup(true);
-        });
-        newMarker.on('add', (_event: leaflet.LeafletEvent) => {
-            const el = newMarker.getElement();
-            if (!el || el === attachedEl) return;
-            detachDomListeners();
-            attachedEl = el;
-            el.addEventListener('contextmenu', onContextMenu);
-            el.addEventListener('touchstart', onTouchSuppressClick);
-            el.addEventListener('touchend', onTouchSuppressClick);
-        });
-        newMarker.on(
-            'pm:edit',
-            (e: {
-                shape: leaflet.PM.SUPPORTED_SHAPES;
-                layer: leaflet.Layer;
-            }) => {
-                if (e.layer instanceof leaflet.Marker) {
-                    void moveFileMarker(
-                        marker,
-                        e.layer.getLatLng(),
-                        this.settings,
-                        this.app,
-                    );
-                } else {
-                    new Notice('Cannot edit this path.');
-                    console.error('Cannot edit unknown object:', e);
-                }
-            },
-        );
-        return newMarker;
+    public closePopup(): void {
+        this.closeMarkerPopup(true);
     }
 
     /**
-     * Highlights `mapMarker` and opens a context menu with open-note, rename /
-     * edit-mode, routing, and external "Open in..." actions.
+     * Opens the interactive `ClusterPickerPopup.svelte` anchored dynamically to `coord`
+     * via Popper v2 {@link createMapVirtualAnchor}.
      *
-     * @param marker Logical layer represented by the marker.
-     * @param mapMarker Live Leaflet marker instance.
-     * @param ev Originating right-click mouse event.
+     * @param items Ordered selectable marker entries (accepts both `ClusterPickerItem[]` and `GpuClusterPickerItem[]`).
+     * @param coord Geographic coordinate of the clicked cluster.
      */
-    private openMarkerContextMenu(
-        marker: BaseGeoLayer,
-        mapMarker: leaflet.Marker,
-        ev: MouseEvent,
-    ) {
-        this.setHighlight(mapMarker);
-        const mapPopup = new Menu();
-        if (marker instanceof FileMarker) {
-            menus.populateOpenNote(this, marker, mapPopup, this.settings);
-            if (this.state.editMode) {
-                menus.populateRename(
-                    this,
-                    marker,
-                    mapPopup,
-                    this.settings,
-                    this.app,
-                    this.plugin,
-                );
-            } else {
-                menus.addStartEditMode(
-                    this,
-                    marker,
-                    mapPopup,
-                    this.settings,
-                    this.app,
-                    this.plugin,
-                );
-            }
-            menus.populateRouting(
-                this,
-                marker.location,
-                mapPopup,
-                this.settings,
-                this.app,
-                this.plugin,
-                ev,
-                marker,
-            );
-            const name = marker.name;
-            menus.populateOpenInItems(
-                mapPopup,
-                marker.location,
-                name,
-                this.settings,
-            );
-        }
-        if (ev) mapPopup.showAtPosition(ev);
-    }
+    public openClusterPicker(
+        items: readonly (ClusterPickerItem | GpuClusterPickerItem)[],
+        coord: LatLngInput,
+    ): void {
+        if (!this._isOpen || !this.display.viewDiv || !this.engine) return;
+        if (!items || items.length === 0) return;
 
-    /**
-     * Mounts the Svelte `MarkerPopup` component (positioned via Popper.js on
-     * desktop or simple CSS placement on mobile), optionally triggers Obsidian's
-     * native `link-hover` page preview, and activates link-fade hover highlighting.
-     *
-     * Suppressed while Leaflet-Geoman drag mode (`inDragMode`) is active.
-     *
-     * @param layer Logical layer being hovered or tapped.
-     * @param leafletLayer Live Leaflet layer owning the event.
-     * @param event Leaflet mouse event providing target element and pointer coordinates.
-     * @param placement Anchor mode (`'element'` attaches to marker DOM; `'mouse'` creates a Popper virtual element at cursor).
-     */
-    private showMarkerPopups(
-        layer: BaseGeoLayer,
-        leafletLayer: leaflet.Layer,
-        event: leaflet.LeafletMouseEvent,
-        placement: 'element' | 'mouse' = 'element',
-    ) {
-        // Not showing popups in drag mode so they won't interfere
-        if (this.inDragMode) return;
-        // Popups based on the layers below the cursor shouldn't be opened while animations
-        // are occuring
-        if (this.settings.showNoteNamePopup || this.settings.showNotePreview) {
-            this.closeMarkerPopup(true);
-            const component = mount(MarkerPopup, {
-                target: this.display.popupDiv,
-                props: {
-                    plugin: this.plugin,
-                    app: this.app,
-                    settings: this.settings,
-                    view: this,
-                    layer: layer,
-                    leafletLayer: leafletLayer,
-                    doClose: () => {
-                        this.closeMarkerPopup(false);
-                    },
-                },
-            });
-            this.display.popupElementUnmount = () => {
-                void unmount(component);
-            };
-
-            let refElement: Element | VirtualElement | null = null;
-            if (placement === 'mouse') {
-                // If we wish Popper to open where the mouse is, it requires a "virtual element", as explained in the Popper
-                // documentation here: https://popper.js.org/docs/v2/virtual-elements/
-                const generateGetBoundingClientRect = (): (() => DOMRect) => {
-                    return () =>
-                        new DOMRect(
-                            event.originalEvent.x,
-                            event.originalEvent.y,
-                            0,
-                            0,
-                        );
-                };
-                refElement = {
-                    getBoundingClientRect: generateGetBoundingClientRect(),
-                };
-            } else if (placement === 'element') {
-                const target = event.target as leaflet.Layer & {
-                    getElement?: () => HTMLElement | undefined;
-                };
-                refElement = target.getElement?.() ?? null;
-            }
-            // Make the popup visible
-            this.display.popupDiv.addClass('visible');
-            // If we're using Popper (non-mobile), update the Popper instance about which marker it should follow.
-            // Otherwise, use a more naive placement
-            if (this.display.popperInstance && refElement) {
-                this.display.popperInstance.state.elements.reference =
-                    refElement;
-                void this.display.popperInstance.update();
-            } else {
-                this.display.popupDiv.addClass('simple-placement');
-            }
-        }
-        if (
-            this.settings.showNativeObsidianHoverPopup &&
-            layer.layerType === 'fileMarker'
-        ) {
-            const previewDetails = {
-                scroll: layer.fileLine,
-                line: layer.fileLine,
-                startLoc: {
-                    line: layer.fileLine,
-                    col: 0,
-                    offset: layer.fileLocation,
-                },
-                endLoc: {
-                    line: layer.fileLine,
-                    col: 0,
-                    offset: layer.fileLocation,
-                },
-            };
-            const fileMarker = layer as FileMarker;
-            this.app.workspace.trigger(
-                'link-hover',
-                this.getGeoLayer(fileMarker).getElement(),
-                this.getGeoLayer(fileMarker).getElement(),
-                layer.file.path,
-                '',
-                previewDetails,
-            );
-        }
-        this.startHoverHighlight(layer);
-        this.display.popupElement = leafletLayer;
-    }
-
-    /**
-     * Dismisses the marker popup and clears hover link-fade highlighting.
-     *
-     * Supports a soft close (`hardClose = false`, allowing CSS fade-out) and a
-     * hard close (`hardClose = true`, immediately unmounting the Svelte component
-     * before mounting a replacement or tearing down the container).
-     *
-     * @param hardClose When `true`, immediately unmounts the Svelte popup component and clears `popupElement`.
-     */
-    private closeMarkerPopup(hardClose: boolean) {
-        this.endHoverHighlight();
-        this.display.popupDiv?.removeClass('visible');
-        if (hardClose) {
-            this.display.popupElement = null;
-            if (this.display.popupElementUnmount)
-                this.display.popupElementUnmount();
-            this.display.popupElementUnmount = null;
-        }
-    }
-
-    /**
-     * Resolve the `BaseGeoLayer` backing a child Leaflet marker in O(1) via `_mvLayer` /
-     * `_mvFileMarker`, falling back to a lazily built map from `this.display.layers` only
-     * if an untagged marker is encountered.
-     *
-     * @param children Child markers belonging to a cluster.
-     * @returns Array of resolved {@link ClusterPickerItem} descriptors for every child marker.
-     */
-    private buildClusterPickerItems(
-        children: leaflet.Marker[],
-    ): ClusterPickerItem[] {
-        let fallbackMap: Map<leaflet.Layer, BaseGeoLayer> | null = null;
-        const resolveGeoLayer = (
-            child: leaflet.Marker,
-        ): BaseGeoLayer | undefined => {
-            const tagged = child as TaggedLeafletLayer;
-            if (tagged._mvLayer) return tagged._mvLayer;
-            if (tagged._mvFileMarker) return tagged._mvFileMarker;
-            if (!fallbackMap) {
-                fallbackMap = new Map();
-                for (const layer of this.display.layers.layers) {
-                    const geo = this.getGeoLayer(layer);
-                    if (geo) fallbackMap.set(geo, layer);
-                }
-            }
-            return fallbackMap.get(child);
-        };
-
-        const items: ClusterPickerItem[] = [];
-        for (let i = 0; i < children.length; i++) {
-            const child = children[i];
-            const geoLayer = resolveGeoLayer(child);
-            const color = extractMarkerSemanticColor(child);
-
-            let title = `Pin #${i + 1}`;
-            let subtitle: string | undefined;
-            let tags: string[] | undefined;
-
-            if (geoLayer instanceof FileMarker) {
-                title =
-                    geoLayer.extraName ||
-                    geoLayer.file?.basename ||
-                    geoLayer.file?.name ||
-                    title;
-                if (geoLayer.inlineNote) {
-                    subtitle = geoLayer.inlineNote;
-                } else if (geoLayer.file?.path) {
-                    const lastSlash = geoLayer.file.path.lastIndexOf('/');
-                    if (lastSlash > 0) {
-                        subtitle = geoLayer.file.path.slice(0, lastSlash);
-                    }
-                }
-                if (Array.isArray(geoLayer.tags) && geoLayer.tags.length > 0) {
-                    tags = geoLayer.tags;
-                }
-            } else if (geoLayer instanceof GeoJsonFeatureHandle) {
-                title = geoLayer.header || title;
-                subtitle = geoLayer.description || geoLayer.extraName;
-                if (Array.isArray(geoLayer.tags) && geoLayer.tags.length > 0) {
-                    tags = geoLayer.tags;
-                }
-            } else if (geoLayer) {
-                title =
-                    geoLayer.extraName ||
-                    geoLayer.file?.basename ||
-                    geoLayer.file?.name ||
-                    title;
-                if (Array.isArray(geoLayer.tags) && geoLayer.tags.length > 0) {
-                    tags = geoLayer.tags;
-                }
-            } else if (
-                typeof child.options?.title === 'string' &&
-                child.options.title.trim().length > 0
-            ) {
-                title = child.options.title.trim();
-            }
-
-            const iconOpts = child.options?.icon?.options as
-                | { html?: unknown }
-                | undefined;
-            const iconHtml =
-                typeof iconOpts?.html === 'string' &&
-                iconOpts.html.trim().length > 0
-                    ? iconOpts.html
-                    : undefined;
-
-            const baseId = geoLayer?.id || `cluster-child`;
-            items.push({
-                id: `${baseId}#${i}`,
-                title,
-                subtitle,
-                tags,
-                color,
-                iconHtml,
-                marker: child,
-                geoLayer,
-            });
-        }
-        return items;
-    }
-
-    /**
-     * Show a single reusable, `pointer-events: none` floating hover summary above a cluster
-     * without calling `bindPopup()` or leaking orphan nodes into `viewDiv`.
-     *
-     * @param cluster Hovered Leaflet `MarkerCluster`.
-     */
-    private showClusterHoverTooltip(cluster: leaflet.MarkerCluster) {
-        if (!this._isOpen || !this.display.viewDiv || !this.display.map) return;
-        // Do not obscure an open interactive cluster picker
-        if (this.display.clusterPickerEl) return;
-
-        const children = cluster.getAllChildMarkers();
-        const count =
-            typeof cluster.getChildCount === 'function'
-                ? cluster.getChildCount()
-                : children.length;
-        if (count <= 0) return;
-
-        if (!this.display.clusterHoverTooltip) {
-            const tooltip = this.display.viewDiv.createDiv(
-                'mv-cluster-hover-tooltip mv-hidden',
-            );
-            tooltip.setAttribute('role', 'tooltip');
-            this.display.clusterHoverTooltip = tooltip;
-        }
-
-        const sampleTitles: string[] = [];
-        const maxPreviewTitles = 3;
-        for (
-            let i = 0;
-            i < children.length && sampleTitles.length < maxPreviewTitles;
-            i++
-        ) {
-            const child = children[i] as TaggedLeafletLayer;
-            const geoLayer = child._mvLayer ?? child._mvFileMarker;
-            const label =
-                geoLayer instanceof FileMarker
-                    ? geoLayer.extraName ||
-                      geoLayer.file?.basename ||
-                      geoLayer.file?.name
-                    : geoLayer instanceof GeoJsonFeatureHandle
-                      ? geoLayer.header
-                      : geoLayer?.extraName || geoLayer?.file?.basename;
-            if (label) sampleTitles.push(label);
-        }
-
-        const remainder = Math.max(0, count - sampleTitles.length);
-        let summary = `${count} ${count === 1 ? 'pin' : 'pins'}`;
-        if (sampleTitles.length > 0) {
-            summary += ` · ${sampleTitles.join(', ')}`;
-            if (remainder > 0) summary += ` (+${remainder})`;
-        }
-
-        const tooltip = this.display.clusterHoverTooltip;
-        tooltip.textContent = summary;
-
-        if (typeof cluster.getLatLng === 'function') {
-            const pt = this.display.map.latLngToContainerPoint(
-                cluster.getLatLng(),
-            );
-            const viewW = this.display.viewDiv.clientWidth || 800;
-            const left = clampNumber(pt.x, 48, Math.max(48, viewW - 48), pt.x);
-            const top = Math.max(36, pt.y);
-            tooltip.style.setProperty('left', `${Math.round(left)}px`);
-            tooltip.style.setProperty('top', `${Math.round(top)}px`);
-        }
-        tooltip.removeClass('mv-hidden');
-    }
-
-    /**
-     * Hide the reusable cluster hover tooltip immediately without removing it.
-     */
-    private closeClusterHoverTooltip() {
-        if (this.display.clusterHoverTooltip) {
-            this.display.clusterHoverTooltip.addClass('mv-hidden');
-        }
-    }
-
-    /**
-     * Remove the reusable cluster hover tooltip DOM node during container teardown.
-     */
-    private destroyClusterHoverTooltip() {
-        if (this.display.clusterHoverTooltip) {
-            this.display.clusterHoverTooltip.remove();
-            this.display.clusterHoverTooltip = null;
-        }
-    }
-
-    /**
-     * Determine whether a clicked cluster represents co-located or stacked pins that
-     * cannot be separated by zooming in further (tiny geographic span `< 1e-5°`,
-     * all children projecting within `< 8 px` of cluster center, or map already at `maxZoom - 1`).
-     *
-     * @param cluster Clicked Leaflet `MarkerCluster`.
-     * @returns `true` if the interactive `ClusterPickerPopup` should open; `false` if zooming into bounds is preferable.
-     */
-    private isClusterCoLocatedOrStacked(
-        cluster: leaflet.MarkerCluster,
-    ): boolean {
-        const children = cluster.getAllChildMarkers();
-        if (children.length === 0) return false;
-
-        let minLat = Infinity;
-        let maxLat = -Infinity;
-        let minLng = Infinity;
-        let maxLng = -Infinity;
-        for (let i = 0; i < children.length; i++) {
-            const ll = children[i].getLatLng?.();
-            if (!ll) continue;
-            if (ll.lat < minLat) minLat = ll.lat;
-            if (ll.lat > maxLat) maxLat = ll.lat;
-            if (ll.lng < minLng) minLng = ll.lng;
-            if (ll.lng > maxLng) maxLng = ll.lng;
-        }
-        if (
-            Number.isFinite(minLat) &&
-            maxLat - minLat < 1e-5 &&
-            maxLng - minLng < 1e-5
-        ) {
-            return true;
-        }
-
-        const map = this.display.map;
-        if (!map) return true;
-
-        const sourceMax =
-            this.getMapSource().maxZoom ?? consts.DEFAULT_MAX_TILE_ZOOM;
-        const mapMax =
-            typeof map.getMaxZoom === 'function' &&
-            Number.isFinite(map.getMaxZoom())
-                ? map.getMaxZoom()
-                : sourceMax;
-        const effectiveMaxZoom = Math.min(
-            mapMax,
-            this.settings.letZoomBeyondMax ? consts.MAX_ZOOM : sourceMax,
-        );
-        if (
-            typeof map.getZoom === 'function' &&
-            Number.isFinite(effectiveMaxZoom) &&
-            map.getZoom() >= effectiveMaxZoom
-        ) {
-            return true;
-        }
-
-        if (typeof cluster.getLatLng === 'function') {
-            const useMaxZoomProjection =
-                typeof map.project === 'function' &&
-                Number.isFinite(effectiveMaxZoom);
-            const projectPoint = useMaxZoomProjection
-                ? (ll: leaflet.LatLng) => map.project(ll, effectiveMaxZoom)
-                : typeof map.latLngToContainerPoint === 'function'
-                  ? (ll: leaflet.LatLng) => map.latLngToContainerPoint(ll)
-                  : null;
-            if (projectPoint) {
-                const centerPt = projectPoint(cluster.getLatLng());
-                let allWithinRadius = true;
-                for (let i = 0; i < children.length; i++) {
-                    const ll = children[i].getLatLng?.();
-                    if (!ll) continue;
-                    const pt = projectPoint(ll);
-                    if (Math.hypot(pt.x - centerPt.x, pt.y - centerPt.y) >= 8) {
-                        allWithinRadius = false;
-                        break;
-                    }
-                }
-                if (allWithinRadius) return true;
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * Handle clicking a marker cluster: opens `ClusterPickerPopup` when child pins are
-     * co-located/stacked OR when zooming to the cluster bounds would not strictly increase
-     * the map zoom level; otherwise smoothly zooms deeper to `cluster.getBounds()` up to
-     * `effectiveMaxZoom` (never stalling and never zooming out).
-     *
-     * @param event MarkerCluster `clusterclick` event.
-     */
-    private handleClusterClick(event: MarkerClusterEvent) {
-        this.closeClusterHoverTooltip();
-        this.closeMarkerPopup(false);
-
-        const cluster = event?.layer ?? event?.propagatedFrom;
-        if (!cluster) return;
-
-        const map = this.display.map;
-        const sourceMax =
-            this.getMapSource().maxZoom ?? consts.DEFAULT_MAX_TILE_ZOOM;
-        const configuredMax = this.settings.letZoomBeyondMax
-            ? consts.MAX_ZOOM
-            : sourceMax;
-        const mapMax =
-            map &&
-            typeof map.getMaxZoom === 'function' &&
-            Number.isFinite(map.getMaxZoom())
-                ? map.getMaxZoom()
-                : configuredMax;
-        const effectiveMaxZoom = Math.min(mapMax, configuredMax);
-        const currentZoom =
-            map && typeof map.getZoom === 'function' ? map.getZoom() : NaN;
-
-        let canZoomDeeper = false;
-        if (
-            !this.isClusterCoLocatedOrStacked(cluster) &&
-            map &&
-            typeof cluster.zoomToBounds === 'function' &&
-            typeof cluster.getBounds === 'function' &&
-            typeof map.getBoundsZoom === 'function' &&
-            Number.isFinite(currentZoom) &&
-            currentZoom < effectiveMaxZoom
-        ) {
-            const bounds = cluster.getBounds();
-            if (bounds?.isValid()) {
-                const boundsZoom = map.getBoundsZoom(
-                    bounds,
-                    false,
-                    leaflet.point(80, 80),
-                );
-                const targetZoom = Math.min(boundsZoom, effectiveMaxZoom);
-                canZoomDeeper =
-                    Number.isFinite(targetZoom) && targetZoom > currentZoom;
-            }
-        }
-
-        if (canZoomDeeper) {
-            this.closeClusterPicker();
-            cluster.zoomToBounds({
-                padding: [40, 40],
-                maxZoom: effectiveMaxZoom,
-            });
-        } else {
-            event.originalEvent?.stopPropagation?.();
-            this.openClusterPicker(cluster);
-        }
-
-        this.setHighlight(this.display.highlight);
-        this.updateRealTimeLocationMarkers();
-    }
-
-    /**
-     * Mount the interactive `ClusterPickerPopup.svelte` component anchored near `cluster`
-     * inside a dedicated managed overlay container in `viewDiv`.
-     *
-     * @param cluster Target Leaflet `MarkerCluster` whose stacked child pins should be listed.
-     */
-    private openClusterPicker(cluster: leaflet.MarkerCluster) {
-        if (!this._isOpen || !this.display.viewDiv) return;
-        this.closeClusterHoverTooltip();
+        this.interaction?.hideClusterHoverTooltip();
         this.closeClusterPicker();
 
-        const children = cluster.getAllChildMarkers();
-        if (children.length === 0) return;
-        const items = this.buildClusterPickerItems(children);
-        const priorHighlight = this.display.highlight;
-        this.display.clusterPickerPriorHighlight = priorHighlight;
+        const pickerItems: ClusterPickerItem[] = items.map((entry) =>
+            this.normalizeClusterPickerItem(entry),
+        );
+        const geoCoord = toGeoLatLng(coord);
+        this.display.clusterPickerPriorHighlight = this.display.highlight;
 
         const overlay = this.display.viewDiv.createDiv(
             'mv-cluster-picker-overlay',
         );
         this.display.clusterPickerEl = overlay;
 
-        // Position near the clicked cluster, clamped neatly inside viewDiv (including narrow sidebars)
-        const viewW = this.display.viewDiv.clientWidth || 800;
-        const viewH = this.display.viewDiv.clientHeight || 600;
-        const pickerMaxW = Math.min(340, Math.max(0, viewW - 24));
-        let left = 12;
-        let top = 12;
-        if (this.display.map && typeof cluster.getLatLng === 'function') {
-            const pt = this.display.map.latLngToContainerPoint(
-                cluster.getLatLng(),
+        if (!utils.isMobile(this.app)) {
+            const virtualAnchor = createMapVirtualAnchor(this.engine, geoCoord);
+            this.display.clusterPickerPopper = createPopper(
+                virtualAnchor,
+                overlay,
+                {
+                    placement: 'right-start',
+                    modifiers: [
+                        {
+                            name: 'flip',
+                            options: {
+                                fallbackPlacements: [
+                                    'left-start',
+                                    'bottom',
+                                    'top',
+                                ],
+                            },
+                        },
+                        {
+                            name: 'preventOverflow',
+                            options: {
+                                boundary: this.display.viewDiv,
+                                padding: 12,
+                            },
+                        },
+                        {
+                            name: 'offset',
+                            options: { offset: [0, 12] },
+                        },
+                    ],
+                },
             );
-            left = clampNumber(
+        } else {
+            const pt = this.engine.project(geoCoord);
+            const viewW = this.display.viewDiv.clientWidth || 800;
+            const viewH = this.display.viewDiv.clientHeight || 600;
+            const pickerMaxW = Math.min(340, Math.max(0, viewW - 24));
+            const left = clampNumber(
                 pt.x + 16,
                 12,
                 Math.max(12, viewW - pickerMaxW - 12),
                 12,
             );
-            top = clampNumber(pt.y - 24, 12, Math.max(12, viewH - 360), 12);
+            const top = clampNumber(
+                pt.y - 24,
+                12,
+                Math.max(12, viewH - 360),
+                12,
+            );
+            overlay.style.setProperty('left', `${Math.round(left)}px`);
+            overlay.style.setProperty('top', `${Math.round(top)}px`);
         }
-        overlay.style.setProperty('left', `${Math.round(left)}px`);
-        overlay.style.setProperty('top', `${Math.round(top)}px`);
 
         const handleSelect = (
             item: ClusterPickerItem,
             ev: MouseEvent | KeyboardEvent,
         ) => {
-            if (!this._isOpen || !this.display.map) return;
-            // Selection establishes a new focus target, so do not revert to priorHighlight on close
+            if (!this._isOpen || !this.engine) return;
             this.display.clusterPickerPriorHighlight = null;
-            const geoLayer = item.geoLayer;
+            const geoLayer =
+                item.geoLayer ??
+                item.fileMarker ??
+                this.display.layers.get(item.markerId);
+            this.closeClusterPicker();
+            if (!geoLayer) return;
+
             if (geoLayer instanceof FileMarker) {
                 if (
                     this.state.listMode &&
@@ -3020,24 +1675,14 @@ export class MapContainer {
                         'openNote',
                     );
                     void this.goToFile(geoLayer.file, openBehavior);
-                } else if (ev instanceof MouseEvent) {
-                    const syntheticEvent = {
-                        originalEvent: ev,
-                        target: item.marker,
-                    } as unknown as leaflet.LeafletMouseEvent;
-                    this.showMarkerPopups(
+                } else {
+                    this.openPopupForLayer(
                         geoLayer,
-                        item.marker,
-                        syntheticEvent,
-                        'mouse',
-                    );
-                } else if (geoLayer.file) {
-                    void this.goToFile(
-                        geoLayer.file,
-                        this.settings.markerClickBehavior || 'dedicatedPane',
+                        item.location ?? geoCoord,
+                        true,
                     );
                 }
-            } else if (geoLayer?.file) {
+            } else if (geoLayer.file) {
                 const openBehavior: OpenBehavior =
                     ev instanceof MouseEvent
                         ? utils.mouseEventToOpenMode(
@@ -3051,26 +1696,35 @@ export class MapContainer {
         };
 
         const handleHover = (item: ClusterPickerItem | null) => {
-            if (!this._isOpen || !this.display.map) return;
-            this.setHighlight(
-                item ? item.marker : this.display.clusterPickerPriorHighlight,
-            );
+            if (!this._isOpen || !this.engine) return;
+            if (!item) {
+                this.setHighlight(this.display.clusterPickerPriorHighlight);
+                return;
+            }
+            const target =
+                item.geoLayer ??
+                item.fileMarker ??
+                this.display.layers.get(item.markerId) ??
+                null;
+            this.setHighlight(target);
         };
 
         const handleContextMenu = (item: ClusterPickerItem, ev: MouseEvent) => {
-            if (!this._isOpen || !this.display.map) return;
-            if (
-                item.geoLayer instanceof FileMarker &&
-                item.marker instanceof leaflet.Marker
-            ) {
-                this.openMarkerContextMenu(item.geoLayer, item.marker, ev);
+            if (!this._isOpen || !this.engine) return;
+            const target =
+                item.fileMarker ??
+                (item.geoLayer instanceof FileMarker
+                    ? item.geoLayer
+                    : this.display.layers.get(item.markerId));
+            if (target instanceof FileMarker) {
+                this.openMarkerContextMenu(target, ev);
             }
         };
 
         const component = mount(ClusterPickerPopup, {
             target: overlay,
             props: {
-                items,
+                items: pickerItems,
                 onSelect: handleSelect,
                 onHover: handleHover,
                 onContextMenu: handleContextMenu,
@@ -3083,11 +1737,7 @@ export class MapContainer {
             void unmount(component);
         };
 
-        const doc =
-            this.parentEl?.doc ??
-            (typeof activeDocument !== 'undefined'
-                ? activeDocument
-                : window.document);
+        const doc = this.getOwnerDocument();
         const onDocKeydown = (ev: KeyboardEvent) => {
             if (ev.key === 'Escape') {
                 this.closeClusterPicker();
@@ -3100,14 +1750,15 @@ export class MapContainer {
     }
 
     /**
-     * Cleanly unmount any active `ClusterPickerPopup`, detach its `Escape` keydown listener,
-     * restore any prior highlight when dismissed without selection, and remove its managed
-     * overlay container from `viewDiv` (zero orphan DOM nodes).
+     * Cleanly unmounts any active `ClusterPickerPopup`, destroys its Popper instance,
+     * detaches its `Escape` keydown listener, restores any prior highlight when dismissed
+     * without selection, and removes its overlay DOM node.
      */
-    private closeClusterPicker() {
+    public closeClusterPicker(): void {
         const wasOpen = Boolean(this.display.clusterPickerEl);
         const priorHighlight = this.display.clusterPickerPriorHighlight;
         this.display.clusterPickerPriorHighlight = null;
+
         if (this.display.clusterPickerKeydownCleanup) {
             this.display.clusterPickerKeydownCleanup();
             this.display.clusterPickerKeydownCleanup = null;
@@ -3116,86 +1767,40 @@ export class MapContainer {
             this.display.clusterPickerUnmount();
             this.display.clusterPickerUnmount = null;
         }
+        if (this.display.clusterPickerPopper) {
+            this.display.clusterPickerPopper.destroy();
+            this.display.clusterPickerPopper = null;
+        }
         if (this.display.clusterPickerEl) {
             this.display.clusterPickerEl.remove();
             this.display.clusterPickerEl = null;
         }
-        if (wasOpen && priorHighlight && this._isOpen && this.display.map) {
+        if (wasOpen && priorHighlight && this._isOpen && this.engine) {
             this.setHighlight(priorHighlight);
         }
     }
 
     /**
-     * Fits the Leaflet viewport to the combined bounds of all currently displayed
-     * layers, capped at `min(zoomOnGoFromNote, tileSource.maxZoom)`.
-     *
-     * If the map does not yet have a non-zero pixel size, queues a deferred retry
-     * in `postUpdateActions`. If zero layers are displayed and
-     * `viewSettings.emptyFitRevertsToDefault` is true, resets to `defaultState`.
-     *
-     * @returns Promise resolving after `fitBounds` or `setView` has been invoked.
-     */
-    public async autoFitMapToMarkers() {
-        if (!this.isOpen || !this.display?.map) return;
-        const mapSize = this.display?.map?.getSize();
-        if (!(mapSize && mapSize.x > 0 && mapSize.y > 0)) {
-            // The map is not ready for an auto-fit.
-            // Add a call to this method for when the map finished updating.
-            this.postUpdateActions.push(() => {
-                void this.autoFitMapToMarkers();
-            });
-        }
-        if (this.display.layers.size > 0) {
-            const locations: leaflet.LatLng[] = [];
-            for (const marker of this.display.layers.layers) {
-                if (marker instanceof GeoJsonLayer) {
-                    locations.push(...marker.getBounds(this.mapContainerId));
-                } else {
-                    locations.push(...marker.getBounds());
-                }
-            }
-            const bounds = leaflet.latLngBounds(locations);
-            if (bounds.isValid()) {
-                this.display.map.fitBounds(bounds, {
-                    maxZoom: Math.min(
-                        this.settings.zoomOnGoFromNote,
-                        this.getMapSource().maxZoom ??
-                            consts.DEFAULT_MAX_TILE_ZOOM,
-                    ),
-                });
-            }
-        } else if (this.viewSettings.emptyFitRevertsToDefault) {
-            this.display.map.setView(
-                this.defaultState.mapCenter,
-                this.defaultState.mapZoom,
-            );
-        }
-    }
-
-    /**
      * Opens a vault file in a workspace leaf chosen according to `openBehavior`
-     * (reusing `lastPaneLeaf` / `lastTabLeaf` for dedicated modes) and optionally
-     * runs an asynchronous action on the resulting `Editor`.
+     * and optionally runs an asynchronous action on the resulting `Editor`.
      *
      * @param file Vault file to open.
-     * @param openBehavior Leaf-selection strategy (`replaceCurrent`, `dedicatedPane`, `dedicatedTab`, `alwaysNewPane`, `alwaysNewTab`, `lastUsed`).
+     * @param openBehavior Leaf-selection strategy.
      * @param editorAction Optional callback invoked with the file's `Editor` once opened.
-     * @returns Promise resolving after the file is opened and `editorAction` (if any) finishes.
+     * @returns Promise resolving after the file is opened and `editorAction` finishes.
      */
-    async goToFile(
+    public async goToFile(
         file: TFile,
         openBehavior: OpenBehavior,
         editorAction?: (editor: Editor) => Promise<void>,
-    ) {
-        // Find the best candidate for a leaf to open the note according to the required behavior.
-        // This is similar to MainViewPlugin.openMap and should be in sync with that code.
-        let chosenLeaf: WorkspaceLeaf = null;
-        const paneToReuse: WorkspaceLeaf =
+    ): Promise<void> {
+        let chosenLeaf: WorkspaceLeaf | null = null;
+        const paneToReuse: WorkspaceLeaf | null =
             this.lastPaneLeaf &&
             (this.lastPaneLeaf as WorkspaceLeafWithParent).parent
                 ? this.lastPaneLeaf
                 : null;
-        const tabToReuse: WorkspaceLeaf =
+        const tabToReuse: WorkspaceLeaf | null =
             this.lastTabLeaf &&
             (this.lastTabLeaf as WorkspaceLeafWithParent).parent
                 ? this.lastTabLeaf
@@ -3204,6 +1809,7 @@ export class MapContainer {
         const emptyLeaf = this.app.workspace.getLeavesOfType('empty');
         let createPane = false;
         let createTab = false;
+
         switch (openBehavior) {
             case 'replaceCurrent':
                 chosenLeaf = otherExistingLeaf;
@@ -3226,6 +1832,7 @@ export class MapContainer {
             case 'lastUsed':
                 chosenLeaf = utils.getLastUsedValidMarkdownLeaf();
                 if (!chosenLeaf) createPane = true;
+                break;
         }
         if (createTab) {
             chosenLeaf = this.app.workspace.getLeaf('tab');
@@ -3241,12 +1848,12 @@ export class MapContainer {
         if (!chosenLeaf) {
             chosenLeaf = this.app.workspace.getLeaf(true);
         }
-        // Open the file and switch to it -- unless we created a new tab for it, on which case we should respect the user's
-        // "always focus new tabs" Obsidian setting
-        const active = createTab ? undefined : true; // Respect user's "always focus new tabs" settings
+        const active = createTab ? undefined : true;
         await chosenLeaf.openFile(file, { active });
         const editor = utils.getEditor(this.app, chosenLeaf);
-        if (editor && editorAction) await editorAction(editor);
+        if (editor && editorAction) {
+            await editorAction(editor);
+        }
     }
 
     /**
@@ -3257,243 +1864,216 @@ export class MapContainer {
      * @param openBehavior Leaf-selection strategy for opening the note.
      * @param highlight When `true`, briefly highlights the target line in the editor.
      * @param fileLocationOffset Character offset added to `marker.fileLocation` (defaults to `0`).
-     * @returns Promise resolving after the note is opened and scrolled to the marker.
+     * @returns Promise resolving after the note is opened and scrolled.
      */
-    async goToMarker(
+    public async goToMarker(
         marker: BaseGeoLayer,
         openBehavior: OpenBehavior,
         highlight: boolean,
         fileLocationOffset: number = 0,
-    ) {
+    ): Promise<void> {
         return this.goToFile(marker.file, openBehavior, async (editor) => {
             await utils.goToEditorLocation(
                 editor,
-                marker.fileLocation + fileLocationOffset,
+                (marker.fileLocation ?? 0) + fileLocationOffset,
                 highlight,
             );
         });
     }
 
     /**
-     * Places a temporary search-result marker on the map with a hover label and
-     * map-location context menu, then navigates the viewport to it.
+     * Places a search-result pin at `location` with title `name` and pans/zooms to it.
+     *
+     * @param location Target search coordinate.
+     * @param name Display label for the search result.
+     * @param keepZoom When `true`, preserves current zoom level.
+     */
+    public goToSearch(
+        location: LatLngLike,
+        name: string,
+        keepZoom: boolean = false,
+    ): void {
+        const result = new GeoSearchResult();
+        result.location = toGeoLatLng(location);
+        result.name = name;
+        result.resultType = 'searchResult';
+        this.addSearchResultMarker(result, keepZoom);
+    }
+
+    /**
+     * Places a temporary GPU search-result pin on `mv-special-pins` and navigates
+     * the viewport to it.
      *
      * @param details Geocoded search result containing `location` and display `name`.
      * @param keepZoom When `true`, avoids changing the current zoom level.
      */
-    addSearchResultMarker(details: GeoSearchResult, keepZoom: boolean) {
-        if (!this._isOpen || !this.display.map) return;
-        this.display.searchResult = leaflet.marker(details.location, {
-            icon: getIconFromOptions(
-                consts.SEARCH_RESULT_MARKER,
-                [],
-                this.plugin.iconFactory,
-            ),
-        });
-        const marker = this.display.searchResult;
-        marker.on('mouseover', (_event: leaflet.LeafletMouseEvent) => {
-            const popupEl = this.parentEl.doc.win.createSpan({
-                text: details.name,
-            });
-            marker
-                .bindPopup(popupEl, {
-                    closeButton: true,
-                    className: 'marker-popup',
-                })
-                .openPopup();
-        });
-        marker.on('mouseout', (_event: leaflet.LeafletMouseEvent) => {
-            marker.closePopup();
-        });
-        marker.on('contextmenu', (event: leaflet.LeafletMouseEvent) => {
-            const mapPopup = new Menu();
-            // This is the same context menu when right-clicking a blank area of the map, but in contrast to a blank
-            // area, in a search result marker we use the location of the marker and not the mouse pointer
-            menus.addMapContextMenuItems(
-                mapPopup,
-                details.location,
-                this,
-                this.settings,
-                this.app,
-                this.plugin,
-                event.originalEvent,
-            );
-            mapPopup.showAtPosition(event.originalEvent);
-        });
-        marker.addTo(this.display.map);
-        this.goToSearchResult(details.location, marker, keepZoom);
-    }
-
-    /**
-     * Renders a calculated `RoutingResult` GeoJSON path as a temporary floating
-     * layer with popup/context-menu actions (save to note, remove route, clear all)
-     * and displays a summary distance/duration notice.
-     *
-     * @param route Routing result returned by the routing provider.
-     */
-    addFloatingRoute(route: RoutingResult) {
-        if (!this._isOpen || !this.display.map) return;
-        const distanceKmStr = (route.distanceMeters / 1000).toFixed(1);
-        const floatingPath = new FloatingPath(null, route.path);
-        floatingPath.routingResult = route;
-        const geoJsonLayer = leaflet.geoJSON(route.path, {
-            style: {
-                ...consts.ROUTING_PATH_OPTIONS,
-                bubblingMouseEvents: false, // This lets stuff like the 'contextmenu' event work
-            },
-            onEachFeature: (
-                feature: Feature<Geometry>,
-                layer: leaflet.Layer,
-            ) => {
-                if (feature?.geometry?.type !== 'Point') {
-                    this.addPopupHandlingEvents(layer, floatingPath, 'mouse');
-                    layer.on('click', (event: leaflet.LeafletMouseEvent) => {
-                        if (utils.isMobile(this.app)) {
-                            // We need to stop the click event here so the popup won't accidentally get clicked
-                            event.originalEvent.stopPropagation();
-                            event.originalEvent.preventDefault();
-                            this.showMarkerPopups(floatingPath, layer, event);
-                        }
-                    });
-                }
-            },
-        });
-        floatingPath.geoLayer = geoJsonLayer;
-
-        geoJsonLayer.on('contextmenu', (event: leaflet.LeafletMouseEvent) => {
-            const menu = new Menu();
-            menus.addPathAddToNote(
-                menu,
-                route.path,
-                this,
-                this.settings,
-                this.app,
-                this.plugin,
-                () => {
-                    this.display.map?.removeLayer(geoJsonLayer);
-                    this.display.calculatedRoutes.remove(geoJsonLayer);
-                },
-            );
-            menu.addItem((item: MenuItem) => {
-                item.setTitle('Remove calculated route');
-                item.setIcon('trash');
-                item.onClick(() => {
-                    this.display.map?.removeLayer(geoJsonLayer);
-                    this.display.calculatedRoutes.remove(geoJsonLayer);
-                });
-            });
-            menu.addItem((item: MenuItem) => {
-                item.setTitle('Remove all calculated routes');
-                item.setIcon('trash');
-                item.onClick(() => {
-                    this.clearAllRouting(false);
-                });
-            });
-            menu.showAtPosition(event.originalEvent);
-        });
-        geoJsonLayer.addTo(this.display.map);
-        this.display.calculatedRoutes.push(geoJsonLayer);
-        new Notice(
-            `Routing with '${route.profileUsed}': ${distanceKmStr}km, ${utils.formatTime(route.timeMinutes)}`,
+    public addSearchResultMarker(
+        details: GeoSearchResult,
+        keepZoom: boolean = false,
+    ): void {
+        if (!this._isOpen || !this.engine) return;
+        const coord = toGeoLatLng(details.location);
+        const searchMarker = new FloatingMarker(
+            null,
+            coord,
+            consts.SEARCH_RESULT_MARKER,
         );
+        searchMarker.id = SEARCH_RESULT_PIN_ID;
+        searchMarker.header = details.name;
+        this.display.searchResult = searchMarker;
+        this.markersGpu?.setSearchPin(coord, details.name);
+        this.goToSearchResult(coord, searchMarker, keepZoom);
     }
 
     /**
-     * Highlights `marker` and pans/zooms the map to `location`. When `keepZoom`
-     * is `true`, only pans if `location` lies outside the current viewport bounds.
+     * Highlights `marker` (if supplied) and pans/zooms the map to `location`.
+     * When `keepZoom` is `true`, only pans if `location` lies outside the current viewport bounds.
      *
      * @param location Geographic coordinates of the search result.
-     * @param marker Associated `FileMarker` or temporary `leaflet.Marker` to highlight.
-     * @param keepZoom When `true`, preserves zoom and skips panning if already in view.
+     * @param marker Optional associated `BaseGeoLayer` to highlight.
+     * @param keepZoom When `true`, preserves zoom and skips panning if already visible.
      */
-    goToSearchResult(
-        location: leaflet.LatLng,
-        marker: FileMarker | leaflet.Marker,
+    public goToSearchResult(
+        location: LatLngInput,
+        marker?: BaseGeoLayer | null,
         keepZoom: boolean = false,
-    ) {
-        if (!this._isOpen || !this.display.map) return;
-        this.setHighlight(marker);
-        let newState: Partial<MapState> = {};
+    ): void {
+        if (!this._isOpen || !this.engine) return;
+        const coord = toGeoLatLng(location);
+        if (marker !== undefined) {
+            this.setHighlight(marker);
+        }
+        const newState: Partial<MapState> = {};
         if (!keepZoom) {
-            newState = {
-                mapCenter: location,
-                mapZoom: this.settings.zoomOnGoFromNote,
-            };
+            newState.mapCenter = coord;
+            newState.mapZoom = this.settings.zoomOnGoFromNote;
         } else {
-            // If the user asked to go to the search result while keeping the current zoom, we indeed
-            // don't the zoom.
-            // We try to also not touch the pan, and pan to it only if the wanted location is outside the
-            // displayed map area.
-            if (!this.display.map.getBounds().contains(location))
-                newState.mapCenter = location;
+            const bounds = this.getBounds();
+            if (!bounds || !bounds.contains(coord)) {
+                newState.mapCenter = coord;
+            }
         }
         this.highLevelSetViewState(newState);
     }
 
     /**
-     * Removes the temporary search-result marker from the map, if present.
+     * Removes the temporary search-result pin from `mv-special-pins`, if present.
      */
-    removeSearchResultMarker() {
-        if (this.display.searchResult) {
-            if (this.display.map)
-                this.display.searchResult.removeFrom(this.display.map);
-            this.display.searchResult = null;
-        }
+    public removeSearchResultMarker(): void {
+        this.display.searchResult = null;
+        this.markersGpu?.setSearchPin(null);
     }
 
     /**
      * Opens the in-map search UI over the currently rendered `display.layers`
      * when `searchControls` are enabled for this view.
      */
-    openSearch() {
-        if (this.display.searchControls)
+    public openSearch(): void {
+        if (this.display.searchControls) {
             this.display.searchControls.openSearch(this.display.layers);
+        }
     }
 
     /**
-     * Highlights a marker (or clears the highlight when `null`), automatically
-     * promoting the visual highlight to the enclosing visible cluster icon when
-     * the target marker is currently collapsed inside a `MarkerClusterGroup`.
+     * Renders a calculated `RoutingResult` GeoJSON path on the GPU route layer
+     * and displays a summary distance/duration notice.
      *
-     * @param mapOrFileMarker Leaflet layer or `BaseGeoLayer` to highlight, or `null` to clear.
+     * @param route Routing result returned by the routing provider.
      */
-    setHighlight(mapOrFileMarker: leaflet.Layer | BaseGeoLayer) {
-        // The Marker object that should be highlighted
-        const highlight: leaflet.Layer = mapOrFileMarker
-            ? mapOrFileMarker instanceof leaflet.Layer
-                ? mapOrFileMarker
-                : this.getGeoLayer(mapOrFileMarker)
-            : null;
-        // In case the marker is hidden in a cluster group, we actually want the cluster group
-        // to be the highlighted item
-        let actualHighlight: leaflet.Marker = null;
-        if (highlight) {
-            if (highlight instanceof leaflet.Marker) {
-                const parent =
-                    this.display.clusterGroup?.getVisibleParent(highlight) ??
-                    null;
-                actualHighlight = parent || highlight;
-            }
+    public addFloatingRoute(route: RoutingResult): void {
+        if (!this._isOpen || !this.engine) return;
+        const distanceKmStr = (route.distanceMeters / 1000).toFixed(1);
+        const floatingPath = new FloatingPath(
+            null,
+            route.path,
+            consts.ROUTING_PATH_OPTIONS,
+        );
+        floatingPath.id = `mv-calc-route-${++this.routeSeq}`;
+        floatingPath.routingResult = route;
+        floatingPath.header = `Routing with ${route.profileUsed}`;
+        this.display.calculatedRoutes.push(floatingPath);
+        this.syncCalculatedRoutesToGpu();
+        new Notice(
+            `Routing with '${route.profileUsed}': ${distanceKmStr}km, ${utils.formatTime(route.timeMinutes)}`,
+        );
+    }
+
+    /**
+     * Replaces the active calculated route on the GPU with `geojson` and optional styling.
+     *
+     * @param geojson GeoJSON payload describing the calculated route.
+     * @param pathStyle Optional stroke styling override.
+     * @param routingResult Optional routing engine metadata for popup/elevation inspection.
+     */
+    public setCalculatedRoute(
+        geojson: GeoJSON,
+        pathStyle?: VectorPathStyle,
+        routingResult?: RoutingResult,
+    ): void {
+        if (!this._isOpen || !this.engine) return;
+        const floatingPath = new FloatingPath(
+            null,
+            geojson,
+            pathStyle ?? consts.ROUTING_PATH_OPTIONS,
+        );
+        floatingPath.id = `mv-calc-route-${++this.routeSeq}`;
+        if (routingResult) {
+            floatingPath.routingResult = routingResult;
+            floatingPath.header = `Routing with ${routingResult.profileUsed}`;
         }
-        if (
-            this.display.actualHighlight &&
-            this.display.actualHighlight != actualHighlight
-        ) {
-            const existingElement = this.display.actualHighlight.getElement();
-            if (existingElement)
-                existingElement.removeClass(consts.HIGHLIGHT_CLASS_NAME);
+        this.display.calculatedRoutes = [floatingPath];
+        this.syncCalculatedRoutesToGpu();
+    }
+
+    /**
+     * Clears all calculated routes from the GPU route layer.
+     */
+    public clearCalculatedRoute(): void {
+        this.display.calculatedRoutes = [];
+        this.markersGpu?.setCalculatedRoutes([]);
+    }
+
+    /**
+     * Sets or clears (`null`) the map's routing origin pin on `mv-special-pins`
+     * and updates `routingControls`.
+     *
+     * @param location Origin coordinates for routing, or `null` to clear.
+     * @param name Optional display name for the routing source.
+     */
+    public setRoutingSource(location: LatLngLike | null, name?: string): void {
+        if (!location) {
+            this.display.routingSource = null;
+            this.markersGpu?.setRoutingOriginPin(null);
+            this.display.routingControls?.updateControlsToState();
+            return;
         }
-        if (actualHighlight) {
-            // If the marker is currently part of a cluster, make the cluster the actual highlight.
-            // The parent can be either the marker itself or its cluster
-            const newElement = actualHighlight.getElement();
-            if (newElement) {
-                newElement.addClass(consts.HIGHLIGHT_CLASS_NAME);
-            }
-            // Update even if there is no HTML element yet
+        if (!this._isOpen || !this.engine) return;
+        const coord = toGeoLatLng(location);
+        const sourceMarker = new FloatingMarker(
+            null,
+            coord,
+            consts.ROUTING_SOURCE_MARKER,
+        );
+        sourceMarker.id = ROUTING_ORIGIN_PIN_ID;
+        sourceMarker.header = name
+            ? `Routing source: ${name}`
+            : 'Routing source';
+        this.display.routingSource = sourceMarker;
+        this.markersGpu?.setRoutingOriginPin(coord, sourceMarker.header);
+        this.display.routingControls?.updateControlsToState();
+    }
+
+    /**
+     * Removes all calculated route layers from the GPU and optionally clears the
+     * routing origin pin as well.
+     *
+     * @param alsoSource When `true`, also removes the routing source pin.
+     */
+    public clearAllRouting(alsoSource: boolean): void {
+        this.clearCalculatedRoute();
+        if (alsoSource) {
+            this.setRoutingSource(null);
         }
-        this.display.highlight = highlight;
-        this.display.actualHighlight = actualHighlight;
     }
 
     /**
@@ -3504,14 +2084,14 @@ export class MapContainer {
      * @param fileLine Optional zero-based line number; when `null`, returns the first marker for `file`.
      * @returns Matching `BaseGeoLayer`, or `null` if none is currently displayed.
      */
-    findMarkerByFileLine(
+    public findMarkerByFileLine(
         file: TAbstractFile,
         fileLine: number | null = null,
     ): BaseGeoLayer | null {
-        for (const [_, fileMarker] of this.display.layers.map) {
-            if (fileMarker.file == file) {
-                if (!fileLine) return fileMarker;
-                if (fileLine == fileMarker.fileLine) return fileMarker;
+        for (const [_, layer] of this.display.layers.map) {
+            if (layer.file === file) {
+                if (fileLine === null || fileLine === undefined) return layer;
+                if (fileLine === layer.fileLine) return layer;
             }
         }
         return null;
@@ -3523,75 +2103,137 @@ export class MapContainer {
      * @param markerId Layer identifier to look up in `this.display.layers`.
      * @returns Matching `BaseGeoLayer`, or `undefined` if not currently rendered.
      */
-    findMarkerById(markerId: string): BaseGeoLayer | undefined {
+    public findMarkerById(markerId: string): BaseGeoLayer | undefined {
         return this.display.layers.get(markerId);
     }
 
     /**
-     * Redraws the real-time GPS blue dot (`realTimeLocationMarker`) and accuracy
-     * halo (`realTimeLocationRadius`) from `this.lastRealTimeLocation`, enabling
-     * or disabling `realTimeControls` accordingly.
+     * Synchronizes the GPU live GPS dot and geodesic accuracy ring from
+     * `this.lastRealTimeLocation` and updates `realTimeControls` state.
      */
-    updateRealTimeLocationMarkers() {
-        if (!this._isOpen || !this.display.map) return;
-        if (this.display.realTimeLocationMarker)
-            this.display.realTimeLocationMarker.removeFrom(this.display.map);
-        if (this.display.realTimeLocationRadius)
-            this.display.realTimeLocationRadius.removeFrom(this.display.map);
-        if (this.lastRealTimeLocation === null) {
-            if (this.display.realTimeControls)
-                this.display.realTimeControls.disable();
+    public updateRealTimeLocationMarkers(): void {
+        if (!this._isOpen || !this.engine) return;
+        const loc = this.lastRealTimeLocation;
+        if (!loc) {
+            this.display.realTimeControls?.disable();
+            this.markersGpu?.setGpsState(null);
             return;
         }
-        if (this.display.realTimeControls)
-            this.display.realTimeControls.enable();
-        const center = this.lastRealTimeLocation.center;
-        const accuracy = this.lastRealTimeLocation.accuracy;
-        this.display.realTimeLocationMarker = leaflet
-            .circleMarker(center, {
-                radius: 8, // radius in pixels
-                color: '#4285F4',
-                fillColor: '#4285F4',
-                fillOpacity: 0.7,
-                weight: 2,
-            })
-            .addTo(this.display.map);
-        this.display.realTimeLocationMarker.on(
-            'contextmenu',
-            (event: leaflet.LeafletMouseEvent) => {
-                const mapPopup = new Menu();
-                // This is the same context menu when right-clicking a blank area of the map, but in contrast to a blank
-                // area, we use the location of the marker and not the mouse pointer
-                menus.addMapContextMenuItems(
-                    mapPopup,
-                    this.lastRealTimeLocation.center,
-                    this,
-                    this.settings,
-                    this.app,
-                    this.plugin,
-                    event.originalEvent,
-                );
-                mapPopup.showAtPosition(event.originalEvent);
-            },
-        );
-        if (
+        this.display.realTimeControls?.enable();
+        const center = toGeoLatLng(loc.center);
+        const showRing =
             this.settings.showGpsAccuracyCircle !== false &&
-            Number.isFinite(accuracy) &&
-            accuracy > 0
-        ) {
-            const accStyle = getAccuracyVisualStyle(accuracy);
-            this.display.realTimeLocationRadius = leaflet
-                .circle(center, {
-                    radius: accuracy,
-                    color: accStyle.color,
-                    fillColor: accStyle.fillColor,
-                    fillOpacity: accStyle.fillOpacity,
-                    dashArray: accStyle.dashArray ?? undefined,
-                    weight: 1.5,
-                    interactive: false,
-                })
-                .addTo(this.display.map);
+            Number.isFinite(loc.accuracy) &&
+            loc.accuracy > 0;
+        const accStyle = showRing ? getAccuracyVisualStyle(loc.accuracy) : null;
+        this.markersGpu?.setGpsState({
+            location: center,
+            accuracyMeters: showRing ? loc.accuracy : undefined,
+            headingDegrees:
+                typeof loc.direction === 'number' &&
+                Number.isFinite(loc.direction)
+                    ? loc.direction
+                    : undefined,
+            color: accStyle?.color ?? '#2563eb',
+        });
+    }
+
+    /**
+     * Receives a live GPS update (either a full {@link RealTimeLocation} record or a
+     * direct {@link GeoLatLng} coordinate with optional accuracy and heading), updates
+     * the GPU GPS overlay, and smoothly tracks the viewport if `state.followMyLocation` is enabled.
+     *
+     * @param location Latest GPS fix (`RealTimeLocation` or `GeoLatLng`), or `null` to clear.
+     * @param accuracyMetersOrForceRefresh Accuracy in meters (when passing `GeoLatLng`) or `forceRefresh` boolean (when passing `RealTimeLocation`).
+     * @param heading Optional compass heading in degrees clockwise from north.
+     */
+    public setRealTimeLocation(
+        location: RealTimeLocation | GeoLatLng | null,
+        accuracyMetersOrForceRefresh?: number | boolean,
+        heading?: number,
+    ): void {
+        if (!this._isOpen || !this.engine) return;
+
+        let normalized: RealTimeLocation | null;
+        let forceRefresh: boolean;
+
+        if (location === null) {
+            normalized = null;
+            forceRefresh = accuracyMetersOrForceRefresh === true;
+        } else if (location instanceof GeoLatLng) {
+            normalized = {
+                center: location,
+                accuracy:
+                    typeof accuracyMetersOrForceRefresh === 'number' &&
+                    Number.isFinite(accuracyMetersOrForceRefresh)
+                        ? accuracyMetersOrForceRefresh
+                        : 0,
+                direction:
+                    typeof heading === 'number' && Number.isFinite(heading)
+                        ? heading
+                        : null,
+                timestamp: Date.now(),
+            };
+            forceRefresh = true;
+        } else {
+            normalized = location;
+            forceRefresh = accuracyMetersOrForceRefresh === true;
         }
+
+        if (!isSame(normalized, this.lastRealTimeLocation) || forceRefresh) {
+            this.lastRealTimeLocation = normalized;
+            this.updateRealTimeLocationMarkers();
+
+            if (normalized && this.state?.followMyLocation) {
+                const center = toGeoLatLng(normalized.center);
+                if (this.state.mapZoom < this.settings.zoomOnGoFromNote - 2) {
+                    this.engine.flyTo(center, this.settings.zoomOnGoFromNote, {
+                        duration: 500,
+                    });
+                } else {
+                    const bounds = this.getBounds();
+                    if (!bounds || !bounds.pad(-0.25).contains(center)) {
+                        this.engine.easeTo({ center, duration: 350 });
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Pans and/or zooms the map to `lastRealTimeLocation` if available.
+     */
+    public goToRealTimeLocation(): void {
+        if (!this._isOpen || !this.engine) return;
+        const location = this.lastRealTimeLocation;
+        if (location) {
+            const center = toGeoLatLng(location.center);
+            const newState: Partial<MapState> = {};
+            if (this.state.mapZoom < this.settings.zoomOnGoFromNote) {
+                newState.mapZoom = this.settings.zoomOnGoFromNote;
+            }
+            const bounds = this.getBounds();
+            if (
+                newState.mapZoom !== undefined ||
+                !bounds ||
+                !bounds.contains(center)
+            ) {
+                newState.mapCenter = center;
+            }
+            this.highLevelSetViewState(newState);
+        } else {
+            new Notice('No real-time location is available.');
+        }
+    }
+
+    /**
+     * Updates or clears (`null`) the live PinDrop geodesic accuracy ring and draggable
+     * pin rendered on `mv-pindrop`.
+     *
+     * @param state Active {@link GpuPinDropState}, or `null` to hide.
+     */
+    public setPinDropState(state: GpuPinDropState | null): void {
+        this.markersGpu?.setPinDropState(state);
     }
 
     /**
@@ -3599,14 +2241,14 @@ export class MapContainer {
      *
      * @returns Promise resolving once the pin-drop flow starts or completes.
      */
-    public async dropPinAtGps() {
+    public async dropPinAtGps(): Promise<void> {
         await this.pinDropController?.dropPinAtGps();
     }
 
     /**
      * Toggles the pan-and-drop crosshair pin placement overlay on `pinDropController`.
      */
-    public toggleCrosshairPinDrop() {
+    public toggleCrosshairPinDrop(): void {
         this.pinDropController?.toggleCrosshairMode();
     }
 
@@ -3618,382 +2260,784 @@ export class MapContainer {
      * @returns Promise resolving once the pin-drop flow finishes.
      */
     public async dropPinAtLatLng(
-        latlng: leaflet.LatLng,
+        latlng: LatLngLike,
         source: 'thumb' | 'crosshair' = 'thumb',
-    ) {
-        await this.pinDropController?.dropPinAtLatLng(latlng, source);
+    ): Promise<void> {
+        const coord = toGeoLatLng(latlng);
+        await this.pinDropController?.dropPinAtLatLng(coord, source);
     }
 
     /**
-     * Receives a real-time GPS update, redraws the location dot/accuracy circle
-     * when the reading changed (or `forceRefresh` is true), and flies or pans
-     * the viewport if `state.followMyLocation` is active.
+     * Enables or disables interactive Edit Mode, toggling the GPU draw toolbar and
+     * "Add from file" control cleanly via {@link MapDrawController}.
      *
-     * @param location Latest `RealTimeLocation` fix, or `null` when unavailable.
-     * @param forceRefresh When `true`, forces marker redraw even if the reading matches `lastRealTimeLocation`.
+     * @param enabled Desired Edit Mode state.
      */
-    setRealTimeLocation(
-        location: RealTimeLocation | null,
-        forceRefresh: boolean = false,
-    ) {
-        if (!this.isOpen || !this.display?.map) return;
-        if (!isSame(location, this.lastRealTimeLocation) || forceRefresh) {
-            this.lastRealTimeLocation = location;
-            this.updateRealTimeLocationMarkers();
-            if (this.state.followMyLocation) {
-                // If the zoom makes no sense, "fly" to the current location. Otherwise, all we care about is to pan occasionally.
-                if (this.state.mapZoom < this.settings.zoomOnGoFromNote - 2) {
-                    this.display.map.flyTo(
-                        location.center,
-                        this.settings.zoomOnGoFromNote,
-                        { duration: 0.5 },
-                    );
-                }
-                const mapSize = this.display.map.getSize();
-                const PADDING_RATIO = 0.25;
-                const paddingX = mapSize.x * PADDING_RATIO;
-                const paddingY = mapSize.y * PADDING_RATIO;
-                this.display.map.panInside(location.center, {
-                    padding: leaflet.point(paddingX, paddingY),
-                });
+    public setEditMode(enabled: boolean): void {
+        if (!this._isOpen) return;
+        const next = Boolean(enabled);
+        if (this.state) {
+            this.state.editMode = next;
+        }
+        this.syncEditModeUi(next);
+        this.display.editControl?.updateFromState(next);
+        this.display.controls?.updateControlsToState();
+    }
+
+    /**
+     * Configures the vertex/close snap distance in CSS pixels for GPU drawing.
+     *
+     * @param px Snap distance in CSS pixels.
+     */
+    public setEditSnapDistance(px: number): void {
+        this.editSnapDistancePx = clampNumber(px, 2, 64, 12);
+    }
+
+    /**
+     * Updates the preview draw stroke/fill accent style and syncs FOV draw options
+     * from `editModeTools`.
+     *
+     * @param style Preview color and stroke styling passed by `ViewControlsPanel`.
+     */
+    public setEditDrawStyle(style: {
+        color?: string;
+        fillColor?: string;
+        fillOpacity?: number;
+        weight?: number;
+    }): void {
+        const color = style.color ?? style.fillColor;
+        if (color) {
+            this.editDrawAccentColor = color;
+        }
+        const tools = this.display.controls?.editModeTools;
+        if (tools && this.drawController) {
+            this.drawController.setFovOptions({
+                cameraFormat: tools.fovCameraFormat,
+                focalLengthMm: tools.fovFocalLengthMm,
+                color: this.editDrawAccentColor,
+            });
+            if (
+                this.state?.editMode &&
+                tools.fovDrawMode &&
+                this.drawController.getMode() !== 'fov'
+            ) {
+                this.drawController.startDraw('fov');
             }
         }
     }
 
     /**
-     * Pans and/or zooms the map to `lastRealTimeLocation` if available, avoiding
-     * unnecessary recentering when the point is already visible and zoom would
-     * not increase. Displays a notice if no GPS reading is available.
+     * Cancels any active GPU shape draw, vertex edit, or marker drag session.
      */
-    goToRealTimeLocation() {
-        if (!this._isOpen || !this.display.map) return;
-        const location = this.lastRealTimeLocation;
-        if (location) {
-            const newState: Partial<MapState> = {};
-            if (this.state.mapZoom < this.settings.zoomOnGoFromNote)
-                newState.mapZoom = this.settings.zoomOnGoFromNote;
-            // If the new zoom is higher than the current zoom, OR the new center isn't already visible, change
-            // the map center.
-            // Or maybe easier to understand it this way: if the new center is already visible in the viewport, AND
-            // the new zoom is lower (meaning it will remain visible), we don't need to bother the user with a center change
-            if (
-                newState.mapZoom != this.state.mapZoom ||
-                !this.display.map.getBounds().contains(location.center)
-            )
-                newState.mapCenter = location.center;
-            this.highLevelSetViewState(newState);
-        } else {
-            new Notice('No real-time location is available.');
+    public disableActiveDraw(): void {
+        this.awaitingFeaturePickForEdit = false;
+        this.drawController?.cancel();
+    }
+
+    /**
+     * Cancels an active two-click Camera FOV Wedge draw session if currently running.
+     */
+    public cancelFovDraw(): void {
+        if (this.drawController?.getMode() === 'fov') {
+            this.drawController.cancel();
         }
     }
 
     /**
-     * Sets or clears the map's routing origin marker (rendered above other
-     * markers with `zIndexOffset: 1000`) and updates `routingControls`.
+     * Loads a specific feature from `layer` into GPU vertex-editing mode and persists
+     * committed changes back to disk via {@link editGeoJson}.
      *
-     * @param location Origin coordinates for routing, or `null` to remove the routing source.
-     * @param name Optional label displayed in the routing-source hover popup.
+     * @param layer Backing `GeoJsonLayer` (`sourceType` must be `'geojson'`).
+     * @param featureIndex Zero-based index of the feature inside `layer.geojson`.
+     * @returns `true` if interactive vertex editing started; `false` otherwise.
      */
-    setRoutingSource(location: leaflet.LatLng, name?: string) {
-        if (this.display.routingSource) {
-            if (this.display.map)
-                this.display.routingSource.removeFrom(this.display.map);
-            this.display.routingSource = null;
+    public startEditingGeoJsonFeature(
+        layer: GeoJsonLayer,
+        featureIndex: number,
+    ): boolean {
+        if (!this._isOpen || !this.drawController) return false;
+        if (layer.sourceType !== 'geojson') {
+            new Notice('The edit tool currently supports only GeoJSON paths.');
+            return false;
         }
-        if (!location) {
-            this.display.routingControls?.updateControlsToState();
-            return;
+        const fc = normalizeToFeatureCollection(layer.geojson);
+        const feature = fc.features[featureIndex];
+        if (!feature || !isEditableGeometry(feature.geometry)) {
+            new Notice('Cannot edit this GeoJSON geometry type interactively.');
+            return false;
         }
-        if (!this._isOpen || !this.display.map) return;
-        this.display.routingSource = leaflet
-            .marker(location, {
-                icon: getIconFromOptions(
-                    consts.ROUTING_SOURCE_MARKER,
-                    [],
-                    this.plugin.iconFactory,
-                ),
-                zIndexOffset: 1000, // Ensure this marker appears on top of others
-            })
-            .addTo(this.display.map);
 
-        const marker = this.display.routingSource;
-        marker.on('mouseover', (_event: leaflet.LeafletMouseEvent) => {
-            const popupEl = this.parentEl.doc.win.createSpan({
-                text: name ? `Routing source: ${name}` : 'Routing source',
-            });
-            this.display.routingSource
-                .bindPopup(popupEl, { autoClose: true })
-                .openPopup();
-        });
-        marker.on('mouseout', (_event: leaflet.LeafletMouseEvent) => {
-            marker.closePopup();
-        });
-        marker.on('contextmenu', (ev: leaflet.LeafletMouseEvent) => {
-            const routingSourcePopup = new Menu();
-            routingSourcePopup.addItem((item: MenuItem) => {
-                item.setTitle('Remove routing source');
-                item.setIcon('trash');
-                item.onClick(() => {
-                    this.setRoutingSource(null);
-                });
-            });
-            routingSourcePopup.addItem((item: MenuItem) => {
-                item.setTitle('Route to...');
-                item.setIcon('milestone');
-                item.onClick(async () => {
-                    const result = await getMarkerFromUser(
-                        this.getState().mapCenter,
-                        'Select a marker for routing',
-                        this.app,
-                        this.plugin,
+        this.awaitingFeaturePickForEdit = false;
+        this.closePopup();
+        this.closeClusterPicker();
+        this.drawController.startEditingFeature(
+            feature as Feature<EditableGeometry>,
+            {
+                featureId: featureIndex,
+                onCommit: (updatedFeature) => {
+                    void editGeoJson(
+                        layer,
+                        updatedFeature,
                         this.settings,
+                        this.app,
+                        featureIndex,
                     );
-                    if (!this._isOpen || !this.display.map) return;
-                    if (result) {
-                        const [marker, _] = result;
-                        if (marker && marker instanceof FileMarker) {
-                            const menu = new Menu();
-                            menus.populateRouteToPoint(
-                                this,
-                                marker.location,
-                                menu,
-                                this.settings,
-                            );
-                            menu.showAtMouseEvent(ev.originalEvent);
-                        }
-                    }
-                });
-            });
-            routingSourcePopup.showAtPosition(ev.originalEvent);
-        });
-        this.display.routingControls?.updateControlsToState();
+                },
+            },
+        );
+        return true;
     }
 
     /**
-     * Removes all calculated floating route layers from the map and optionally
-     * clears the routing source marker as well.
+     * Enters GPU marker-drag mode to reposition `marker` on the WebGL canvas,
+     * persisting the new WGS84 coordinates back to its note via {@link moveFileMarker}.
      *
-     * @param alsoSource When `true`, also removes the routing source marker.
+     * @param marker Target `FileMarker` to reposition.
      */
-    clearAllRouting(alsoSource: boolean) {
-        if (this.display.map) {
-            for (const route of this.display.calculatedRoutes)
-                this.display.map.removeLayer(route);
-        }
-        this.display.calculatedRoutes = [];
-        if (alsoSource) this.setRoutingSource(null);
+    public startDraggingMarker(marker: FileMarker): void {
+        if (!this._isOpen || !this.drawController || !marker?.location) return;
+        this.closePopup();
+        this.closeClusterPicker();
+        this.drawController.startDraggingMarker(
+            marker.id,
+            marker.location,
+            (coord) => {
+                void moveFileMarker(marker, coord, this.settings, this.app);
+            },
+        );
     }
 
     /**
      * Updates `this.state.lock` and immediately applies the corresponding
-     * Leaflet interaction and control state via `applyLock()`.
+     * `MapEngine` interaction lock and zoom-control visibility.
      *
-     * @param lock Desired lock state (`true` to disable pan/zoom, `false` to enable).
+     * @param locked Desired lock state (`true` to disable pan/zoom, `false` to enable).
      */
-    setLock(lock: boolean) {
-        this.state.lock = lock;
+    public setLock(locked: boolean): void {
+        if (this.state) {
+            this.state.lock = locked;
+        }
         this.applyLock();
     }
 
     /**
-     * Adds Leaflet `+`/`-` zoom controls in the top-right corner when enabled
-     * by `viewSettings.showZoomButtons` and the map is not locked.
-     */
-    addZoomButtons() {
-        if (!this._isOpen || !this.display.map) return;
-        if (this.viewSettings.showZoomButtons && !this.state.lock) {
-            this.display.zoomControls = leaflet.control
-                .zoom({
-                    position: 'topright',
-                })
-                .addTo(this.display.map);
-        }
-    }
-
-    /**
-     * Synchronizes Leaflet pan/zoom interaction handlers, zoom buttons, and
-     * active pin-drop sessions with `this.state.lock`.
+     * Synchronizes `MapEngine.setLocked`, zoom/compass controls, and active pin-drop
+     * sessions with `this.state.lock`.
      *
-     * Invariant: views with `viewSettings.showLockButton === false` (e.g. full
-     * `MainMapView`) refuse to stay locked and automatically reset `lock` to
-     * `false`, preventing locked embedded states from locking a full view.
+     * Views with `viewSettings.showLockButton === false` refuse to stay locked.
      */
-    applyLock() {
-        if (!this._isOpen || !this.display.map) return;
-        // If the view does not support locking, refuse to lock.
-        // This is important if the MapState is taken from another view, e.g. Open is clicked in a locked embedded map
-        // to open it in a full Map View, which cannot be locked.
+    public applyLock(): void {
+        if (!this._isOpen || !this.engine || !this.state) return;
         if (this.state.lock && !this.viewSettings.showLockButton) {
             this.setLock(false);
             return;
         }
+        this.engine.setLocked(Boolean(this.state.lock));
         if (this.state.lock) {
             this.pinDropController?.closeAll();
-            this.display.map.dragging.disable();
-            this.display.map.touchZoom.disable();
-            this.display.map.doubleClickZoom.disable();
-            this.display.map.scrollWheelZoom.disable();
-            this.display.map.boxZoom.disable();
-            this.display.map.keyboard.disable();
-            if (this.display.zoomControls) {
-                this.display.zoomControls.remove();
-                this.display.zoomControls = null;
+            if (this.display.zoomCompassControl) {
+                this.engine.removeControl(this.display.zoomCompassControl);
+                this.display.zoomCompassControl = null;
             }
-        } else {
-            this.display.map.dragging.enable();
-            this.display.map.touchZoom.enable();
-            this.display.map.doubleClickZoom.enable();
-            this.display.map.scrollWheelZoom.enable();
-            this.display.map.boxZoom.enable();
-            this.display.map.keyboard.enable();
-            if (!this.display.zoomControls) this.addZoomButtons();
+        } else if (!this.display.zoomCompassControl) {
+            this.mountZoomCompassControl();
         }
     }
 
-    /**
-     * When `state.showLinks` is enabled, dims unrelated markers/edges and
-     * accentuates `markerToFocus`, its linked neighbor markers (or their visible
-     * cluster parents), and its connected edge polylines in O(deg(v)) time.
-     *
-     * @param markerToFocus Hovered or focused `BaseGeoLayer`.
-     */
-    startHoverHighlight(markerToFocus: BaseGeoLayer) {
-        if (!this.state.showLinks || !markerToFocus) return;
-        this.endHoverHighlight();
-        this.display.mapDiv?.addClass('mv-fade-active');
+    // ========================================================================
+    // Internal Pure-WebGL Initialization & Basemap Management
+    // ========================================================================
 
-        const markMarkerVisible = (fm: FileMarker) => {
-            const geoLayer = this.getGeoLayer(fm);
-            if (!geoLayer) return;
-            const parent =
-                this.display.clusterGroup?.getVisibleParent(geoLayer) ?? null;
-            const visibleLeafletMarker = parent || geoLayer;
-            const element = visibleLeafletMarker.getElement();
-            if (element && !this.display.highlightedElements.has(element)) {
-                element.addClass('mv-fade-marker-shown');
-                this.display.highlightedElements.add(element);
-            }
-        };
+    private getOwnerDocument(): Document {
+        const host = this.parentEl as HTMLElement & { doc?: Document };
+        if (host?.ownerDocument) return host.ownerDocument;
+        if (host?.doc) return host.doc;
+        if (typeof activeDocument !== 'undefined') return activeDocument;
+        return window.document;
+    }
 
-        if (markerToFocus instanceof FileMarker) {
-            markMarkerVisible(markerToFocus);
-            for (const edge of markerToFocus.edges) {
-                const neighbor =
-                    edge.marker1 === markerToFocus
-                        ? edge.marker2
-                        : edge.marker1;
-                if (neighbor) {
-                    markMarkerVisible(neighbor);
-                }
-                if (edge.polyline) {
-                    const edgeEl = edge.polyline.getElement();
-                    if (edgeEl) {
-                        edgeEl.addClass('mv-fade-edge-shown');
-                        this.display.highlightedEdges.add(edge.polyline);
-                    }
-                }
-            }
+    private getOwnerWindow(): Window {
+        return this.getOwnerDocument().defaultView ?? window;
+    }
+
+    private getMapContainerPixelSize(): { x: number; y: number } {
+        const el = this.display.mapDiv;
+        if (!el) return { x: 0, y: 0 };
+        return { x: el.clientWidth, y: el.clientHeight };
+    }
+
+    private resolvePendingMapReady(): void {
+        if (this.resolveMapReady) {
+            const resolve = this.resolveMapReady;
+            this.resolveMapReady = null;
+            resolve();
         }
     }
 
-    /**
-     * Removes link-fade CSS classes (`mv-fade-active`, `mv-fade-marker-shown`,
-     * `mv-fade-edge-shown`) in O(highlighted) time (O(1) when no highlight is active).
-     */
-    endHoverHighlight() {
-        const hadActive =
-            this.display.highlightedElements.size > 0 ||
-            this.display.highlightedEdges.size > 0 ||
-            Boolean(this.display.mapDiv?.hasClass('mv-fade-active'));
-        if (!hadActive) return;
+    private async createMap(): Promise<void> {
+        if (!this._isOpen || !this.display.mapDiv) return;
 
-        this.display.mapDiv?.removeClass('mv-fade-active');
-        for (const element of this.display.highlightedElements) {
-            element.removeClass('mv-fade-marker-shown');
-        }
-        this.display.highlightedElements.clear();
+        const isDark = this.isDarkMode(this.settings);
+        const initialSource = this.getMapSource(this.state);
+        const isEmbedded = Boolean(
+            this.viewSettings.embedded ??
+            this.viewSettings.viewTabType === 'mini',
+        );
+        const initialBundle = this.buildInitialBasemapBundleSync(
+            initialSource,
+            isDark,
+        );
+        const maxNativeZoom =
+            initialSource.maxZoom ?? consts.DEFAULT_MAX_TILE_ZOOM;
+        const effectiveMaxZoom = this.settings.letZoomBeyondMax
+            ? consts.MAX_ZOOM
+            : maxNativeZoom;
 
-        for (const polyline of this.display.highlightedEdges) {
-            polyline.getElement()?.removeClass('mv-fade-edge-shown');
-        }
-        this.display.highlightedEdges.clear();
-    }
+        this.mapReadyPromise = new Promise<void>((resolve) => {
+            this.resolveMapReady = resolve;
+        });
 
-    /**
-     * Creates an offline-capable `TileLayerOffline` whose `createTile` hook
-     * adds 1px seam overlap, tags tiles with `mv-offline` or `mv-online` CSS
-     * classes, and persists newly downloaded tiles when `settings.cacheAllTiles`
-     * is enabled.
-     *
-     * @param url Tile server URL template.
-     * @param options Leaflet `TileLayerOptions` (zoom limits, subdomains, attribution, error tile).
-     * @returns Configured `TileLayerOffline` instance.
-     */
-    createTileLayer(
-        url: string,
-        options: leaflet.TileLayerOptions,
-    ): TileLayerOffline {
-        const tileLayer = tileLayerOffline(url, options);
-        const originalCreateFunction = tileLayer.createTile.bind(tileLayer) as (
-            coords: leaflet.Coords,
-            done: leaflet.DoneCallback,
-        ) => HTMLElement;
-        // Override the tile creation function and add a class to denote for each
-        // tile if it is available offline or not
-        tileLayer.createTile = (
-            coords: leaflet.Coords,
-            done: leaflet.DoneCallback,
-        ): HTMLElement => {
-            const element = originalCreateFunction(coords, done);
-            const tileSize = tileLayer.getTileSize();
-            element.style.width = tileSize.x + 1 + 'px';
-            element.style.height = tileSize.y + 1 + 'px';
-            const key = tileLayer._getStorageKey(coords);
-            void hasTile(key)
-                .then((availableOffline) => {
-                    if (
-                        !this._isOpen ||
-                        !this.display.map ||
-                        this.display.tileLayer !== tileLayer
-                    )
-                        return;
-                    if (availableOffline) element.classList.add('mv-offline');
-                    else {
-                        element.classList.add('mv-online');
-                        if (this.settings.cacheAllTiles)
-                            void offlineTiles.saveDownloadedTile(
-                                element as HTMLImageElement,
-                                tileLayer,
-                                coords,
-                                this.display.map.getZoom(),
-                                this.display.offlineHelperCanvas,
-                            );
-                    }
-                })
-                .catch((err: unknown): void => {
-                    console.debug('Offline tile cache check failed:', err);
+        logDebug('map:open', 'Creating Pure-WebGL MapEngine instance', {
+            containerId: this.mapContainerId,
+            zoom: this.defaultState.mapZoom,
+            hasCenter: Boolean(this.defaultState.mapCenter),
+            chosenMapSource: this.state.chosenMapSource,
+            isEmbedded,
+        });
+
+        const engine = new MapEngine({
+            container: this.display.mapDiv,
+            id: `mv-map-${this.mapContainerId}`,
+            center: this.defaultState.mapCenter ?? new GeoLatLng(0, 0),
+            zoom: this.defaultState.mapZoom ?? 2,
+            minZoom: 1,
+            maxZoom: effectiveMaxZoom,
+            initialBasemap: initialBundle ?? undefined,
+            isEmbedded,
+            skipAnimations: Boolean(this.viewSettings.skipAnimations),
+            locked: Boolean(this.state.lock),
+            pool: getSharedWebGLContextPool(),
+            transformRequest: createOfflineTransformRequest(
+                Boolean(initialSource.offlineOnly),
+            ),
+            onError: (error: Error) => {
+                logError('map:webgl', 'MapEngine style/render error', {
+                    error: error.message,
+                    containerId: this.mapContainerId,
+                    sourceName: this.getMapSource().name,
                 });
-            return element;
+            },
+        });
+
+        this.engine = engine;
+        this.display.engine = engine;
+        this.display.map = engine;
+
+        this.createLoadAnimationDiv();
+
+        // Mark map ready once initial load/style.load settles (or immediately if loaded)
+        const markReady = () => {
+            this.resolvePendingMapReady();
         };
-        return tileLayer;
+        engine.on('load', markReady);
+        engine.on('style.load', markReady);
+        if (engine.getRawMap()?.isStyleLoaded?.()) {
+            markReady();
+        }
+
+        // Compose GPU overlay layers above mv-overlay-anchor
+        this.geojsonGpu = new GeoJsonGpuLayer(engine, {
+            labelTheme: isDark ? 'dark' : 'light',
+            ownerWindow: this.getOwnerWindow(),
+        });
+        this.display.geojsonGpu = this.geojsonGpu;
+        if (this.animatedFlowEnabled) {
+            this.geojsonGpu.setAnimatedFlowEnabled(true);
+        }
+
+        const clusterRadius =
+            this.settings.maxClusterRadiusPixels ??
+            DEFAULT_SETTINGS.maxClusterRadiusPixels;
+        this.markersGpu = new MarkerClusterGpuLayer(engine, {
+            clusterEnabled: clusterRadius > 0,
+            clusterRadius: clusterRadius > 0 ? clusterRadius : 40,
+            markerLabels: this.state.markerLabels || 'off',
+            darkMode: isDark,
+        });
+        this.display.markersGpu = this.markersGpu;
+
+        // Wire Pure-WebGL GPU Draw/Edit controller
+        this.drawController = new MapDrawController(engine, {
+            accentColor: this.editDrawAccentColor,
+            snapClosePx: this.editSnapDistancePx,
+            onCreate: (feature, shape) => {
+                this.handleDrawnFeatureCreated(feature, shape);
+            },
+            onModeChange: (mode, prevMode) => {
+                this.interaction?.setDrawMode(mode !== 'idle');
+                this.inDragMode = mode === 'drag-marker';
+                if (prevMode === 'fov' && mode === 'idle') {
+                    const tools = this.display.controls?.editModeTools;
+                    if (tools) {
+                        tools.fovDrawMode = false;
+                        tools.onFovDrawModeChange?.(false);
+                    }
+                }
+            },
+            onRequestEditMode: () => {
+                this.awaitingFeaturePickForEdit = true;
+                new Notice(
+                    'Click any GeoJSON feature to edit its vertices, or press Escape to cancel.',
+                );
+            },
+        });
+        this.display.drawController = this.drawController;
+
+        // Wire Pure-WebGL InteractionController (replaces DOM hover/click listeners + 500ms timer)
+        this.interaction = new InteractionController(engine, {
+            resolveClusterPreview: (clusterId, pointCount) =>
+                this.resolveClusterHoverPreview(clusterId, pointCount),
+            onHoverChange: (next, prev, meta) => {
+                this.handleHoverChange(next, prev, meta);
+            },
+            onClick: (target, meta) => {
+                this.handleMapClick(target, meta);
+            },
+            onContextMenu: (target, meta) => {
+                this.handleMapContextMenu(target, meta);
+            },
+            onCanvasLeave: () => {
+                this.handleCanvasLeave();
+            },
+            onSearchFocus: () => {
+                this.openSearch();
+            },
+            onLegendToggle: () => {
+                if (this.state) {
+                    this.highLevelSetViewState({
+                        showLegend: !this.state.showLegend,
+                    });
+                }
+            },
+            onDismiss: () => {
+                this.awaitingFeaturePickForEdit = false;
+                this.closeClusterPicker();
+                this.closePopup();
+                this.drawController?.cancel();
+            },
+        });
+        this.display.interaction = this.interaction;
+
+        // Wire MapEngine camera lifecycle events
+        engine.on('movestart', () => {
+            this.ongoingChanges += 1;
+            this.interaction?.hideClusterHoverTooltip();
+            this.closeClusterPicker();
+        });
+        engine.on('zoomstart', () => {
+            this.ongoingChanges += 1;
+            this.interaction?.hideClusterHoverTooltip();
+            this.closeClusterPicker();
+        });
+        engine.on('move', () => {
+            void this.display.popperInstance?.update();
+            void this.display.clusterPickerPopper?.update();
+        });
+        engine.on('moveend', () => {
+            this.ongoingChanges = Math.max(0, this.ongoingChanges - 1);
+            this.updateStateAfterMapChange({
+                mapZoom: engine.getZoom(),
+                mapCenter: engine.getCenter(),
+            });
+            this.doPostUpdateActions();
+        });
+        engine.on('zoomend', () => {
+            this.ongoingChanges = Math.max(0, this.ongoingChanges - 1);
+            this.updateStateAfterMapChange({
+                mapZoom: engine.getZoom(),
+                mapCenter: engine.getCenter(),
+            });
+            this.doPostUpdateActions();
+        });
+
+        // Mount Obsidian-native HUD controls
+        this.mountHudControls(engine);
+
+        // Attach PinDropController
+        if (this.pinDropController) {
+            this.pinDropController.destroy();
+        }
+        this.pinDropController = new PinDropController(
+            this.app,
+            this.plugin,
+            this.settings,
+            this,
+        );
+        this.pinDropController.attachToMap();
+
+        // Hydrate remote hybrid vector label overlay asynchronously if configured
+        this.activeBasemapKey = this.computeBasemapCacheKey(
+            initialSource,
+            isDark,
+        );
+        if (
+            initialSource.hybridLabelStyleUrl?.trim() &&
+            !initialSource.offlineOnly
+        ) {
+            void this.applyBasemapForState(this.state, true);
+        }
     }
 
-    /**
-     * Instantiates a styled `leaflet.LayerGroup` wrapping a `leaflet.GeoJSON` layer
-     * plus optional SVG flow arrowheads and arc edge labels for `marker`.
-     *
-     * Features receive per-feature Simplestyle v1.1.0 + Extended Cartographic styling,
-     * z-ordered pane placement (`mv-polygons`, `mv-lines`, `mv-geojson-points`),
-     * per-feature `GeoJsonFeatureHandle` popups, and index-preserving `pm:edit` write-back.
-     *
-     * @param marker Logical `GeoJsonLayer` to convert.
-     * @returns Configured `leaflet.LayerGroup` ready for `geojsonOverlayGroup`.
-     */
-    private newLeafletGeoJson(marker: GeoJsonLayer): leaflet.LayerGroup {
-        const filePath = marker.file?.path ?? marker.id;
+    private mountHudControls(engine: MapEngine): void {
+        if (this.viewSettings.showLockButton) {
+            this.display.lockControl = new LockControl(
+                { position: 'top-right' },
+                this,
+                this.app,
+                this.settings,
+            );
+            engine.addControl(this.display.lockControl, 'top-right');
+        }
+
+        if (this.viewSettings.showSearch) {
+            this.display.searchControls = new SearchControl(
+                { position: 'top-right' },
+                this,
+                this.app,
+                this.plugin,
+                this.settings,
+            );
+            engine.addControl(this.display.searchControls, 'top-right');
+        }
+
+        if (this.viewSettings.showRouting) {
+            this.display.routingControls = new RoutingControl(
+                { position: 'top-right' },
+                this,
+                this.app,
+                this.plugin,
+                this.settings,
+            );
+            engine.addControl(this.display.routingControls, 'top-right');
+        }
+
+        if (
+            this.viewSettings.showRealTimeButton &&
+            this.settings.supportRealTimeGeolocation
+        ) {
+            this.display.realTimeControls = new RealTimeControl(
+                { position: 'top-right' },
+                this,
+                this.app,
+                this.settings,
+            );
+            engine.addControl(this.display.realTimeControls, 'top-right');
+        }
+
+        if (this.viewSettings.showPinDropControls) {
+            if (this.settings.supportRealTimeGeolocation) {
+                this.display.gpsPinControl = new GpsPinDropControl(
+                    { position: 'top-right' },
+                    this,
+                );
+                engine.addControl(this.display.gpsPinControl, 'top-right');
+            }
+            this.display.thumbPinControl = new ThumbPinDropControl(
+                { position: 'top-right' },
+                this,
+            );
+            engine.addControl(this.display.thumbPinControl, 'top-right');
+        }
+
+        if (this.viewSettings.showEdit) {
+            this.display.editControl = new EditControl(
+                { position: 'top-right' },
+                this,
+                this.app,
+                this.settings,
+            );
+            engine.addControl(this.display.editControl, 'top-right');
+        }
+
+        this.display.fullscreenControl = new MvFullscreenControl({
+            targetElement: this.display.viewDiv,
+        });
+        engine.addControl(this.display.fullscreenControl, 'top-right');
+
+        this.mountZoomCompassControl();
+
+        this.display.scaleBarControl = new MvScaleBarControl({
+            unit: 'metric',
+            clickableToggleUnit: true,
+        });
+        engine.addControl(this.display.scaleBarControl, 'bottom-left');
+
+        if (
+            this.viewSettings.showView ||
+            this.viewSettings.viewTabType === 'regular'
+        ) {
+            this.display.basemapSwitcherControl =
+                new MvBasemapQuickSwitcherControl({
+                    sources: this.settings.mapSources,
+                    activeIndex: this.state?.chosenMapSource ?? 0,
+                    hybridOverlayOpacity: this.hybridOverlayOpacity,
+                    onSelectSource: (index) => {
+                        this.highLevelSetViewState({ chosenMapSource: index });
+                    },
+                    onHybridOpacityChange: (opacity) => {
+                        this.setHybridOverlayOpacity(opacity);
+                    },
+                });
+            engine.addControl(
+                this.display.basemapSwitcherControl,
+                'bottom-left',
+            );
+        }
+    }
+
+    private mountZoomCompassControl(): void {
+        if (!this._isOpen || !this.engine) return;
+        if (this.viewSettings.showZoomButtons && !this.state?.lock) {
+            this.display.zoomCompassControl = new MvZoomCompassControl({
+                showZoom: true,
+                showCompass: true,
+                showPitchToggle: true,
+                skipAnimations: Boolean(this.viewSettings.skipAnimations),
+            });
+            this.engine.addControl(
+                this.display.zoomCompassControl,
+                'bottom-right',
+            );
+        }
+    }
+
+    private teardownEngineStack(): void {
+        const engine = this.engine;
+        const removeCtrl = (ctrl: IControl | null) => {
+            if (ctrl && engine) {
+                try {
+                    engine.removeControl(ctrl);
+                } catch {
+                    // Ignore already-detached controls during teardown.
+                }
+            }
+        };
+
+        removeCtrl(this.display.legendControl);
+        this.display.legendControl = null;
+        removeCtrl(this.display.addFileControl);
+        this.display.addFileControl = null;
+        removeCtrl(this.display.editControl);
+        this.display.editControl = null;
+        removeCtrl(this.display.lockControl);
+        this.display.lockControl = null;
+        removeCtrl(this.display.searchControls);
+        this.display.searchControls = null;
+        removeCtrl(this.display.routingControls);
+        this.display.routingControls = null;
+        removeCtrl(this.display.realTimeControls);
+        this.display.realTimeControls = null;
+        removeCtrl(this.display.gpsPinControl);
+        this.display.gpsPinControl = null;
+        removeCtrl(this.display.thumbPinControl);
+        this.display.thumbPinControl = null;
+        removeCtrl(this.display.zoomCompassControl);
+        this.display.zoomCompassControl = null;
+        removeCtrl(this.display.fullscreenControl);
+        this.display.fullscreenControl = null;
+        removeCtrl(this.display.scaleBarControl);
+        this.display.scaleBarControl = null;
+        removeCtrl(this.display.basemapSwitcherControl);
+        this.display.basemapSwitcherControl = null;
+
+        this.drawController?.dispose();
+        this.drawController = null;
+        this.display.drawController = null;
+
+        this.interaction?.dispose();
+        this.interaction = null;
+        this.display.interaction = null;
+
+        this.markersGpu?.dispose();
+        this.markersGpu = null;
+        this.display.markersGpu = null;
+
+        this.geojsonGpu?.dispose();
+        this.geojsonGpu = null;
+        this.display.geojsonGpu = null;
+
+        if (this.engine) {
+            this.engine.destroy();
+            this.engine = null;
+        }
+        this.display.engine = null;
+        this.display.map = null;
+        this.activeBasemapKey = '';
+    }
+
+    private computeBasemapCacheKey(
+        source: TileSource,
+        isDark: boolean,
+    ): string {
+        return [
+            source.name,
+            source.type ?? 'raster',
+            source.urlLight ?? '',
+            source.urlDark ?? '',
+            source.hybridLabelStyleUrl ?? '',
+            source.vectorFlavor ?? '',
+            source.localGlyphsPath ?? '',
+            String(Boolean(source.offlineOnly)),
+            String(Boolean(this.settings.cacheAllTiles)),
+            String(isDark),
+        ].join('|');
+    }
+
+    private prepareBasemapBundleOptions(source: TileSource, isDark: boolean) {
+        const sourceType = getMapSourceType(source);
+        const offlineOnly = Boolean(source.offlineOnly);
+        const effectiveUrl =
+            isDark && source.urlDark?.trim()
+                ? source.urlDark.trim()
+                : (source.urlLight ?? '').trim();
+
+        let pmtilesUrl: string | undefined;
+        let glyphsProtocolTemplate: string | undefined;
+        let useOfflineProtocol = false;
+        let offlineSourceKey: string | undefined;
+        let subdomains: string[] | undefined;
+
+        if (sourceType === 'pmtiles' && effectiveUrl) {
+            pmtilesUrl = registerPMTilesArchive(
+                effectiveUrl,
+                this.app,
+                source.offlineOnly ?? true,
+            );
+            if (source.localGlyphsPath?.trim()) {
+                glyphsProtocolTemplate = registerLocalGlyphRootTemplate(
+                    source.localGlyphsPath.trim(),
+                    this.app,
+                );
+            }
+        } else if (sourceType === 'raster' && effectiveUrl) {
+            subdomains = getTileSubdomains(effectiveUrl);
+            const registered = registerOfflineTileSource({
+                urlTemplate: effectiveUrl,
+                subdomains,
+                offlineOnly,
+                cacheAllTiles: Boolean(this.settings.cacheAllTiles),
+            });
+            useOfflineProtocol = true;
+            offlineSourceKey = registered.sourceKey;
+        }
+
+        return {
+            pmtilesUrl,
+            glyphsProtocolTemplate,
+            useOfflineProtocol,
+            offlineSourceKey,
+            offlineOnly,
+            hybridOverlayOpacity: this.hybridOverlayOpacity,
+            subdomains,
+        };
+    }
+
+    private buildInitialBasemapBundleSync(
+        source: TileSource,
+        isDark: boolean,
+    ): BasemapLayerBundle | null {
+        try {
+            const opts = this.prepareBasemapBundleOptions(source, isDark);
+            const bundle = buildPersistentBasemapBundle(source, isDark, opts);
+            const maxNative = source.maxZoom ?? consts.DEFAULT_MAX_TILE_ZOOM;
+            bundle.maxZoom = this.settings.letZoomBeyondMax
+                ? consts.MAX_ZOOM
+                : maxNative;
+            return bundle;
+        } catch (err) {
+            logWarn(
+                'map:basemap',
+                'Failed to build initial basemap bundle synchronously',
+                { sourceName: source.name, error: String(err) },
+            );
+            return null;
+        }
+    }
+
+    private async applyBasemapForState(
+        state: MapState,
+        force: boolean,
+    ): Promise<void> {
+        if (!this._isOpen || !this.engine) return;
+        const source = this.getMapSource(state);
+        const isDark = this.isDarkMode(this.settings);
+        const key = this.computeBasemapCacheKey(source, isDark);
+        if (!force && key === this.activeBasemapKey) return;
+
+        const seq = ++this.basemapRequestSeq;
+        this.activeBasemapKey = key;
+
+        try {
+            const opts = this.prepareBasemapBundleOptions(source, isDark);
+            const bundle = await resolvePersistentBasemapBundle(
+                source,
+                isDark,
+                opts,
+            );
+            if (
+                !this._isOpen ||
+                !this.engine ||
+                seq !== this.basemapRequestSeq
+            ) {
+                return;
+            }
+            const maxNative = source.maxZoom ?? consts.DEFAULT_MAX_TILE_ZOOM;
+            bundle.maxZoom = this.settings.letZoomBeyondMax
+                ? consts.MAX_ZOOM
+                : maxNative;
+            this.engine.setBasemap(bundle);
+            this.display.basemapSwitcherControl?.setSources(
+                this.settings.mapSources,
+                state.chosenMapSource ?? 0,
+            );
+        } catch (err) {
+            logError('map:basemap', 'Failed to switch basemap bundle', {
+                error: err instanceof Error ? err.message : String(err),
+                containerId: this.mapContainerId,
+                sourceName: source.name,
+            });
+        }
+    }
+
+    // ========================================================================
+    // Internal GPU Data Assembly (GeoJSON, Markers, Links, Routes)
+    // ========================================================================
+
+    private getActiveGeoJsonLayers(): GeoJsonLayer[] {
+        const list: GeoJsonLayer[] = [];
+        for (const layer of this.display.layers.layers) {
+            if (layer instanceof GeoJsonLayer) list.push(layer);
+        }
+        return list;
+    }
+
+    private getActiveFileMarkers(): FileMarker[] {
+        const list: FileMarker[] = [];
+        for (const layer of this.display.layers.layers) {
+            if (layer instanceof FileMarker) list.push(layer);
+        }
+        return list;
+    }
+
+    private syncGeoJsonLayersToGpu(
+        geoJsonLayers: readonly GeoJsonLayer[],
+        fileMarkers: readonly FileMarker[],
+    ): void {
+        if (!this.geojsonGpu) return;
+
         const hiddenSet = new Set(this.state?.hiddenLayers ?? []);
-        const hideGeoJsonPoints = Boolean(this.state?.hideGeoJsonPoints);
-        const opacityMultiplier = this.state?.layerOpacities?.[filePath] ?? 1;
+        const hidePoints = Boolean(this.state?.hideGeoJsonPoints);
+        const showCameraFovs = Boolean(this.state?.showCameraFovs);
 
         let activeQuery: Query | null = null;
         if (this.state?.query && this.state.query.trim().length > 0) {
@@ -4004,462 +3048,1213 @@ export class MapContainer {
             }
         }
 
-        // Map feature object references back to their exact index in marker.geojson.features
-        // so filtering hidden features never shifts pm:edit splice indices!
-        const featureIndexMap = new Map<Feature<Geometry>, number>();
-        if (
-            marker.geojson?.type === 'FeatureCollection' &&
-            Array.isArray(marker.geojson.features)
-        ) {
-            marker.geojson.features.forEach((feat, idx) => {
-                if (feat) featureIndexMap.set(feat, idx);
-            });
-        } else if (marker.geojson?.type === 'Feature') {
-            featureIndexMap.set(marker.geojson, 0);
+        const orderIndexMap = new Map<string, number>();
+        for (let i = 0; i < this.layerOrderOverride.length; i++) {
+            orderIndexMap.set(this.layerOrderOverride[i], i);
         }
 
-        const vertexCount = countGeoJsonVertices(marker.geojson);
-        const smoothFactor = computeAdaptiveSmoothFactor(vertexCount);
+        const inputs: GeoJsonGpuInput[] = [];
+        for (let i = 0; i < geoJsonLayers.length; i++) {
+            const layer = geoJsonLayers[i];
+            const filePath = layer.file?.path ?? layer.id;
+            const visible = this.layerVisibilityOverrides.has(layer.id)
+                ? Boolean(this.layerVisibilityOverrides.get(layer.id))
+                : !hiddenSet.has(filePath);
+            const opacityMultiplier =
+                this.state?.layerOpacities?.[filePath] ?? 1;
+            const explicitOverride = this.layerStyleOverrides.get(layer.id);
 
-        const registerPatternUrl = (
-            cfg: Parameters<SvgPatternRegistry['registerPattern']>[0],
-        ) => {
-            // Register on both Canvas renderer (native hatch fill) and SvgPatternRegistry
-            // (legend swatches / Geoman SVG edit mode).
-            const canvasUrl =
-                this.display.cartographicRenderer?.registerPattern(cfg) ?? null;
-            const svgUrl =
-                this.display.patternRegistry?.registerPattern(cfg) ?? null;
-            return svgUrl ?? canvasUrl;
-        };
-
-        // Memoize resolved feature styles per Feature so we resolve once per visible feature
-        const resolvedStyleCache = new Map<
-            Feature<Geometry>,
-            ResolvedFeatureStyle
-        >();
-        const resolveStyle = (feature: Feature<Geometry> | undefined) => {
-            if (feature) {
-                const cached = resolvedStyleCache.get(feature);
-                if (cached) return cached;
-            }
-            const resolved = resolveFeatureStyle(feature, {
-                fallbackPathOptions: marker.pathOptions,
+            const styleOverride: GeoJsonGpuStyleOverride = {
+                strokeColor: layer.pathOptions?.color,
+                fillColor: layer.pathOptions?.fillColor,
+                strokeOpacity: layer.pathOptions?.opacity,
                 opacityMultiplier,
-                registerPatternUrl,
-            });
-            if (feature) resolvedStyleCache.set(feature, resolved);
-            return resolved;
-        };
-
-        const wrapperGroup = leaflet.layerGroup();
-        const flowEntryKeys: string[] = [];
-        const clusteredPoints: leaflet.Layer[] = [];
-
-        const flattenLatLngLines = (
-            raw: leaflet.LatLng[] | leaflet.LatLng[][] | leaflet.LatLng[][][],
-        ): leaflet.LatLng[][] => {
-            if (!Array.isArray(raw) || raw.length === 0) return [];
-            const first = raw[0];
-            if (first instanceof leaflet.LatLng) {
-                return [raw as leaflet.LatLng[]];
-            }
-            const out: leaflet.LatLng[][] = [];
-            for (const item of raw as Array<
-                leaflet.LatLng[] | leaflet.LatLng[][]
-            >) {
-                out.push(...flattenLatLngLines(item));
-            }
-            return out;
-        };
-
-        const bindEditHandler = (
-            targetLayer: leaflet.Layer,
-            feature: Feature<Geometry>,
-            featureIndex: number,
-            parentFeatureGroup?: leaflet.LayerGroup,
-        ) => {
-            const tagged = targetLayer as leaflet.Layer & {
-                _mvFeatureIndex?: number;
-                _mvParentFeatureGroup?: leaflet.LayerGroup;
-                _mvEditBound?: boolean;
+                hiddenSubGroups: hiddenSet,
+                hidePoints,
+                hideFov: !showCameraFovs,
+                showFovMidpointBadges: showCameraFovs,
+                ...explicitOverride,
             };
-            tagged._mvFeatureIndex = featureIndex;
-            if (parentFeatureGroup) {
-                tagged._mvParentFeatureGroup = parentFeatureGroup;
-            }
-            if (tagged._mvEditBound) return;
-            tagged._mvEditBound = true;
 
-            targetLayer.on(
-                'pm:edit',
-                (e: {
-                    shape?: leaflet.PM.SUPPORTED_SHAPES;
-                    layer: leaflet.Layer;
-                }) => {
-                    const editedLayer = e.layer as leaflet.Layer & {
-                        _mvFeatureIndex?: number;
-                        _mvParentFeatureGroup?: leaflet.LayerGroup;
-                    };
-                    const idx = editedLayer._mvFeatureIndex;
-                    if (typeof idx !== 'number') {
-                        new Notice(
-                            'Cannot safely determine feature index for edit; changes were not saved.',
-                        );
-                        return;
+            let payload: GeoJSON | null | undefined = layer.geojson;
+            if (activeQuery && payload) {
+                const fc = normalizeToFeatureCollection(payload);
+                const kept: Feature<Geometry>[] = [];
+                for (let fIdx = 0; fIdx < fc.features.length; fIdx++) {
+                    const feat = fc.features[fIdx];
+                    if (
+                        feat &&
+                        hasRenderableFiniteGeometry(feat.geometry) &&
+                        activeQuery.testLayer(layer, feat)
+                    ) {
+                        kept.push({
+                            ...feat,
+                            properties: {
+                                ...(feat.properties ?? {}),
+                                _mvOrigFeatureIndex: fIdx,
+                            },
+                        });
                     }
-                    const reconstructed = reconstructEditedFeature(
-                        editedLayer,
-                        feature,
-                        editedLayer._mvParentFeatureGroup,
-                    );
-                    if (!reconstructed) {
-                        new Notice(
-                            'Edit discarded: cannot safely save changes to this complex GeoJSON geometry.',
-                        );
-                        return;
-                    }
-                    void editGeoJson(
-                        marker,
-                        reconstructed,
-                        this.settings,
-                        this.app,
-                        idx,
+                }
+                payload = {
+                    type: 'FeatureCollection',
+                    features: kept,
+                };
+            }
+
+            inputs.push({
+                layerId: layer.id,
+                filePath,
+                geojson: payload,
+                visible,
+                zOrder: orderIndexMap.get(layer.id) ?? i,
+                styleOverride,
+            });
+        }
+
+        // Synthesize virtual FOV features for frontmatter-annotated Markdown notes
+        if (showCameraFovs) {
+            const noteFovFeatures: Feature<Point>[] = [];
+            const seenNotePaths = new Set<string>();
+            for (const marker of fileMarkers) {
+                if (!marker.location || marker.fileLocation !== undefined) {
+                    continue;
+                }
+                const notePath = marker.file?.path;
+                if (!notePath || seenNotePaths.has(notePath)) continue;
+                const fm = this.app.metadataCache.getFileCache(marker.file)
+                    ?.frontmatter as Record<string, unknown> | undefined;
+                const spec = extractFovSpecFromProperties(fm);
+                if (spec) {
+                    seenNotePaths.add(notePath);
+                    noteFovFeatures.push({
+                        type: 'Feature',
+                        geometry: {
+                            type: 'Point',
+                            coordinates: marker.location.toLngLat(),
+                        },
+                        properties: {
+                            ...(fm ?? {}),
+                            name: marker.name,
+                            'marker-shape': 'none',
+                        },
+                    });
+                }
+            }
+            if (noteFovFeatures.length > 0) {
+                inputs.push({
+                    layerId: NOTE_FOV_VIRTUAL_LAYER_ID,
+                    filePath: NOTE_FOV_VIRTUAL_LAYER_ID,
+                    geojson: {
+                        type: 'FeatureCollection',
+                        features: noteFovFeatures,
+                    },
+                    visible: true,
+                    zOrder: inputs.length + 1000,
+                    styleOverride: {
+                        hidePoints: true,
+                        hideFov: false,
+                        showFovMidpointBadges: true,
+                    },
+                });
+            }
+        }
+
+        this.geojsonGpu.syncLayers(inputs);
+    }
+
+    private fileMarkerToGpuInput(marker: FileMarker): GpuMarkerInput {
+        const title =
+            marker.extraName ||
+            marker.file?.basename ||
+            marker.file?.name ||
+            'Marker';
+        const subtitle =
+            marker.inlineNote || extractParentFolder(marker.file?.path);
+        return {
+            id: marker.id,
+            location: marker.location,
+            title,
+            subtitle,
+            tags: marker.tags.length > 0 ? marker.tags : undefined,
+            icon: marker.toPinSpriteSpec(),
+            opacity: marker.opacity,
+            label: marker.name,
+            draggable: Boolean(this.state?.editMode),
+            data: marker,
+        };
+    }
+
+    private floatingMarkerToGpuInput(
+        marker: FloatingMarker,
+    ): GpuMarkerInput | null {
+        if (!marker.location || !GeoLatLng.isFinite(marker.location)) {
+            return null;
+        }
+        return {
+            id:
+                marker.id ||
+                `floating:${marker.location.lat},${marker.location.lng}`,
+            location: marker.location,
+            title: marker.header || marker.name || 'Pin',
+            subtitle: marker.description || undefined,
+            icon: toPinSpriteSpec(marker.iconOptions, marker.badgeOptions),
+            opacity: 1,
+            data: marker,
+        };
+    }
+
+    private buildGpuLinksFromMarkers(
+        fileMarkers: readonly FileMarker[],
+    ): GpuLinkEdgeInput[] {
+        if (!this.state?.showLinks) return [];
+        const links: GpuLinkEdgeInput[] = [];
+        const seen = new Set<string>();
+        const color = this.state.linkColor || '#64748b';
+
+        for (const marker of fileMarkers) {
+            for (const edge of marker.edges) {
+                if (seen.has(edge.id)) continue;
+                seen.add(edge.id);
+                links.push({
+                    id: edge.id,
+                    fromId: edge.fromId,
+                    toId: edge.toId,
+                    from: edge.marker1.location,
+                    to: edge.marker2.location,
+                    color,
+                    width: 1.6,
+                    opacity: 0.78,
+                });
+            }
+        }
+        return links;
+    }
+
+    private buildOrderRoutesFromMarkers(
+        fileMarkers: readonly FileMarker[],
+    ): GpuRouteInput[] {
+        if (!this.state?.connectOrder) return [];
+        const byFile = new Map<string, FileMarker[]>();
+        for (const marker of fileMarkers) {
+            if (marker.file && marker.fileLine !== undefined) {
+                const bucket = byFile.get(marker.file.path) ?? [];
+                bucket.push(marker);
+                byFile.set(marker.file.path, bucket);
+            }
+        }
+        const routes: GpuRouteInput[] = [];
+        const color = this.state.linkColor || '#2563eb';
+        for (const [filePath, list] of byFile.entries()) {
+            if (list.length < 2) continue;
+            list.sort(
+                (a, b) =>
+                    (a.fileLine ?? 0) - (b.fileLine ?? 0) ||
+                    (a.fileLocation ?? 0) - (b.fileLocation ?? 0),
+            );
+            routes.push({
+                id: `order:${filePath}`,
+                coordinates: list.map((m) => m.location),
+                color,
+                width: 3,
+                opacity: 0.72,
+            });
+        }
+        return routes;
+    }
+
+    private syncCalculatedRoutesToGpu(): void {
+        if (!this.markersGpu) return;
+        const allRoutes: GpuRouteInput[] = [];
+        for (let i = 0; i < this.display.calculatedRoutes.length; i++) {
+            const fp = this.display.calculatedRoutes[i];
+            const prefix = fp.id || `mv-calc-route-${i}`;
+            allRoutes.push(...buildGpuRoutesFromFloatingPath(fp, prefix));
+        }
+        this.markersGpu.setCalculatedRoutes(allRoutes);
+    }
+
+    private syncSpecialPinsToGpu(): void {
+        if (!this.markersGpu) return;
+        if (this.display.searchResult?.location) {
+            this.markersGpu.setSearchPin(
+                this.display.searchResult.location,
+                this.display.searchResult.header,
+            );
+        }
+        if (this.display.routingSource?.location) {
+            this.markersGpu.setRoutingOriginPin(
+                this.display.routingSource.location,
+                this.display.routingSource.header,
+            );
+        }
+    }
+
+    // ========================================================================
+    // Interactive Hit-Testing, Popups, Elevation Scrubbing & Cluster Picker
+    // ========================================================================
+
+    private initPopupHost(): void {
+        if (!this.display.viewDiv) return;
+        const popupDiv = this.display.viewDiv.createDiv();
+        popupDiv.addClasses([
+            'mv-marker-popup-container',
+            'popover',
+            'hover-popup',
+        ]);
+        this.display.popupDiv = popupDiv;
+
+        this.popupMouseEnterListener = () => {
+            this.isPointerOverPopup = true;
+            this.clearHoverCloseTimer();
+        };
+        this.popupMouseLeaveListener = () => {
+            this.isPointerOverPopup = false;
+            if (!this.popupPinned && !utils.isMobile(this.app)) {
+                this.scheduleHoverPopupClose();
+            }
+        };
+        popupDiv.addEventListener('mouseenter', this.popupMouseEnterListener);
+        popupDiv.addEventListener('mouseleave', this.popupMouseLeaveListener);
+
+        if (!utils.isMobile(this.app)) {
+            const dummyAnchor = this.display.viewDiv.createDiv('mv-hidden');
+            this.display.popperInstance = createPopper(dummyAnchor, popupDiv, {
+                placement: 'top',
+                modifiers: [
+                    {
+                        name: 'flip',
+                        options: {
+                            fallbackPlacements: ['bottom', 'right', 'left'],
+                        },
+                    },
+                    {
+                        name: 'preventOverflow',
+                        options: {
+                            boundary: this.display.viewDiv,
+                            padding: 8,
+                        },
+                    },
+                    {
+                        name: 'offset',
+                        options: { offset: [0, 10] },
+                    },
+                ],
+            });
+        }
+    }
+
+    private destroyPopupHost(): void {
+        if (this.display.popupDiv) {
+            if (this.popupMouseEnterListener) {
+                this.display.popupDiv.removeEventListener(
+                    'mouseenter',
+                    this.popupMouseEnterListener,
+                );
+            }
+            if (this.popupMouseLeaveListener) {
+                this.display.popupDiv.removeEventListener(
+                    'mouseleave',
+                    this.popupMouseLeaveListener,
+                );
+            }
+        }
+        this.popupMouseEnterListener = null;
+        this.popupMouseLeaveListener = null;
+        this.isPointerOverPopup = false;
+
+        if (this.display.popperInstance) {
+            this.display.popperInstance.destroy();
+            this.display.popperInstance = null;
+        }
+    }
+
+    private clearHoverCloseTimer(): void {
+        if (this.hoverCloseTimer !== null) {
+            this.getOwnerWindow().clearTimeout(this.hoverCloseTimer);
+            this.hoverCloseTimer = null;
+        }
+    }
+
+    private scheduleHoverPopupClose(): void {
+        this.clearHoverCloseTimer();
+        this.hoverCloseTimer = this.getOwnerWindow().setTimeout(() => {
+            this.hoverCloseTimer = null;
+            if (!this.popupPinned && !this.isPointerOverPopup) {
+                this.closeMarkerPopup(false);
+            }
+        }, HOVER_POPUP_CLOSE_DELAY_MS);
+    }
+
+    private resolveCoordForLayer(
+        layer: BaseGeoLayer,
+        override?: LatLngInput,
+    ): GeoLatLng | null {
+        if (override && GeoLatLng.isFinite(override)) {
+            return toGeoLatLng(override);
+        }
+        if (layer instanceof FileMarker || layer instanceof FloatingMarker) {
+            return layer.location ? layer.location.clone() : null;
+        }
+        if (layer instanceof GeoJsonFeatureHandle) {
+            if (layer.location) return layer.location.clone();
+            const first = extractFirstFiniteGeoJsonCoord(
+                layer.feature?.geometry,
+            );
+            if (first) return first;
+        }
+        const bounds = layer.getBounds();
+        if (bounds && bounds.isValid()) {
+            return bounds.getCenter();
+        }
+        return this.getMapCenter();
+    }
+
+    private resolveGeoJsonFeatureHandle(
+        featureKey: string,
+        fallbackCoord?: GeoLatLng,
+    ): GeoJsonFeatureHandle | null {
+        const record = this.geojsonGpu?.getFeatureByKey(featureKey);
+        if (!record) return null;
+        const parent = this.display.layers.get(record.layerId);
+        if (!parent || !(parent instanceof GeoJsonLayer)) return null;
+
+        const props = (record.feature?.properties ?? {}) as Record<
+            string,
+            unknown
+        >;
+        const origIdx =
+            typeof props._mvOrigFeatureIndex === 'number' &&
+            Number.isInteger(props._mvOrigFeatureIndex)
+                ? props._mvOrigFeatureIndex
+                : record.featureIndex;
+
+        const lazyAnchor = (): GeoLatLng | null => {
+            if (fallbackCoord && GeoLatLng.isFinite(fallbackCoord)) {
+                return fallbackCoord.clone();
+            }
+            const b = computeGeoJsonBounds(record.feature);
+            if (b && b.isValid()) return b.getCenter();
+            return extractFirstFiniteGeoJsonCoord(record.feature?.geometry);
+        };
+
+        return new GeoJsonFeatureHandle(
+            parent,
+            record.feature,
+            origIdx,
+            lazyAnchor,
+            record.resolvedStyle,
+        );
+    }
+
+    private showMarkerPopup(
+        layer: BaseGeoLayer,
+        coord: GeoLatLng,
+        pinned: boolean,
+    ): void {
+        if (
+            this.inDragMode ||
+            !this._isOpen ||
+            !this.engine ||
+            !this.display.popupDiv
+        ) {
+            return;
+        }
+        this.clearHoverCloseTimer();
+        this.closeMarkerPopup(true);
+        this.popupPinned = pinned;
+        this.display.popupLayer = layer;
+
+        const component = mount(MarkerPopup, {
+            target: this.display.popupDiv,
+            props: {
+                plugin: this.plugin,
+                app: this.app,
+                settings: this.settings,
+                view: this,
+                layer,
+                onOpenMenu: (ev: MouseEvent) => {
+                    this.openLayerContextMenu(layer, coord, ev);
+                },
+                doClose: () => {
+                    this.closeMarkerPopup(true);
+                },
+                onScrubCoord: (
+                    scrubCoord: { lat: number; lng: number } | null,
+                ) => {
+                    this.markersGpu?.setElevationScrubCoord(
+                        scrubCoord
+                            ? geoLatLng(scrubCoord.lat, scrubCoord.lng)
+                            : null,
                     );
                 },
-            );
-        };
-
-        let skippedMalformedCount = 0;
-        const geoJsonLayer = leaflet.geoJSON(marker.geojson, {
-            filter: (feature: Feature<Geometry>) => {
-                if (!hasRenderableFiniteGeometry(feature?.geometry)) {
-                    skippedMalformedCount++;
-                    return false;
-                }
-                // Use lightweight extractFeatureGroup() here so hidden features never register SVG patterns
-                const groupKey = extractFeatureGroup(feature);
-                if (
-                    isFeatureHiddenByState(
-                        filePath,
-                        groupKey,
-                        feature?.geometry?.type,
-                        hiddenSet,
-                        hideGeoJsonPoints,
-                    )
-                ) {
-                    return false;
-                }
-                if (activeQuery && !activeQuery.testLayer(marker, feature)) {
-                    return false;
-                }
-                return true;
-            },
-            style: (feature: Feature<Geometry>) => {
-                // Never return path styles for Point/MultiPoint: Leaflet's L.GeoJSON calls
-                // setStyle() on pointToLayer CircleMarkers, which would otherwise clobber
-                // `dot` fillOpacity and make `none` markers visible/interactive!
-                const gType = feature?.geometry?.type;
-                if (gType === 'Point' || gType === 'MultiPoint') {
-                    return {};
-                }
-                const resolved = resolveStyle(feature);
-                const sharedRenderer = this.display.cartographicRenderer;
-                const pathOpts: CartographicPathOptions = {
-                    ...resolved.pathOptions,
-                    smoothFactor,
-                    _mvDrawOrder: resolveDrawOrderForPane(resolved.pane),
-                    ...(sharedRenderer ? { renderer: sharedRenderer } : {}),
-                    ...(resolved.pattern
-                        ? { _mvPattern: resolved.pattern }
-                        : {}),
-                };
-                return pathOpts;
-            },
-            onEachFeature: (
-                feature: Feature<Geometry>,
-                layer: leaflet.Layer,
-            ) => {
-                const featureIndex = featureIndexMap.get(feature);
-                if (featureIndex === undefined) return;
-                const resolved = resolveStyle(feature);
-                const gType = feature?.geometry?.type;
-
-                // Propagate _mvFeatureIndex & edit handler to MultiPoint / GeometryCollection children
-                if (
-                    (gType === 'MultiPoint' ||
-                        gType === 'GeometryCollection') &&
-                    layer instanceof leaflet.LayerGroup
-                ) {
-                    const bindChildren = (group: leaflet.LayerGroup) => {
-                        group.eachLayer((child) => {
-                            if (child instanceof leaflet.LayerGroup) {
-                                bindChildren(child);
-                            } else {
-                                bindEditHandler(
-                                    child,
-                                    feature,
-                                    featureIndex,
-                                    layer,
-                                );
-                            }
-                        });
-                    };
-                    bindChildren(layer);
-                }
-
-                // Point and MultiPoint features bind popups inside pointToLayer below
-                if (gType !== 'Point' && gType !== 'MultiPoint') {
-                    // Resolve feature anchor lazily on first read so mounting 100k-vertex
-                    // MultiPolygons never burns main-thread time calling getBounds() eagerly.
-                    const resolveLazyAnchor = (): leaflet.LatLng | null => {
-                        if (
-                            'getBounds' in layer &&
-                            typeof (layer as leaflet.Polygon).getBounds ===
-                                'function'
-                        ) {
-                            const b = (layer as leaflet.Polygon).getBounds();
-                            if (b?.isValid()) return b.getCenter();
-                        }
-                        return extractFirstFiniteGeoJsonCoord(
-                            feature?.geometry,
-                        );
-                    };
-                    const handle = new GeoJsonFeatureHandle(
-                        marker,
-                        feature,
-                        featureIndex,
-                        resolveLazyAnchor,
-                        resolved,
-                    );
-                    if (resolved.interactive) {
-                        this.addPopupHandlingEvents(layer, handle, 'mouse');
-                        layer.on(
-                            'contextmenu',
-                            (event: leaflet.LeafletMouseEvent) => {
-                                const menu = new Menu();
-                                menus.addPathContextMenuItems(
-                                    menu,
-                                    marker,
-                                    layer,
-                                    event.originalEvent,
-                                    this,
-                                    this.settings,
-                                    this.app,
-                                    this.plugin,
-                                );
-                                menu.showAtPosition(event.originalEvent);
-                            },
-                        );
-                    }
-                    if (gType !== 'GeometryCollection') {
-                        bindEditHandler(layer, feature, featureIndex);
-                    }
-
-                    if (layer instanceof leaflet.Polyline) {
-                        const lines = flattenLatLngLines(layer.getLatLngs());
-                        if (
-                            resolved.flow &&
-                            lines.length > 0 &&
-                            this.display.flowArrowManager
-                        ) {
-                            const entryKey = `${marker.id}#f${featureIndex}`;
-                            this.display.flowArrowManager.register(
-                                entryKey,
-                                lines,
-                                resolved.flow,
-                            );
-                            flowEntryKeys.push(entryKey);
-                        }
-                        if (resolved.edgeLabel && lines.length > 0) {
-                            const labelMarker = createEdgeLabelMarker(
-                                lines[0],
-                                resolved.edgeLabel,
-                                resolved.edgeLabelPosition,
-                                resolved.strokeColor,
-                            );
-                            if (labelMarker) {
-                                wrapperGroup.addLayer(labelMarker);
-                            }
-                        }
-                    }
-                }
-            },
-            pointToLayer: (
-                feature: Feature<Point, Record<string, unknown>>,
-                latlng: leaflet.LatLng,
-            ) => {
-                const featureIndex = featureIndexMap.get(feature);
-                const resolved = resolveStyle(feature);
-                const pointRenderer =
-                    this.display.cartographicRenderer ?? undefined;
-                const pointLayer = createGeoJsonPointLayer(
-                    latlng,
-                    resolved,
-                    this.plugin.iconFactory,
-                    pointRenderer,
-                );
-                if (featureIndex !== undefined) {
-                    (
-                        pointLayer as leaflet.Layer & {
-                            _mvFeatureIndex?: number;
-                        }
-                    )._mvFeatureIndex = featureIndex;
-                }
-
-                const handle = new GeoJsonFeatureHandle(
-                    marker,
-                    feature,
-                    featureIndex ?? 0,
-                    latlng,
-                    resolved,
-                );
-                (pointLayer as TaggedLeafletLayer)._mvLayer = handle;
-
-                if (resolved.markerShape !== 'none' && resolved.interactive) {
-                    this.addPopupHandlingEvents(
-                        pointLayer,
-                        handle,
-                        pointLayer instanceof leaflet.Marker
-                            ? 'element'
-                            : 'mouse',
-                    );
-                    pointLayer.on(
-                        'contextmenu',
-                        (event: leaflet.LeafletMouseEvent) => {
-                            const menu = new Menu();
-                            menus.addPathContextMenuItems(
-                                menu,
-                                marker,
-                                pointLayer,
-                                event.originalEvent,
-                                this,
-                                this.settings,
-                                this.app,
-                                this.plugin,
-                            );
-                            menu.showAtPosition(event.originalEvent);
-                        },
-                    );
-                }
-
-                if (
-                    resolved.markerLabel &&
-                    (resolved.labelAlways ||
-                        (this.state.markerLabels &&
-                            this.state.markerLabels !== 'off'))
-                ) {
-                    const labelEl = this.parentEl.doc.win.createSpan({
-                        text: resolved.markerLabel,
-                    });
-                    pointLayer.bindTooltip(labelEl, {
-                        permanent: true,
-                        direction:
-                            this.state.markerLabels &&
-                            this.state.markerLabels !== 'off'
-                                ? this.state.markerLabels
-                                : 'right',
-                        className: 'mv-marker-label',
-                    });
-                }
-
-                // Bind direct point edit only for standalone Point (MultiPoint binds in onEachFeature with parent group)
-                if (
-                    featureIndex !== undefined &&
-                    feature?.geometry?.type === 'Point'
-                ) {
-                    bindEditHandler(pointLayer, feature, featureIndex);
-                }
-
-                if (
-                    resolved.markerCluster === 'always' &&
-                    resolved.markerShape !== 'none'
-                ) {
-                    clusteredPoints.push(pointLayer);
-                    // Return an empty non-rendering placeholder to geoJsonLayer so
-                    // this point only renders inside clusterGroup.
-                    return leaflet.layerGroup();
-                }
-                return pointLayer;
             },
         });
-
-        if (skippedMalformedCount > 0) {
-            logWarn(
-                'map:geojson',
-                'Skipped malformed GeoJSON feature(s) with non-finite or empty geometry',
-                {
-                    filePath,
-                    skippedCount: skippedMalformedCount,
-                },
-            );
-        }
-
-        wrapperGroup.addLayer(geoJsonLayer);
-        // Preserve getBounds() compatibility on the returned wrapper (including clusteredPoints!)
-        (
-            wrapperGroup as leaflet.LayerGroup & {
-                getBounds?: () => leaflet.LatLngBounds;
-            }
-        ).getBounds = () => {
-            const bounds = geoJsonLayer.getBounds();
-            for (const pt of clusteredPoints) {
-                if (
-                    'getLatLng' in pt &&
-                    typeof (pt as leaflet.Marker).getLatLng === 'function'
-                ) {
-                    bounds.extend((pt as leaflet.Marker).getLatLng());
-                }
-            }
-            return bounds;
+        this.display.popupElementUnmount = () => {
+            void unmount(component);
         };
 
-        if (flowEntryKeys.length > 0) {
-            this.display.flowEntryKeys.set(marker.id, flowEntryKeys);
-        } else {
-            this.display.flowEntryKeys.delete(marker.id);
-        }
-        if (clusteredPoints.length > 0) {
-            this.display.clusteredGeoJsonMarkers.set(
-                marker.id,
-                clusteredPoints,
+        this.display.popupDiv.addClass('visible');
+        if (this.display.popperInstance && !utils.isMobile(this.app)) {
+            const virtualAnchor: VirtualElement = createMapVirtualAnchor(
+                this.engine,
+                coord,
             );
+            this.display.popperInstance.state.elements.reference =
+                virtualAnchor;
+            void this.display.popperInstance.update();
         } else {
-            this.display.clusteredGeoJsonMarkers.delete(marker.id);
+            this.display.popupDiv.addClass('simple-placement');
         }
 
-        return wrapperGroup;
-    }
-
-    /**
-     * Retrieves the Leaflet layer instance owned by this container from `layer.geoLayers`.
-     *
-     * @param layer Logical `BaseGeoLayer`.
-     * @returns Associated `leaflet.Marker` (for `FileMarker`) or `leaflet.Layer`, or `undefined` if not yet created for this container.
-     */
-    private getGeoLayer<T extends BaseGeoLayer>(
-        layer: T,
-    ): T extends FileMarker ? leaflet.Marker : leaflet.Layer {
-        return layer.geoLayers.get(this.mapContainerId) as T extends FileMarker
-            ? leaflet.Marker
-            : leaflet.Layer;
-    }
-
-    /**
-     * Drains and executes queued `postUpdateActions` once the Leaflet map
-     * reports positive pixel dimensions, clearing the queue beforehand to guard
-     * against recursive triggers (e.g. `autoFitMapToMarkers` firing `moveend`).
-     */
-    private doPostUpdateActions() {
-        const mapSize = this.display?.map?.getSize();
         if (
-            mapSize &&
+            this.settings.showNativeObsidianHoverPopup &&
+            layer instanceof FileMarker &&
+            this.display.mapDiv
+        ) {
+            const previewDetails = {
+                scroll: layer.fileLine,
+                line: layer.fileLine,
+                startLoc: {
+                    line: layer.fileLine,
+                    col: 0,
+                    offset: layer.fileLocation,
+                },
+                endLoc: {
+                    line: layer.fileLine,
+                    col: 0,
+                    offset: layer.fileLocation,
+                },
+            };
+            this.app.workspace.trigger(
+                'link-hover',
+                this.display.mapDiv,
+                this.display.mapDiv,
+                layer.file.path,
+                '',
+                previewDetails,
+            );
+        }
+    }
+
+    private closeMarkerPopup(hardClose: boolean): void {
+        this.clearHoverCloseTimer();
+        this.popupPinned = false;
+        this.markersGpu?.setElevationScrubCoord(null);
+        this.display.popupDiv?.removeClass('visible');
+        if (hardClose) {
+            this.display.popupLayer = null;
+            if (this.display.popupElementUnmount) {
+                this.display.popupElementUnmount();
+                this.display.popupElementUnmount = null;
+            }
+        }
+    }
+
+    private async resolveClusterHoverPreview(
+        clusterId: number,
+        pointCount: number,
+    ): Promise<ClusterHoverPreview | null> {
+        if (
+            !this._isOpen ||
+            !this.markersGpu ||
+            !this.settings.showClusterPreview ||
+            utils.isMobile(this.app) ||
+            this.display.clusterPickerEl
+        ) {
+            return null;
+        }
+        const preview = await this.markersGpu.getClusterHoverPreview(
+            clusterId,
+            pointCount,
+        );
+        if (!preview || preview.count <= 0) return null;
+        return {
+            count: preview.count,
+            items: preview.titles.map((title, idx) => ({
+                title,
+                color: preview.colors[idx],
+            })),
+        };
+    }
+
+    private handleHoverChange(
+        next: HitTarget,
+        prev: HitTarget,
+        _meta?: InteractionEventMeta,
+    ): void {
+        if (!this._isOpen || !this.engine) return;
+        if (this.drawController?.isActive()) return;
+
+        if (
+            prev.kind === 'marker' &&
+            (next.kind !== 'marker' || next.markerId !== prev.markerId)
+        ) {
+            if (next.kind !== 'marker') {
+                this.markersGpu?.setHoveredMarker(null);
+            }
+        }
+        if (
+            prev.kind === 'geojson-feature' &&
+            (next.kind !== 'geojson-feature' ||
+                next.featureKey !== prev.featureKey)
+        ) {
+            if (next.kind !== 'geojson-feature') {
+                this.geojsonGpu?.setHoveredFeature(null);
+            }
+        }
+
+        const allowDesktopHoverPopup =
+            !utils.isMobile(this.app) &&
+            Boolean(
+                this.settings.showNoteNamePopup ||
+                this.settings.showNotePreview,
+            );
+
+        if (next.kind === 'marker') {
+            this.clearHoverCloseTimer();
+            this.markersGpu?.setHoveredMarker(next.markerId);
+            if (allowDesktopHoverPopup && !this.popupPinned) {
+                const layer = this.display.layers.get(next.markerId);
+                if (layer) {
+                    this.showMarkerPopup(layer, next.coord, false);
+                }
+            }
+            return;
+        }
+
+        if (next.kind === 'geojson-feature') {
+            this.clearHoverCloseTimer();
+            this.geojsonGpu?.setHoveredFeature(next.featureKey);
+            if (allowDesktopHoverPopup && !this.popupPinned) {
+                const handle = this.resolveGeoJsonFeatureHandle(
+                    next.featureKey,
+                    next.coord,
+                );
+                if (handle) {
+                    this.showMarkerPopup(handle, next.coord, false);
+                }
+            }
+            return;
+        }
+
+        if (next.kind === 'special-pin') {
+            this.clearHoverCloseTimer();
+            if (allowDesktopHoverPopup && !this.popupPinned) {
+                const specialLayer = this.resolveSpecialPinLayer(next.role);
+                if (specialLayer) {
+                    this.showMarkerPopup(
+                        specialLayer,
+                        specialLayer.location,
+                        false,
+                    );
+                }
+            }
+            return;
+        }
+
+        if (!this.popupPinned && !utils.isMobile(this.app)) {
+            this.scheduleHoverPopupClose();
+        }
+    }
+
+    private handleCanvasLeave(): void {
+        if (!this._isOpen) return;
+        this.markersGpu?.setHoveredMarker(null);
+        this.geojsonGpu?.setHoveredFeature(null);
+        this.interaction?.hideClusterHoverTooltip();
+        if (!this.popupPinned && !this.isPointerOverPopup) {
+            this.scheduleHoverPopupClose();
+        }
+    }
+
+    private handleMapClick(
+        target: HitTarget,
+        meta: InteractionEventMeta,
+    ): void {
+        if (!this._isOpen || !this.engine) return;
+        if (this.drawController?.isActive()) return;
+
+        if (target.kind === 'cluster') {
+            this.closeMarkerPopup(true);
+            void this.handleClusterClick(target.clusterId, target.coord);
+            return;
+        }
+
+        if (target.kind === 'marker') {
+            this.closeClusterPicker();
+            const layer = this.display.layers.get(target.markerId);
+            if (!layer) return;
+
+            if (
+                this.state.listMode &&
+                !this.state.lock &&
+                layer instanceof FileMarker &&
+                layer.fileLine !== undefined &&
+                this.pinDropController
+            ) {
+                this.closeMarkerPopup(true);
+                this.pinDropController.openExistingMarker(layer);
+                return;
+            }
+
+            if (utils.isMobile(this.app)) {
+                this.setHighlight(layer);
+                this.showMarkerPopup(layer, target.coord, true);
+                return;
+            }
+
+            if (layer instanceof FileMarker) {
+                const mouseEv =
+                    meta.originalEvent instanceof MouseEvent
+                        ? meta.originalEvent
+                        : undefined;
+                const openMode = mouseEv
+                    ? utils.mouseEventToOpenMode(
+                          this.settings,
+                          mouseEv,
+                          'openNote',
+                      )
+                    : this.settings.markerClickBehavior || 'dedicatedPane';
+                void this.goToMarker(layer, openMode, true);
+            } else {
+                this.setHighlight(layer);
+                this.showMarkerPopup(layer, target.coord, true);
+            }
+            return;
+        }
+
+        if (target.kind === 'geojson-feature') {
+            this.closeClusterPicker();
+            const handle = this.resolveGeoJsonFeatureHandle(
+                target.featureKey,
+                target.coord,
+            );
+            if (!handle) return;
+
+            if (this.awaitingFeaturePickForEdit && this.state?.editMode) {
+                this.startEditingGeoJsonFeature(
+                    handle.parentLayer,
+                    handle.featureIndex,
+                );
+                return;
+            }
+
+            this.setHighlight(handle);
+            this.showMarkerPopup(handle, target.coord, true);
+            return;
+        }
+
+        if (target.kind === 'special-pin') {
+            this.closeClusterPicker();
+            const specialLayer = this.resolveSpecialPinLayer(target.role);
+            if (specialLayer) {
+                this.showMarkerPopup(specialLayer, specialLayer.location, true);
+            }
+            return;
+        }
+
+        // Empty map click dismisses active pickers, popups, and highlights
+        this.awaitingFeaturePickForEdit = false;
+        this.closeClusterPicker();
+        this.interaction?.hideClusterHoverTooltip();
+        this.setHighlight(null);
+        this.closeMarkerPopup(true);
+    }
+
+    private handleMapContextMenu(
+        target: HitTarget,
+        meta: InteractionEventMeta,
+    ): void {
+        if (!this._isOpen || !this.engine) return;
+        if (this.pinDropController?.shouldSuppressContextMenu()) return;
+
+        const mouseEv =
+            meta.originalEvent instanceof MouseEvent
+                ? meta.originalEvent
+                : undefined;
+
+        if (target.kind === 'cluster') {
+            void this.handleClusterClick(target.clusterId, target.coord, true);
+            return;
+        }
+
+        if (target.kind === 'marker') {
+            const layer = this.display.layers.get(target.markerId);
+            if (layer instanceof FileMarker) {
+                this.openMarkerContextMenu(layer, mouseEv);
+                return;
+            }
+        }
+
+        if (target.kind === 'geojson-feature') {
+            const handle = this.resolveGeoJsonFeatureHandle(
+                target.featureKey,
+                target.coord,
+            );
+            if (handle) {
+                this.openGeoJsonContextMenu(handle, mouseEv);
+                return;
+            }
+        }
+
+        if (target.kind === 'special-pin') {
+            const special = this.resolveSpecialPinLayer(target.role);
+            if (special && special === this.display.routingSource) {
+                this.openRoutingSourceContextMenu(mouseEv);
+                return;
+            }
+            if (special) {
+                this.openBlankMapContextMenu(special.location, mouseEv);
+                return;
+            }
+            if (this.lastRealTimeLocation) {
+                this.openBlankMapContextMenu(
+                    toGeoLatLng(this.lastRealTimeLocation.center),
+                    mouseEv,
+                );
+                return;
+            }
+        }
+
+        this.openBlankMapContextMenu(meta.coord, mouseEv);
+    }
+
+    private resolveSpecialPinLayer(role: string): FloatingMarker | null {
+        const lower = role.toLowerCase();
+        if (
+            (lower.includes('routing') || lower === ROUTING_ORIGIN_PIN_ID) &&
+            this.display.routingSource
+        ) {
+            return this.display.routingSource;
+        }
+        if (
+            (lower.includes('search') || lower === SEARCH_RESULT_PIN_ID) &&
+            this.display.searchResult
+        ) {
+            return this.display.searchResult;
+        }
+        return this.display.routingSource ?? this.display.searchResult ?? null;
+    }
+
+    private async handleClusterClick(
+        clusterId: number,
+        coord: GeoLatLng,
+        forcePicker: boolean = false,
+    ): Promise<void> {
+        if (!this._isOpen || !this.engine || !this.markersGpu) return;
+        const seq = ++this.clusterClickSeq;
+
+        const sourceMax =
+            this.getMapSource().maxZoom ?? consts.DEFAULT_MAX_TILE_ZOOM;
+        const effectiveMaxZoom = this.settings.letZoomBeyondMax
+            ? consts.MAX_ZOOM
+            : sourceMax;
+
+        const result = await this.markersGpu.inspectCluster(
+            clusterId,
+            coord,
+            this.getMapZoom(),
+            effectiveMaxZoom,
+        );
+        if (!this._isOpen || !this.engine || seq !== this.clusterClickSeq) {
+            return;
+        }
+
+        if (result.kind === 'picker') {
+            this.openClusterPicker(result.items, result.coord);
+            return;
+        }
+
+        if (forcePicker) {
+            const forced = await this.markersGpu.inspectCluster(
+                clusterId,
+                coord,
+                effectiveMaxZoom,
+                effectiveMaxZoom,
+            );
+            if (
+                this._isOpen &&
+                seq === this.clusterClickSeq &&
+                forced.kind === 'picker'
+            ) {
+                this.openClusterPicker(forced.items, forced.coord);
+            }
+            return;
+        }
+
+        this.closeClusterPicker();
+        this.engine.easeTo({
+            center: result.targetCoord,
+            zoom: result.targetCanonicalZoom,
+        });
+    }
+
+    private normalizeClusterPickerItem(
+        entry: ClusterPickerItem | GpuClusterPickerItem,
+    ): ClusterPickerItem {
+        if ('markerId' in entry) {
+            return entry;
+        }
+        const backingLayer =
+            (entry.marker?.data instanceof BaseGeoLayer
+                ? entry.marker.data
+                : this.display.layers.get(entry.id)) ?? undefined;
+        return {
+            id: entry.id,
+            markerId: entry.id,
+            title: entry.title,
+            subtitle: entry.subtitle,
+            tags: entry.tags,
+            color: entry.color,
+            iconDataUrl: entry.iconDataUrl,
+            location: entry.location,
+            fileMarker:
+                backingLayer instanceof FileMarker ? backingLayer : undefined,
+            geoLayer: backingLayer,
+        };
+    }
+
+    private openLayerContextMenu(
+        layer: BaseGeoLayer,
+        coord: GeoLatLng,
+        ev: MouseEvent,
+    ): void {
+        if (layer instanceof FileMarker) {
+            this.openMarkerContextMenu(layer, ev);
+        } else if (layer instanceof GeoJsonFeatureHandle) {
+            this.openGeoJsonContextMenu(layer, ev);
+        } else if (layer instanceof FloatingPath) {
+            this.openCalculatedRouteContextMenu(layer, ev);
+        } else {
+            this.openBlankMapContextMenu(coord, ev);
+        }
+    }
+
+    private openMarkerContextMenu(marker: FileMarker, ev?: MouseEvent): void {
+        this.setHighlight(marker);
+        const mapPopup = new Menu();
+        menus.populateOpenNote(this, marker, mapPopup, this.settings);
+        if (this.state?.editMode) {
+            menus.populateRename(
+                this,
+                marker,
+                mapPopup,
+                this.settings,
+                this.app,
+                this.plugin,
+            );
+            mapPopup.addItem((item: MenuItem) => {
+                item.setTitle('Move marker');
+                item.setIcon('move');
+                item.setSection('open-note');
+                item.onClick(() => {
+                    this.startDraggingMarker(marker);
+                });
+            });
+        } else {
+            menus.addStartEditMode(
+                this,
+                marker,
+                mapPopup,
+                this.settings,
+                this.app,
+                this.plugin,
+            );
+        }
+        menus.populateRouting(
+            this,
+            marker.location,
+            mapPopup,
+            this.settings,
+            this.app,
+            this.plugin,
+            ev,
+            marker,
+        );
+        menus.populateOpenInItems(
+            mapPopup,
+            marker.location,
+            marker.name,
+            this.settings,
+        );
+        if (ev) mapPopup.showAtPosition(ev);
+    }
+
+    private openGeoJsonContextMenu(
+        handle: GeoJsonFeatureHandle,
+        ev?: MouseEvent,
+    ): void {
+        const menu = new Menu();
+        if (
+            handle.parentLayer.sourceType === 'geojson' &&
+            isEditableGeometry(handle.feature?.geometry)
+        ) {
+            menu.addItem((item: MenuItem) => {
+                item.setTitle('Edit vertices');
+                item.setIcon('pencil');
+                item.onClick(() => {
+                    this.startEditingGeoJsonFeature(
+                        handle.parentLayer,
+                        handle.featureIndex,
+                    );
+                });
+            });
+        }
+        menus.addPathContextMenuItems(
+            menu,
+            handle.parentLayer,
+            null,
+            ev,
+            this,
+            this.settings,
+            this.app,
+            this.plugin,
+        );
+        if (ev) menu.showAtPosition(ev);
+    }
+
+    private openCalculatedRouteContextMenu(
+        routePath: FloatingPath,
+        ev?: MouseEvent,
+    ): void {
+        const menu = new Menu();
+        menus.addPathAddToNote(
+            menu,
+            routePath.geojson,
+            this,
+            this.settings,
+            this.app,
+            this.plugin,
+            () => {
+                this.display.calculatedRoutes =
+                    this.display.calculatedRoutes.filter(
+                        (r) => r !== routePath,
+                    );
+                this.syncCalculatedRoutesToGpu();
+            },
+        );
+        menu.addItem((item: MenuItem) => {
+            item.setTitle('Remove calculated route');
+            item.setIcon('trash');
+            item.onClick(() => {
+                this.display.calculatedRoutes =
+                    this.display.calculatedRoutes.filter(
+                        (r) => r !== routePath,
+                    );
+                this.syncCalculatedRoutesToGpu();
+            });
+        });
+        menu.addItem((item: MenuItem) => {
+            item.setTitle('Remove all calculated routes');
+            item.setIcon('trash');
+            item.onClick(() => {
+                this.clearAllRouting(false);
+            });
+        });
+        if (ev) menu.showAtPosition(ev);
+    }
+
+    private openRoutingSourceContextMenu(ev?: MouseEvent): void {
+        const routingSourcePopup = new Menu();
+        routingSourcePopup.addItem((item: MenuItem) => {
+            item.setTitle('Remove routing source');
+            item.setIcon('trash');
+            item.onClick(() => {
+                this.setRoutingSource(null);
+            });
+        });
+        routingSourcePopup.addItem((item: MenuItem) => {
+            item.setTitle('Route to...');
+            item.setIcon('milestone');
+            item.onClick(() => {
+                void (async () => {
+                    const result = await getMarkerFromUser(
+                        this.getState().mapCenter,
+                        'Select a marker for routing',
+                        this.app,
+                        this.plugin,
+                        this.settings,
+                    );
+                    if (!this._isOpen || !this.engine || !result) return;
+                    const [marker] = result;
+                    if (marker && marker instanceof FileMarker) {
+                        const menu = new Menu();
+                        menus.populateRouteToPoint(
+                            this,
+                            marker.location,
+                            menu,
+                            this.settings,
+                        );
+                        if (ev) menu.showAtMouseEvent(ev);
+                    }
+                })();
+            });
+        });
+        if (ev) routingSourcePopup.showAtPosition(ev);
+    }
+
+    private openBlankMapContextMenu(coord: GeoLatLng, ev?: MouseEvent): void {
+        const mapPopup = new Menu();
+        menus.addMapContextMenuItems(
+            mapPopup,
+            coord,
+            this,
+            this.settings,
+            this.app,
+            this.plugin,
+            ev,
+        );
+        if (ev) mapPopup.showAtPosition(ev);
+    }
+
+    // ========================================================================
+    // GPU Draw / Edit Persistence Helpers
+    // ========================================================================
+
+    private syncEditModeUi(editMode: boolean): void {
+        if (!this.engine) return;
+        this.drawController?.setToolbarVisible(editMode, 'top-right');
+        if (editMode) {
+            if (!this.display.addFileControl && this.display.controls) {
+                this.display.addFileControl = new AddFileControl(
+                    { position: 'top-right' },
+                    this,
+                    this.app,
+                    this.plugin,
+                    this.settings,
+                );
+                this.engine.addControl(
+                    this.display.addFileControl,
+                    'top-right',
+                );
+            }
+        } else {
+            this.awaitingFeaturePickForEdit = false;
+            this.drawController?.cancel();
+            if (this.display.controls?.editModeTools) {
+                this.display.controls.editModeTools.fovDrawMode = false;
+                this.display.controls.editModeTools.onFovDrawModeChange?.(
+                    false,
+                );
+            }
+            if (this.display.addFileControl) {
+                this.engine.removeControl(this.display.addFileControl);
+                this.display.addFileControl = null;
+            }
+        }
+    }
+
+    private handleDrawnFeatureCreated(
+        rawFeature: Feature<Geometry>,
+        shape: DrawShapeMode,
+    ): void {
+        const tools = this.display.controls?.editModeTools;
+        const file = tools?.noteToEdit;
+        if (!file) {
+            new Notice('You must first select a note.');
+            this.display.controls?.openEditSection();
+            return;
+        }
+        const heading = tools.noteHeading;
+        const tags = tools.tags;
+        const isStandaloneGeoJson = file.extension === 'geojson';
+
+        if (
+            shape === 'point' &&
+            !isStandaloneGeoJson &&
+            rawFeature.geometry?.type === 'Point'
+        ) {
+            const [lng, lat] = rawFeature.geometry.coordinates;
+            void createMarkerInFile(
+                new GeoLatLng(lat, lng),
+                file,
+                heading,
+                tags,
+                this.app,
+                this.settings,
+                this.plugin,
+            );
+            return;
+        }
+
+        const existingProps =
+            rawFeature.properties && typeof rawFeature.properties === 'object'
+                ? (rawFeature.properties as Record<string, unknown>)
+                : {};
+        const props: Record<string, unknown> = { ...existingProps };
+        const isPoint = shape === 'point';
+        const isPolygon =
+            shape === 'polygon' ||
+            shape === 'rectangle' ||
+            shape === 'circle' ||
+            shape === 'fov';
+
+        if (isPoint) {
+            props['marker-color'] = tools.strokeColor;
+            props['marker-shape'] = tools.markerShape;
+        } else if (shape !== 'fov') {
+            props.stroke = tools.strokeColor;
+            if (tools.strokeDash && tools.strokeDash !== 'solid') {
+                props['stroke-dasharray'] = tools.strokeDash;
+            }
+            if (isPolygon) {
+                props.fill = tools.strokeColor;
+                props['fill-opacity'] = 0.14;
+                if (tools.fillPattern && tools.fillPattern !== 'none') {
+                    props['fill-pattern'] = tools.fillPattern;
+                }
+            }
+        } else if (tools.fillPattern && tools.fillPattern !== 'none') {
+            props['fill-pattern'] = tools.fillPattern;
+        }
+
+        const styledFeature: Feature<Geometry> = {
+            type: 'Feature',
+            geometry: rawFeature.geometry,
+            properties: props,
+        };
+
+        const savePromise = isStandaloneGeoJson
+            ? appendFeatureToGeoJsonFile(styledFeature, file, this.app)
+            : createGeoJsonInFile(
+                  styledFeature,
+                  file,
+                  heading,
+                  tags,
+                  this.app,
+                  this.settings,
+              );
+
+        void savePromise
+            .then(() => {
+                if (shape === 'fov') {
+                    new Notice('Saved camera FOV wedge.');
+                }
+            })
+            .catch((err: unknown) => {
+                const msg =
+                    err instanceof Error
+                        ? err.message
+                        : typeof err === 'string'
+                          ? err
+                          : 'Unknown error';
+                logError('map:draw', 'Failed to save drawn annotation', err);
+                new Notice(`Could not save annotation: ${msg}`);
+            });
+    }
+
+    // ========================================================================
+    // Post-Update Queue & Load Indicator
+    // ========================================================================
+
+    private doPostUpdateActions(): void {
+        const mapSize = this.getMapContainerPixelSize();
+        if (
             mapSize.x > 0 &&
             mapSize.y > 0 &&
             this.postUpdateActions.length > 0
         ) {
-            // We clear the list of actions before running them because the action themselves may recursively trigger this method
-            // (e.g. an auto-fit causes zoom and pan events).
             const actions = this.postUpdateActions;
             this.postUpdateActions = [];
             for (const action of actions) {
@@ -4468,25 +4263,8 @@ export class MapContainer {
         }
     }
 
-    /**
-     * Unique numeric identifier assigned to this `MapContainer`, used as the key
-     * in `BaseGeoLayer.geoLayers`.
-     *
-     * @returns Monotonically assigned container ID.
-     */
-    get containerId() {
-        return this.mapContainerId;
-    }
-
-    /**
-     * Appends an Obsidian-styled indeterminate progress bar overlay to `mapDiv`
-     * while the global `layerCache` is still initializing.
-     */
-    private createLoadAnimationDiv() {
-        if (this.display.loadAnimationDiv) return;
-        if (this.plugin.layerCache) return;
-
-        // Imitating the Obsidian load indicator
+    private createLoadAnimationDiv(): void {
+        if (this.display.loadAnimationDiv || this.plugin.layerCache) return;
         this.display.loadAnimationDiv =
             this.display.mapDiv.createDiv('mv-load-bar');
         const bar = this.display.loadAnimationDiv.createDiv(

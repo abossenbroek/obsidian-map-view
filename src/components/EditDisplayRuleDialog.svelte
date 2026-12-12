@@ -7,6 +7,7 @@
         type IconBadgeOptions,
         EMPTY_DISPLAY_RULE,
     } from '../settings';
+    import { createIconElement, type IconOptions } from '../markerIcons';
     import { safeDeepClone } from '../utils';
     import ViewCollapsibleSection from './ViewCollapsibleSection.svelte';
 
@@ -18,7 +19,7 @@
             plugin: MapViewPlugin;
             app: App;
             onSave: (newRule: DisplayRule) => void;
-            makePreview: (rule: DisplayRule) => HTMLElement;
+            makePreview?: (rule: DisplayRule) => HTMLElement;
         }>();
 
     let ruleCopy: DisplayRule = $state(
@@ -105,6 +106,32 @@
         // Check no JSON errors
         if (invalidJson) ok = false;
         return ok;
+    }
+
+    function renderRulePreview(rule: DisplayRule): HTMLElement {
+        if (makePreview) {
+            return makePreview(rule);
+        }
+        const defaultRule = allRules.find(
+            (r: DisplayRule) => r.preset === true,
+        );
+        const options: IconOptions = Object.assign(
+            {},
+            defaultRule?.iconDetails,
+            rule.iconDetails,
+        );
+        const mergedBadge = Object.assign(
+            {},
+            defaultRule?.badgeOptions,
+            rule.badgeOptions,
+        );
+        const host = document.createElement('div');
+        return createIconElement(
+            host,
+            options,
+            mergedBadge.badge ? [mergedBadge] : [],
+            plugin.iconFactory,
+        );
     }
 
     async function save() {
@@ -320,17 +347,14 @@
 
         <div
             class="section icon-preview"
-            use:mountNode={makePreview(ruleCopy)}
+            use:mountNode={renderRulePreview(ruleCopy)}
         ></div>
 
         <div class="section">
             <ViewCollapsibleSection headerText="Advanced">
                 <p>
-                    Edit the rule directly as JSON, which allows a wider range
-                    of advanced options. See <a
-                        href="https://github.com/coryasilva/Leaflet.ExtraMarkers#properties"
-                        >here</a
-                    > for the complete list of properties.
+                    Edit the rule directly as JSON to configure advanced icon,
+                    corner badge, and vector path properties directly.
                 </p>
                 <textarea
                     class="json-editor"
@@ -449,7 +473,7 @@
         margin-inline-end: 0;
     }
 
-    :global(.icon-preview .leaflet-marker-icon) {
+    :global(.icon-preview .mv-pin-preview) {
         margin: 0;
         position: relative;
     }

@@ -1,60 +1,115 @@
 <script lang="ts">
     import { untrack } from 'svelte';
-    import { type TileLayerOffline } from 'leaflet.offline';
-    import * as leaflet from 'leaflet';
-    import { calculateTilesToDownload } from '../offlineTiles.svelte';
-    import type { TileInfo } from 'leaflet.offline';
+    import type { GeoLatLngBounds } from '../geo/latLng';
+    import { getTilesInBounds } from '../offline/tileStore';
+    import {
+        getTileCountForBounds,
+        toTileGeoBounds,
+    } from '../offlineTiles.svelte';
 
-    let { onStart, close, map, tileLayer } = $props<{
-        onStart: (tiles: TileInfo[], requestsPerSecond: number) => void;
+    let {
+        onStart,
+        close,
+        bounds,
+        currentZoom,
+        urlTemplate,
+        subdomains,
+        sourceName,
+    } = $props<{
+        onStart: (options: {
+            bounds: GeoLatLngBounds;
+            minZoom: number;
+            maxZoom: number;
+            skipExisting: boolean;
+            requestsPerSecond: number;
+        }) => void;
         close: () => void;
-        map: leaflet.Map;
-        tileLayer: TileLayerOffline;
+        bounds: GeoLatLngBounds;
+        currentZoom: number;
+        urlTemplate: string;
+        subdomains?: string[];
+        sourceName?: string;
     }>();
 
-    const MAX_TILES_TO_DOWNLOAD = 1000000;
-    const displayedZoom = untrack(() => map.getZoom());
+    const MAX_TILES_TO_DOWNLOAD = 100_000;
+    const displayedZoom = Math.round(untrack(() => currentZoom));
     const MIN_ALLOWED_ZOOM = Math.min(6, displayedZoom);
     const MAX_ALLOWED_ZOOM = Math.max(20, displayedZoom);
-    let minZoom = $state(displayedZoom - 1);
-    let maxZoom = $state(displayedZoom + 1);
+    let minZoom = $state(Math.max(MIN_ALLOWED_ZOOM, displayedZoom - 1));
+    let maxZoom = $state(Math.min(MAX_ALLOWED_ZOOM, displayedZoom + 1));
     let maxRequestsPerSecond = $state(10);
     let numTilesToDownload = $state(0);
     let skipExisting = $state(false);
     let estimationRunning = $state(0);
-    let tileList: TileInfo[] = [];
 
     function handleSubmit() {
-        onStart(tileList, maxRequestsPerSecond);
+        onStart({
+            bounds,
+            minZoom,
+            maxZoom,
+            skipExisting,
+            requestsPerSecond: Math.max(1, maxRequestsPerSecond),
+        });
         close();
     }
 
     let tileCountCalculation: AbortController | null = null;
 
     $effect(() => {
+        const currentMin = minZoom;
+        const currentMax = maxZoom;
+        const shouldSkipExisting = skipExisting;
+
         async function updateTileCount() {
+            tileCountCalculation?.abort();
+            const controller = new AbortController();
+            tileCountCalculation = controller;
             try {
-                // Abort previous calculation if it is running
-                tileCountCalculation?.abort();
-                tileCountCalculation = new AbortController();
                 // untrack is used here and below to avoid a recursive effect update
                 estimationRunning = untrack(() => estimationRunning) + 1;
-                tileList = await calculateTilesToDownload(
-                    map,
-                    tileLayer,
-                    minZoom,
-                    maxZoom,
-                    skipExisting,
-                    MAX_TILES_TO_DOWNLOAD,
-                    tileCountCalculation.signal,
-                );
-                numTilesToDownload = tileList.length;
+                if (!shouldSkipExisting) {
+                    const tileBounds = toTileGeoBounds(bounds);
+                    const tiles = getTilesInBounds(
+                        tileBounds,
+                        currentMin,
+                        currentMax,
+                        MAX_TILES_TO_DOWNLOAD,
+                    );
+                    if (!controller.signal.aborted) {
+                        numTilesToDownload = tiles.length;
+                    }
+                } else {
+                    const count = await getTileCountForBounds(
+                        bounds,
+                        currentMin,
+                        currentMax,
+                        {
+                            skipExisting: true,
+                            urlTemplate,
+                            subdomains,
+                            maxTiles: MAX_TILES_TO_DOWNLOAD,
+                            signal: controller.signal,
+                        },
+                    );
+                    if (!controller.signal.aborted) {
+                        numTilesToDownload = count;
+                    }
+                }
             } finally {
                 estimationRunning = untrack(() => estimationRunning) - 1;
             }
         }
-        updateTileCount();
+
+        void updateTileCount();
+
+        return () => {
+            controllerAbortSafe();
+        };
     });
+
+    function controllerAbortSafe() {
+        tileCountCalculation?.abort();
+    }
 </script>
 
 <div class="offline-new-job">
@@ -62,6 +117,9 @@
         <div class="setting-item-info">
             <div class="setting-item-name">
                 <b>Download Tiles for Offline Usage</b>
+                {#if sourceName}
+                    <span> ({sourceName})</span>
+                {/if}
             </div>
             <div class="setting-item-description">
                 <p>
@@ -192,7 +250,7 @@
                 <p>
                     Estimated time: {(
                         numTilesToDownload /
-                        maxRequestsPerSecond /
+                        Math.max(1, maxRequestsPerSecond) /
                         60
                     ).toFixed(1)} minutes.
                 </p>

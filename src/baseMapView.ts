@@ -15,13 +15,6 @@ import {
     type ViewStateResult,
     WorkspaceLeaf,
 } from 'obsidian';
-// Ugly hack for obsidian-leaflet compatability, see https://github.com/esm7/obsidian-map-view/issues/6
-import 'leaflet-fullscreen';
-import 'leaflet/dist/leaflet.css';
-import 'leaflet-geosearch/dist/geosearch.css';
-import 'leaflet.markercluster/dist/MarkerCluster.css';
-import 'leaflet.markercluster/dist/MarkerCluster.Default.css';
-import 'leaflet.markercluster';
 
 import * as consts from 'src/consts';
 import MapViewPlugin from 'src/main';
@@ -40,7 +33,7 @@ import * as utils from 'src/utils';
  * navigation history, and listens for active-file switches.
  */
 export abstract class BaseMapView extends ItemView {
-    /** Underlying map controller managing Leaflet, markers, and controls. */
+    /** Underlying map controller managing WebGL rendering, markers, and controls. */
     public mapContainer: MapContainer;
     /** The state that was last saved to Obsidian's history stack. */
     private lastSavedState: MapState;
@@ -164,7 +157,7 @@ export abstract class BaseMapView extends ItemView {
      * Callers should not invoke this directly; use `this.leaf.setViewState(...)`
      * (or `mapContainer.highLevelSetViewState`) so Obsidian can record history
      * entries when `result.history` is flagged. Passes `this.mapContainer.freezeMap`
-     * through so user-initiated pans/zooms are not echoed back to Leaflet.
+     * through so user-initiated pans/zooms are not echoed back to the WebGL engine.
      *
      * @param state Target `MapState` supplied by Obsidian.
      * @param result Mutable result object whose `history` flag controls navigation history recording.
@@ -216,14 +209,16 @@ export abstract class BaseMapView extends ItemView {
             return true;
         // If the previous center is no longer visible -- save the history
         // (this is partially cheating because we use the actual map and not the state object)
-        if (
-            this.lastSavedState.mapCenter &&
-            this.mapContainer.display.map &&
-            !this.mapContainer.display.map
-                .getBounds()
-                .contains(this.lastSavedState.mapCenter)
-        )
-            return true;
+        if (this.lastSavedState.mapCenter && this.mapContainer.display.engine) {
+            const bounds = this.mapContainer.getBounds();
+            if (
+                bounds &&
+                bounds.isValid() &&
+                !bounds.contains(this.lastSavedState.mapCenter)
+            ) {
+                return true;
+            }
+        }
         if (
             newState.query != this.lastSavedState.query ||
             newState.chosenMapSource != this.lastSavedState.chosenMapSource
@@ -278,10 +273,10 @@ export abstract class BaseMapView extends ItemView {
     }
 
     /**
-     * Notifies Leaflet to recalculate container dimensions when the Obsidian leaf resizes.
+     * Notifies the WebGL map engine to recalculate container dimensions when the Obsidian leaf resizes.
      */
     onResize() {
-        this.mapContainer?.display?.map?.invalidateSize();
+        this.mapContainer?.resize();
     }
 
     /**
@@ -297,7 +292,7 @@ export abstract class BaseMapView extends ItemView {
     async onFileOpen(file: TFile) {
         if (
             !this.mapContainer.isOpen ||
-            !this.mapContainer.display.map ||
+            !this.mapContainer.display.engine ||
             !this.getState()?.followActiveNote
         ) {
             return;

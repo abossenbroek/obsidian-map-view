@@ -8,9 +8,8 @@
  * pin-drop actions by view settings and map lock state, and patches Obsidian
  * `MenuItem` DOM nodes to support middle-click open modes.
  */
-import { type GeoJSON } from 'geojson';
+import type { GeoJSON } from 'geojson';
 
-import * as leaflet from 'leaflet';
 import {
     App,
     Editor,
@@ -23,6 +22,7 @@ import {
 } from 'obsidian';
 import { BaseGeoLayer } from 'src/baseGeoLayer';
 import { FileMarker } from 'src/fileMarker';
+import { GeoLatLng, type LatLngLike } from 'src/geo/latLng';
 import { createGeoJsonInFile, GeoJsonLayer } from 'src/geojsonLayer';
 import { LocationSearchDialog } from 'src/locationSearchDialog';
 import { LocationSuggest } from 'src/locationSuggest';
@@ -54,7 +54,7 @@ import TextBoxDialog from './components/TextBoxDialog.svelte';
  */
 export function addShowOnMap(
     menu: Menu,
-    geolocation: leaflet.LatLng,
+    geolocation: GeoLatLng | LatLngLike,
     file: TAbstractFile,
     editorLine: number,
     plugin: MapViewPlugin,
@@ -62,13 +62,17 @@ export function addShowOnMap(
     markerIdToHighlight: string = null,
 ) {
     if (geolocation) {
+        const target =
+            geolocation instanceof GeoLatLng
+                ? geolocation
+                : GeoLatLng.from(geolocation);
         menu.addItem((item: MenuItem) => {
             item.setTitle('Show on map');
             item.setSection('mapview');
             item.setIcon('globe');
             const openFunc = async (evt: MouseEvent) =>
                 await plugin.openMapWithLocation(
-                    geolocation,
+                    target,
                     utils.mouseEventToOpenMode(settings, evt, 'openMap'),
                     file,
                     editorLine,
@@ -122,7 +126,7 @@ export function openSafeExternalUrl(rawUrl: string): boolean {
  */
 export function addOpenWith(
     menu: Menu,
-    geolocation: leaflet.LatLng,
+    geolocation: GeoLatLng | LatLngLike,
     name: string,
     settings: settings.PluginSettings,
 ) {
@@ -163,7 +167,7 @@ export function addOpenWith(
  */
 export function populateOpenInItems(
     menu: Menu,
-    location: leaflet.LatLng,
+    location: GeoLatLng | LatLngLike,
     name: string,
     settings: settings.PluginSettings,
 ) {
@@ -363,7 +367,7 @@ export function addEmbed(menu: Menu, plugin: MapViewPlugin, editor: Editor) {
  */
 export function addNewNoteItems(
     menu: Menu,
-    geolocation: leaflet.LatLng,
+    geolocation: GeoLatLng | LatLngLike,
     mapContainer: MapContainer,
     settings: settings.PluginSettings,
     app: App,
@@ -438,7 +442,7 @@ export function addNewNoteItems(
  */
 export function addCopyGeolocationItems(
     menu: Menu,
-    geolocation: leaflet.LatLng,
+    geolocation: GeoLatLng | LatLngLike,
     app: App,
     plugin: MapViewPlugin,
     settings: PluginSettings,
@@ -671,6 +675,30 @@ function addPatchyMiddleClickHandler(
     }
 }
 
+function extractLatLngLike(value: unknown): LatLngLike | null {
+    if (!value || typeof value !== 'object') return null;
+    if ('lat' in value && 'lng' in value) {
+        if (typeof value.lat === 'number' && typeof value.lng === 'number') {
+            return { lat: value.lat, lng: value.lng };
+        }
+    }
+    return null;
+}
+
+function resolveRoutingSourceLatLng(source: unknown): LatLngLike | null {
+    const direct = extractLatLngLike(source);
+    if (direct) return direct;
+    if (!source || typeof source !== 'object') return null;
+    if ('location' in source) {
+        const fromLocation = extractLatLngLike(source.location);
+        if (fromLocation) return fromLocation;
+    }
+    if ('getLatLng' in source && typeof source.getLatLng === 'function') {
+        return extractLatLngLike((source.getLatLng as () => unknown)());
+    }
+    return null;
+}
+
 /**
  * Adds routing actions for `geolocation`: "Mark as routing source", a "Route to
  * point" submenu whenever an explicit routing source or real-time GPS fix
@@ -688,7 +716,7 @@ function addPatchyMiddleClickHandler(
  */
 export function populateRouting(
     mapContainer: MapContainer,
-    geolocation: leaflet.LatLng,
+    geolocation: GeoLatLng | LatLngLike,
     menu: Menu,
     settings: settings.PluginSettings,
     app: App,
@@ -697,12 +725,16 @@ export function populateRouting(
     existingLayer?: BaseGeoLayer,
 ) {
     if (geolocation) {
+        const target =
+            geolocation instanceof GeoLatLng
+                ? geolocation
+                : GeoLatLng.from(geolocation);
         menu.addItem((item: MenuItem) => {
             item.setTitle('Mark as routing source');
             item.setSection('mapview');
             item.setIcon('flag');
             item.onClick(() => {
-                mapContainer.setRoutingSource(geolocation, existingLayer?.name);
+                mapContainer.setRoutingSource(target, existingLayer?.name);
             });
         });
 
@@ -716,12 +748,7 @@ export function populateRouting(
                 item.setSection('mapview');
                 item.setIcon('milestone');
                 const submenu = item.setSubmenu();
-                populateRouteToPoint(
-                    mapContainer,
-                    geolocation,
-                    submenu,
-                    settings,
-                );
+                populateRouteToPoint(mapContainer, target, submenu, settings);
             });
         }
         // If there is no explicitly-selected source, we may have added "route to point" from the GPS location, but still
@@ -749,7 +776,7 @@ export function populateRouting(
                             const menu = new Menu();
                             populateRouteToPoint(
                                 mapContainer,
-                                geolocation,
+                                target,
                                 menu,
                                 settings,
                             );
@@ -776,15 +803,16 @@ export function populateRouting(
  */
 export function populateRouteToPoint(
     mapContainer: MapContainer,
-    geolocation: leaflet.LatLng,
+    geolocation: GeoLatLng | LatLngLike,
     menu: Menu,
     settings: settings.PluginSettings,
 ) {
     // The first priority is to choose the user-selected routing source.
     // If there isn't any, we try the real-time (GPS) location.
-    const routingSource = mapContainer.display.routingSource
-        ? mapContainer.display.routingSource.getLatLng()
-        : mapContainer.lastRealTimeLocation?.center;
+    const routingSource =
+        resolveRoutingSourceLatLng(mapContainer.display.routingSource) ??
+        mapContainer.lastRealTimeLocation?.center ??
+        null;
     if (!routingSource)
         throw Error('Called populateRouteToPoint with no routing source');
     menu.addItem((item: MenuItem) => {
@@ -854,7 +882,7 @@ export function populateRouteToPoint(
  */
 export function addMarkerAddToNote(
     menu: Menu,
-    geolocation: leaflet.LatLng,
+    geolocation: GeoLatLng | LatLngLike,
     mapContainer: MapContainer,
     settings: settings.PluginSettings,
     app: App,
@@ -950,13 +978,17 @@ export function addPathAddToNote(
  */
 export function addMapContextMenuItems(
     mapPopup: Menu,
-    geolocation: leaflet.LatLng,
+    geolocation: GeoLatLng | LatLngLike,
     mapContainer: MapContainer,
     settings: settings.PluginSettings,
     app: App,
     plugin: MapViewPlugin,
     originalEvent: MouseEvent,
 ) {
+    const target =
+        geolocation instanceof GeoLatLng
+            ? geolocation
+            : GeoLatLng.from(geolocation);
     if (
         mapContainer.viewSettings.showPinDropControls &&
         !mapContainer.state?.lock
@@ -966,30 +998,23 @@ export function addMapContextMenuItems(
             item.setIcon('map-pin-plus');
             item.setSection('new');
             item.onClick(() => {
-                void mapContainer.dropPinAtLatLng(geolocation, 'thumb');
+                void mapContainer.dropPinAtLatLng(target, 'thumb');
             });
         });
     }
-    addNewNoteItems(mapPopup, geolocation, mapContainer, settings, app);
-    addMarkerAddToNote(
-        mapPopup,
-        geolocation,
-        mapContainer,
-        settings,
-        app,
-        plugin,
-    );
-    addCopyGeolocationItems(mapPopup, geolocation, app, plugin, settings);
+    addNewNoteItems(mapPopup, target, mapContainer, settings, app);
+    addMarkerAddToNote(mapPopup, target, mapContainer, settings, app, plugin);
+    addCopyGeolocationItems(mapPopup, target, app, plugin, settings);
     populateRouting(
         mapContainer,
-        geolocation,
+        target,
         mapPopup,
         settings,
         app,
         plugin,
         originalEvent,
     );
-    addOpenWith(mapPopup, geolocation, null, settings);
+    addOpenWith(mapPopup, target, null, settings);
 }
 
 /**
@@ -1000,7 +1025,7 @@ export function addMapContextMenuItems(
  *
  * @param menu Target path context menu.
  * @param layer Clicked `GeoJsonLayer` instance.
- * @param _leafletLayer Underlying Leaflet layer object (unused).
+ * @param _featureLayer Optional underlying feature/GPU layer handle (unused).
  * @param mouseEvent Originating mouse event used to resolve click/Ctrl/middle open modes.
  * @param mapContainer Owning map container.
  * @param settings Plugin settings.
@@ -1010,7 +1035,7 @@ export function addMapContextMenuItems(
 export function addPathContextMenuItems(
     menu: Menu,
     layer: GeoJsonLayer,
-    _leafletLayer: leaflet.Layer,
+    _featureLayer: unknown,
     mouseEvent: MouseEvent,
     mapContainer: MapContainer,
     settings: settings.PluginSettings,

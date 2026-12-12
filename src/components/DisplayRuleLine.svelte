@@ -3,7 +3,7 @@
     import MapViewPlugin from '../main';
     import { type PluginSettings, type DisplayRule } from '../settings';
     import QueryTextField from './QueryTextField.svelte';
-    import { getIconFromOptions } from '../markerIcons';
+    import { createIconElement, type IconOptions } from '../markerIcons';
     import { Query } from '../query';
     import { SvelteModal } from 'src/svelte';
     import EditDisplayRuleDialog from './EditDisplayRuleDialog.svelte';
@@ -82,27 +82,26 @@
 
     function makePreview(rule: DisplayRule) {
         const defaultRule = allRules.find(
-            (rule: DisplayRule) => rule.preset === true,
+            (r: DisplayRule) => r.preset === true,
         );
         if (!defaultRule) throw new Error("Can't find default rule");
-        let options = Object.assign(
+        const options: IconOptions = Object.assign(
             {},
             defaultRule.iconDetails,
             rule.iconDetails,
         );
-        let badgeOptions = Object.assign(
+        const mergedBadge = Object.assign(
             {},
             defaultRule.badgeOptions,
             rule.badgeOptions,
         );
-        const compiledIcon = getIconFromOptions(
+        const host = document.createElement('div');
+        const iconElement = createIconElement(
+            host,
             options,
-            [badgeOptions],
+            mergedBadge.badge ? [mergedBadge] : [],
             plugin.iconFactory,
         );
-        const iconElement = compiledIcon.createIcon();
-        // The marker icons library generates the icons with margins meant for map display. We have to override this
-        // programatically here, and not by a style, as it's set directly to the element style.
         iconElement.style.marginLeft = '';
         iconElement.style.marginTop = '';
         return iconElement;
@@ -232,7 +231,7 @@
         margin: 0 5px 0 5px;
     }
 
-    :global(.icon-preview .leaflet-marker-icon) {
+    :global(.icon-preview .mv-pin-preview) {
         margin: 0;
         position: relative;
     }

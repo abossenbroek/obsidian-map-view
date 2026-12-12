@@ -1,5 +1,5 @@
 import type { Feature, FeatureCollection, LineString } from 'geojson';
-import * as leaflet from 'leaflet';
+import type { GeoLatLng } from 'src/geo/latLng';
 import { flushSync, mount, unmount } from 'svelte';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -87,7 +87,7 @@ const {
 };
 
 describe('extractElevationProfile ([lng, lat, z] axis-inversion fix)', () => {
-    it('converts GeoJSON [lng, lat, z] into leaflet.latLng(lat, lng) before computing distance', () => {
+    it('converts GeoJSON [lng, lat, z] into GeoLatLng(lat, lng) before computing distance', () => {
         // Two points near Secunda, South Africa separated by ~1 degree of latitude (~111.19 km)
         // GeoJSON order is [longitude = 29.18, latitude = -26.51, elevation = 1620m]
         const line: Feature<LineString> = {
@@ -102,7 +102,7 @@ describe('extractElevationProfile ([lng, lat, z] axis-inversion fix)', () => {
             properties: { name: 'Highveld Transect' },
         };
 
-        const receivedCoords: Array<[leaflet.LatLng, leaflet.LatLng]> = [];
+        const receivedCoords: Array<[GeoLatLng, GeoLatLng]> = [];
         const points = extractElevationProfile(line, (a, b) => {
             receivedCoords.push([a, b]);
             return a.distanceTo(b);

@@ -1,26 +1,25 @@
 <script lang="ts">
     import { Modal, Notice, App, setIcon } from 'obsidian';
-    import { isVectorTileSource, type PluginSettings } from '../settings';
-    import MapViewPlugin from '../main';
+    import {
+        isVectorTileSource,
+        type PluginSettings,
+        type TileSource,
+    } from '../settings';
+    import type MapViewPlugin from '../main';
     import { SvelteModal } from '../svelte';
     import OfflineNewJobDialog from './OfflineNewJobDialog.svelte';
     import OfflinePurgeDialog from './OfflinePurgeDialog.svelte';
-    import {
-        removeTile,
-        getStorageInfo,
-        type TileLayerOffline,
-        type TileInfo,
-    } from 'leaflet.offline';
-    import { MapContainer } from '../mapContainer';
+    import type { MapContainer } from '../mapContainer';
+    import type { GeoLatLngBounds } from '../geo/latLng';
     import * as offlineTiles from '../offlineTiles.svelte';
 
-    let { plugin, app, close, settings, mapContainer, tileLayer } = $props<{
+    let { plugin, app, close, settings, mapContainer, tileSource } = $props<{
         plugin: MapViewPlugin;
         app: App;
         close: () => void;
         settings: PluginSettings;
         mapContainer: MapContainer;
-        tileLayer: TileLayerOffline;
+        tileSource?: TileSource;
     }>();
 
     interface DownloadedLayerInfo {
@@ -28,9 +27,10 @@
         urlTemplate: string;
         tiles: number;
         totalSize: number;
-        oldestTile: number;
+        oldestTile?: number;
     }
 
+    const manager = offlineTiles.getOfflineTilesManager();
     let downloadedTiles: DownloadedLayerInfo[] = $state([]);
 
     function lucideIcon(node: HTMLElement, name: string) {
@@ -76,40 +76,60 @@
     }
 
     async function getDownloadedTiles() {
-        downloadedTiles = [];
-        const sources = settings.mapSources;
-        for (const mapSource of sources) {
+        await manager.refreshStats();
+        const bySource = manager.storedBySource;
+        const seen = new Set<string>();
+        const layers: DownloadedLayerInfo[] = [];
+
+        for (const mapSource of settings.mapSources) {
             if (
                 isVectorTileSource(mapSource) ||
                 !/^https?:\/\//i.test(mapSource.urlLight ?? '')
             ) {
                 continue;
             }
-            const url = mapSource.urlLight;
-            const storageInfo = await getStorageInfo(url);
-            if (storageInfo.length > 0) {
-                downloadedTiles = [
-                    ...downloadedTiles,
-                    {
-                        url: new URL(url).hostname,
+            const candidates = [mapSource.urlLight];
+            if (
+                mapSource.urlDark &&
+                /^https?:\/\//i.test(mapSource.urlDark) &&
+                mapSource.urlDark !== mapSource.urlLight
+            ) {
+                candidates.push(mapSource.urlDark);
+            }
+            for (const url of candidates) {
+                if (seen.has(url)) continue;
+                seen.add(url);
+                const summary = bySource[url];
+                if (summary && summary.count > 0) {
+                    layers.push({
+                        url: offlineTiles.formatSourceHostname(url),
                         urlTemplate: url,
-                        tiles: storageInfo.length,
-                        totalSize: storageInfo.reduce(
-                            (sum, item) => sum + item.blob.size,
-                            0,
-                        ),
-                        oldestTile: Math.min(
-                            ...storageInfo.map((item) => item.createdAt),
-                        ),
-                    },
-                ];
+                        tiles: summary.count,
+                        totalSize: summary.bytes,
+                        oldestTile: summary.oldestCachedAt,
+                    });
+                }
             }
         }
+
+        // Include any cached raster source buckets whose templates were removed from settings.
+        for (const [sourceId, summary] of Object.entries(bySource)) {
+            if (seen.has(sourceId) || summary.count <= 0) continue;
+            layers.push({
+                url: offlineTiles.formatSourceHostname(sourceId),
+                urlTemplate: sourceId,
+                tiles: summary.count,
+                totalSize: summary.bytes,
+                oldestTile: summary.oldestCachedAt,
+            });
+        }
+
+        downloadedTiles = layers;
     }
 
-    getDownloadedTiles();
+    void getDownloadedTiles();
 
-    async function openPurgeDialog(layer: DownloadedLayerInfo) {
+    function openPurgeDialog(layer: DownloadedLayerInfo) {
         const dialog = new SvelteModal(
             OfflinePurgeDialog,
             app,
@@ -118,7 +138,7 @@
             {
                 urlTemplate: layer.urlTemplate,
                 beforeClose: () => {
-                    getDownloadedTiles();
+                    void getDownloadedTiles();
                 },
             },
         );
@@ -132,65 +152,107 @@
             ))
         )
             return;
-        const storageInfo = await getStorageInfo(layer.urlTemplate);
-        for (const tile of storageInfo) {
-            await removeTile(tile.key);
-            // Change the downloadedTiles list in the strange way that will trigger
-            // Svelte's reactivity and update the numbers on the go
-            downloadedTiles = downloadedTiles.map((l) => {
-                if (l.urlTemplate === layer.urlTemplate) {
-                    return {
-                        ...l,
-                        tiles: l.tiles - 1,
-                        totalSize: l.totalSize - tile.blob.size,
-                    };
-                }
-                return l;
-            });
-        }
+        await manager.purgeTiles({ sourceId: layer.urlTemplate });
         await getDownloadedTiles();
         mapContainer.refreshMap();
     }
 
     function openNewDownloadDialog() {
+        const activeSource = tileSource ?? mapContainer.getMapSource();
+        if (
+            !activeSource ||
+            isVectorTileSource(activeSource) ||
+            !/^https?:\/\//i.test(activeSource.urlLight ?? '')
+        ) {
+            new Notice(
+                'Offline tile download requires an active raster tile source.',
+            );
+            return;
+        }
+        const viewport = offlineTiles.getViewportFromMapContainer(mapContainer);
+        if (!viewport) {
+            new Notice('Map viewport bounds are not available yet.');
+            return;
+        }
         const dialog = new SvelteModal(
             OfflineNewJobDialog,
             app,
             plugin,
             settings,
             {
-                map: mapContainer.display.map,
-                tileLayer,
-                onStart: (tiles, requestsPerSecond) =>
-                    startJob(tiles, requestsPerSecond),
+                bounds: viewport.bounds,
+                currentZoom: viewport.zoom,
+                urlTemplate: activeSource.urlLight,
+                sourceName: activeSource.name,
+                onStart: (options: {
+                    bounds: GeoLatLngBounds;
+                    minZoom: number;
+                    maxZoom: number;
+                    skipExisting: boolean;
+                    requestsPerSecond: number;
+                }) =>
+                    startJob(
+                        activeSource,
+                        options.bounds,
+                        options.minZoom,
+                        options.maxZoom,
+                        options.skipExisting,
+                        options.requestsPerSecond,
+                    ),
             },
         );
         dialog.open();
     }
 
-    async function startJob(tiles: TileInfo[], requestsPerSecond: number) {
-        offlineTiles.startJob(tiles, requestsPerSecond, async () => {
-            await getDownloadedTiles();
-            mapContainer.refreshMap();
-            // The job goes to do its thing in offlineTiles.svelte.ts regardless of whether this dialog is open.
-            // If by the time it is done the dialog isn't around anymore, notify the user by a notice.
-            if (
-                !activeDocument.body.contains(
-                    activeDocument.querySelector('.offline-manager'),
-                )
-            )
-                new Notice(
-                    'Map View: an offline background download has finished.',
-                );
+    function startJob(
+        source: TileSource,
+        bounds: GeoLatLngBounds,
+        minZoom: number,
+        maxZoom: number,
+        skipExisting: boolean,
+        requestsPerSecond: number,
+    ) {
+        manager.startDownloadJob({
+            urlTemplate: source.urlLight,
+            sourceName: source.name,
+            bounds,
+            minZoom,
+            maxZoom,
+            skipExisting,
+            requestsPerSecond,
+            offlineOnly: source.offlineOnly,
+            onFinish: async () => {
+                await getDownloadedTiles();
+                mapContainer.refreshMap();
+                // The job runs in offlineTiles.svelte.ts regardless of whether this dialog stays open.
+                // Notify the user if the dialog was already closed when the job completes.
+                if (
+                    !activeDocument.body.contains(
+                        activeDocument.querySelector('.offline-manager'),
+                    )
+                ) {
+                    new Notice(
+                        'Map View: an offline background download has finished.',
+                    );
+                }
+            },
         });
     }
 </script>
 
 <div class="offline-manager">
     <div class="setting-item-container">
-        <div class="setting-item-heading">Downloaded Tiles</div>
+        <div class="setting-item-heading">
+            Downloaded Tiles
+            {#if manager.totalStoredTiles > 0}
+                ({manager.totalStoredTiles} tiles, {(
+                    manager.totalStoredBytes /
+                    (1024 * 1024)
+                ).toFixed(1)}MB)
+            {/if}
+        </div>
         {#if downloadedTiles.length > 0}
-            {#each downloadedTiles as layer}
+            {#each downloadedTiles as layer (layer.urlTemplate)}
                 <div class="setting-item">
                     <div class="setting-item-info">
                         <div class="setting-item-name">{layer.url}</div>
@@ -200,10 +262,13 @@
                                 >{(layer.totalSize / (1024 * 1024)).toFixed(
                                     1,
                                 )}MB</b
-                            >.<br />
-                            Oldest tile is from {new Date(layer.oldestTile)
-                                .toISOString()
-                                .split('T')[0]}.
+                            >.
+                            {#if layer.oldestTile !== undefined}
+                                <br />
+                                Oldest tile is from {new Date(layer.oldestTile)
+                                    .toISOString()
+                                    .split('T')[0]}.
+                            {/if}
                         </div>
                     </div>
                     <div class="setting-item-control">
@@ -226,7 +291,7 @@
                         No tiles were downloaded yet.
                     </div>
                     <div class="setting-item-description">
-                        {#if offlineTiles.getJobs().length > 0}
+                        {#if manager.jobs.length > 0}
                             Once the ongoing job(s) finish, you will see them
                             here.
                         {:else}
@@ -246,12 +311,12 @@
             "Highlight Offline Tiles" option in the Map View context menu.
         </p>
     </div>
-    {#if offlineTiles.getJobs().length > 0}
+    {#if manager.jobs.length > 0}
         <div class="setting-item">
             <div class="setting-item-name"><b>Ongoing Downloads</b></div>
         </div>
         <div class="jobs-container">
-            {#each offlineTiles.getJobs() as job}
+            {#each manager.jobs as job (job.id)}
                 <div class="setting-item">
                     <div class="setting-item-info">
                         <div class="setting-item-name">{job.name}</div>
@@ -260,7 +325,7 @@
                         </div>
                     </div>
                     <div class="setting-item-control">
-                        <button onclick={() => offlineTiles.cancelJob(job.id)}>
+                        <button onclick={() => manager.cancelJob(job.id)}>
                             Cancel
                         </button>
                     </div>

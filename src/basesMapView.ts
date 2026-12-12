@@ -5,8 +5,8 @@
  * enforcing security invariants against unsolicited GPS tracking on load.
  */
 
-import * as leaflet from 'leaflet';
 import { type BasesAllOptions, BasesView, QueryController } from 'obsidian';
+import { GeoLatLng } from 'src/geo/latLng';
 import MapViewPlugin from 'src/main';
 
 import { MapContainer, type ViewSettings } from 'src/mapContainer';
@@ -147,18 +147,15 @@ export class BasesMapView extends BasesView {
     }
 
     /**
-     * Invalidates Leaflet's cached size on container resize and re-runs
+     * Resizes the WebGL map canvas on container resize and re-runs
      * `autoFitMapToMarkers` when `autoFit` is active.
      */
     onResize(): void {
-        if (
-            this.mapContainer?.display?.mapDiv &&
-            this.mapContainer.display.map
-        ) {
-            this.mapContainer.display.map.invalidateSize();
-            const mapSize = this.mapContainer.display.map.getSize();
-            if (mapSize.x > 0 && mapSize.y > 0) {
-                // On a size invalidation, if the state requires us to auto-fit, we must run it again
+        const mapDiv = this.mapContainer?.display?.mapDiv;
+        if (mapDiv && this.mapContainer.display.engine) {
+            this.mapContainer.resize();
+            if (mapDiv.clientWidth > 0 && mapDiv.clientHeight > 0) {
+                // On a size update, if the state requires us to auto-fit, we must run it again
                 if (this.mapContainer.getState().autoFit)
                     void this.mapContainer.autoFitMapToMarkers();
             }
@@ -275,10 +272,7 @@ export class BasesMapView extends BasesView {
                 !Number.isNaN(mapCenter[0]) &&
                 !Number.isNaN(mapCenter[1])
             ) {
-                mapState.mapCenter = new leaflet.LatLng(
-                    mapCenter[0],
-                    mapCenter[1],
-                );
+                mapState.mapCenter = new GeoLatLng(mapCenter[0], mapCenter[1]);
             }
         }
         if (typeof rawConfig.showEdit === 'boolean') {
@@ -395,16 +389,4 @@ export class BasesMapView extends BasesView {
             },
         ];
     }
-
-    // onResize() {
-    //     if (this.mapContainer.display.mapDiv) {
-    //         this.mapContainer.display.map.invalidateSize();
-    //         const mapSize = this.mapContainer.display.map.getSize();
-    //         if (mapSize.x > 0 && mapSize.y > 0) {
-    //             // On a size invalidation, if the state requires us to auto-fit, we must run it again
-    //             if (this.mapContainer.getState().autoFit)
-    //                 this.mapContainer.autoFitMapToMarkers();
-    //         }
-    //     }
-    // }
 }

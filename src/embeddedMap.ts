@@ -30,7 +30,7 @@ import { getEditor } from 'src/utils';
  * rendered block.
  */
 export class EmbeddedMap {
-    /** Underlying map container hosting Leaflet, layers, and controls. */
+    /** Underlying map container hosting WebGL rendering, layers, and controls. */
     public mapContainer: MapContainer;
     private resizeObserver: ResizeObserver;
     private settings: PluginSettings;
@@ -228,7 +228,7 @@ export class EmbeddedMap {
         if (
             this.closed ||
             !this.mapContainer.isOpen ||
-            !this.mapContainer.display.map
+            !this.mapContainer.display.engine
         ) {
             logDebug('embed:open', 'Closed early after onOpen', {
                 sourcePath,
@@ -236,7 +236,7 @@ export class EmbeddedMap {
                     ? 'embeddedMap.closed'
                     : !this.mapContainer.isOpen
                       ? 'mapContainer.closed'
-                      : 'leafletMap.missing',
+                      : 'mapEngine.missing',
             });
             return;
         }
@@ -250,7 +250,7 @@ export class EmbeddedMap {
         if (
             this.closed ||
             !this.mapContainer.isOpen ||
-            !this.mapContainer.display.map
+            !this.mapContainer.display.engine
         ) {
             logDebug('embed:open', 'Closed early after highLevelSetViewState', {
                 sourcePath,
@@ -258,7 +258,7 @@ export class EmbeddedMap {
                     ? 'embeddedMap.closed'
                     : !this.mapContainer.isOpen
                       ? 'mapContainer.closed'
-                      : 'leafletMap.missing',
+                      : 'mapEngine.missing',
             });
             this.resizeObserver?.disconnect();
             this.resizeObserver = null;
@@ -301,7 +301,7 @@ export class EmbeddedMap {
     }
 
     /**
-     * Invalidates Leaflet's cached container size and re-runs `autoFitMapToMarkers`
+     * Resizes the WebGL map canvas and re-runs `autoFitMapToMarkers`
      * when `autoFit` is active and the container has non-zero dimensions.
      *
      * Intentionally skips auto-fitting while `pinDropController.hasActiveSession()`
@@ -310,11 +310,11 @@ export class EmbeddedMap {
      */
     onResize() {
         if (this.closed || !this.mapContainer.isOpen) return;
-        if (this.mapContainer.display.mapDiv && this.mapContainer.display.map) {
-            this.mapContainer.display.map.invalidateSize();
-            const mapSize = this.mapContainer.display.map.getSize();
-            if (mapSize.x > 0 && mapSize.y > 0) {
-                // On a size invalidation, if the state requires us to auto-fit, we must run it again,
+        const mapDiv = this.mapContainer.display.mapDiv;
+        if (mapDiv && this.mapContainer.display.engine) {
+            this.mapContainer.resize();
+            if (mapDiv.clientWidth > 0 && mapDiv.clientHeight > 0) {
+                // On a size update, if the state requires us to auto-fit, we must run it again,
                 // unless the user is actively dropping/editing a pin (e.g. iOS soft keyboard opening).
                 if (
                     this.mapContainer.getState().autoFit &&
