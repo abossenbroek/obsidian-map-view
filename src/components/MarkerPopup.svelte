@@ -16,31 +16,28 @@
     import { FloatingMarker } from '../floatingMarker';
     import { FloatingPath } from '../floatingPath';
     import {
-        extractElevationProfile,
+        extractLinePositions,
         sanitizeGoogleMapsUrl,
-        type ElevationProfilePoint,
     } from '../cartography/geojsonStyleResolver';
+    import ElevationProfile, {
+        extractElevationSamplesFromPositions,
+        type ElevationSample,
+        type ElevationScrubCoord,
+    } from './ElevationProfile.svelte';
     import * as utils from '../utils';
     import * as consts from '../consts';
     import * as leaflet from 'leaflet';
-    import {
-        LineController,
-        LineElement,
-        PointElement,
-        LinearScale,
-        Chart,
-        CategoryScale,
-        type ChartConfiguration,
-    } from 'chart.js';
-    Chart.register([
-        LineController,
-        LineElement,
-        LinearScale,
-        PointElement,
-        CategoryScale,
-    ]);
 
-    let { plugin, app, settings, view, layer, leafletLayer, doClose } = $props<{
+    let {
+        plugin,
+        app,
+        settings,
+        view,
+        layer,
+        leafletLayer,
+        doClose,
+        onScrubCoord,
+    } = $props<{
         plugin: MapViewPlugin;
         app: App;
         settings: PluginSettings;
@@ -48,6 +45,7 @@
         layer: BaseGeoLayer;
         leafletLayer: leaflet.Layer;
         doClose: () => void;
+        onScrubCoord?: (coord: ElevationScrubCoord | null) => void;
     }>();
 
     type MetadataChip = { label: string; value: string };
@@ -65,7 +63,7 @@
     let showSubHeader: boolean = $state(false);
     let showPreview: boolean = $state(false);
     let showElevation: boolean = $state(false);
-    let elevationPoints: ElevationProfilePoint[] = $state([]);
+    let elevationSamples: ElevationSample[] = $state([]);
 
     const FIELDWORK_PROPERTY_LABELS: Array<[string, string]> = [
         ['corridor_class', 'Class'],
@@ -160,9 +158,7 @@
     init();
 
     let previewDiv: HTMLDivElement = $state();
-    let elevationCanvas: HTMLCanvasElement = $state();
     let previewComponent: Component | null = null;
-    let elevationChart: Chart | null = null;
     let isMounted = true;
 
     function init() {
@@ -177,11 +173,6 @@
             Boolean(layer.extraName && layer.extraName.length > 0);
         if (showSubHeader) subHeader = layer.extraName;
         inlineNote = layer.inlineNote ?? '';
-
-        const distanceFn = (a: leaflet.LatLng, b: leaflet.LatLng) =>
-            view.display?.map
-                ? view.display.map.distance(a, b)
-                : a.distanceTo(b);
 
         if (layer instanceof FileMarker) {
             const fileName = layer.file.name;
@@ -218,11 +209,10 @@
                 unknown
             >;
             metadataChips = extractMetadataChips(props);
-            elevationPoints = extractElevationProfile(
-                layer.feature,
-                distanceFn,
+            elevationSamples = extractElevationSamplesFromPositions(
+                extractLinePositions(layer.feature),
             );
-            showElevation = elevationPoints.length >= 2;
+            showElevation = elevationSamples.length >= 2;
             showPreview = Boolean(layer.description) && showPreview;
         } else if (layer instanceof GeoJsonLayer) {
             const fileName = layer.file.name;
@@ -230,19 +220,17 @@
                 ? fileName.substring(0, fileName.lastIndexOf('.md'))
                 : fileName;
             coords = layer.location ?? null;
-            elevationPoints = extractElevationProfile(
-                layer.geojson,
-                distanceFn,
+            elevationSamples = extractElevationSamplesFromPositions(
+                extractLinePositions(layer.geojson),
             );
-            showElevation = elevationPoints.length >= 2;
+            showElevation = elevationSamples.length >= 2;
         } else if (layer instanceof FloatingMarker) {
             header = layer.header;
             coords = layer.location ?? null;
         } else if (layer instanceof FloatingPath) {
             header = `Routing with ${layer.routingResult.profileUsed}`;
-            elevationPoints = extractElevationProfile(
-                layer.geojson,
-                distanceFn,
+            elevationSamples = extractElevationSamplesFromPositions(
+                extractLinePositions(layer.geojson),
             );
             showElevation = true;
             showPreview = false;
@@ -288,47 +276,6 @@
                 element.setText(targetLayer.text);
             }
         }
-    }
-
-    async function createElevationGraph(element: HTMLCanvasElement) {
-        if (!element || elevationPoints.length < 2) {
-            return;
-        }
-        const chartConfig: ChartConfiguration<'line'> = {
-            type: 'line' as const,
-            data: {
-                datasets: [
-                    {
-                        data: elevationPoints,
-                        pointRadius: 0,
-                        borderColor: swatchColor || 'black',
-                        borderJoinStyle: 'round',
-                    },
-                ],
-            },
-            options: {
-                animation: false,
-                scales: {
-                    x: {
-                        type: 'linear',
-                        title: {
-                            display: true,
-                            text: 'Distance (km)',
-                        },
-                    },
-                    y: {
-                        title: {
-                            display: true,
-                            text: 'Elevation (m)',
-                        },
-                    },
-                },
-            },
-        };
-        if (elevationChart) {
-            elevationChart.destroy();
-        }
-        elevationChart = new Chart(element, chartConfig);
     }
 
     /**
@@ -381,9 +328,6 @@
                     scrollPopupToHighlight(previewDiv);
                 }
             }
-            if (isMounted && showElevation && elevationCanvas) {
-                await createElevationGraph(elevationCanvas);
-            }
         })();
 
         return () => {
@@ -391,10 +335,6 @@
             if (previewComponent) {
                 previewComponent.unload();
                 previewComponent = null;
-            }
-            if (elevationChart) {
-                elevationChart.destroy();
-                elevationChart = null;
             }
         };
     });
@@ -576,10 +516,12 @@
                     {/if}
                 {/if}
             {/if}
-            {#if elevationPoints.length >= 2}
+            {#if elevationSamples.length >= 2}
                 <div class="elevation-graph-container">
-                    <canvas class="elevationGraph" bind:this={elevationCanvas}>
-                    </canvas>
+                    <ElevationProfile
+                        samples={elevationSamples}
+                        {onScrubCoord}
+                    />
                 </div>
             {/if}
         </div>
@@ -621,11 +563,10 @@
 
     .elevation-graph-container {
         width: 100%;
-        height: 200px;
-        padding-top: 10px;
+        padding-top: 6px;
         display: flex;
         justify-content: center;
-        align-items: center;
+        align-items: stretch;
     }
 
     .elevation {

@@ -4,8 +4,8 @@
  * {@link UrlParsingRule} regular expressions, with client-side SSRF validation for `'fetch'`
  * rules and editor insertion helpers.
  */
-import * as leaflet from 'leaflet';
 import { App, Editor, requestUrl, TFile } from 'obsidian';
+import { GeoLatLng } from 'src/geo/latLng';
 import { type PluginSettings, type UrlParsingRule } from 'src/settings';
 import * as utils from 'src/utils';
 
@@ -208,7 +208,7 @@ export function parseAndValidateFetchUrl(url: string): URL | null {
  */
 export type ParsedLocation = {
     /** Extracted geographic coordinate. */
-    location: leaflet.LatLng;
+    location: GeoLatLng;
     /** Zero-based character offset of the match within the input line. */
     index: number;
     /** Length in characters of the matched substring to replace. */
@@ -223,7 +223,7 @@ export type ParsedLocation = {
 const MAX_URL_SCAN_LINE_LENGTH = 8_192;
 
 /**
- * Converts URLs and raw coordinate strings into Leaflet geolocations using the user's
+ * Converts URLs and raw coordinate strings into {@link GeoLatLng} geolocations using the user's
  * configured {@link PluginSettings.urlParsingRules} and replaces matched text in the editor.
  */
 export class UrlConvertor {
@@ -349,7 +349,7 @@ export class UrlConvertor {
                             continue;
                         }
                         return {
-                            location: new leaflet.LatLng(lat, lng),
+                            location: new GeoLatLng(lat, lng),
                             index: result.index,
                             matchLength: result[0].length,
                             ruleName: rule.name,
@@ -393,15 +393,15 @@ export class UrlConvertor {
         const urlContent = response.text;
         const contentMatch = urlContent.match(rule.contentParsingRegExp);
         if (!contentMatch) return null;
-        let geolocation: leaflet.LatLng = null;
+        let geolocation: GeoLatLng = null;
         // TODO: Experimental, possibly unfinished code!
         if (rule.contentType === 'latLng' && contentMatch.length > 2)
-            geolocation = new leaflet.LatLng(
+            geolocation = new GeoLatLng(
                 parseFloat(contentMatch[1]),
                 parseFloat(contentMatch[2]),
             );
         else if (rule.contentType === 'lngLat' && contentMatch.length > 2)
-            geolocation = new leaflet.LatLng(
+            geolocation = new GeoLatLng(
                 parseFloat(contentMatch[2]),
                 parseFloat(contentMatch[1]),
             );

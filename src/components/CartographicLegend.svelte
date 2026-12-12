@@ -8,9 +8,9 @@
     import { buildGeometricShapeSvg } from '../cartography/geojsonStyleResolver';
     import type { LegendEntry } from '../cartography/layerSummary';
     import {
-        buildPatternId,
-        buildPatternSvgMarkup,
-    } from '../cartography/svgPatterns';
+        buildLegendPatternId,
+        buildLegendPatternSvgMarkup,
+    } from '../cartography/legendSwatches';
 
     const legendInstanceId = nextLegendInstanceId++;
 
@@ -42,7 +42,10 @@
 
     function swatchPatternId(entry: LegendEntry, idx: number): string {
         if (!entry.pattern) return '';
-        return buildPatternId(entry.pattern, `mvleg${legendInstanceId}_${idx}`);
+        return buildLegendPatternId(
+            entry.pattern,
+            `mvleg${legendInstanceId}_${idx}`,
+        );
     }
 </script>
 
@@ -140,7 +143,7 @@
                                 >
                                     {#if entry.pattern && patId}
                                         <defs>
-                                            {@html buildPatternSvgMarkup(
+                                            {@html buildLegendPatternSvgMarkup(
                                                 entry.pattern,
                                                 patId,
                                             )}

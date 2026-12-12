@@ -13,8 +13,8 @@
  *   frontmatter exists *before* inserting and computing the returned 0-based `lineIndex`.
  */
 
-import * as leaflet from 'leaflet';
 import { App, TFile } from 'obsidian';
+import { GeoLatLng, type LatLngLike, normalizeLng } from 'src/geo/latLng';
 import type { AccuracyQuality } from 'src/realTimeLocation';
 import * as regex from 'src/regex';
 import type { PluginSettings } from 'src/settings';
@@ -107,15 +107,15 @@ const HEADING_LINE_REGEX = /^#{1,6}\s+(.+?)\s*#*\s*$/;
 const FENCE_LINE_REGEX = /^\s*(`{3,}|~{3,})/;
 
 /**
- * Wrap longitude into `[-180, 180]` via Leaflet's `.wrap()` and clamp latitude to `[-90, 90]`,
+ * Wrap longitude into `[-180, 180]` and clamp latitude to `[-90, 90]`,
  * preserving optional altitude.
- * @param latlng Raw Leaflet coordinate that may have wrapped across the antimeridian.
- * @returns A normalized `leaflet.LatLng` guaranteed to satisfy `verifyLocation`.
+ * @param latlng Raw geographic coordinate that may have wrapped across the antimeridian.
+ * @returns A normalized {@link GeoLatLng} guaranteed to satisfy `verifyLocation`.
  */
-export function normalizeLatLng(latlng: leaflet.LatLng): leaflet.LatLng {
-    const wrapped = latlng.wrap();
-    const clampedLat = Math.max(-90, Math.min(90, wrapped.lat));
-    return new leaflet.LatLng(clampedLat, wrapped.lng, wrapped.alt);
+export function normalizeLatLng(latlng: LatLngLike): GeoLatLng {
+    const wrappedLng = normalizeLng(latlng.lng);
+    const clampedLat = Math.max(-90, Math.min(90, latlng.lat));
+    return new GeoLatLng(clampedLat, wrappedLng, latlng.alt);
 }
 
 /**
@@ -432,7 +432,7 @@ function resolvePinLineIndex(
 export function replacePinInContent(
     content: string,
     hintLine: number | undefined,
-    oldLatLng: leaflet.LatLng,
+    oldLatLng: LatLngLike,
     updatedPin: PinLineData,
     expectedLabel?: string,
 ): { updatedContent: string; lineIndex: number } | null {
@@ -497,7 +497,7 @@ export function replacePinInContent(
 export function deletePinInContent(
     content: string,
     hintLine: number | undefined,
-    oldLatLng: leaflet.LatLng,
+    oldLatLng: LatLngLike,
     expectedLabel?: string,
 ): { updatedContent: string; removedLineIndex: number } | null {
     const lines = content.split('\n');
@@ -555,8 +555,8 @@ export function deletePinInContent(
 export function updatePinCoordsInContent(
     content: string,
     hintLine: number | undefined,
-    oldLatLng: leaflet.LatLng,
-    newLatLng: leaflet.LatLng,
+    oldLatLng: LatLngLike,
+    newLatLng: LatLngLike,
     expectedLabel?: string,
 ): { updatedContent: string; lineIndex: number } | null {
     const lines = content.split('\n');
@@ -982,8 +982,8 @@ export async function updatePinCoordsInNote(
     app: App,
     file: TFile,
     hintLine: number | undefined,
-    oldLatLng: leaflet.LatLng,
-    newLatLng: leaflet.LatLng,
+    oldLatLng: LatLngLike,
+    newLatLng: LatLngLike,
     expectedLabel?: string,
 ): Promise<{ lineIndex: number } | null> {
     let resultLine: number | null = null;
@@ -1079,7 +1079,7 @@ export async function updatePinInNote(
     app: App,
     file: TFile,
     hintLine: number | undefined,
-    oldLatLng: leaflet.LatLng,
+    oldLatLng: LatLngLike,
     updatedPin: PinLineData,
     expectedLabel?: string,
 ): Promise<{ lineIndex: number } | null> {
@@ -1113,7 +1113,7 @@ export async function deletePinFromNote(
     app: App,
     file: TFile,
     hintLine: number | undefined,
-    oldLatLng: leaflet.LatLng,
+    oldLatLng: LatLngLike,
     expectedLabel?: string,
 ): Promise<boolean> {
     let removed = false;
