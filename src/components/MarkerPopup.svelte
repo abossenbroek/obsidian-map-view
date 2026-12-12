@@ -536,8 +536,9 @@
         display: flex;
         flex-direction: column;
         position: relative;
-        margin: 5px;
+        padding: 8px 10px;
         gap: 8px;
+        box-sizing: border-box;
     }
 
     .with-content {
@@ -574,14 +575,14 @@
 
     .elevation {
         width: 100%;
-        padding: 5px;
+        padding: 4px 2px 2px;
     }
 
     .map-view-marker-name {
         color: var(--text-normal);
         font-size: var(--font-text-size);
         font-family: var(--font-text);
-        font-weight: bold;
+        font-weight: 600;
         margin: 0;
         line-height: 1.3;
         max-height: calc(1.3em * 3);
@@ -593,10 +594,10 @@
     }
 
     .map-view-marker-sub-name {
-        color: var(--text-normal);
-        font-size: var(--font-text-size);
-        font-family: var(--font-text);
-        margin: 4px 0 0 0;
+        color: var(--text-muted);
+        font-size: var(--font-ui-small);
+        font-family: var(--font-interface);
+        margin: 3px 0 0 0;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
@@ -605,12 +606,21 @@
     .top-right-controls {
         flex-shrink: 0;
         display: flex;
-        gap: 4px;
+        align-items: center;
+        gap: 2px;
     }
 
     .button {
-        opacity: 0.8;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 24px;
+        height: 24px;
+        border-radius: var(--radius-s);
         color: var(--text-muted);
+        transition:
+            background-color 100ms ease,
+            color 100ms ease;
     }
 
     .clickable {
@@ -618,6 +628,7 @@
     }
 
     .button:hover {
-        opacity: 1;
+        background: var(--background-modifier-hover);
+        color: var(--text-normal);
     }
 </style>

@@ -1577,16 +1577,16 @@ export class GeoJsonGpuLayer {
                 'icon-allow-overlap': true,
                 'icon-ignore-placement': true,
                 'icon-anchor': ['get', '_mvIconAnchor'],
-                'icon-size': [
-                    'case',
-                    ['boolean', ['feature-state', 'hover'], false],
-                    1.18,
-                    1,
-                ],
+                'icon-size': 1,
                 'symbol-sort-key': ['get', '_mvSortKey'],
             },
             paint: {
-                'icon-opacity': ['get', '_mvOpacity'],
+                'icon-opacity': [
+                    'case',
+                    ['boolean', ['feature-state', 'hover'], false],
+                    1,
+                    ['get', '_mvOpacity'],
+                ],
             },
         });
     }

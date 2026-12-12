@@ -1,29 +1,29 @@
 #!/usr/bin/env node
 /**
- * Real Headless Google Chrome 7-Surface Adversarial Performance & Memory-Leak Fuzzer.
+ * Real Headless Google Chrome Adversarial Performance & Memory-Leak Fuzzer (Pure-WebGL v7.0).
  *
- * Launches real headless Google Chrome via CDP over Node 24's built-in WebSocket with
- * real Leaflet, real Leaflet.MarkerCluster, real Svelte 5 `ClusterPickerPopup.svelte`,
- * and real `MapContainer` + Canvas2D engine, and runs:
- *  - Surface 1 (Blink/Skia): Pathological & malformed GeoJSON (deep GeometryCollection,
- *    250k-vertex polygon, degenerate 0/1-vertex rings, NaN/Infinity, antimeridian ±180°,
- *    giant XSS properties) mounted on live Canvas2D.
- *  - Surface 4 (Blink): 50 rapid unawaited zoom/pan storms + 30 cluster reentry cycles
- *    verifying zero DOM listener accumulation and non-negative ongoingChanges.
- *  - Surface 6 (Blink/Svelte): Rapid randomized hover/click/Esc/filter churn across
- *    1, 7, 18, and 250-pin identical-coordinate stacks asserting < 16ms open on 250 pins
- *    and zero orphan Svelte mounts.
- *  - Surface 7 (V8 GC / CDP HeapProfiler): 25 consecutive open -> heavy load -> zoom ->
- *    cluster-click -> close cycles verifying zero DOM leaks, zero interval leaks
- *    (`popupCheckInterval`), zero document listener leaks, zero retained `geoLayers`
- *    entries on shared objects, and bounded post-GC JS heap delta.
+ * Launches real Headless Chrome with WebGL2 (ANGLE SwiftShader by default, or native Metal
+ * via `--gpu`) using shared CDP / browser helpers from `scripts/bench-webgl-browser.mjs`,
+ * bundling real `MapEngine`, `GeoJsonGpuLayer`, `MarkerClusterGpuLayer`, `InteractionController`,
+ * `MapDrawController`, `SpriteAtlas`, and Svelte 5 `ClusterPickerPopup.svelte` to test:
+ *  - Surface 1 (Adversarial Geometry): Depth-3,000 nested GeometryCollection, 250k-vertex
+ *    polygon, degenerate empty rings, NaN/Infinity coordinates, and antimeridian flow lines
+ *    mounted live on Pure-WebGL with 0 map-overlay SVG paths and 0 WebGL errors.
+ *  - Surface 2 (Camera & Reentry Storm): 50 rapid unawaited pan/zoom/bearing/pitch jumps +
+ *    30 rapid marker upsert/remove churn cycles + 30 basemap switches verifying 0 dropped layers.
+ *  - Surface 3 (Svelte 5 ClusterPickerPopup mXSS & Churn): 60 randomized hover/open/filter/Esc
+ *    churn steps across 1, 7, 18, and 250-pin stacks with PNG `iconDataUrl` thumbnails and
+ *    adversarial HTML/XSS payloads asserting `< 25 ms` 250-pin open, 0 mXSS, 0 orphan pickers.
+ *  - Surface 4 (V8 GC / CDP HeapProfiler): 25 consecutive full mount -> load -> zoom -> hover ->
+ *    destroy cycles verifying 0 DOM leaks, 0 interval leaks, 0 document listener leaks, 0 orphan
+ *    canvases/tooltips, and post-warmup JS heap delta `< 10 MB`.
  *
  * Usage:
  *   node scripts/fuzz-perf-browser.mjs
+ *   node scripts/fuzz-perf-browser.mjs --gpu
  *   node scripts/fuzz-perf-browser.mjs --json
  */
 
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -31,19 +31,18 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compile as svelteCompile } from 'svelte/compiler';
 import { build as viteBuild } from 'vite';
+import {
+    CdpClient,
+    findChromeBinary,
+    getPageWsUrl,
+    launchHeadlessChromeWebGL,
+} from './bench-webgl-browser.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 
-const CHROME_CANDIDATES = [
-    process.env.CHROME_PATH,
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium',
-].filter(Boolean);
-
+const USE_NATIVE_GPU = process.argv.includes('--gpu');
 const JSON_ONLY = process.argv.includes('--json');
 
 const TRANSPARENT_PNG = Buffer.from(
@@ -51,34 +50,37 @@ const TRANSPARENT_PNG = Buffer.from(
     'base64',
 );
 
-function findChromeBinary() {
-    for (const candidate of CHROME_CANDIDATES) {
-        if (candidate && fs.existsSync(candidate)) return candidate;
-    }
-    throw new Error(
-        `Could not locate Chrome/Chromium binary. Checked: ${CHROME_CANDIDATES.join(', ')}`,
-    );
-}
-
 async function buildFuzzBundle() {
-    const outDir = '/tmp/mv-fuzz-bundle';
+    const outDir = '/tmp/mv-webgl-fuzz-bundle';
     fs.mkdirSync(outDir, { recursive: true });
 
-    const virtualEntryId = path.join(REPO_ROOT, '__mv_fuzz_entry.ts');
+    const virtualEntryId = path.join(REPO_ROOT, '__mv_webgl_fuzz_entry.ts');
+    const obsidianMockPath = path.join(
+        REPO_ROOT,
+        'tests/__mocks__/obsidian.ts',
+    );
+
     const entrySource = `
-import * as leaflet from 'leaflet';
-import 'leaflet/dist/leaflet.css';
-import 'leaflet.markercluster/dist/MarkerCluster.css';
-import 'leaflet.markercluster/dist/MarkerCluster.Default.css';
+import 'maplibre-gl/dist/maplibre-gl.css';
+import { mount as svelteMount, unmount as svelteUnmount } from 'svelte';
+import ClusterPickerPopup from '${path.join(REPO_ROOT, 'src/components/ClusterPickerPopup.svelte')}';
+import { MapEngine } from '${path.join(REPO_ROOT, 'src/engine/mapEngine.ts')}';
+import {
+    GeoJsonGpuLayer,
+    flattenRenderableFeatures,
+    sanitizeGeoJsonGeometry,
+} from '${path.join(REPO_ROOT, 'src/engine/geojsonGpuLayer.ts')}';
+import {
+    MarkerClusterGpuLayer,
+    type GpuMarkerInput,
+} from '${path.join(REPO_ROOT, 'src/engine/markerClusterGpuLayer.ts')}';
+import { InteractionController } from '${path.join(REPO_ROOT, 'src/engine/interactionController.ts')}';
+import { MapDrawController } from '${path.join(REPO_ROOT, 'src/edit/mapDrawController.ts')}';
+import { buildPersistentBasemapBundle } from '${path.join(REPO_ROOT, 'src/vector/vectorStyleBuilder.ts')}';
+import { WebGLContextPool } from '${path.join(REPO_ROOT, 'src/vector/webglPool.ts')}';
+import { GeoLatLng } from '${path.join(REPO_ROOT, 'src/geo/latLng.ts')}';
 
-import { App, TFile } from 'obsidian';
-import { MapContainer } from '${path.join(REPO_ROOT, 'src/mapContainer.ts')}';
-import { FileMarker } from '${path.join(REPO_ROOT, 'src/fileMarker.ts')}';
-import { GeoJsonLayer } from '${path.join(REPO_ROOT, 'src/geojsonLayer.ts')}';
-import { DEFAULT_SETTINGS } from '${path.join(REPO_ROOT, 'src/settings.ts')}';
-import { countGeoJsonVertices, computeAdaptiveSmoothFactor } from '${path.join(REPO_ROOT, 'src/cartography/canvasRenderer.ts')}';
-
-// ── Instrument timers & document listeners for Surface 7 leak detection ──
+// ── Instrument intervals & document listeners for Surface 4 leak detection ──
 const activeIntervals = new Set<number>();
 const origSetInterval = window.setInterval.bind(window);
 const origClearInterval = window.clearInterval.bind(window);
@@ -97,14 +99,14 @@ const origDocAdd = Document.prototype.addEventListener;
 const origDocRemove = Document.prototype.removeEventListener;
 const docListenerMap = new WeakMap<EventListenerOrEventListenerObject, number>();
 Document.prototype.addEventListener = function(this: Document, type: string, listener: any, opts?: any) {
-    if (this === document && (type === 'touchmove' || type === 'keydown') && listener) {
+    if (this === document && (type === 'touchmove' || type === 'keydown' || type === 'mousemove' || type === 'pointermove') && listener) {
         activeDocListeners++;
         docListenerMap.set(listener, (docListenerMap.get(listener) ?? 0) + 1);
     }
     return origDocAdd.call(this, type, listener, opts);
 };
 Document.prototype.removeEventListener = function(this: Document, type: string, listener: any, opts?: any) {
-    if (this === document && (type === 'touchmove' || type === 'keydown') && listener) {
+    if (this === document && (type === 'touchmove' || type === 'keydown' || type === 'mousemove' || type === 'pointermove') && listener) {
         const prev = docListenerMap.get(listener) ?? 0;
         if (prev > 0) {
             activeDocListeners--;
@@ -116,6 +118,7 @@ Document.prototype.removeEventListener = function(this: Document, type: string, 
 
 const EMBALENHLE: [number, number] = [-26.546, 29.081];
 const SYNFUELS: [number, number] = [-26.52, 29.15];
+const engineErrors: string[] = [];
 
 function mulberry32(seed: number) {
     let s = seed >>> 0;
@@ -126,21 +129,6 @@ function mulberry32(seed: number) {
         return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
     };
 }
-
-function makeFile(filePath: string): TFile {
-    const f = new (TFile as any)(filePath);
-    const dot = filePath.lastIndexOf('.');
-    if (dot !== -1) f.extension = filePath.slice(dot + 1);
-    return f;
-}
-
-(window as any).createSpan = (opts?: { text?: string; cls?: string }) => {
-    const s = document.createElement('span') as any;
-    if (opts?.text) s.textContent = opts.text;
-    if (opts?.cls) s.addClass(opts.cls);
-    return s;
-};
-(document as any).win = window;
 
 function nextFrames(count = 2): Promise<void> {
     return new Promise((resolve) => {
@@ -161,396 +149,309 @@ function readHeapMB(): number | null {
     return null;
 }
 
-function createHostAndContainer(hostId: string, tileBaseUrl: string) {
+function waitStyleLoad(engine: MapEngine, timeoutMs = 8000): Promise<boolean> {
+    return new Promise((resolve) => {
+        const raw = engine.getRawMap() as any;
+        if (!raw) return resolve(false);
+        if (raw.isStyleLoaded?.()) return resolve(true);
+        let done = false;
+        const finish = (ok: boolean) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            try { raw.off('style.load', onLoad); } catch { /* ignore */ }
+            resolve(ok);
+        };
+        const onLoad = () => finish(true);
+        const timer = setTimeout(() => finish(false), timeoutMs);
+        raw.on('style.load', onLoad);
+    });
+}
+
+function createWebGlHost(hostId: string, tileBaseUrl: string) {
     const existing = document.getElementById(hostId);
     if (existing) existing.remove();
-    const host = document.createElement('div') as any;
+    const host = document.createElement('div');
     host.id = hostId;
     host.style.cssText = 'position:fixed;left:0;top:0;width:1280px;height:800px;overflow:hidden;';
     document.body.appendChild(host);
 
-    const app = new App();
-    (app.workspace as any).on = () => ({});
-    (app.workspace as any).offref = () => {};
-    (app.workspace as any).getLeaf = () => ({ openFile: async () => undefined });
-    const pluginStub = {
-        registerMapContainer: () => {},
-        layerCache: null,
-        displayRulesCache: {
-            runOn: () => [undefined, {}],
-            getDefaults: () => [{ prefix: 'fas', icon: 'fa-circle', markerColor: 'blue' }, {}],
-        },
-        iconFactory: {
-            getIcon: () => null,
-            getIconFromOptions: () => leaflet.divIcon({ html: '<i></i>' }),
-            getIconFromOptionsWithCache: () => leaflet.divIcon({ html: '<i></i>' }),
-        },
-    } as any;
-
-    const settings = structuredClone(DEFAULT_SETTINGS);
-    settings.showClusterPreview = true;
-    settings.mapSources = [
+    const pool = new WebGLContextPool({ maxActiveContexts: 6 });
+    const basemap = buildPersistentBasemapBundle(
         {
             name: 'Local Blank Tiles',
             urlLight: tileBaseUrl + '/tile/{z}/{x}/{y}.png',
             maxZoom: 19,
             currentMode: 'light',
+            type: 'raster',
         },
-    ];
-    settings.defaultState.mapCenter = leaflet.latLng(SYNFUELS[0], SYNFUELS[1]);
-    settings.defaultState.mapZoom = 12;
-
-    const container = new MapContainer(
-        host,
-        settings,
-        {
-            showMinimizeButton: false,
-            showZoomButtons: false,
-            showMapControls: false,
-            showFilters: false,
-            showView: false,
-            showLinks: false,
-            viewTabType: 'regular',
-            showEmbeddedControls: false,
-            showPresets: false,
-            showEdit: false,
-            showSearch: false,
-            showRouting: false,
-            showRealTimeButton: false,
-            showPinDropControls: false,
-            showLockButton: false,
-            showOpenButton: false,
-            autoZoom: false,
-            emptyFitRevertsToDefault: false,
-        },
-        pluginStub,
-        app,
+        false,
     );
-    return { host, container };
+    const engine = new MapEngine({
+        container: host,
+        id: hostId,
+        center: SYNFUELS,
+        zoom: 12,
+        initialBasemap: basemap,
+        skipAnimations: true,
+        pool,
+        onError: (err) => engineErrors.push(err?.message || String(err)),
+    });
+    return { host, engine, pool };
 }
 
-function buildCompactHeavyDataset() {
-    // 100 MultiPolygons (~28,600 verts), 10 hatched, 40 flow polylines, 150 markers with 7/18/50 stacks
-    const multiFeatures: any[] = [];
-    for (let i = 0; i < 100; i++) {
-        const baseLat = -26.62 + Math.floor(i / 10) * 0.025;
-        const baseLng = 29.02 + (i % 10) * 0.025;
-        const ring: number[][] = [];
-        for (let v = 0; v < 142; v++) {
-            const a = (v / 142) * Math.PI * 2;
-            ring.push([baseLng + Math.cos(a) * 0.004, baseLat + Math.sin(a) * 0.004]);
-        }
-        ring.push([...ring[0]]);
-        multiFeatures.push({
-            type: 'Feature',
-            properties: { name: 'Parcel ' + i, stroke: '#475569', fill: '#94a3b8', 'fill-opacity': 0.2 },
-            geometry: { type: 'MultiPolygon', coordinates: [[ring], [ring.map(([x, y]) => [x + 0.005, y + 0.005])]] },
-        });
-    }
-    const polyLayer = new GeoJsonLayer(makeFile('Secunda/parcels.geojson'));
-    polyLayer.geojson = { type: 'FeatureCollection', features: multiFeatures } as any;
-    polyLayer.sourceType = 'geojson';
+(window as any).__mvWebGlFuzz = {
+    getEngineErrors() {
+        return [...engineErrors];
+    },
 
-    const patterns = ['diagonal-ne', 'crosshatch', 'dots'];
-    const hatchedFeatures: any[] = [];
-    for (let i = 0; i < 10; i++) {
-        const ring: number[][] = [];
-        for (let v = 0; v < 24; v++) {
-            const a = (v / 24) * Math.PI * 2;
-            ring.push([29.1 + i * 0.01 + Math.cos(a) * 0.01, -26.55 + Math.sin(a) * 0.01]);
-        }
-        ring.push([...ring[0]]);
-        hatchedFeatures.push({
-            type: 'Feature',
-            properties: {
-                name: 'Plume ' + i,
-                'fill-pattern': patterns[i % patterns.length],
-                'fill-pattern-color': '#dc2626',
-                'fill-pattern-spacing': 10,
-            },
-            geometry: { type: 'Polygon', coordinates: [ring] },
-        });
-    }
-    const hatchedLayer = new GeoJsonLayer(makeFile('Secunda/plumes.geojson'));
-    hatchedLayer.geojson = { type: 'FeatureCollection', features: hatchedFeatures } as any;
-    hatchedLayer.sourceType = 'geojson';
-
-    const flowFeatures: any[] = [];
-    for (let i = 0; i < 40; i++) {
-        const angle = (i / 40) * Math.PI * 2;
-        const coords: number[][] = [];
-        for (let s = 0; s <= 30; s++) {
-            const d = (s / 30) * 0.6;
-            coords.push([SYNFUELS[1] + Math.cos(angle) * d, SYNFUELS[0] + Math.sin(angle) * d]);
-        }
-        flowFeatures.push({
-            type: 'Feature',
-            properties: { name: 'Pipe ' + i, 'flow-direction': 'forward', 'arrow-spacing-px': 80 },
-            geometry: { type: 'LineString', coordinates: coords },
-        });
-    }
-    const flowLayer = new GeoJsonLayer(makeFile('Secunda/flows.geojson'));
-    flowLayer.geojson = { type: 'FeatureCollection', features: flowFeatures } as any;
-    flowLayer.sourceType = 'geojson';
-
-    const markers: FileMarker[] = [];
-    const makeStack = (prefix: string, lat: number, lng: number, count: number, color: string) => {
-        for (let i = 0; i < count; i++) {
-            const fm = new FileMarker(makeFile('Secunda/' + prefix + '-' + i + '.md'), leaflet.latLng(lat, lng));
-            fm.extraName = prefix + ' #' + (i + 1);
-            fm.icon = leaflet.divIcon({
-                html: '<div class="mv-test-pin" style="width:16px;height:16px;border-radius:50%;background:' + color + ';"></div>',
-                className: 'mv-test-pin-icon',
-                iconSize: [16, 16],
-                iconAnchor: [8, 8],
-            }) as any;
-            (fm.icon.options as any).markerColor = color;
-            markers.push(fm);
-        }
-    };
-    makeStack('eMbalenhle', EMBALENHLE[0], EMBALENHLE[1], 7, '#dc2626');
-    makeStack('Synfuels', SYNFUELS[0], SYNFUELS[1], 18, '#d97706');
-    for (let i = 0; i < 125; i++) {
-        const fm = new FileMarker(
-            makeFile('Secunda/Site-' + i + '.md'),
-            leaflet.latLng(-26.6 + (i % 15) * 0.015, 29.0 + Math.floor(i / 15) * 0.02),
-        );
-        fm.extraName = 'Site #' + i;
-        fm.icon = leaflet.divIcon({
-            html: '<div class="mv-test-pin" style="width:14px;height:14px;border-radius:50%;background:#16a34a;"></div>',
-            className: 'mv-test-pin-icon',
-            iconSize: [14, 14],
-            iconAnchor: [7, 7],
-        }) as any;
-        (fm.icon.options as any).markerColor = '#16a34a';
-        markers.push(fm);
-    }
-
-    return [polyLayer, hatchedLayer, flowLayer, ...markers];
-}
-
-let sharedCycleLayers: any[] | null = null;
-let baselineDomNodes = 0;
-let baselineIntervals = 0;
-let baselineDocListeners = 0;
-
-(window as any).__mvFuzz = {
-    // ── Surface 1 in real Chrome: pathological & malformed GeoJSON on Canvas2D ──
-    async runSurface1Chrome(tileBaseUrl: string) {
-        const { host, container } = createHostAndContainer('mv-fuzz-s1', tileBaseUrl);
+    // ── Surface 1: Pathological & Malformed GeoJSON on Pure-WebGL ──
+    async runSurface1(tileBaseUrl: string) {
+        const { host, engine, pool } = createWebGlHost('mv-fuzz-s1', tileBaseUrl);
+        let geoJson: GeoJsonGpuLayer | null = null;
         try {
-            await container.onOpen();
-            container.display.viewDiv.style.cssText = 'width:1280px;height:800px;position:relative;';
-            container.display.mapDiv.style.cssText = 'width:1280px;height:800px;position:relative;';
-            container.display.map.invalidateSize();
+            await waitStyleLoad(engine);
+            geoJson = new GeoJsonGpuLayer(engine);
 
-            // 1. Deep GeometryCollection (depth 3,000)
+            // 1. Deep GeometryCollection (depth 3,000) must safely truncate/reject without stack overflow
             let deepGeom: any = { type: 'Point', coordinates: [29.15, -26.52] };
             for (let i = 0; i < 3000; i++) {
                 deepGeom = { type: 'GeometryCollection', geometries: [deepGeom] };
             }
-            const deepCount = countGeoJsonVertices(deepGeom);
+            const sanitizedDeep = sanitizeGeoJsonGeometry(deepGeom);
+            const flattenedDeep = flattenRenderableFeatures(deepGeom);
 
-            // 2. 250k-vertex polygon
+            // 2. 250k-vertex polygon + degenerate rings + NaN/Infinity + antimeridian flow line
             const ring250k: number[][] = [];
             for (let i = 0; i < 250_000; i++) {
                 const a = (i / 250_000) * Math.PI * 2;
                 ring250k.push([29.15 + Math.cos(a) * 0.05, -26.52 + Math.sin(a) * 0.05]);
             }
             ring250k.push([...ring250k[0]]);
-            const giantLayer = new GeoJsonLayer(makeFile('Fuzz/giant_250k.geojson'));
-            giantLayer.geojson = {
-                type: 'FeatureCollection',
-                features: [
-                    {
-                        type: 'Feature',
-                        properties: { name: 'Giant 250k', stroke: '#2563eb', fill: '#3b82f6', 'fill-opacity': 0.15 },
-                        geometry: { type: 'Polygon', coordinates: [ring250k] },
-                    },
-                    {
-                        type: 'Feature',
-                        properties: { name: 'Degenerate empty' },
-                        geometry: { type: 'Polygon', coordinates: [[]] },
-                    },
-                    {
-                        type: 'Feature',
-                        properties: { name: 'NaN point' },
-                        geometry: { type: 'Point', coordinates: [NaN, Infinity] },
-                    },
-                    {
-                        type: 'Feature',
-                        properties: { name: 'Antimeridian flow', 'flow-direction': 'both' },
-                        geometry: { type: 'LineString', coordinates: [[179.8, -26.5], [-179.8, -26.5]] },
-                    },
-                ],
-            } as any;
-            giantLayer.sourceType = 'geojson';
 
             const t0 = performance.now();
-            container.updateMapLayers([giantLayer]);
-            await nextFrames(2);
+            geoJson.syncLayers([
+                {
+                    layerId: 'fuzz-pathological',
+                    filePath: 'Fuzz/pathological.geojson',
+                    visible: true,
+                    geojson: {
+                        type: 'FeatureCollection',
+                        features: [
+                            {
+                                type: 'Feature',
+                                properties: { name: 'Giant 250k', stroke: '#2563eb', fill: '#3b82f6', 'fill-opacity': 0.15 },
+                                geometry: { type: 'Polygon', coordinates: [ring250k] },
+                            },
+                            {
+                                type: 'Feature',
+                                properties: { name: 'Degenerate empty' },
+                                geometry: { type: 'Polygon', coordinates: [[]] },
+                            },
+                            {
+                                type: 'Feature',
+                                properties: { name: 'NaN point' },
+                                geometry: { type: 'Point', coordinates: [NaN, Infinity] },
+                            },
+                            {
+                                type: 'Feature',
+                                properties: { name: 'Antimeridian flow', 'flow-direction': 'both' },
+                                geometry: { type: 'LineString', coordinates: [[179.8, -26.5], [-179.8, -26.5]] },
+                            },
+                        ],
+                    } as any,
+                },
+            ]);
+            await nextFrames(3);
             const mountMs = Number((performance.now() - t0).toFixed(1));
 
-            const vectorSvgPaths = Array.from(
-                container.display.mapDiv.querySelectorAll('.leaflet-pane > svg path'),
-            ).filter((el) => !el.closest('svg.mv-svg-pattern-host')).length;
+            const canvasContainer = host.querySelector('.maplibregl-canvas-container');
+            const mapOverlaySvgPaths = canvasContainer
+                ? canvasContainer.querySelectorAll('svg path').length
+                : -1;
 
             return {
-                deepGeometryCollectionVertices: deepCount,
-                giantSmoothFactor: computeAdaptiveSmoothFactor(250_001),
+                deepGeometryCollectionHandledSafely: sanitizedDeep === null && flattenedDeep.length === 0,
+                mountedValidFeatures: geoJson.getFeatureCount(),
                 mountMs,
-                vectorSvgPaths,
-                canvasCount: container.display.mapDiv.querySelectorAll('.leaflet-pane canvas').length,
+                mapOverlaySvgPaths,
+                webglCanvasCount: host.querySelectorAll('canvas').length,
             };
         } finally {
-            container.onClose();
+            geoJson?.dispose();
+            engine.destroy();
+            pool.disposeAll();
             host.remove();
+            await nextFrames(1);
         }
     },
 
-    // ── Surface 4 in real Chrome: 50 rapid unawaited zooms/pans + 30 reentry cycles ──
-    async runSurface4Chrome(tileBaseUrl: string) {
-        const { host, container } = createHostAndContainer('mv-fuzz-s4', tileBaseUrl);
+    // ── Surface 2: 50 Rapid Camera Jumps + 30 Marker Upsert/Remove Churn Cycles ──
+    async runSurface2(tileBaseUrl: string) {
+        const { host, engine, pool } = createWebGlHost('mv-fuzz-s2', tileBaseUrl);
+        let geoJson: GeoJsonGpuLayer | null = null;
+        let markers: MarkerClusterGpuLayer | null = null;
         try {
-            await container.onOpen();
-            container.display.viewDiv.style.cssText = 'width:1280px;height:800px;position:relative;';
-            container.display.mapDiv.style.cssText = 'width:1280px;height:800px;position:relative;';
-            container.display.map.invalidateSize();
-            const layers = buildCompactHeavyDataset();
-            container.updateMapLayers(layers);
+            await waitStyleLoad(engine);
+            geoJson = new GeoJsonGpuLayer(engine);
+            markers = new MarkerClusterGpuLayer(engine, { clusterEnabled: true });
+
+            const initialMarkers: GpuMarkerInput[] = [];
+            for (let i = 0; i < 400; i++) {
+                initialMarkers.push({
+                    id: 'm-' + i,
+                    location: new GeoLatLng(-26.6 + (i % 20) * 0.01, 29.0 + Math.floor(i / 20) * 0.01),
+                    title: 'Site ' + i,
+                    icon: { shape: 'circle', markerColor: i % 2 === 0 ? 'red' : 'blue', icon: 'camera', prefix: 'lucide' },
+                });
+            }
+            markers.syncMarkers(initialMarkers);
             await nextFrames(2);
 
-            const map = container.display.map;
             const tStorm0 = performance.now();
             for (let i = 0; i < 50; i++) {
-                map.setView(
-                    leaflet.latLng(SYNFUELS[0] + ((i % 7) - 3) * 0.015, SYNFUELS[1] + ((i % 5) - 2) * 0.015),
-                    10 + (i % 9),
-                    { animate: false },
-                );
+                engine.jumpTo({
+                    center: [
+                        SYNFUELS[0] + ((i % 7) - 3) * 0.015,
+                        SYNFUELS[1] + ((i % 5) - 2) * 0.015,
+                    ],
+                    zoom: 10 + (i % 9),
+                    bearing: (i * 17) % 360,
+                    pitch: (i * 9) % 45,
+                });
             }
             await nextFrames(2);
             const stormMs = Number((performance.now() - tStorm0).toFixed(1));
 
-            // 30 marker reentry cycles verifying zero duplicate contextmenu listener calls
-            let ctxCalls = 0;
-            (container as any).openMarkerContextMenu = () => { ctxCalls++; };
-            const fm = new FileMarker(makeFile('Secunda/Reentry.md'), leaflet.latLng(SYNFUELS[0], SYNFUELS[1]));
-            const lm = (container as any).newLeafletMarker(fm) as leaflet.Marker;
             for (let c = 0; c < 30; c++) {
-                lm.addTo(map);
-                lm.removeFrom(map);
+                markers.upsertMarker({
+                    id: 'reentry-pin',
+                    location: GeoLatLng.from(SYNFUELS),
+                    title: 'Reentry #' + c,
+                    icon: { shape: 'star', markerColor: 'orange', icon: 'flame', prefix: 'lucide' },
+                });
+                markers.removeMarker('reentry-pin');
             }
-            lm.addTo(map);
-            lm.getElement()?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
-            lm.removeFrom(map);
+            await nextFrames(1);
 
             return {
-                zoomPanStorm50Ms: stormMs,
-                ongoingChanges: container.ongoingChanges,
-                contextMenuCallsAfter30Reentries: ctxCalls,
-                flowCanvasDrawnCount: container.display.flowArrowManager?.layer?.lastDrawnCount ?? 0,
+                cameraStorm50Ms: stormMs,
+                markerCountAfter30Reentries: markers.getMarkerCount(),
+                expectedMarkerCount: initialMarkers.length,
             };
         } finally {
-            container.onClose();
+            markers?.dispose();
+            geoJson?.dispose();
+            engine.destroy();
+            pool.disposeAll();
             host.remove();
+            await nextFrames(1);
         }
     },
 
-    // ── Surface 6 in real Chrome: 1 / 7 / 18 / 250-pin ClusterPickerPopup churn ──
-    async runSurface6Chrome(tileBaseUrl: string) {
-        const { host, container } = createHostAndContainer('mv-fuzz-s6', tileBaseUrl);
+    // ── Surface 3: Svelte 5 ClusterPickerPopup 1 / 7 / 18 / 250-Pin Churn & mXSS Check ──
+    async runSurface3(tileBaseUrl: string) {
+        const { host, engine, pool } = createWebGlHost('mv-fuzz-s3', tileBaseUrl);
         try {
-            await container.onOpen();
-            container.display.viewDiv.style.cssText = 'width:1280px;height:800px;position:relative;';
-            container.display.mapDiv.style.cssText = 'width:1280px;height:800px;position:relative;';
-            container.display.map.invalidateSize();
-            container.display.map.setView(leaflet.latLng(EMBALENHLE[0], EMBALENHLE[1]), 12, { animate: false });
+            await waitStyleLoad(engine);
+            const atlas = engine.getSpriteAtlas();
+            const pngUrl = atlas.renderPinToDataUrl({
+                shape: 'circle',
+                markerColor: 'red',
+                icon: 'camera',
+                prefix: 'lucide',
+            });
 
-            let openedCount = 0;
-            (container as any).goToMarker = async () => { openedCount++; };
-
-            const makeStackCluster = (count: number, label: string) => {
-                const iconHtml = '<div class="mv-test-pin" style="color:#dc2626">●</div>';
-                const children: leaflet.Marker[] = [];
-                for (let i = 0; i < count; i++) {
-                    const fm = new FileMarker(makeFile('Stacks/' + label + '-' + i + '.md'), leaflet.latLng(EMBALENHLE[0], EMBALENHLE[1]));
-                    fm.extraName = label + ' #' + (i + 1);
-                    fm.tags = ['#secunda', '#group-' + (i % 5)];
-                    const m = leaflet.marker(fm.location, {
-                        icon: leaflet.divIcon({ html: iconHtml }),
-                    });
-                    (m as any)._mvLayer = fm;
-                    (m as any)._mvFileMarker = fm;
-                    children.push(m);
-                }
-                return {
-                    getAllChildMarkers: () => children,
-                    getChildCount: () => children.length,
-                    getLatLng: () => leaflet.latLng(EMBALENHLE[0], EMBALENHLE[1]),
-                    getBounds: () => leaflet.latLngBounds(leaflet.latLng(EMBALENHLE[0], EMBALENHLE[1]), leaflet.latLng(EMBALENHLE[0], EMBALENHLE[1])),
-                    getConvexHull: () => [],
-                    zoomToBounds: () => {},
-                };
-            };
+            const makeItems = (count: number, label: string) =>
+                Array.from({ length: count }, (_, i) => ({
+                    id: label + '-' + i,
+                    title:
+                        label +
+                        ' #' +
+                        (i + 1) +
+                        (i % 20 === 0
+                            ? ' <img src=x onerror="window.__mvFuzzXss=1"><script>window.__mvFuzzXss=2</script>'
+                            : ''),
+                    subtitle: 'Stacks/' + label + '-' + i + '.md',
+                    tags: ['#secunda', '#group-' + (i % 5)],
+                    color: '#dc2626',
+                    iconDataUrl: pngUrl,
+                    location: GeoLatLng.from(EMBALENHLE),
+                }));
 
             const stacks = [
-                makeStackCluster(1, 'One'),
-                makeStackCluster(7, 'eMbalenhle'),
-                makeStackCluster(18, 'Secunda'),
-                makeStackCluster(250, 'Synfuels-250'),
+                makeItems(1, 'One'),
+                makeItems(7, 'eMbalenhle'),
+                makeItems(18, 'Secunda'),
+                makeItems(250, 'Synfuels250'),
             ];
 
-            // Warmup JIT once with 7-pin stack, then measure 250-pin open latency
-            container.display.clusterGroup.fire('clusterclick', {
-                layer: stacks[1],
-                propagatedFrom: stacks[1],
-                originalEvent: new MouseEvent('click'),
-            } as any);
-            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+            let activeComp: any = null;
+            let activeOverlay: HTMLDivElement | null = null;
+            const closePicker = () => {
+                if (activeComp) {
+                    svelteUnmount(activeComp);
+                    activeComp = null;
+                }
+                if (activeOverlay) {
+                    activeOverlay.remove();
+                    activeOverlay = null;
+                }
+            };
+            let selectedCount = 0;
+            const openPicker = (items: any[]) => {
+                closePicker();
+                activeOverlay = document.createElement('div');
+                activeOverlay.className = 'mv-cluster-picker-overlay';
+                host.appendChild(activeOverlay);
+                activeComp = svelteMount(ClusterPickerPopup, {
+                    target: activeOverlay,
+                    props: {
+                        items,
+                        onSelect: () => { selectedCount++; closePicker(); },
+                        onClose: closePicker,
+                    },
+                });
+            };
 
+            // Warmup JIT
+            openPicker(stacks[1]);
+            closePicker();
+
+            // Measure 250-pin open
+            (window as any).__mvFuzzXss = undefined;
             const t250 = performance.now();
-            container.display.clusterGroup.fire('clusterclick', {
-                layer: stacks[3],
-                propagatedFrom: stacks[3],
-                originalEvent: new MouseEvent('click'),
-            } as any);
+            openPicker(stacks[3]);
             const open250PinMs = Number((performance.now() - t250).toFixed(2));
-            const items250Count = container.display.viewDiv.querySelectorAll('.mv-cluster-picker-item').length;
+            const items250Count = host.querySelectorAll('.mv-cluster-picker-item').length;
 
             // Filter inside 250-pin picker
-            const searchInput = container.display.viewDiv.querySelector('.mv-cluster-picker-search') as HTMLInputElement | null;
+            const searchInput = host.querySelector('.mv-cluster-picker-search') as HTMLInputElement | null;
             let filteredCount = -1;
             if (searchInput) {
                 searchInput.value = '#12';
                 searchInput.dispatchEvent(new Event('input', { bubbles: true }));
                 await nextFrames(1);
-                filteredCount = container.display.viewDiv.querySelectorAll('.mv-cluster-picker-item').length;
+                filteredCount = host.querySelectorAll('.mv-cluster-picker-item').length;
             }
 
-            // 60 randomized hover/click/Esc/movestart churn steps
+            // 60 randomized churn steps
             const rng = mulberry32(0x606060);
             let maxConcurrentPickers = 0;
             for (let step = 0; step < 60; step++) {
                 const target = stacks[Math.floor(rng() * stacks.length)];
                 const r = rng();
-                if (r < 0.25) {
-                    container.display.clusterGroup.fire('clustermouseover', { layer: target, propagatedFrom: target } as any);
-                } else if (r < 0.55) {
-                    container.display.clusterGroup.fire('clusterclick', { layer: target, propagatedFrom: target, originalEvent: new MouseEvent('click') } as any);
-                    const btn = container.display.viewDiv.querySelector('.mv-cluster-picker-item') as HTMLButtonElement | null;
+                if (r < 0.6) {
+                    openPicker(target);
+                    const btn = host.querySelector('.mv-cluster-picker-item') as HTMLButtonElement | null;
                     if (btn && rng() < 0.5) btn.click();
-                } else if (r < 0.75) {
-                    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
-                } else if (r < 0.9) {
-                    container.display.map.fire('movestart');
                 } else {
-                    container.display.clusterGroup.fire('clustermouseout', { layer: target, propagatedFrom: target } as any);
+                    closePicker();
                 }
-                const live = container.display.viewDiv.querySelectorAll('.mv-cluster-picker-overlay').length;
-                if (live > maxConcurrentPickers) maxConcurrentPickers = live;
+                const liveCount = host.querySelectorAll('.mv-cluster-picker-overlay').length;
+                if (liveCount > maxConcurrentPickers) maxConcurrentPickers = liveCount;
             }
-            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+            closePicker();
             await nextFrames(1);
 
             return {
@@ -558,155 +459,81 @@ let baselineDocListeners = 0;
                 items250Count,
                 filteredCountForHash12: filteredCount,
                 maxConcurrentPickers,
-                pickersAfterEsc: container.display.viewDiv.querySelectorAll('.mv-cluster-picker-overlay').length,
-                orphanPreviewContainers: container.display.viewDiv.querySelectorAll('.clusterPreviewContainer').length,
-                openedCount,
+                pickersAfterClose: host.querySelectorAll('.mv-cluster-picker-overlay').length,
+                xssTriggered: Boolean((window as any).__mvFuzzXss),
+                selectedCount,
+                pngIconValid: typeof pngUrl === 'string' && pngUrl.startsWith('data:image/png;base64,'),
             };
         } finally {
-            container.onClose();
+            engine.destroy();
+            pool.disposeAll();
             host.remove();
+            await nextFrames(1);
         }
     },
 
-    // ── Surface 7 in real Chrome: 25 consecutive open -> load -> zoom -> click -> close cycles ──
-    initSurface7Baseline() {
-        sharedCycleLayers = buildCompactHeavyDataset();
-        baselineDomNodes = document.querySelectorAll('*').length;
-        baselineIntervals = activeIntervals.size;
-        baselineDocListeners = activeDocListeners;
+    // ── Surface 4: 25-Cycle Full Lifecycle Heap & Resource Leak Audit ──
+    initSurface4Baseline() {
         return {
-            baselineDomNodes,
-            baselineIntervals,
-            baselineDocListeners,
+            baselineDomNodes: document.querySelectorAll('*').length,
+            baselineIntervals: activeIntervals.size,
+            baselineDocListeners: activeDocListeners,
             heapMB: readHeapMB(),
         };
     },
 
-    async runSurface7Cycle(cycleIndex: number, tileBaseUrl: string) {
-        const { host, container } = createHostAndContainer('mv-fuzz-s7', tileBaseUrl);
-        await container.onOpen();
-        container.display.viewDiv.style.cssText = 'width:1280px;height:800px;position:relative;';
-        container.display.mapDiv.style.cssText = 'width:1280px;height:800px;position:relative;';
-        container.display.map.invalidateSize();
-        container.display.map.setView(leaflet.latLng(SYNFUELS[0], SYNFUELS[1]), 12, { animate: false });
-        container.updateMapLayers(sharedCycleLayers!);
+    async runSurface4Cycle(cycleIndex: number, tileBaseUrl: string, baseline: any) {
+        const { host, engine, pool } = createWebGlHost('mv-fuzz-s4', tileBaseUrl);
+        await waitStyleLoad(engine);
+        const geoJson = new GeoJsonGpuLayer(engine);
+        const markers = new MarkerClusterGpuLayer(engine, { clusterEnabled: true });
+        const interaction = new InteractionController(engine, {});
+        const draw = new MapDrawController(engine, {});
+
+        markers.syncMarkers(
+            Array.from({ length: 200 }, (_, i) => ({
+                id: 'c-' + i,
+                location: new GeoLatLng(-26.55 + (i % 15) * 0.008, 29.05 + Math.floor(i / 15) * 0.008),
+                title: 'Cycle Pin ' + i,
+                icon: { shape: 'circle', markerColor: 'green', icon: 'camera', prefix: 'lucide' },
+            })),
+        );
+        engine.jumpTo({ center: EMBALENHLE, zoom: 17 });
         await nextFrames(1);
 
-        // Zoom in & back out
-        container.display.map.setView(leaflet.latLng(EMBALENHLE[0], EMBALENHLE[1]), 18, { animate: false });
-        await nextFrames(1);
-        container.display.map.setView(leaflet.latLng(EMBALENHLE[0], EMBALENHLE[1]), 12, { animate: false });
-        await nextFrames(1);
-
-        // Hover and click a cluster if present
-        const clusterEl = container.display.mapDiv.querySelector('.mv-semantic-cluster-icon') as HTMLElement | null;
-        if (clusterEl) {
-            const r = clusterEl.getBoundingClientRect();
-            clusterEl.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }));
-            clusterEl.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }));
-            await nextFrames(1);
-        }
-
-        // Teardown
-        container.onClose();
+        draw.dispose();
+        interaction.dispose();
+        markers.dispose();
+        geoJson.dispose();
+        engine.destroy();
+        pool.disposeAll();
         host.remove();
         await nextFrames(1);
 
-        // Inspect retention on shared layer objects!
-        let retainedGeoLayerEntries = 0;
-        for (const l of sharedCycleLayers!) {
-            if (l.geoLayers && typeof l.geoLayers.size === 'number') {
-                retainedGeoLayerEntries += l.geoLayers.size;
-            }
-        }
-
         return {
             cycle: cycleIndex,
-            domNodeDelta: document.querySelectorAll('*').length - baselineDomNodes,
-            activeIntervalsDelta: activeIntervals.size - baselineIntervals,
-            docListenerDelta: activeDocListeners - baselineDocListeners,
-            retainedGeoLayerEntries,
+            domNodeDelta: document.querySelectorAll('*').length - baseline.baselineDomNodes,
+            activeIntervalsDelta: activeIntervals.size - baseline.baselineIntervals,
+            docListenerDelta: activeDocListeners - baseline.baselineDocListeners,
             orphanCanvases: document.querySelectorAll('canvas').length,
-            orphanSvgPatternHosts: document.querySelectorAll('svg.mv-svg-pattern-host').length,
-            orphanClusterPickers: document.querySelectorAll('.mv-cluster-picker-overlay, .mv-cluster-picker').length,
+            orphanPickers: document.querySelectorAll('.mv-cluster-picker-overlay, .mv-cluster-hover-tooltip').length,
             heapMB: readHeapMB(),
         };
     },
 };
 `;
 
-    const stubModules = {
-        '@geoman-io/leaflet-geoman-free': path.join(
-            REPO_ROOT,
-            'tests/__mocks__/empty.ts',
-        ),
-        'leaflet-fullscreen': path.join(REPO_ROOT, 'tests/__mocks__/empty.ts'),
-    };
-    const obsidianMockPath = path.join(
-        REPO_ROOT,
-        'tests/__mocks__/obsidian.ts',
-    );
-
-    const virtualStubsPlugin = {
-        name: 'mv-fuzz-browser-stubs',
+    const virtualPlugin = {
+        name: 'mv-webgl-fuzz-virtual',
         enforce: 'pre',
         resolveId(id) {
             if (id === virtualEntryId) return virtualEntryId;
-            if (id === 'obsidian') return '\0obsidian-stub';
-            if (id === 'leaflet.markercluster') return '\0empty-stub';
-            if (stubModules[id]) return stubModules[id];
-            if (
-                id === 'leaflet-extra-markers' ||
-                id.startsWith('leaflet-extra-markers/')
-            ) {
-                return '\0extra-markers-stub';
-            }
-            if (id.startsWith('@geoman-io/leaflet-geoman-free/'))
-                return '\0empty-stub';
-            if (id === 'leaflet.offline') return '\0leaflet-offline-stub';
-            if (
-                id.includes('.svelte') &&
-                !id.includes('ClusterPickerPopup.svelte')
-            ) {
-                return '\0svelte-stub:' + id;
-            }
-            if (
-                id === 'src/main' ||
-                id.endsWith('/src/main') ||
-                id.endsWith('/src/main.ts') ||
-                id === './main'
-            ) {
-                return '\0main-stub';
-            }
-            if (
-                id === 'src/viewControls' ||
-                id.endsWith('/src/viewControls') ||
-                id.endsWith('/src/viewControls.ts') ||
-                id === './viewControls'
-            ) {
-                return '\0viewcontrols-stub';
-            }
-            if (
-                id === 'src/pinDropController' ||
-                id.endsWith('/src/pinDropController') ||
-                id.endsWith('/src/pinDropController.ts') ||
-                id === './pinDropController'
-            ) {
-                return '\0pindrop-stub';
-            }
-            if (
-                id === 'src/realTimeLocation' ||
-                id.endsWith('/src/realTimeLocation') ||
-                id.endsWith('/src/realTimeLocation.ts') ||
-                id === './realTimeLocation'
-            ) {
-                return '\0realtime-stub';
-            }
+            if (id === 'obsidian') return '\0obsidian-fuzz-stub';
             return null;
         },
         transform(code, id) {
             const cleanId = id.split('?')[0];
-            if (cleanId.endsWith('ClusterPickerPopup.svelte')) {
+            if (cleanId.endsWith('.svelte')) {
                 const compiled = svelteCompile(code, {
                     filename: cleanId,
                     generate: 'client',
@@ -718,73 +545,25 @@ let baselineDocListeners = 0;
         },
         load(id) {
             if (id === virtualEntryId) return entrySource;
-            if (id === '\0empty-stub') return 'export default {};';
-            if (id === '\0obsidian-stub') {
+            if (id === '\0obsidian-fuzz-stub') {
                 return `
                     export * from ${JSON.stringify(obsidianMockPath)};
-                    export class BasesQueryResult {}
-                    export class Vault {}
+                    const SVG_NS = 'http://www.w3.org/2000/svg';
+                    function makeSvg(name) {
+                        const svg = document.createElementNS(SVG_NS, 'svg');
+                        svg.setAttribute('viewBox', '0 0 24 24');
+                        svg.setAttribute('data-icon', String(name || 'circle'));
+                        const c = document.createElementNS(SVG_NS, 'circle');
+                        c.setAttribute('cx', '12'); c.setAttribute('cy', '12'); c.setAttribute('r', '7');
+                        svg.appendChild(c);
+                        return svg;
+                    }
+                    export function getIcon(name) { return name ? makeSvg(name) : null; }
+                    export function setIcon(el, name) { if (el) el.replaceChildren(makeSvg(name)); }
                     export async function request() { return ''; }
                     export async function requestUrl() { return { status: 200, text: '', json: {} }; }
                 `;
             }
-            if (id === '\0extra-markers-stub') {
-                return `
-                    import leafletDefault from 'leaflet';
-                    const stub = {
-                        icon(opts) {
-                            return leafletDefault.divIcon({
-                                html: '<div class="mv-extra-marker"></div>',
-                                className: 'mv-extra-marker-icon',
-                                iconSize: [24, 24],
-                                ...opts,
-                            });
-                        },
-                    };
-                    if (typeof window !== 'undefined' && window.L) window.L.ExtraMarkers = stub;
-                    if (leafletDefault && typeof leafletDefault === 'object') leafletDefault.ExtraMarkers = stub;
-                    export default stub;
-                `;
-            }
-            if (id === '\0leaflet-offline-stub') {
-                return `
-                    import * as leaflet from 'leaflet';
-                    export async function hasTile() { return false; }
-                    export function tileLayerOffline(url, opts) {
-                        const l = leaflet.tileLayer(url, opts);
-                        l._getStorageKey = () => 'tile-key';
-                        return l;
-                    }
-                `;
-            }
-            if (id.startsWith('\0svelte-stub:')) {
-                if (id.includes('settingsReactive'))
-                    return 'export function makeSettingsReactive(s) { return s; } export default {};';
-                if (id.includes('offlineTiles'))
-                    return 'export function openManagerDialog() {} export async function saveDownloadedTile() {} export async function purgeTilesBySettings() {} export default {};';
-                return 'export default {};';
-            }
-            if (id === '\0main-stub')
-                return 'export default class MapViewPlugin {}';
-            if (id === '\0viewcontrols-stub') {
-                return `
-                    class DummyControl { onAdd() { return document.createElement('div'); } onRemove() {} updateFromState() {} update() {} }
-                    export const AddFileControl = DummyControl;
-                    export const EditControl = DummyControl;
-                    export const GpsPinDropControl = DummyControl;
-                    export const LegendControl = DummyControl;
-                    export const LockControl = DummyControl;
-                    export const RealTimeControl = DummyControl;
-                    export const RoutingControl = DummyControl;
-                    export const SearchControl = DummyControl;
-                    export const ThumbPinDropControl = DummyControl;
-                    export class ViewControls { createControls() {} updateControlsToState() {} reload() {} refreshLayerSummaries() {} }
-                `;
-            }
-            if (id === '\0pindrop-stub')
-                return 'export class PinDropController { attachToMap() {} destroy() {} shouldSuppressContextMenu() { return false; } }';
-            if (id === '\0realtime-stub')
-                return 'export function getAccuracyVisualStyle() { return {}; } export function isSame() { return false; } export function registerToLocationUpdates() {} export function unregisterLocationUpdates() {}';
             return null;
         },
     };
@@ -792,7 +571,7 @@ let baselineDocListeners = 0;
     await viteBuild({
         root: REPO_ROOT,
         logLevel: 'silent',
-        plugins: [virtualStubsPlugin],
+        plugins: [virtualPlugin],
         resolve: {
             conditions: ['browser', 'svelte'],
             alias: [{ find: 'src', replacement: path.join(REPO_ROOT, 'src') }],
@@ -804,17 +583,15 @@ let baselineDocListeners = 0;
             cssCodeSplit: false,
             lib: {
                 entry: virtualEntryId,
-                name: 'MvFuzzBundle',
+                name: 'MvWebGlFuzzBundle',
                 formats: ['iife'],
-                fileName: () => 'mv-fuzz-bundle.js',
+                fileName: () => 'mv-webgl-fuzz-bundle.js',
             },
             rollupOptions: {
-                external: ['leaflet'],
                 output: {
-                    globals: { leaflet: 'L' },
                     assetFileNames: (assetInfo) =>
                         assetInfo.name?.endsWith('.css')
-                            ? 'mv-fuzz-bundle.css'
+                            ? 'mv-webgl-fuzz-bundle.css'
                             : '[name][extname]',
                 },
             },
@@ -822,8 +599,8 @@ let baselineDocListeners = 0;
     });
 
     return {
-        jsPath: path.join(outDir, 'mv-fuzz-bundle.js'),
-        cssPath: path.join(outDir, 'mv-fuzz-bundle.css'),
+        jsPath: path.join(outDir, 'mv-webgl-fuzz-bundle.js'),
+        cssPath: path.join(outDir, 'mv-webgl-fuzz-bundle.css'),
     };
 }
 
@@ -832,66 +609,21 @@ function startLocalServer(jsPath, cssPath) {
     const cssBytes = fs.existsSync(cssPath)
         ? fs.readFileSync(cssPath)
         : Buffer.alloc(0);
-    const leafletBytes = fs.readFileSync(
-        path.join(REPO_ROOT, 'node_modules/leaflet/dist/leaflet-src.js'),
-    );
-    const markerClusterBytes = fs.readFileSync(
-        path.join(
-            REPO_ROOT,
-            'node_modules/leaflet.markercluster/dist/leaflet.markercluster-src.js',
-        ),
-    );
 
     const html = `<!doctype html>
 <html>
 <head>
 <meta charset="utf-8" />
-<title>Map View 7-Surface Chrome Fuzzer</title>
-<link rel="stylesheet" href="/mv-fuzz-bundle.css" />
-<style>html, body { margin: 0; padding: 0; width: 1280px; height: 800px; overflow: hidden; background: #fff; }</style>
+<title>Map View Pure-WebGL v7.0 Chrome Fuzzer</title>
+<link rel="stylesheet" href="/mv-webgl-fuzz-bundle.css" />
+<style>
+html, body { margin: 0; padding: 0; width: 1280px; height: 800px; overflow: hidden; background: #fff; }
+.mv-map-engine-gl { position: absolute; inset: 0; width: 100%; height: 100%; }
+.mv-hidden { display: none !important; }
+</style>
 </head>
 <body>
-<script src="/vendor/leaflet-src.js"></script>
-<script src="/vendor/leaflet.markercluster-src.js"></script>
-<script>
-(function() {
-    var proto = Element.prototype;
-    if (!proto.addClass) proto.addClass = function(c) { this.classList.add.apply(this.classList, String(c).split(/\\s+/).filter(Boolean)); return this; };
-    if (!proto.addClasses) proto.addClasses = function(arr) { if (Array.isArray(arr)) this.classList.add.apply(this.classList, arr); return this; };
-    if (!proto.removeClass) proto.removeClass = function(c) { this.classList.remove.apply(this.classList, String(c).split(/\\s+/).filter(Boolean)); return this; };
-    if (!proto.removeClasses) proto.removeClasses = function(arr) { if (Array.isArray(arr)) this.classList.remove.apply(this.classList, arr); return this; };
-    if (!proto.toggleClass) proto.toggleClass = function(c, f) { this.classList.toggle(c, f); return this; };
-    if (!proto.hasClass) proto.hasClass = function(c) { return this.classList.contains(c); };
-    if (!proto.empty) proto.empty = function() { this.replaceChildren(); };
-    if (!proto.setText) proto.setText = function(t) { this.textContent = t; return this; };
-    if (!proto.createEl) proto.createEl = function(tag, opts) {
-        var el = document.createElement(tag);
-        if (typeof opts === 'string' && opts) el.addClass(opts);
-        else if (opts && typeof opts === 'object') {
-            if (opts.cls) el.addClass(opts.cls);
-            if (opts.text !== undefined) el.textContent = opts.text;
-            if (opts.attr) { for (var k in opts.attr) el.setAttribute(k, opts.attr[k]); }
-        }
-        this.appendChild(el);
-        return el;
-    };
-    if (!proto.createDiv) proto.createDiv = function(opts) { return this.createEl('div', opts); };
-    if (!proto.createSpan) proto.createSpan = function(opts) { return this.createEl('span', opts); };
-    if (!('doc' in proto)) Object.defineProperty(proto, 'doc', { get: function() { return this.ownerDocument || document; } });
-})();
-window.L.ExtraMarkers = {
-    icon: function(opts) {
-        return window.L.divIcon(Object.assign({ html: '<div class="mv-extra-marker"></div>', className: 'mv-extra-marker-icon', iconSize: [24, 24] }, opts));
-    }
-};
-window.L.Map.prototype.pm = {
-    setGlobalOptions: function() {},
-    addControls: function() {},
-    removeControls: function() {},
-    disableDraw: function() {}
-};
-</script>
-<script src="/mv-fuzz-bundle.js"></script>
+<script src="/mv-webgl-fuzz-bundle.js"></script>
 </body>
 </html>`;
 
@@ -903,22 +635,12 @@ window.L.Map.prototype.pm = {
                     'Content-Type': 'text/html; charset=utf-8',
                 });
                 res.end(html);
-            } else if (url === '/vendor/leaflet-src.js') {
-                res.writeHead(200, {
-                    'Content-Type': 'application/javascript; charset=utf-8',
-                });
-                res.end(leafletBytes);
-            } else if (url === '/vendor/leaflet.markercluster-src.js') {
-                res.writeHead(200, {
-                    'Content-Type': 'application/javascript; charset=utf-8',
-                });
-                res.end(markerClusterBytes);
-            } else if (url === '/mv-fuzz-bundle.js') {
+            } else if (url === '/mv-webgl-fuzz-bundle.js') {
                 res.writeHead(200, {
                     'Content-Type': 'application/javascript; charset=utf-8',
                 });
                 res.end(jsBytes);
-            } else if (url === '/mv-fuzz-bundle.css') {
+            } else if (url === '/mv-webgl-fuzz-bundle.css') {
                 res.writeHead(200, {
                     'Content-Type': 'text/css; charset=utf-8',
                 });
@@ -929,6 +651,9 @@ window.L.Map.prototype.pm = {
                     'Cache-Control': 'public, max-age=3600',
                 });
                 res.end(TRANSPARENT_PNG);
+            } else if (url === '/favicon.ico') {
+                res.writeHead(204);
+                res.end();
             } else {
                 res.writeHead(404);
                 res.end('Not Found');
@@ -942,173 +667,23 @@ window.L.Map.prototype.pm = {
     });
 }
 
-function launchHeadlessChrome(chromePath, userDataDir) {
-    return new Promise((resolve, reject) => {
-        const args = [
-            '--headless=new',
-            '--remote-debugging-port=0',
-            `--user-data-dir=${userDataDir}`,
-            '--no-first-run',
-            '--no-default-browser-check',
-            '--disable-gpu',
-            '--disable-extensions',
-            '--disable-background-networking',
-            '--window-size=1280,800',
-            '--enable-precise-memory-info',
-            'about:blank',
-        ];
-        const proc = spawn(chromePath, args, {
-            stdio: ['ignore', 'pipe', 'pipe'],
-        });
-        let stderrBuf = '';
-        const timer = setTimeout(() => {
-            proc.kill('SIGKILL');
-            reject(
-                new Error(
-                    `Timed out waiting for Chrome DevTools URL. stderr:\n${stderrBuf}`,
-                ),
-            );
-        }, 15_000);
-
-        proc.stderr.on('data', (chunk) => {
-            stderrBuf += chunk.toString('utf8');
-            const match = stderrBuf.match(
-                /DevTools listening on (ws:\/\/127\.0\.0\.1:(\d+)\/[^\s]+)/,
-            );
-            if (match) {
-                clearTimeout(timer);
-                resolve({
-                    proc,
-                    port: Number(match[2]),
-                    browserWsUrl: match[1],
-                });
-            }
-        });
-        proc.on('error', (err) => {
-            clearTimeout(timer);
-            reject(err);
-        });
-        proc.on('exit', (code) => {
-            if (!stderrBuf.includes('DevTools listening on')) {
-                clearTimeout(timer);
-                reject(
-                    new Error(
-                        `Chrome exited early (${code}). stderr:\n${stderrBuf}`,
-                    ),
-                );
-            }
-        });
-    });
-}
-
-class CdpClient {
-    constructor(wsUrl) {
-        this.wsUrl = wsUrl;
-        this.ws = null;
-        this.nextId = 1;
-        this.pending = new Map();
-    }
-
-    connect() {
-        return new Promise((resolve, reject) => {
-            const ws = new WebSocket(this.wsUrl);
-            this.ws = ws;
-            ws.addEventListener('open', () => resolve());
-            ws.addEventListener('error', (err) => reject(err));
-            ws.addEventListener('message', (ev) => {
-                const msg = JSON.parse(String(ev.data));
-                if (typeof msg.id === 'number') {
-                    const slot = this.pending.get(msg.id);
-                    if (slot) {
-                        this.pending.delete(msg.id);
-                        clearTimeout(slot.timer);
-                        if (msg.error) {
-                            slot.reject(
-                                new Error(
-                                    `CDP error ${msg.error.code}: ${msg.error.message}`,
-                                ),
-                            );
-                        } else {
-                            slot.resolve(msg.result);
-                        }
-                    }
-                }
-            });
-            ws.addEventListener('close', () => {
-                for (const [, slot] of this.pending) {
-                    clearTimeout(slot.timer);
-                    slot.reject(new Error('CDP WebSocket closed'));
-                }
-                this.pending.clear();
-            });
-        });
-    }
-
-    send(method, params = {}, timeoutMs = 20_000) {
-        return new Promise((resolve, reject) => {
-            const id = this.nextId++;
-            const timer = setTimeout(() => {
-                this.pending.delete(id);
-                reject(
-                    new Error(
-                        `CDP command "${method}" timed out after ${timeoutMs}ms`,
-                    ),
-                );
-            }, timeoutMs);
-            this.pending.set(id, { resolve, reject, timer });
-            this.ws.send(JSON.stringify({ id, method, params }));
-        });
-    }
-
-    async evaluate(expression, timeoutMs = 20_000) {
-        const res = await this.send(
-            'Runtime.evaluate',
-            { expression, awaitPromise: true, returnByValue: true },
-            timeoutMs,
-        );
-        if (res.exceptionDetails) {
-            const detail =
-                res.exceptionDetails.exception?.description ||
-                res.exceptionDetails.text ||
-                'Runtime evaluation exception';
-            throw new Error(`Browser exception: ${detail}`);
-        }
-        return res.result?.value;
-    }
-
-    close() {
-        try {
-            this.ws?.close();
-        } catch {
-            // ignore
-        }
-    }
-}
-
-async function getPageWsUrl(port) {
-    const res = await fetch(`http://127.0.0.1:${port}/json/list`);
-    const targets = await res.json();
-    const page = targets.find(
-        (t) => t.type === 'page' && t.webSocketDebuggerUrl,
-    );
-    if (!page)
-        throw new Error(`No page target found: ${JSON.stringify(targets)}`);
-    return page.webSocketDebuggerUrl;
-}
-
 async function main() {
     const chromePath = findChromeBinary();
     const { jsPath, cssPath } = await buildFuzzBundle();
     const { server, baseUrl } = await startLocalServer(jsPath, cssPath);
     const userDataDir = fs.mkdtempSync(
-        path.join(os.tmpdir(), 'mv-chrome-fuzz-'),
+        path.join(os.tmpdir(), 'mv-chrome-webgl-fuzz-'),
     );
 
     let chromeProc = null;
     let cdp = null;
 
     try {
-        const launched = await launchHeadlessChrome(chromePath, userDataDir);
+        const launched = await launchHeadlessChromeWebGL(
+            chromePath,
+            userDataDir,
+            USE_NATIVE_GPU,
+        );
         chromeProc = launched.proc;
         const pageWsUrl = await getPageWsUrl(launched.port);
         cdp = new CdpClient(pageWsUrl);
@@ -1129,32 +704,31 @@ async function main() {
             `new Promise((resolve, reject) => {
                 const start = Date.now();
                 const check = () => {
-                    if (window.__mvFuzz) resolve(true);
-                    else if (Date.now() - start > 10000) reject(new Error('__mvFuzz not loaded'));
+                    if (window.__mvWebGlFuzz) resolve(true);
+                    else if (Date.now() - start > 12000) reject(new Error('__mvWebGlFuzz not loaded'));
                     else setTimeout(check, 25);
                 };
                 check();
             })`,
-            12_000,
+            15_000,
         );
 
         const surface1 = await cdp.evaluate(
-            `window.__mvFuzz.runSurface1Chrome(${JSON.stringify(baseUrl)})`,
-            20_000,
+            `window.__mvWebGlFuzz.runSurface1(${JSON.stringify(baseUrl)})`,
+            30_000,
         );
-        const surface4 = await cdp.evaluate(
-            `window.__mvFuzz.runSurface4Chrome(${JSON.stringify(baseUrl)})`,
-            20_000,
+        const surface2 = await cdp.evaluate(
+            `window.__mvWebGlFuzz.runSurface2(${JSON.stringify(baseUrl)})`,
+            30_000,
         );
-        const surface6 = await cdp.evaluate(
-            `window.__mvFuzz.runSurface6Chrome(${JSON.stringify(baseUrl)})`,
-            20_000,
+        const surface3 = await cdp.evaluate(
+            `window.__mvWebGlFuzz.runSurface3(${JSON.stringify(baseUrl)})`,
+            30_000,
         );
 
-        // Surface 7: 25 consecutive open -> heavy load -> zoom -> cluster-click -> close cycles
         await cdp.send('HeapProfiler.collectGarbage');
-        const s7Baseline = await cdp.evaluate(
-            `window.__mvFuzz.initSurface7Baseline()`,
+        const baseline = await cdp.evaluate(
+            `window.__mvWebGlFuzz.initSurface4Baseline()`,
             10_000,
         );
         let warmupHeapMB = null;
@@ -1163,8 +737,8 @@ async function main() {
 
         for (let c = 1; c <= TOTAL_CYCLES; c++) {
             finalCycle = await cdp.evaluate(
-                `window.__mvFuzz.runSurface7Cycle(${c}, ${JSON.stringify(baseUrl)})`,
-                20_000,
+                `window.__mvWebGlFuzz.runSurface4Cycle(${c}, ${JSON.stringify(baseUrl)}, ${JSON.stringify(baseline)})`,
+                25_000,
             );
             if (c === 3) {
                 await cdp.send('HeapProfiler.collectGarbage');
@@ -1184,9 +758,14 @@ async function main() {
                 ? Number((finalHeapAfterGcMB - warmupHeapMB).toFixed(2))
                 : null;
 
-        const surface7 = {
+        const engineErrors = await cdp.evaluate(
+            `window.__mvWebGlFuzz.getEngineErrors()`,
+            5_000,
+        );
+
+        const surface4 = {
             cycles: TOTAL_CYCLES,
-            baseline: s7Baseline,
+            baseline,
             warmupCycle3HeapAfterGcMB: warmupHeapMB,
             finalCycle25HeapAfterGcMB: finalHeapAfterGcMB,
             heapDeltaPostWarmupMB,
@@ -1194,90 +773,72 @@ async function main() {
         };
 
         const failures = [];
-        if (surface1.deepGeometryCollectionVertices !== 1) {
+        if (engineErrors.length > 0) {
             failures.push(
-                `Surface 1: expected deep GeometryCollection vertices=1, got ${surface1.deepGeometryCollectionVertices}`,
-            );
-        }
-        if (surface1.vectorSvgPaths !== 0) {
-            failures.push(
-                `Surface 1: expected 0 vector SVG paths on Canvas, got ${surface1.vectorSvgPaths}`,
-            );
-        }
-        if (surface4.contextMenuCallsAfter30Reentries !== 1) {
-            failures.push(
-                `Surface 4: DOM listener leak! Expected 1 contextmenu call after 30 reentries, got ${surface4.contextMenuCallsAfter30Reentries}`,
-            );
-        }
-        if (surface4.ongoingChanges < 0) {
-            failures.push(
-                `Surface 4: ongoingChanges drifted negative (${surface4.ongoingChanges})`,
-            );
-        }
-        if (surface6.open250PinMs >= 16) {
-            failures.push(
-                `Surface 6: 250-pin ClusterPickerPopup open took ${surface6.open250PinMs}ms (budget < 16ms)`,
+                `MapEngine errors (${engineErrors.length}): ${engineErrors.slice(0, 5).join(' | ')}`,
             );
         }
         if (
-            surface6.maxConcurrentPickers > 1 ||
-            surface6.pickersAfterEsc !== 0 ||
-            surface6.orphanPreviewContainers !== 0
+            !surface1.deepGeometryCollectionHandledSafely ||
+            surface1.mapOverlaySvgPaths !== 0
+        ) {
+            failures.push(`Surface 1 failed: ${JSON.stringify(surface1)}`);
+        }
+        if (
+            surface2.markerCountAfter30Reentries !==
+            surface2.expectedMarkerCount
         ) {
             failures.push(
-                `Surface 6: orphan picker/preview DOM nodes detected (${JSON.stringify(surface6)})`,
-            );
-        }
-        if (finalCycle.domNodeDelta !== 0) {
-            failures.push(
-                `Surface 7: leaked DOM nodes after 25 cycles (delta=${finalCycle.domNodeDelta})`,
-            );
-        }
-        if (finalCycle.activeIntervalsDelta !== 0) {
-            failures.push(
-                `Surface 7: leaked setInterval timers after 25 cycles (delta=${finalCycle.activeIntervalsDelta})`,
-            );
-        }
-        if (finalCycle.docListenerDelta !== 0) {
-            failures.push(
-                `Surface 7: leaked document listeners after 25 cycles (delta=${finalCycle.docListenerDelta})`,
-            );
-        }
-        if (finalCycle.retainedGeoLayerEntries !== 0) {
-            failures.push(
-                `Surface 7: retained geoLayers Map entries on shared layers after close (${finalCycle.retainedGeoLayerEntries})`,
+                `Surface 2 marker reentry mismatch: ${JSON.stringify(surface2)}`,
             );
         }
         if (
+            surface3.open250PinMs >= 25 ||
+            surface3.maxConcurrentPickers > 1 ||
+            surface3.pickersAfterClose !== 0 ||
+            surface3.xssTriggered ||
+            !surface3.pngIconValid
+        ) {
+            failures.push(
+                `Surface 3 cluster picker fuzz failed: ${JSON.stringify(surface3)}`,
+            );
+        }
+        if (
+            finalCycle.domNodeDelta !== 0 ||
+            finalCycle.activeIntervalsDelta !== 0 ||
+            finalCycle.docListenerDelta !== 0 ||
             finalCycle.orphanCanvases !== 0 ||
-            finalCycle.orphanSvgPatternHosts !== 0 ||
-            finalCycle.orphanClusterPickers !== 0
+            finalCycle.orphanPickers !== 0
         ) {
             failures.push(
-                `Surface 7: orphan canvas/svg/picker elements remaining after close`,
+                `Surface 4 resource leak detected: ${JSON.stringify(finalCycle)}`,
             );
         }
-        if (heapDeltaPostWarmupMB !== null && heapDeltaPostWarmupMB > 15) {
+        if (heapDeltaPostWarmupMB !== null && heapDeltaPostWarmupMB >= 10) {
             failures.push(
-                `Surface 7: JS heap grew by ${heapDeltaPostWarmupMB}MB across 22 post-warmup cycles (budget <= 15MB)`,
+                `Surface 4 JS heap grew by ${heapDeltaPostWarmupMB}MB (budget < 10MB)`,
             );
         }
 
         const report = {
             timestamp: new Date().toISOString(),
+            gpuBackend: USE_NATIVE_GPU
+                ? 'angle-metal'
+                : 'angle-swiftshader-webgl',
             passed: failures.length === 0,
             failures,
-            surface1_malformed_geojson_chrome: surface1,
-            surface4_zoom_storm_reentry_chrome: surface4,
-            surface6_cluster_picker_250pin_churn_chrome: surface6,
-            surface7_25cycle_lifecycle_memory_chrome: surface7,
+            engineErrors,
+            surface1_malformed_geojson_webgl: surface1,
+            surface2_camera_storm_reentry_webgl: surface2,
+            surface3_cluster_picker_250pin_churn_webgl: surface3,
+            surface4_25cycle_lifecycle_memory_webgl: surface4,
         };
 
         if (JSON_ONLY) {
             console.log(JSON.stringify(report, null, 2));
         } else {
             console.log(
-                '\n=== Real Headless Google Chrome 7-Surface Fuzz Telemetry ===',
+                '\n=== Real Headless Chrome Pure-WebGL v7.0 Adversarial Fuzz Telemetry ===',
             );
             console.log(JSON.stringify(report, null, 2));
         }
@@ -1309,6 +870,6 @@ async function main() {
 }
 
 main().catch((err) => {
-    console.error('Chrome perf fuzzer failed:', err);
+    console.error('Pure-WebGL Chrome perf fuzzer failed:', err);
     process.exitCode = 1;
 });

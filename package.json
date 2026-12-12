@@ -18,6 +18,7 @@
         "lint": "npm run oxlint && npm run lint:obsidian",
         "test": "vitest run",
         "test:watch": "vitest",
+        "bench:webgl": "node scripts/bench-webgl-browser.mjs",
         "prepare": "lefthook install",
         "docs:dev": "vitepress dev docs",
         "docs:build": "vitepress build docs",

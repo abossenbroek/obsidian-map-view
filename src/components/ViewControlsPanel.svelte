@@ -966,10 +966,16 @@
     .minimize-button {
         background: transparent;
         border: none;
+        border-radius: var(--radius-s);
         color: var(--text-muted);
         cursor: pointer;
-        padding: 0;
+        padding: 2px;
         display: flex;
+        align-items: center;
+        justify-content: center;
+        transition:
+            background-color 100ms ease,
+            color 100ms ease;
     }
 
     .map-view-graph-controls.minimized {
@@ -999,6 +1005,7 @@
     }
 
     .minimize-button:hover {
+        background: var(--background-modifier-hover);
         color: var(--text-normal);
     }
 
