@@ -27,8 +27,13 @@ import type {
 } from 'maplibre-gl';
 import { requestUrl } from 'obsidian';
 import {
+    buildOfflineTileUrlTemplate,
+    deriveOfflineSourceKey,
+} from 'src/offline/offlineProtocol';
+import {
     getMapSourceType,
     getTileSubdomains,
+    inferStyleCategory,
     type ProtomapsFlavor,
     type TileSource,
 } from 'src/settings';
@@ -37,6 +42,49 @@ import { safeDeepClone } from 'src/utils';
 /** Default attribution string for local Protomaps `.pmtiles` archives. */
 export const DEFAULT_PROTOMAPS_ATTRIBUTION =
     'Protomaps &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
+
+/** Layer ID of the persistent root canvas background layer below all basemap layers. */
+export const BASEMAP_BACKGROUND_LAYER_ID = 'mv-base-bg';
+
+/**
+ * Layer ID of the zero-cost invisible anchor separating swappable basemap
+ * layers (inserted via `beforeId: OVERLAY_ANCHOR_LAYER_ID`) from permanent
+ * user GeoJSON, pin, cluster, link, and FOV overlay layers above it.
+ */
+export const OVERLAY_ANCHOR_LAYER_ID = 'mv-overlay-anchor';
+
+/** Prefix identifying basemap layers managed by persistent-root swapping. */
+export const BASEMAP_LAYER_PREFIX = 'mv-base-';
+
+/** Prefix identifying hybrid vector overlay layers rendered above a raster base. */
+export const BASEMAP_HYBRID_LAYER_PREFIX = 'mv-base-hybrid-';
+
+/** Source ID used by persistent-root raster and satellite basemaps. */
+export const BASEMAP_RASTER_SOURCE_ID = 'mv-base-raster-src';
+
+/** Layer ID used by persistent-root raster and satellite basemaps. */
+export const BASEMAP_RASTER_LAYER_ID = 'mv-base-raster';
+
+/** Source ID used by persistent-root Protomaps `.pmtiles` vector basemaps. */
+export const BASEMAP_PMTILES_SOURCE_ID = 'mv-base-protomaps';
+
+/** Source ID used by persistent-root hybrid `.pmtiles` vector overlays. */
+export const BASEMAP_HYBRID_PMTILES_SOURCE_ID = 'mv-base-hybrid-protomaps';
+
+/** Default canvas background color in light mode. */
+const DEFAULT_LIGHT_BG_COLOR = '#f2efe9';
+
+/** Default canvas background color in dark mode. */
+const DEFAULT_DARK_BG_COLOR = '#1a1d24';
+
+/** Default WebGL dark-mode brightness cap for bright light/topo raster tiles (zero CSS inversion). */
+const DEFAULT_DARK_RASTER_BRIGHTNESS_MAX = 0.78;
+
+/** Default subtle WebGL dark-mode brightness cap for satellite imagery (preserves true radiometry). */
+const DEFAULT_DARK_SATELLITE_BRIGHTNESS_MAX = 0.9;
+
+/** Default opacity applied to hybrid vector road/boundary/label overlays above satellite imagery. */
+const DEFAULT_HYBRID_OVERLAY_OPACITY = 0.9;
 
 /** Maximum number of remote MapLibre style specifications cached in memory. */
 const MAX_REMOTE_STYLE_CACHE = 16;
@@ -66,9 +114,26 @@ function hasAsciiControlChars(value: string): boolean {
 const OFFLINE_ALLOWED_URL_PATTERNS: RegExp[] = [
     /^pmtiles:\/\/(?:desktop-fs|opfs|vault-mem):\/\//i,
     /^mv-asset:\/\//i,
+    /^mv-offline:\/\//i,
     /^data:/i,
     /^blob:/i,
 ];
+
+/**
+ * Checks whether `url` satisfies the strict local-only offline allowlist.
+ *
+ * @param url Candidate URL string.
+ * @returns `true` if allowed in offline-only mode; `false` otherwise.
+ */
+function isOfflineAllowedUrl(url: string): boolean {
+    const raw = url ?? '';
+    const trimmed = raw.trim();
+    return Boolean(
+        trimmed &&
+        !hasAsciiControlChars(raw) &&
+        OFFLINE_ALLOWED_URL_PATTERNS.some((re) => re.test(trimmed)),
+    );
+}
 
 /**
  * Minimal HTTP requester signature matching `Obsidian.requestUrl` (injectable for tests).
@@ -454,22 +519,29 @@ export async function loadRemoteVectorStyle(
  * Expands a Leaflet XYZ `{s}` template into concrete MapLibre raster tile URLs.
  *
  * @param rasterTileUrl XYZ tile template (e.g. `https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png`).
+ * @param explicitSubdomains Optional explicit subdomain list overriding {@link getTileSubdomains}.
  * @returns Array of one or more concrete tile URL templates.
  */
-function expandRasterTileUrls(rasterTileUrl: string): string[] {
+function expandRasterTileUrls(
+    rasterTileUrl: string,
+    explicitSubdomains?: string[],
+): string[] {
     if (!/\{s\}/i.test(rasterTileUrl)) {
         return [rasterTileUrl];
     }
-    const subdomains = getTileSubdomains(rasterTileUrl);
+    const subdomains =
+        explicitSubdomains && explicitSubdomains.length > 0
+            ? explicitSubdomains
+            : getTileSubdomains(rasterTileUrl);
     return subdomains.map((sub) => rasterTileUrl.replace(/\{s\}/gi, sub));
 }
 
 /**
- * Selects transparent road, boundary, and place-label overlay layers from a
- * remote vector style so underlying satellite or shaded-relief imagery remains visible.
+ * Selects transparent road, boundary, contour, and place-label overlay layers
+ * from a vector style so underlying satellite or shaded-relief imagery remains visible.
  *
  * @param remoteLayers Layers from a full FOSS vector basemap style.
- * @returns Filtered subset containing symbol labels and subtle road/boundary lines.
+ * @returns Filtered subset containing symbol labels and subtle road/boundary/contour lines.
  */
 function extractTransparentOverlayLayers(
     remoteLayers: LayerSpecification[],
@@ -481,7 +553,7 @@ function extractTransparentOverlayLayers(
         if (layer.type === 'line') {
             const id = layer.id.toLowerCase();
             return (
-                id.includes('boundary') ||
+                id.includes('boundar') ||
                 id.includes('border') ||
                 id.includes('admin') ||
                 id.includes('road') ||
@@ -491,7 +563,9 @@ function extractTransparentOverlayLayers(
                 id.includes('primary') ||
                 id.includes('rail') ||
                 id.includes('contour') ||
-                id.includes('waterway')
+                id.includes('waterway') ||
+                id.includes('water_river') ||
+                id.includes('water_stream')
             );
         }
         return false;
@@ -644,6 +718,14 @@ export function resolveTileSourceAttribution(
             } else {
                 attr = 'Tiles &copy; <a href="https://www.esri.com/">Esri</a>';
             }
+        } else if (
+            matchesHost('ngi.gov.za') ||
+            (matchesHost('openstreetmap.org.za') &&
+                pathname.includes('aerial')) ||
+            pathname.includes('cdngi')
+        ) {
+            attr =
+                'Imagery &copy; <a href="https://www.ngi.gov.za/">CD:NGI South Africa</a>';
         }
         if (attr && !parts.includes(attr)) {
             parts.push(attr);
@@ -656,4 +738,651 @@ export function resolveTileSourceAttribution(
     }
 
     return parts.join(' · ');
+}
+
+/**
+ * Basemap switching strategy produced by {@link buildPersistentBasemapBundle}:
+ * - `'persistent-swap'`: Replaces only basemap sources and `mv-base-*` layers
+ *   below {@link OVERLAY_ANCHOR_LAYER_ID} with zero flicker and without
+ *   disturbing user GeoJSON/pin/cluster/link layers above the anchor.
+ * - `'full-style'`: Applies a remote third-party MapLibre Style JSON URL whose
+ *   external glyphs, sprites, and sources require a full style load.
+ */
+export type BasemapBundleMode = 'persistent-swap' | 'full-style';
+
+/**
+ * Tile source descriptor accepted by {@link buildPersistentBasemapBundle},
+ * extending {@link TileSource} with optional explicit `'hybrid'` typing and
+ * per-source `hybridOverlayOpacity`.
+ */
+export type BasemapTileSource = Omit<TileSource, 'type'> & {
+    /** Basemap backend type (`'raster'`, `'vector-style'`, `'pmtiles'`, or `'hybrid'`). */
+    type?: TileSource['type'] | 'hybrid';
+    /** Optional default opacity `[0, 1]` for hybrid vector road/boundary/label overlays. */
+    hybridOverlayOpacity?: number;
+};
+
+/**
+ * Unified basemap specification returned by {@link buildPersistentBasemapBundle}
+ * covering Satellite/CD:NGI/ESRI raster, OSM/OpenTopoMap raster, offline
+ * PMTiles vector, remote FOSS vector styles, and Hybrid Satellite + Vector overlays.
+ */
+export interface BasemapLayerBundle {
+    /** Switching strategy (`'persistent-swap'` below anchor vs `'full-style'` remote style). */
+    mode: BasemapBundleMode;
+    /** MapLibre source definitions owned by this basemap. */
+    sources: Record<string, SourceSpecification>;
+    /** Ordered MapLibre layer definitions to mount before {@link OVERLAY_ANCHOR_LAYER_ID}. */
+    layers: LayerSpecification[];
+    /** Optional glyph PBF URL template (local `mv-asset://` or remote). */
+    glyphs?: string;
+    /** Optional sprite sheet URL or sprite list. */
+    sprite?: StyleSpecification['sprite'];
+    /** Resolved remote MapLibre style JSON URL (for `'full-style'` or deferred remote hybrid overlays). */
+    remoteStyleUrl?: string;
+    /** Canvas background color matching the basemap palette and theme. */
+    backgroundColor: string;
+    /** `true` when combining a raster/satellite base with vector road/boundary/contour/label layers. */
+    isHybrid: boolean;
+    /** Resolved HTML attribution string for the basemap. */
+    attribution?: string;
+    /** Effective maximum native tile zoom level. */
+    maxZoom?: number;
+    /** Effective offline-only firewall flag applied to this bundle. */
+    offlineOnly?: boolean;
+}
+
+/**
+ * Options controlling {@link buildPersistentBasemapBundle} and {@link resolvePersistentBasemapBundle}.
+ */
+export interface PersistentBasemapBundleOptions {
+    /** Pre-resolved `pmtiles://...` URL for `'pmtiles'` or `'hybrid'` PMTiles sources. */
+    pmtilesUrl?: string;
+    /** Per-source `mv-asset://fonts/<rootId>/{fontstack}/{range}.pbf` glyph template for local PBF fonts. */
+    glyphsProtocolTemplate?: string;
+    /** When `true`, routes raster tiles through the local `mv-offline://` MapLibre protocol. */
+    useOfflineProtocol?: boolean;
+    /** Explicit opaque `sourceKey` for `mv-offline://<sourceKey>/{z}/{x}/{y}` (auto-derived if omitted). */
+    offlineSourceKey?: string;
+    /** Global offline-only firewall flag (OR'd with `source.offlineOnly`). */
+    offlineOnly?: boolean;
+    /** Raster basemap layer opacity in `[0, 1]` (defaults to `1`). */
+    rasterOpacity?: number;
+    /** Hybrid vector road/boundary/contour/label overlay opacity in `[0, 1]` (defaults to `0.9`). */
+    hybridOverlayOpacity?: number;
+    /** Pre-loaded vector `StyleSpecification` whose transparent overlay layers are mounted atop raster imagery. */
+    hybridOverlayStyle?: StyleSpecification;
+    /** Local `pmtiles://...` archive URL providing 100% offline vector roads/labels atop satellite imagery. */
+    hybridOverlayPmtilesUrl?: string;
+    /** Optional explicit HTML attribution string overriding {@link resolveTileSourceAttribution}. */
+    attribution?: string;
+    /** Optional explicit raster `{s}` subdomain list overriding {@link getTileSubdomains}. */
+    subdomains?: string[];
+    /** Optional explicit WebGL `raster-brightness-max` `[0, 1]` override for dark-mode dimming (zero CSS inversion). */
+    darkModeRasterBrightnessMax?: number;
+    /** Optional HTTP requester override used by {@link resolvePersistentBasemapBundle} for remote hybrid overlays. */
+    requester?: StyleUrlRequester;
+}
+
+/**
+ * Clamps a numeric opacity or brightness factor cleanly into `[0, 1]`.
+ *
+ * @param value Candidate number.
+ * @param fallback Default value used when `value` is undefined or non-finite.
+ * @returns Clamped number in `[0, 1]`.
+ */
+function clampUnitInterval(
+    value: number | undefined,
+    fallback: number,
+): number {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+        return fallback;
+    }
+    return Math.max(0, Math.min(1, value));
+}
+
+/**
+ * Creates a minimal, valid MapLibre v8 persistent root `StyleSpecification`
+ * containing ONLY the canvas background layer (`mv-base-bg`) and an invisible,
+ * zero-cost anchor layer (`mv-overlay-anchor`).
+ *
+ * All basemap layers are inserted with `beforeId: 'mv-overlay-anchor'`, while
+ * all user GeoJSON, pin, cluster, link, and camera-FOV layers live permanently
+ * above `mv-overlay-anchor` so basemap switches never flicker or drop overlays.
+ *
+ * @param isDark Whether dark mode is active.
+ * @returns Minimal MapLibre v8 root `StyleSpecification`.
+ */
+export function createPersistentRootStyle(isDark: boolean): StyleSpecification {
+    return {
+        version: 8,
+        name: isDark
+            ? 'Map View Persistent Root (Dark)'
+            : 'Map View Persistent Root (Light)',
+        sources: {},
+        layers: [
+            {
+                id: BASEMAP_BACKGROUND_LAYER_ID,
+                type: 'background',
+                paint: {
+                    'background-color': isDark
+                        ? DEFAULT_DARK_BG_COLOR
+                        : DEFAULT_LIGHT_BG_COLOR,
+                },
+            },
+            {
+                id: OVERLAY_ANCHOR_LAYER_ID,
+                type: 'background',
+                paint: {
+                    'background-color': '#000000',
+                    'background-opacity': 0,
+                },
+            },
+        ],
+    };
+}
+
+/**
+ * Applies a scalar opacity multiplier to a MapLibre line or symbol paint
+ * property without mutating the source layer specification.
+ *
+ * @param existing Existing paint property value (number, expression, or undefined).
+ * @param opacity Target opacity multiplier in `[0, 1]`.
+ * @returns Updated opacity number or MapLibre multiply expression.
+ */
+function scalePaintOpacity(existing: unknown, opacity: number): unknown {
+    if (typeof existing === 'number' && Number.isFinite(existing)) {
+        return clampUnitInterval(existing * opacity, opacity);
+    }
+    if (Array.isArray(existing)) {
+        return opacity === 1 ? existing : ['*', opacity, existing];
+    }
+    return opacity;
+}
+
+/**
+ * Returns a cloned vector overlay layer with prefixed layer ID, remapped source
+ * ID, and controllable `hybridOverlayOpacity` applied to line/text/icon paint.
+ *
+ * @param layer Source MapLibre layer specification.
+ * @param sourceIdMap Mapping from original source IDs to prefixed basemap source IDs.
+ * @param idPrefix Prefix prepended to `layer.id`.
+ * @param opacity Opacity multiplier in `[0, 1]`.
+ * @returns Cloned and prefixed `LayerSpecification`.
+ */
+function transformOverlayLayer(
+    layer: LayerSpecification,
+    sourceIdMap: Map<string, string>,
+    idPrefix: string,
+    opacity: number,
+): LayerSpecification {
+    const cloned = safeDeepClone(layer) as LayerSpecification & {
+        source?: string;
+        paint?: Record<string, unknown>;
+    };
+    cloned.id = cloned.id.startsWith(idPrefix)
+        ? cloned.id
+        : `${idPrefix}${cloned.id}`;
+
+    if (typeof cloned.source === 'string') {
+        const mapped = sourceIdMap.get(cloned.source);
+        if (mapped) {
+            cloned.source = mapped;
+        }
+    }
+
+    if (cloned.type === 'line') {
+        const paint = (cloned.paint ?? {}) as Record<string, unknown>;
+        paint['line-opacity'] = scalePaintOpacity(
+            paint['line-opacity'],
+            opacity,
+        );
+        cloned.paint = paint;
+    } else if (cloned.type === 'symbol') {
+        const paint = (cloned.paint ?? {}) as Record<string, unknown>;
+        paint['text-opacity'] = scalePaintOpacity(
+            paint['text-opacity'],
+            opacity,
+        );
+        if (
+            cloned.layout &&
+            'icon-image' in (cloned.layout as Record<string, unknown>)
+        ) {
+            paint['icon-opacity'] = scalePaintOpacity(
+                paint['icon-opacity'],
+                opacity,
+            );
+        }
+        cloned.paint = paint;
+    }
+
+    return cloned;
+}
+
+/**
+ * Extracts a solid hex/CSS background color from a style's `background` layer,
+ * falling back to theme defaults when absent or expression-driven.
+ *
+ * @param layers Style layer list to inspect.
+ * @param isDark Whether dark mode is active.
+ * @returns CSS background color string.
+ */
+function extractBackgroundColor(
+    layers: LayerSpecification[],
+    isDark: boolean,
+): string {
+    for (const layer of layers) {
+        if (layer.type === 'background' && layer.paint) {
+            const bg = (layer.paint as Record<string, unknown>)[
+                'background-color'
+            ];
+            if (typeof bg === 'string' && bg.trim()) {
+                return bg.trim();
+            }
+        }
+    }
+    return isDark ? DEFAULT_DARK_BG_COLOR : DEFAULT_LIGHT_BG_COLOR;
+}
+
+/**
+ * Builds the raster source and layer pair (`mv-base-raster-src` + `mv-base-raster`)
+ * for raster, satellite, or hybrid basemaps, enforcing `tileSize: 256`, optional
+ * `mv-offline://` routing, strict `offlineOnly` protection, and WebGL-native
+ * dark-mode dimming (`raster-brightness-max`) without CSS filter inversion.
+ *
+ * @param source Active tile source configuration.
+ * @param isDark Whether dark mode is active.
+ * @param effectiveUrl Resolved raster tile URL template (`urlDark` or `urlLight`).
+ * @param attribution Resolved HTML attribution string.
+ * @param offlineOnly Effective offline-only guard flag.
+ * @param options Optional persistent bundle overrides.
+ * @returns Object containing the raster source spec and raster layer spec.
+ * @throws When `offlineOnly` is `true`, `useOfflineProtocol` is `false`, and `effectiveUrl` is remote.
+ */
+function buildRasterBaseComponents(
+    source: BasemapTileSource,
+    isDark: boolean,
+    effectiveUrl: string,
+    attribution: string,
+    offlineOnly: boolean,
+    options: PersistentBasemapBundleOptions,
+): {
+    sourceSpec: SourceSpecification;
+    layerSpec: LayerSpecification;
+} {
+    let tiles: string[];
+    if (options.useOfflineProtocol) {
+        const sourceKey =
+            options.offlineSourceKey?.trim() ||
+            deriveOfflineSourceKey(effectiveUrl);
+        tiles = [buildOfflineTileUrlTemplate(sourceKey)];
+    } else {
+        if (offlineOnly && !isOfflineAllowedUrl(effectiveUrl)) {
+            throw new Error(
+                `[Map View Offline Guard] Blocked remote raster tile source in offline-only mode: ${effectiveUrl}`,
+            );
+        }
+        tiles = expandRasterTileUrls(effectiveUrl, options.subdomains);
+    }
+
+    const sourceSpec: SourceSpecification = {
+        type: 'raster',
+        tiles,
+        tileSize: 256,
+        maxzoom: source.maxZoom ?? 19,
+        attribution,
+    };
+
+    const paint: Record<string, number> = {
+        'raster-opacity': clampUnitInterval(options.rasterOpacity, 1),
+    };
+
+    const category = inferStyleCategory(source as TileSource);
+    const hasDedicatedDarkTiles =
+        Boolean(source.urlDark?.trim()) || category === 'dark';
+
+    if (isDark) {
+        if (options.darkModeRasterBrightnessMax !== undefined) {
+            paint['raster-brightness-max'] = clampUnitInterval(
+                options.darkModeRasterBrightnessMax,
+                DEFAULT_DARK_RASTER_BRIGHTNESS_MAX,
+            );
+        } else if (!hasDedicatedDarkTiles) {
+            paint['raster-brightness-max'] =
+                category === 'satellite'
+                    ? DEFAULT_DARK_SATELLITE_BRIGHTNESS_MAX
+                    : DEFAULT_DARK_RASTER_BRIGHTNESS_MAX;
+        }
+    }
+
+    const layerSpec: LayerSpecification = {
+        id: BASEMAP_RASTER_LAYER_ID,
+        type: 'raster',
+        source: BASEMAP_RASTER_SOURCE_ID,
+        paint,
+    };
+
+    return { sourceSpec, layerSpec };
+}
+
+/**
+ * Builds a unified {@link BasemapLayerBundle} for the persistent-root MapLibre
+ * WebGL architecture, supporting all five basemap families:
+ * 1. **Satellite / Aerial Raster** (CD:NGI, ESRI World Imagery, WorldView-3) — `'persistent-swap'`, `tileSize: 256`, optional `mv-offline://`, WebGL dark dimming without CSS inversion.
+ * 2. **Cartographic Raster** (OSM, OpenTopoMap, custom XYZ/TMS) — `'persistent-swap'`, `tileSize: 256`, optional `mv-offline://`.
+ * 3. **Offline Vector PMTiles** (`@protomaps/basemaps`) — `'persistent-swap'`, all layer IDs prefixed with `mv-base-` so swaps never disturb user overlays.
+ * 4. **Hybrid Satellite + Vector Labels/Roads/Contours** (`type === 'hybrid'` or raster + vector overlay) — `'persistent-swap'`, `mv-base-raster` (`tileSize: 256`) plus translucent `mv-base-hybrid-*` vector lines/labels with controllable `hybridOverlayOpacity`.
+ * 5. **Remote Third-Party Vector Style JSON** (`type === 'vector-style'` such as OpenFreeMap / VersaTiles) — `'full-style'` with strict `offlineOnly` firewalling.
+ *
+ * @param source Active {@link BasemapTileSource} configuration.
+ * @param isDark Whether dark mode is active.
+ * @param options Optional protocol, PMTiles, hybrid overlay, and dimming overrides.
+ * @returns {@link BasemapLayerBundle} ready for persistent-root mounting or full-style loading.
+ * @throws When `offlineOnly` blocks a remote style, remote PMTiles URL, or unproxied remote raster URL.
+ */
+export function buildPersistentBasemapBundle(
+    source: BasemapTileSource,
+    isDark: boolean,
+    options: PersistentBasemapBundleOptions = {},
+): BasemapLayerBundle {
+    const rawType = source.type;
+    const effectiveUrl =
+        isDark && source.urlDark?.trim()
+            ? source.urlDark.trim()
+            : (source.urlLight ?? '').trim();
+    const attribution =
+        options.attribution ??
+        resolveTileSourceAttribution(source as TileSource, effectiveUrl);
+    const maxZoom = source.maxZoom ?? 19;
+
+    // 1. Remote third-party MapLibre Vector Style JSON -> 'full-style'
+    if (rawType === 'vector-style') {
+        const offlineOnly = Boolean(options.offlineOnly || source.offlineOnly);
+        if (offlineOnly && !isOfflineAllowedUrl(effectiveUrl)) {
+            throw new Error(
+                `[Map View Offline Guard] Blocked remote vector style in offline-only mode: ${effectiveUrl}`,
+            );
+        }
+        return {
+            mode: 'full-style',
+            sources: {},
+            layers: [],
+            remoteStyleUrl: effectiveUrl,
+            backgroundColor: isDark
+                ? DEFAULT_DARK_BG_COLOR
+                : DEFAULT_LIGHT_BG_COLOR,
+            isHybrid: false,
+            attribution,
+            maxZoom,
+            offlineOnly,
+        };
+    }
+
+    // 2. Local / Offline PMTiles Vector Archive -> 'persistent-swap'
+    if (rawType === 'pmtiles') {
+        const offlineOnly = options.offlineOnly ?? source.offlineOnly ?? true;
+        const pmtilesUrl = (options.pmtilesUrl ?? effectiveUrl).trim();
+        if (offlineOnly && !isOfflineAllowedUrl(pmtilesUrl)) {
+            throw new Error(
+                `[Map View Offline Guard] Blocked remote PMTiles archive in offline-only mode: ${pmtilesUrl}`,
+            );
+        }
+        const style = buildProtomapsOfflineStyle({
+            pmtilesUrl,
+            flavor: source.vectorFlavor,
+            isDark,
+            lang: source.labelLang,
+            glyphsProtocolTemplate: options.glyphsProtocolTemplate,
+            attribution,
+        });
+
+        const backgroundColor = extractBackgroundColor(style.layers, isDark);
+        const sourceIdMap = new Map<string, string>([
+            ['protomaps', BASEMAP_PMTILES_SOURCE_ID],
+        ]);
+        const sources: Record<string, SourceSpecification> = {
+            [BASEMAP_PMTILES_SOURCE_ID]: safeDeepClone(style.sources.protomaps),
+        };
+
+        const layers: LayerSpecification[] = style.layers.map((layer) => {
+            const cloned = safeDeepClone(layer) as LayerSpecification & {
+                source?: string;
+            };
+            cloned.id = cloned.id.startsWith(BASEMAP_LAYER_PREFIX)
+                ? cloned.id
+                : `${BASEMAP_LAYER_PREFIX}${cloned.id}`;
+            if (typeof cloned.source === 'string') {
+                const mapped = sourceIdMap.get(cloned.source);
+                if (mapped) {
+                    cloned.source = mapped;
+                }
+            }
+            return cloned;
+        });
+
+        const bundle: BasemapLayerBundle = {
+            mode: 'persistent-swap',
+            sources,
+            layers,
+            backgroundColor,
+            isHybrid: false,
+            attribution,
+            maxZoom,
+            offlineOnly,
+        };
+        if (style.glyphs) {
+            bundle.glyphs = style.glyphs;
+        }
+        return bundle;
+    }
+
+    // 3. Raster, Satellite, and Hybrid Satellite + Vector Overlays -> 'persistent-swap'
+    const offlineOnly = Boolean(options.offlineOnly || source.offlineOnly);
+    const { sourceSpec: rasterSourceSpec, layerSpec: rasterLayerSpec } =
+        buildRasterBaseComponents(
+            source,
+            isDark,
+            effectiveUrl,
+            attribution,
+            offlineOnly,
+            options,
+        );
+
+    const sources: Record<string, SourceSpecification> = {
+        [BASEMAP_RASTER_SOURCE_ID]: rasterSourceSpec,
+    };
+    const layers: LayerSpecification[] = [rasterLayerSpec];
+
+    const hybridOverlayOpacity = clampUnitInterval(
+        options.hybridOverlayOpacity ?? source.hybridOverlayOpacity,
+        DEFAULT_HYBRID_OVERLAY_OPACITY,
+    );
+
+    const hybridPmtilesUrl =
+        options.hybridOverlayPmtilesUrl?.trim() ||
+        (rawType === 'hybrid' ? options.pmtilesUrl?.trim() : undefined);
+    const remoteHybridLabelUrl = source.hybridLabelStyleUrl?.trim() || '';
+
+    let isHybrid = false;
+    let glyphs: string | undefined;
+    let sprite: StyleSpecification['sprite'] | undefined;
+    let deferredRemoteOverlayUrl: string | undefined;
+
+    if (options.hybridOverlayStyle) {
+        const overlayStyle = options.hybridOverlayStyle;
+        const sourceIdMap = new Map<string, string>();
+        for (const [srcId, srcSpec] of Object.entries(overlayStyle.sources)) {
+            if (offlineOnly) {
+                const srcUrl =
+                    'url' in srcSpec && typeof srcSpec.url === 'string'
+                        ? srcSpec.url
+                        : '';
+                const srcTiles =
+                    'tiles' in srcSpec && Array.isArray(srcSpec.tiles)
+                        ? srcSpec.tiles
+                        : [];
+                const hasBlockedUrl =
+                    (srcUrl && !isOfflineAllowedUrl(srcUrl)) ||
+                    srcTiles.some(
+                        (t) => typeof t === 'string' && !isOfflineAllowedUrl(t),
+                    );
+                if (hasBlockedUrl) {
+                    continue;
+                }
+            }
+            const prefixedSrcId = `${BASEMAP_HYBRID_LAYER_PREFIX}src-${srcId}`;
+            sourceIdMap.set(srcId, prefixedSrcId);
+            sources[prefixedSrcId] = safeDeepClone(srcSpec);
+        }
+
+        const filteredOverlayLayers = extractTransparentOverlayLayers(
+            overlayStyle.layers,
+        ).filter((layer) => {
+            const src = (layer as { source?: string }).source;
+            return !src || sourceIdMap.has(src);
+        });
+
+        for (const overlayLayer of filteredOverlayLayers) {
+            layers.push(
+                transformOverlayLayer(
+                    overlayLayer,
+                    sourceIdMap,
+                    BASEMAP_HYBRID_LAYER_PREFIX,
+                    hybridOverlayOpacity,
+                ),
+            );
+        }
+        if (filteredOverlayLayers.length > 0) {
+            isHybrid = true;
+            if (
+                overlayStyle.glyphs &&
+                (!offlineOnly || isOfflineAllowedUrl(overlayStyle.glyphs))
+            ) {
+                glyphs = overlayStyle.glyphs;
+            }
+            if (overlayStyle.sprite && !offlineOnly) {
+                sprite = safeDeepClone(overlayStyle.sprite);
+            }
+        }
+    } else if (hybridPmtilesUrl) {
+        if (offlineOnly && !isOfflineAllowedUrl(hybridPmtilesUrl)) {
+            throw new Error(
+                `[Map View Offline Guard] Blocked remote hybrid PMTiles archive in offline-only mode: ${hybridPmtilesUrl}`,
+            );
+        }
+        const category = inferStyleCategory(source as TileSource);
+        const overlayFlavor: ProtomapsFlavor =
+            source.vectorFlavor ??
+            (category === 'satellite' || isDark ? 'dark' : 'light');
+        const pmStyle = buildProtomapsOfflineStyle({
+            pmtilesUrl: hybridPmtilesUrl,
+            flavor: overlayFlavor,
+            isDark: false,
+            lang: source.labelLang,
+            glyphsProtocolTemplate: options.glyphsProtocolTemplate,
+            attribution: DEFAULT_PROTOMAPS_ATTRIBUTION,
+        });
+
+        const sourceIdMap = new Map<string, string>([
+            ['protomaps', BASEMAP_HYBRID_PMTILES_SOURCE_ID],
+        ]);
+        sources[BASEMAP_HYBRID_PMTILES_SOURCE_ID] = safeDeepClone(
+            pmStyle.sources.protomaps,
+        );
+
+        const filteredOverlayLayers = extractTransparentOverlayLayers(
+            pmStyle.layers,
+        );
+        for (const overlayLayer of filteredOverlayLayers) {
+            layers.push(
+                transformOverlayLayer(
+                    overlayLayer,
+                    sourceIdMap,
+                    BASEMAP_HYBRID_LAYER_PREFIX,
+                    hybridOverlayOpacity,
+                ),
+            );
+        }
+        isHybrid = filteredOverlayLayers.length > 0;
+        if (pmStyle.glyphs) {
+            glyphs = pmStyle.glyphs;
+        }
+    } else if (remoteHybridLabelUrl) {
+        if (!offlineOnly || isOfflineAllowedUrl(remoteHybridLabelUrl)) {
+            isHybrid = true;
+            deferredRemoteOverlayUrl = remoteHybridLabelUrl;
+        }
+    }
+
+    const bundle: BasemapLayerBundle = {
+        mode: 'persistent-swap',
+        sources,
+        layers,
+        backgroundColor: isDark
+            ? DEFAULT_DARK_BG_COLOR
+            : DEFAULT_LIGHT_BG_COLOR,
+        isHybrid,
+        attribution,
+        maxZoom,
+        offlineOnly,
+    };
+    if (glyphs) {
+        bundle.glyphs = glyphs;
+    }
+    if (sprite) {
+        bundle.sprite = sprite;
+    }
+    if (deferredRemoteOverlayUrl) {
+        bundle.remoteStyleUrl = deferredRemoteOverlayUrl;
+    }
+
+    return bundle;
+}
+
+/**
+ * Asynchronous companion to {@link buildPersistentBasemapBundle} that hydrates
+ * a remote `source.hybridLabelStyleUrl` via {@link loadRemoteVectorStyle} when
+ * online and not already pre-loaded, gracefully falling back to the base raster
+ * bundle if fetching the label overlay fails.
+ *
+ * @param source Active {@link BasemapTileSource} configuration.
+ * @param isDark Whether dark mode is active.
+ * @param options Optional protocol, PMTiles, hybrid overlay, and requester overrides.
+ * @returns Promise resolving to a fully hydrated {@link BasemapLayerBundle}.
+ */
+export async function resolvePersistentBasemapBundle(
+    source: BasemapTileSource,
+    isDark: boolean,
+    options: PersistentBasemapBundleOptions = {},
+): Promise<BasemapLayerBundle> {
+    const offlineOnly = Boolean(options.offlineOnly || source.offlineOnly);
+    const labelUrl = source.hybridLabelStyleUrl?.trim();
+
+    if (
+        source.type !== 'vector-style' &&
+        source.type !== 'pmtiles' &&
+        labelUrl &&
+        !offlineOnly &&
+        !options.hybridOverlayStyle &&
+        !options.hybridOverlayPmtilesUrl
+    ) {
+        try {
+            const loadedOverlay = await loadRemoteVectorStyle(
+                labelUrl,
+                options.requester,
+                !options.requester,
+            );
+            return buildPersistentBasemapBundle(source, isDark, {
+                ...options,
+                hybridOverlayStyle: loadedOverlay,
+            });
+        } catch (err) {
+            console.warn(
+                'Map View: persistent hybrid vector label overlay unavailable, falling back to base raster.',
+                err,
+            );
+        }
+    }
+
+    return buildPersistentBasemapBundle(source, isDark, options);
 }

@@ -171,11 +171,32 @@ export class WebGLContextPool {
     }
 
     /**
+     * Checks whether `clientId` is currently registered with this pool (active or evicted).
+     *
+     * @param clientId Client identifier to check.
+     * @returns `true` if registered; `false` otherwise.
+     */
+    has(clientId: string): boolean {
+        return this.entries.has(clientId);
+    }
+
+    /**
+     * Returns the total number of clients currently registered with the pool
+     * (including both active and evicted/observing clients).
+     *
+     * @returns Count of registered clients.
+     */
+    getRegisteredCount(): number {
+        return this.entries.size;
+    }
+
+    /**
      * Registers an embedded client with `IntersectionObserver` so it mounts
      * lazily once it scrolls near the viewport. Falls back to immediate
-     * {@link acquire} when `IntersectionObserver` is unavailable or no element exists.
+     * {@link acquire} when `IntersectionObserver` is unavailable, no element
+     * exists, or observing a popout-window element throws.
      *
-     * @param client Pool client representing an embedded map basemap.
+     * @param client Pool client representing an embedded map basemap or engine.
      */
     registerAndObserve(client: WebGLPoolClient): void {
         const el = client.getContainerElement();
@@ -193,7 +214,11 @@ export class WebGLContextPool {
             observedEl: el,
         });
         this.elementToId.set(el, client.id);
-        this.ensureObserver().observe(el);
+        try {
+            this.ensureObserver().observe(el);
+        } catch {
+            this.acquire(client);
+        }
     }
 
     /**
@@ -263,6 +288,11 @@ export class WebGLContextPool {
             this.promote(clientId);
             if (!entry.client.isWebGLActive()) {
                 entry.client.mountWebGL();
+                if (!entry.client.isWebGLActive()) {
+                    this.activeOrder = this.activeOrder.filter(
+                        (id) => id !== clientId,
+                    );
+                }
             }
             return;
         }
@@ -288,7 +318,7 @@ export class WebGLContextPool {
 
     /**
      * Releases `clientId` completely from the pool and stops observing its DOM
-     * container (invoked from `VectorBasemapLayer.onRemove()`).
+     * container (invoked from `VectorBasemapLayer.onRemove()` or `MapEngine.destroy()`).
      *
      * @param clientId Client identifier being torn down.
      */
@@ -299,6 +329,15 @@ export class WebGLContextPool {
         }
         this.entries.delete(clientId);
         this.activeOrder = this.activeOrder.filter((id) => id !== clientId);
+    }
+
+    /**
+     * Alias for {@link release} used by {@link MapEngine} during teardown.
+     *
+     * @param clientId Client identifier being unregistered.
+     */
+    unregister(clientId: string): void {
+        this.release(clientId);
     }
 
     /**
