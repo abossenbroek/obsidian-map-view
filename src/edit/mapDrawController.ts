@@ -253,6 +253,7 @@ interface ActiveHandleDrag {
     kind: 'edit-vertex' | 'marker' | 'circle-radius';
     vertexIndex: number;
     disabledDragPan: boolean;
+    dragWindow: Window | null;
 }
 
 const EMPTY_FC: FeatureCollection = {
@@ -898,6 +899,7 @@ export class MapDrawController {
     private activeDrag: ActiveHandleDrag | null = null;
     private suppressNextClick = false;
     private suppressClickTimerId: number | null = null;
+    private suppressClickTimerWin: Window | null = null;
 
     private readonly handleMapClick = (rawEvent: unknown): void => {
         if (this.disposed) return;
@@ -2041,8 +2043,10 @@ export class MapDrawController {
         this.suppressNextClick = true;
         const win = this.getOwnerWindow();
         if (win && typeof win.setTimeout === 'function') {
+            this.suppressClickTimerWin = win;
             this.suppressClickTimerId = win.setTimeout(() => {
                 this.suppressClickTimerId = null;
+                this.suppressClickTimerWin = null;
                 this.suppressNextClick = false;
             }, 80);
         }
@@ -2051,11 +2055,12 @@ export class MapDrawController {
     private clearSuppressNextClick(): void {
         this.suppressNextClick = false;
         if (this.suppressClickTimerId !== null) {
-            const win = this.getOwnerWindow();
+            const win = this.suppressClickTimerWin ?? this.getOwnerWindow();
             if (win && typeof win.clearTimeout === 'function') {
                 win.clearTimeout(this.suppressClickTimerId);
             }
             this.suppressClickTimerId = null;
+            this.suppressClickTimerWin = null;
         }
     }
 
@@ -2067,14 +2072,15 @@ export class MapDrawController {
             this.endHandleDrag();
         }
         const disabledDragPan = this.suspendDragPan();
+        const win = this.getOwnerWindow();
 
         this.activeDrag = {
             kind,
             vertexIndex,
             disabledDragPan,
+            dragWindow: win,
         };
 
-        const win = this.getOwnerWindow();
         if (win) {
             win.addEventListener('pointermove', this.handleDomPointerMove);
             win.addEventListener('pointerup', this.handleDomPointerUp);
@@ -2088,7 +2094,7 @@ export class MapDrawController {
         const drag = this.activeDrag;
         this.activeDrag = null;
 
-        const win = this.getOwnerWindow();
+        const win = drag.dragWindow ?? this.getOwnerWindow();
         if (win) {
             win.removeEventListener('pointermove', this.handleDomPointerMove);
             win.removeEventListener('pointerup', this.handleDomPointerUp);
@@ -2183,7 +2189,9 @@ export class MapDrawController {
         );
     }
 
-    private clientToContainerPoint(ev: MouseEvent): GeoPoint2D {
+    private clientToContainerPoint(
+        ev: Pick<MouseEvent, 'clientX' | 'clientY'>,
+    ): GeoPoint2D {
         if (!this.containerEl) {
             return { x: ev.clientX, y: ev.clientY };
         }
@@ -2194,6 +2202,17 @@ export class MapDrawController {
         };
     }
 
+    private isMouseEventLike(
+        ev: unknown,
+    ): ev is Pick<MouseEvent, 'clientX' | 'clientY'> {
+        return Boolean(
+            ev &&
+            typeof ev === 'object' &&
+            typeof (ev as MouseEvent).clientX === 'number' &&
+            typeof (ev as MouseEvent).clientY === 'number',
+        );
+    }
+
     private extractMapPointAndCoord(rawEvent: unknown): {
         point: GeoPoint2D;
         coord: GeoLatLng;
@@ -2202,7 +2221,7 @@ export class MapDrawController {
         const ev = rawEvent as MapPointerEventLike | undefined;
         const point: GeoPoint2D = ev?.point
             ? { x: ev.point.x, y: ev.point.y }
-            : ev?.originalEvent instanceof MouseEvent
+            : this.isMouseEventLike(ev?.originalEvent)
               ? this.clientToContainerPoint(ev.originalEvent)
               : { x: 0, y: 0 };
         const coord =

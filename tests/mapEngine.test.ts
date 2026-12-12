@@ -800,6 +800,7 @@ describe('MapEngine (Pure-WebGL v7.0)', () => {
         });
 
         const h0 = harnesses[0];
+        expect(BASEMAP_SPRITE_ID).toBe('default');
         expect(h0.images.has(SDF_SPRITE_IDS.PIN_CIRCLE)).toBe(true);
 
         // Swap to persistent bundle with glyphs + string sprite
@@ -892,33 +893,76 @@ describe('MapEngine (Pure-WebGL v7.0)', () => {
         engine.destroy();
     });
 
-    it('falls back to setStyle when persistent array sprite cannot be synced via addSprite/removeSprite', () => {
-        const pool = new WebGLContextPool({ maxActiveContexts: 2 });
-        let harness!: MockMapHarness;
-        const engine = new MapEngine({
+    it('falls back to setStyle when persistent string/array sprites or glyphs cannot be synced in place', () => {
+        const pool = new WebGLContextPool({ maxActiveContexts: 4 });
+        let spriteHarness!: MockMapHarness;
+        const spriteEngine = new MapEngine({
             container: makeContainer(),
             initialBasemap: makeRasterBasemap('plain', '#ffffff'),
             pool,
             mapFactory: (opts) => {
-                harness = createMockMapHarness(opts);
+                spriteHarness = createMockMapHarness(opts);
                 // Simulate runtime lacking addSprite/removeSprite
-                delete harness.instance.addSprite;
-                delete harness.instance.removeSprite;
-                return harness.instance;
+                delete spriteHarness.instance.addSprite;
+                delete spriteHarness.instance.removeSprite;
+                return spriteHarness.instance;
             },
         });
 
-        engine.setBasemap({
+        // String sprite MUST fall back to setStyle() (not silently drop the sprite)
+        spriteEngine.setBasemap({
+            ...makeRasterBasemap('str-sprite', '#0f172a'),
+            sprite: 'https://tiles.openfreemap.org/sprites/ofm_f384/ofm',
+        });
+        expect(spriteHarness.setStyleCalls).toHaveLength(1);
+        const appliedString = spriteHarness
+            .setStyleCalls[0] as StyleSpecification;
+        expect(appliedString.sprite).toEqual([
+            {
+                id: 'default',
+                url: 'https://tiles.openfreemap.org/sprites/ofm_f384/ofm',
+            },
+        ]);
+
+        // Array sprite also falls back to setStyle()
+        spriteEngine.setBasemap({
             ...makeRasterBasemap('arr-sprite', '#111827'),
             sprite: [{ id: 'custom', url: 'https://example.test/custom' }],
         });
-        expect(harness.setStyleCalls).toHaveLength(1);
-        const applied = harness.setStyleCalls[0] as StyleSpecification;
-        expect(applied.sprite).toEqual([
+        expect(spriteHarness.setStyleCalls).toHaveLength(2);
+        const appliedArray = spriteHarness
+            .setStyleCalls[1] as StyleSpecification;
+        expect(appliedArray.sprite).toEqual([
             { id: 'custom', url: 'https://example.test/custom' },
         ]);
 
-        engine.destroy();
+        spriteEngine.destroy();
+
+        // Missing setGlyphs when glyphs change MUST fall back to setStyle()
+        let glyphHarness!: MockMapHarness;
+        const glyphEngine = new MapEngine({
+            container: makeContainer(),
+            initialBasemap: makeRasterBasemap('plain-glyph', '#ffffff'),
+            pool,
+            mapFactory: (opts) => {
+                glyphHarness = createMockMapHarness(opts);
+                delete glyphHarness.instance.setGlyphs;
+                return glyphHarness.instance;
+            },
+        });
+
+        glyphEngine.setBasemap({
+            ...makeRasterBasemap('with-glyphs', '#0b1120'),
+            glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
+        });
+        expect(glyphHarness.setStyleCalls).toHaveLength(1);
+        const appliedGlyphs = glyphHarness
+            .setStyleCalls[0] as StyleSpecification;
+        expect(appliedGlyphs.glyphs).toBe(
+            'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
+        );
+
+        glyphEngine.destroy();
     });
 
     it('does not dim non-hybrid raster basemaps via setHybridOverlayOpacity and preserves animated fitBounds target until moveend', () => {

@@ -1,3 +1,4 @@
+import * as obsidian from 'obsidian';
 import { App, Menu, TFile, WorkspaceLeaf } from 'obsidian';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createMockMapLibreFactory, makeFile } from './testHelpers';
@@ -964,5 +965,89 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
 
         container.onClose();
         expect(removeSpy).toHaveBeenCalledWith('touchmove', touchAddCall![1]);
+    });
+
+    it('defaults local PMTiles source with offlineOnly: undefined to activeOfflineOnly = true and blocks outbound https:// requests', async () => {
+        const mapSources = [
+            {
+                name: 'Vault PMTiles',
+                type: 'pmtiles' as const,
+                urlLight: 'maps/region.pmtiles',
+                maxZoom: 16,
+            },
+        ];
+        const { container, harness } = await makeOpenMapContainer(
+            makeTestApp(),
+            { mapSources },
+        );
+        const transformRequest = harness.options.transformRequest;
+        expect(typeof transformRequest).toBe('function');
+        expect(container.display.engine?.isOfflineOnly()).toBe(true);
+        expect(() =>
+            transformRequest!('https://tile.example.com/1/2/3.png'),
+        ).toThrow(/Offline Guard/i);
+
+        container.onClose();
+    });
+
+    it('mounts persistent root style without raw remoteStyleUrl fetch for initial type: vector-style preset and hydrates via applyBasemapForState', async () => {
+        const remoteStyleUrl = 'https://tiles.openfreemap.org/styles/bright';
+        const resolvedStyle = {
+            version: 8 as const,
+            name: 'Bright Test',
+            sources: {
+                openmaptiles: {
+                    type: 'vector' as const,
+                    url: 'https://tiles.openfreemap.org/planet',
+                },
+            },
+            layers: [
+                {
+                    id: 'background',
+                    type: 'background' as const,
+                    paint: { 'background-color': '#f8fafc' },
+                },
+            ],
+        };
+        const reqSpy = vi.spyOn(obsidian, 'requestUrl').mockResolvedValue({
+            status: 200,
+            headers: {},
+            text: JSON.stringify(resolvedStyle),
+            json: resolvedStyle,
+            arrayBuffer: new ArrayBuffer(0),
+        } as any);
+
+        try {
+            const mapSources = [
+                {
+                    name: 'OpenFreeMap Bright',
+                    type: 'vector-style' as const,
+                    urlLight: remoteStyleUrl,
+                    maxZoom: 20,
+                    offlineOnly: false,
+                },
+            ];
+            const { container, harness } = await makeOpenMapContainer(
+                makeTestApp(),
+                { mapSources },
+            );
+
+            // Initial MapLibre mount MUST receive the persistent root style object — NEVER raw remoteStyleUrl
+            expect(typeof harness.options.style).toBe('object');
+            expect(harness.options.style).not.toBe(remoteStyleUrl);
+
+            // Flush async applyBasemapForState hydration via requestUrl
+            await vi.waitFor(() => {
+                expect(reqSpy).toHaveBeenCalledWith(
+                    expect.objectContaining({ url: remoteStyleUrl }),
+                );
+                expect(harness.setStyleCalls.length).toBeGreaterThanOrEqual(1);
+            });
+            expect(harness.setStyleCalls[0]).toEqual(resolvedStyle);
+
+            container.onClose();
+        } finally {
+            reqSpy.mockRestore();
+        }
     });
 });

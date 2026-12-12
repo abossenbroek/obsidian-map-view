@@ -1479,7 +1479,7 @@ export class GeoJsonGpuLayer {
                     'line-color': ['get', '_mvStrokeColor'],
                     'line-width': [
                         'case',
-                        ['boolean', ['feature-state', 'hover'], false],
+                        activeFeatureExpr,
                         ['+', ['get', '_mvStrokeWidth'], 1.2],
                         ['get', '_mvStrokeWidth'],
                     ],
@@ -1591,7 +1591,7 @@ export class GeoJsonGpuLayer {
                     'line-color': ['get', '_mvStrokeColor'],
                     'line-width': [
                         'case',
-                        ['boolean', ['feature-state', 'hover'], false],
+                        activeFeatureExpr,
                         ['+', ['get', '_mvStrokeWidth'], 1.5],
                         ['get', '_mvStrokeWidth'],
                     ],
@@ -1778,7 +1778,12 @@ export class GeoJsonGpuLayer {
                     string,
                     unknown
                 >;
-                const key = `${input.layerId}::${flat.featureIndex}::${subIdx}`;
+                const effectiveFeatureIndex =
+                    typeof props._mvOrigFeatureIndex === 'number' &&
+                    Number.isInteger(props._mvOrigFeatureIndex)
+                        ? props._mvOrigFeatureIndex
+                        : flat.featureIndex;
+                const key = `${input.layerId}::${effectiveFeatureIndex}::${subIdx}`;
                 const sortKey =
                     currentLayerRank * 10_000 + Math.round(style.zIndex);
                 const touchedSources = new Set<GeoJsonGpuSourceId>();
@@ -2203,7 +2208,7 @@ export class GeoJsonGpuLayer {
                         key,
                         layerId: input.layerId,
                         filePath: input.filePath,
-                        featureIndex: flat.featureIndex,
+                        featureIndex: effectiveFeatureIndex,
                         feature: flat.feature,
                         resolvedStyle: style,
                         sourceIds: Array.from(touchedSources),

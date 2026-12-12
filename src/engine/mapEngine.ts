@@ -75,8 +75,14 @@ export const BASE_BG_LAYER_ID = 'mv-base-bg';
 /** Layer ID for the invisible divider separating basemap layers (below) from overlays (above). */
 export const OVERLAY_ANCHOR_LAYER_ID = 'mv-overlay-anchor';
 
-/** Sprite sheet ID managed for persistent-swap basemap sprites (never collides with runtime `SpriteAtlas` images). */
-export const BASEMAP_SPRITE_ID = 'mv-basemap-sprite';
+/**
+ * Sprite sheet ID managed for persistent-swap string basemap sprites.
+ * MapLibre GL v5 registers `'default'` sprites unprefixed (so highway shields
+ * and POI icons resolve normally), while `removeSprite('default')` strictly
+ * deletes only `_spritesImagesIds['default']` without touching runtime
+ * `SpriteAtlas` `addImage()` sprites.
+ */
+export const BASEMAP_SPRITE_ID = 'default';
 
 /** Maximum device pixel ratio allocated for the WebGL drawing buffer (caps 3x mobile screens to 2x). */
 export const MAX_ENGINE_PIXEL_RATIO = 2;
@@ -1079,6 +1085,9 @@ export class MapEngine implements WebGLPoolClient {
             this.hasOverlayAnchor(glMap)
         ) {
             const nextGlyphs = bundle.glyphs?.trim() || null;
+            const glyphsChanged = nextGlyphs !== this.activeBasemapGlyphs;
+            const canSyncGlyphsInPlace =
+                !glyphsChanged || typeof glMap.setGlyphs === 'function';
             const nextSprites = normalizeBasemapSprites(bundle.sprite);
             const spritesChanged = !areBasemapSpriteMapsEqual(
                 this.activeBasemapSprites,
@@ -1089,7 +1098,7 @@ export class MapEngine implements WebGLPoolClient {
                 (typeof glMap.addSprite === 'function' &&
                     typeof glMap.removeSprite === 'function');
 
-            if (canSyncSpritesInPlace || !Array.isArray(bundle.sprite)) {
+            if (canSyncGlyphsInPlace && canSyncSpritesInPlace) {
                 // Technique #1: Zero-flicker in-place swap below mv-overlay-anchor
                 for (
                     let i = this.activeBasemapLayerIds.length - 1;
@@ -1108,7 +1117,7 @@ export class MapEngine implements WebGLPoolClient {
                 }
 
                 // Sync style-level glyphs before mounting new symbol layers
-                if (nextGlyphs !== this.activeBasemapGlyphs) {
+                if (glyphsChanged) {
                     glMap.setGlyphs?.(nextGlyphs);
                 }
 

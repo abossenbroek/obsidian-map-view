@@ -1500,4 +1500,161 @@ describe('MapDrawController & MvEditDrawToolbar', () => {
             vi.useRealTimers();
         }
     });
+
+    it('handles foreign-realm MouseEvent objects without ev.point and cleans up popout drag listeners/timers after detachment', () => {
+        const onClick = vi.fn();
+        const ctrl = new InteractionController(harness.engine, { onClick });
+
+        // Foreign-realm MouseEvent-like object (prototype !== window.MouseEvent.prototype)
+        const foreignMouseEvent = Object.assign(Object.create(null), {
+            clientX: 250,
+            clientY: 190,
+            button: 0,
+            ctrlKey: false,
+            metaKey: false,
+        });
+        expect(foreignMouseEvent instanceof MouseEvent).toBe(false);
+
+        // Container rect is { left: 50, top: 40 } -> expected container point is (200, 150)
+        harness.emitMapEvent('click', { originalEvent: foreignMouseEvent });
+        expect(onClick).toHaveBeenCalledTimes(1);
+        expect(onClick.mock.calls[0][1].point).toEqual({ x: 200, y: 150 });
+        ctrl.dispose();
+
+        // MapDrawController: foreign-realm event without ev.point computes exact container point & coord
+        const onCreate = vi.fn();
+        const draw = new MapDrawController(harness.engine, { onCreate });
+        draw.startDraw('point');
+        harness.emitMapEvent('click', { originalEvent: foreignMouseEvent });
+        expect(onCreate).toHaveBeenCalledTimes(1);
+        const expectedCoord = harness.engine.unproject({ x: 200, y: 150 });
+        const createdPt = onCreate.mock.calls[0][0] as Feature<GeoJSON.Point>;
+        expect(createdPt.geometry.coordinates[0]).toBeCloseTo(
+            expectedCoord.lng,
+            5,
+        );
+        expect(createdPt.geometry.coordinates[1]).toBeCloseTo(
+            expectedCoord.lat,
+            5,
+        );
+        draw.dispose();
+
+        // Popout dragWindow & suppressClickTimerWin cleanup even after container detaches mid-drag
+        const popoutDoc = document.implementation.createHTMLDocument('popout');
+        const popoutListeners = new Map<string, Set<EventListener>>();
+        const popoutClearTimeout = vi.fn();
+        let nextTimerId = 41;
+        const popoutWin = {
+            addEventListener: vi.fn((type: string, fn: EventListener) => {
+                let set = popoutListeners.get(type);
+                if (!set) {
+                    set = new Set();
+                    popoutListeners.set(type, set);
+                }
+                set.add(fn);
+            }),
+            removeEventListener: vi.fn((type: string, fn: EventListener) => {
+                popoutListeners.get(type)?.delete(fn);
+            }),
+            setTimeout: vi.fn(() => nextTimerId++),
+            clearTimeout: popoutClearTimeout,
+        } as unknown as Window;
+        Object.defineProperty(popoutDoc, 'defaultView', {
+            configurable: true,
+            value: popoutWin,
+        });
+        Object.defineProperty(harness.containerEl, 'ownerDocument', {
+            configurable: true,
+            value: popoutDoc,
+        });
+
+        const popoutDraw = new MapDrawController(harness.engine);
+        popoutDraw.startDraggingMarker(
+            'popout-marker-1',
+            new GeoLatLng(52.0, 4.0),
+            vi.fn(),
+        );
+        harness.setQueryResult([
+            makeMockFeature(
+                EDIT_VERTICES_LAYER_ID,
+                { handleIndex: 0, isMidpoint: false, mvEditRole: 'vertex' },
+                [4.0, 52.0],
+            ),
+        ]);
+        harness.containerEl.dispatchEvent(
+            new MouseEvent('pointerdown', {
+                button: 0,
+                clientX: 450,
+                clientY: 340,
+                bubbles: true,
+                cancelable: true,
+            }),
+        );
+        expect(popoutListeners.get('pointermove')?.size).toBe(1);
+        expect(popoutListeners.get('pointerup')?.size).toBe(1);
+
+        // Detach container back to main document mid-drag BEFORE completing/disposing
+        Object.defineProperty(harness.containerEl, 'ownerDocument', {
+            configurable: true,
+            value: document,
+        });
+        popoutDraw.dispose();
+        expect(popoutListeners.get('pointermove')?.size).toBe(0);
+        expect(popoutListeners.get('pointerup')?.size).toBe(0);
+        expect(popoutListeners.get('pointercancel')?.size).toBe(0);
+        expect(popoutListeners.get('blur')?.size).toBe(0);
+
+        // Also verify suppressClickTimerWin cancels on originating popoutWin after detach
+        Object.defineProperty(harness.containerEl, 'ownerDocument', {
+            configurable: true,
+            value: popoutDoc,
+        });
+        const popoutDraw2 = new MapDrawController(harness.engine);
+        popoutDraw2.startEditingFeature({
+            type: 'Feature',
+            geometry: {
+                type: 'LineString',
+                coordinates: [
+                    [4.0, 52.0],
+                    [4.2, 52.2],
+                ],
+            },
+            properties: {},
+        });
+        harness.setQueryResult([
+            makeMockFeature(
+                EDIT_VERTICES_LAYER_ID,
+                { handleIndex: 0, isMidpoint: false, mvEditRole: 'vertex' },
+                [4.0, 52.0],
+            ),
+        ]);
+        harness.containerEl.dispatchEvent(
+            new MouseEvent('pointerdown', {
+                button: 0,
+                clientX: 450,
+                clientY: 340,
+                bubbles: true,
+                cancelable: true,
+            }),
+        );
+        // Trigger pointerup via captured listener on popoutWin to arm suppressClickTimer
+        const pointerUpFn = Array.from(
+            popoutListeners.get('pointerup') ?? [],
+        )[0];
+        expect(pointerUpFn).toBeDefined();
+        pointerUpFn(
+            new MouseEvent('pointerup', {
+                button: 0,
+                clientX: 460,
+                clientY: 350,
+            }),
+        );
+        // Detach back to main document and dispose -> must clearTimeout on popoutWin
+        Object.defineProperty(harness.containerEl, 'ownerDocument', {
+            configurable: true,
+            value: document,
+        });
+        popoutDraw2.dispose();
+        expect(popoutClearTimeout).toHaveBeenCalledWith(41);
+    });
 });

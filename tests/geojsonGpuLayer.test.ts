@@ -1406,6 +1406,106 @@ describe('GeoJsonGpuLayer — O(1) Lookup, GPU feature-state Hover, Animated Flo
         expect(() => gpu.dispose()).not.toThrow();
     });
 
+    it('uses activeFeatureExpr on all dashed polygon/line sub-layers and indexes compacted features by _mvOrigFeatureIndex', () => {
+        const mock = createMockEngine();
+        const gpu = new GeoJsonGpuLayer(mock.engine);
+
+        const expectedActiveExpr = [
+            'any',
+            ['boolean', ['feature-state', 'hover'], false],
+            ['boolean', ['feature-state', 'highlight'], false],
+        ];
+        const dashedLayerIds = [
+            GEOJSON_GPU_LAYER_IDS.POLYS_OUTLINE_DASHED,
+            GEOJSON_GPU_LAYER_IDS.POLYS_OUTLINE_DOTTED,
+            GEOJSON_GPU_LAYER_IDS.POLYS_OUTLINE_DASH_DOT,
+            GEOJSON_GPU_LAYER_IDS.POLYS_OUTLINE_LONG_DASH,
+            GEOJSON_GPU_LAYER_IDS.POLYS_OUTLINE_RAIL_TICKS,
+            GEOJSON_GPU_LAYER_IDS.LINES_DASHED,
+            GEOJSON_GPU_LAYER_IDS.LINES_DOTTED,
+            GEOJSON_GPU_LAYER_IDS.LINES_DASH_DOT,
+            GEOJSON_GPU_LAYER_IDS.LINES_LONG_DASH,
+            GEOJSON_GPU_LAYER_IDS.LINES_RAIL_TICKS,
+        ];
+        for (const layerId of dashedLayerIds) {
+            const spec = mock.layers.get(layerId) as LayerSpecification & {
+                paint?: Record<string, unknown>;
+            };
+            expect(spec).toBeDefined();
+            const lineWidth = spec.paint?.['line-width'] as unknown[];
+            expect(Array.isArray(lineWidth)).toBe(true);
+            expect(lineWidth[0]).toBe('case');
+            expect(lineWidth[1]).toEqual(expectedActiveExpr);
+        }
+
+        // Filtered/compacted features carrying _mvOrigFeatureIndex must highlight by original index
+        gpu.syncLayers([
+            {
+                layerId: 'filtered-routes',
+                filePath: 'maps/routes.geojson',
+                geojson: {
+                    type: 'FeatureCollection',
+                    features: [
+                        {
+                            type: 'Feature',
+                            geometry: {
+                                type: 'LineString',
+                                coordinates: [
+                                    [29.1, -26.5],
+                                    [29.2, -26.5],
+                                ],
+                            },
+                            properties: {
+                                name: 'Surviving Route #5',
+                                dashArray: '6, 6',
+                                _mvOrigFeatureIndex: 5,
+                            },
+                        },
+                        {
+                            type: 'Feature',
+                            geometry: makeSquarePolygon(29.3, -26.5),
+                            properties: {
+                                name: 'Surviving Zone #9',
+                                dashArray: '2, 4',
+                                _mvOrigFeatureIndex: 9,
+                            },
+                        },
+                    ],
+                },
+            },
+        ]);
+
+        // Highlighting compacted index 0 must NOT match when _mvOrigFeatureIndex is 5
+        gpu.setHighlightByFeature('filtered-routes', 0);
+        expect(gpu.getHighlightedFeatureKeys()).toHaveLength(0);
+
+        // Highlighting original index 5 highlights the dashed line and stores featureIndex = 5
+        gpu.setHighlightByFeature('filtered-routes', 5);
+        const highlighted5 = gpu.getHighlightedFeatureKeys();
+        expect(highlighted5).toHaveLength(1);
+        expect(highlighted5[0].startsWith('filtered-routes::5::')).toBe(true);
+        expect(gpu.getFeatureByKey(highlighted5[0])?.featureIndex).toBe(5);
+        expect(
+            mock.featureStates.get(
+                `${GEOJSON_GPU_SOURCE_IDS.LINES}::${highlighted5[0]}`,
+            ),
+        ).toEqual({ highlight: true, hover: true });
+
+        // Highlighting original index 9 highlights the dashed polygon and stores featureIndex = 9
+        gpu.setHighlightByFeature('filtered-routes', 9);
+        const highlighted9 = gpu.getHighlightedFeatureKeys();
+        expect(highlighted9).toHaveLength(1);
+        expect(highlighted9[0].startsWith('filtered-routes::9::')).toBe(true);
+        expect(gpu.getFeatureByKey(highlighted9[0])?.featureIndex).toBe(9);
+        expect(
+            mock.featureStates.get(
+                `${GEOJSON_GPU_SOURCE_IDS.POLYS}::${highlighted9[0]}`,
+            ),
+        ).toEqual({ highlight: true, hover: true });
+
+        gpu.dispose();
+    });
+
     it('highlights features by (layerId, featureIndex) via GPU feature-state, clears cleanly, avoids quadratic pattern dimming, refreshes labelTheme, and guards pre-style-load sprite uploads', () => {
         let styleLoaded = true;
         const mock = createMockEngine();

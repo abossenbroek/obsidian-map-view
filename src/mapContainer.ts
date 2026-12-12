@@ -2512,10 +2512,13 @@ export class MapContainer {
             this.viewSettings.embedded ??
             this.viewSettings.viewTabType === 'mini',
         );
-        const initialBundle = this.buildInitialBasemapBundleSync(
-            initialSource,
-            isDark,
-        );
+        this.activeOfflineOnly = this.resolveSourceOfflineOnly(initialSource);
+        const isRemoteVectorStyle =
+            getMapSourceType(initialSource) === 'vector-style' &&
+            !this.activeOfflineOnly;
+        const initialBundle = isRemoteVectorStyle
+            ? null
+            : this.buildInitialBasemapBundleSync(initialSource, isDark);
         const maxNativeZoom =
             initialSource.maxZoom ?? consts.DEFAULT_MAX_TILE_ZOOM;
         const effectiveMaxZoom = this.settings.letZoomBeyondMax
@@ -2534,8 +2537,6 @@ export class MapContainer {
             isEmbedded,
         });
 
-        this.activeOfflineOnly = Boolean(initialSource?.offlineOnly);
-
         const engine = new MapEngine({
             container: this.display.mapDiv,
             id: `mv-map-${this.mapContainerId}`,
@@ -2547,6 +2548,7 @@ export class MapContainer {
             isEmbedded,
             skipAnimations: Boolean(this.viewSettings.skipAnimations),
             locked: Boolean(this.state.lock),
+            offlineOnly: this.activeOfflineOnly,
             pool: getSharedWebGLContextPool(),
             transformRequest: (url, resourceType) =>
                 createOfflineTransformRequest(this.activeOfflineOnly)(
@@ -2563,6 +2565,7 @@ export class MapContainer {
         });
 
         this.engine = engine;
+        engine.setOfflineOnly(this.activeOfflineOnly);
         this.display.engine = engine;
         this.display.map = engine;
 
@@ -2708,14 +2711,15 @@ export class MapContainer {
         );
         this.pinDropController.attachToMap();
 
-        // Hydrate remote hybrid vector label overlay asynchronously if configured
+        // Hydrate remote vector styles and hybrid vector label overlays asynchronously via CORS-free requestUrl
         this.activeBasemapKey = this.computeBasemapCacheKey(
             initialSource,
             isDark,
         );
         if (
-            initialSource.hybridLabelStyleUrl?.trim() &&
-            !initialSource.offlineOnly
+            isRemoteVectorStyle ||
+            (initialSource.hybridLabelStyleUrl?.trim() &&
+                !this.activeOfflineOnly)
         ) {
             void this.applyBasemapForState(this.state, true);
         }
@@ -2908,6 +2912,13 @@ export class MapContainer {
         this.activeBasemapKey = '';
     }
 
+    private resolveSourceOfflineOnly(source: TileSource | undefined): boolean {
+        if (!source) return false;
+        return getMapSourceType(source) === 'pmtiles'
+            ? (source.offlineOnly ?? true)
+            : Boolean(source.offlineOnly);
+    }
+
     private computeBasemapCacheKey(
         source: TileSource,
         isDark: boolean,
@@ -2920,7 +2931,7 @@ export class MapContainer {
             source.hybridLabelStyleUrl ?? '',
             source.vectorFlavor ?? '',
             source.localGlyphsPath ?? '',
-            String(Boolean(source.offlineOnly)),
+            String(this.resolveSourceOfflineOnly(source)),
             String(Boolean(this.settings.cacheAllTiles)),
             String(isDark),
         ].join('|');
@@ -2928,7 +2939,7 @@ export class MapContainer {
 
     private prepareBasemapBundleOptions(source: TileSource, isDark: boolean) {
         const sourceType = getMapSourceType(source);
-        const offlineOnly = Boolean(source.offlineOnly);
+        const offlineOnly = this.resolveSourceOfflineOnly(source);
         const effectiveUrl =
             isDark && source.urlDark?.trim()
                 ? source.urlDark.trim()
@@ -2944,7 +2955,7 @@ export class MapContainer {
             pmtilesUrl = registerPMTilesArchive(
                 effectiveUrl,
                 this.app,
-                source.offlineOnly ?? true,
+                offlineOnly,
             );
             if (source.localGlyphsPath?.trim()) {
                 glyphsProtocolTemplate = registerLocalGlyphRootTemplate(
@@ -3003,7 +3014,8 @@ export class MapContainer {
     ): Promise<void> {
         if (!this._isOpen || !this.engine) return;
         const source = this.getMapSource(state);
-        this.activeOfflineOnly = Boolean(source?.offlineOnly);
+        this.activeOfflineOnly = this.resolveSourceOfflineOnly(source);
+        this.engine.setOfflineOnly(this.activeOfflineOnly);
         const isDark = this.isDarkMode(this.settings);
         const key = this.computeBasemapCacheKey(source, isDark);
         if (!force && key === this.activeBasemapKey) return;

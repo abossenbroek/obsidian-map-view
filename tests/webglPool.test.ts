@@ -227,11 +227,32 @@ describe('WebGLContextPool', () => {
             expect(popoutClient.isWebGLActive()).toBe(true);
             expect(pool.isVisible('popout-1')).toBe(true);
 
-            // release() unobserves from the matching popout observer
+            // release() of the last client in popoutWin immediately unobserves, disconnects,
+            // and removes the popout IntersectionObserver while leaving mainObs active
             pool.release('popout-1');
             expect(popoutObs.unobserved).toContain(popoutEl);
+            expect(popoutObs.disconnected).toBe(true);
+            expect(mainObs.disconnected).toBe(false);
 
-            // disposeAll() disconnects BOTH main and popout observers
+            // Re-registering a new client in the same popoutWin creates a fresh observer
+            // (confirming observersByWindow deleted the disconnected observer)
+            const popoutEl2 = popoutDoc.createElement('div');
+            const popoutClient2 = makeMockClient('popout-2', true, popoutEl2);
+            pool.registerAndObserve(popoutClient2);
+            expect(created).toHaveLength(3);
+            const popoutObs2 = created[2];
+            expect(popoutObs2.winTag).toBe('popout');
+            expect(popoutObs2.disconnected).toBe(false);
+            pool.release('popout-2');
+            expect(popoutObs2.disconnected).toBe(true);
+
+            // Releasing one of two main clients keeps mainObs alive (refcount 2 -> 1);
+            // releasing the last main client immediately disconnects mainObs (refcount 1 -> 0)
+            pool.release('main-1');
+            expect(mainObs.disconnected).toBe(false);
+            pool.release('main-2');
+            expect(mainObs.disconnected).toBe(true);
+
             pool.disposeAll();
             expect(mainObs.disconnected).toBe(true);
             expect(popoutObs.disconnected).toBe(true);

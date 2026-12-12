@@ -61,6 +61,7 @@ interface PoolEntry {
     visible: boolean;
     observedEl: HTMLElement | null;
     observer: IntersectionObserver | null;
+    ownerWin: Window | null;
 }
 
 /**
@@ -120,6 +121,10 @@ export class WebGLContextPool {
     private activeOrder: string[] = [];
     private observersByWindow = new WeakMap<Window, IntersectionObserver>();
     private readonly activeObservers = new Set<IntersectionObserver>();
+    private readonly observerRefCounts = new Map<
+        IntersectionObserver,
+        number
+    >();
 
     /**
      * Creates a new `WebGLContextPool`.
@@ -215,35 +220,75 @@ export class WebGLContextPool {
      * @param client Pool client representing an embedded map basemap or engine.
      */
     registerAndObserve(client: WebGLPoolClient): void {
+        const existing = this.entries.get(client.id);
         const el = client.getContainerElement();
         if (!el) {
+            if (existing) {
+                this.detachObservation(existing);
+            }
             this.acquire(client);
             return;
         }
         const ownerWin = resolveElementWindow(el);
         if (!ownerWin) {
+            if (existing) {
+                this.detachObservation(existing);
+            }
             this.acquire(client);
             return;
+        }
+        if (
+            existing &&
+            existing.observedEl === el &&
+            existing.ownerWin === ownerWin &&
+            existing.observer
+        ) {
+            existing.client = client;
+            this.elementToId.set(el, client.id);
+            return;
+        }
+        if (existing) {
+            this.detachObservation(existing);
         }
         const observer = this.ensureObserverForWindow(ownerWin);
         if (!observer) {
             this.acquire(client);
             return;
         }
-        const existing = this.entries.get(client.id);
-        if (existing?.observedEl && existing.observedEl !== el) {
-            existing.observer?.unobserve(existing.observedEl);
-        }
-        this.entries.set(client.id, {
+        const entry: PoolEntry = {
             client,
             visible: false,
             observedEl: el,
             observer,
-        });
+            ownerWin,
+        };
+        this.entries.set(client.id, entry);
         this.elementToId.set(el, client.id);
         try {
             observer.observe(el);
+            this.observerRefCounts.set(
+                observer,
+                (this.observerRefCounts.get(observer) ?? 0) + 1,
+            );
         } catch {
+            entry.observedEl = null;
+            entry.observer = null;
+            entry.ownerWin = null;
+            if (this.elementToId.get(el) === client.id) {
+                this.elementToId.delete(el);
+            }
+            if ((this.observerRefCounts.get(observer) ?? 0) === 0) {
+                try {
+                    observer.disconnect();
+                } catch {
+                    // Ignore observer disconnect errors from detached realms.
+                }
+                this.activeObservers.delete(observer);
+                this.observerRefCounts.delete(observer);
+                if (this.observersByWindow.get(ownerWin) === observer) {
+                    this.observersByWindow.delete(ownerWin);
+                }
+            }
             this.acquire(client);
         }
     }
@@ -262,6 +307,7 @@ export class WebGLContextPool {
                 visible: true,
                 observedEl: null,
                 observer: null,
+                ownerWin: null,
             };
             this.entries.set(client.id, entry);
         } else {
@@ -352,8 +398,8 @@ export class WebGLContextPool {
      */
     release(clientId: string): void {
         const entry = this.entries.get(clientId);
-        if (entry?.observedEl) {
-            entry.observer?.unobserve(entry.observedEl);
+        if (entry) {
+            this.detachObservation(entry);
         }
         this.entries.delete(clientId);
         this.activeOrder = this.activeOrder.filter((id) => id !== clientId);
@@ -379,12 +425,53 @@ export class WebGLContextPool {
             this.evictById(id, false);
         }
         for (const observer of this.activeObservers) {
-            observer.disconnect();
+            try {
+                observer.disconnect();
+            } catch {
+                // Ignore observer disconnect errors during teardown.
+            }
         }
         this.activeObservers.clear();
+        this.observerRefCounts.clear();
         this.observersByWindow = new WeakMap<Window, IntersectionObserver>();
         this.entries.clear();
         this.activeOrder = [];
+    }
+
+    private detachObservation(entry: PoolEntry): void {
+        const { observedEl, observer, ownerWin } = entry;
+        entry.observedEl = null;
+        entry.observer = null;
+        entry.ownerWin = null;
+        if (!observer) {
+            return;
+        }
+        if (observedEl) {
+            try {
+                observer.unobserve(observedEl);
+            } catch {
+                // Ignore errors from closed or detached popout Window realms.
+            }
+            if (this.elementToId.get(observedEl) === entry.client.id) {
+                this.elementToId.delete(observedEl);
+            }
+        }
+        const prevCount = this.observerRefCounts.get(observer) ?? 0;
+        const nextCount = Math.max(0, prevCount - 1);
+        if (nextCount === 0) {
+            try {
+                observer.disconnect();
+            } catch {
+                // Ignore errors from closed or detached popout Window realms.
+            }
+            this.activeObservers.delete(observer);
+            this.observerRefCounts.delete(observer);
+            if (ownerWin && this.observersByWindow.get(ownerWin) === observer) {
+                this.observersByWindow.delete(ownerWin);
+            }
+        } else {
+            this.observerRefCounts.set(observer, nextCount);
+        }
     }
 
     private ensureObserverForWindow(win: Window): IntersectionObserver | null {

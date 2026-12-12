@@ -706,6 +706,7 @@ export class InteractionController {
     private disposed = false;
 
     private pendingHoverRafId: number | null = null;
+    private pendingHoverRafWin: Window | null = null;
     private pendingHoverPoint: GeoPoint2D | null = null;
     private pendingHoverCoord: GeoLatLng | null = null;
     private pendingHoverEvent: Event | undefined = undefined;
@@ -1235,7 +1236,9 @@ export class InteractionController {
         return this.containerEl;
     }
 
-    private clientEventToContainerPoint(ev: MouseEvent): GeoPoint2D {
+    private clientEventToContainerPoint(
+        ev: Pick<MouseEvent, 'clientX' | 'clientY'>,
+    ): GeoPoint2D {
         if (!this.containerEl) {
             return { x: ev.clientX, y: ev.clientY };
         }
@@ -1246,11 +1249,22 @@ export class InteractionController {
         };
     }
 
+    private isMouseEventLike(
+        ev: unknown,
+    ): ev is Pick<MouseEvent, 'clientX' | 'clientY'> {
+        return Boolean(
+            ev &&
+            typeof ev === 'object' &&
+            typeof (ev as MouseEvent).clientX === 'number' &&
+            typeof (ev as MouseEvent).clientY === 'number',
+        );
+    }
+
     private extractMapEventMeta(rawEvent: unknown): InteractionEventMeta {
         const ev = rawEvent as MapPointerEventLike | undefined;
         const point: GeoPoint2D = ev?.point
             ? { x: ev.point.x, y: ev.point.y }
-            : ev?.originalEvent instanceof MouseEvent
+            : this.isMouseEventLike(ev?.originalEvent)
               ? this.clientEventToContainerPoint(ev.originalEvent)
               : { x: 0, y: 0 };
         const coord =
@@ -1290,8 +1304,10 @@ export class InteractionController {
 
         const win = this.getOwnerWindow();
         if (win && typeof win.requestAnimationFrame === 'function') {
+            this.pendingHoverRafWin = win;
             this.pendingHoverRafId = win.requestAnimationFrame(() => {
                 this.pendingHoverRafId = null;
+                this.pendingHoverRafWin = null;
                 this.flushPendingHoverHitTest();
             });
         } else {
@@ -1301,11 +1317,12 @@ export class InteractionController {
 
     private cancelPendingHoverRaf(): void {
         if (this.pendingHoverRafId !== null) {
-            const win = this.getOwnerWindow();
+            const win = this.pendingHoverRafWin ?? this.getOwnerWindow();
             if (win && typeof win.cancelAnimationFrame === 'function') {
                 win.cancelAnimationFrame(this.pendingHoverRafId);
             }
             this.pendingHoverRafId = null;
+            this.pendingHoverRafWin = null;
         }
         this.pendingHoverPoint = null;
         this.pendingHoverCoord = null;
