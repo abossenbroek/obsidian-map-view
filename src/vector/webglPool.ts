@@ -60,6 +60,21 @@ interface PoolEntry {
     client: WebGLPoolClient;
     visible: boolean;
     observedEl: HTMLElement | null;
+    observer: IntersectionObserver | null;
+}
+
+/**
+ * Resolve the owning `Window` for a DOM element (popout-window safe).
+ *
+ * @param el Target DOM element.
+ * @returns Owning `Window`, or `null` when unavailable.
+ */
+function resolveElementWindow(el: HTMLElement): Window | null {
+    const ownerWin = el.ownerDocument?.defaultView;
+    if (ownerWin) {
+        return ownerWin;
+    }
+    return typeof window !== 'undefined' ? window : null;
 }
 
 /**
@@ -103,7 +118,8 @@ export class WebGLContextPool {
     private readonly entries = new Map<string, PoolEntry>();
     private readonly elementToId = new WeakMap<Element, string>();
     private activeOrder: string[] = [];
-    private observer: IntersectionObserver | null = null;
+    private observersByWindow = new WeakMap<Window, IntersectionObserver>();
+    private readonly activeObservers = new Set<IntersectionObserver>();
 
     /**
      * Creates a new `WebGLContextPool`.
@@ -200,22 +216,33 @@ export class WebGLContextPool {
      */
     registerAndObserve(client: WebGLPoolClient): void {
         const el = client.getContainerElement();
-        if (!el || typeof IntersectionObserver === 'undefined') {
+        if (!el) {
+            this.acquire(client);
+            return;
+        }
+        const ownerWin = resolveElementWindow(el);
+        if (!ownerWin) {
+            this.acquire(client);
+            return;
+        }
+        const observer = this.ensureObserverForWindow(ownerWin);
+        if (!observer) {
             this.acquire(client);
             return;
         }
         const existing = this.entries.get(client.id);
         if (existing?.observedEl && existing.observedEl !== el) {
-            this.observer?.unobserve(existing.observedEl);
+            existing.observer?.unobserve(existing.observedEl);
         }
         this.entries.set(client.id, {
             client,
             visible: false,
             observedEl: el,
+            observer,
         });
         this.elementToId.set(el, client.id);
         try {
-            this.ensureObserver().observe(el);
+            observer.observe(el);
         } catch {
             this.acquire(client);
         }
@@ -234,6 +261,7 @@ export class WebGLContextPool {
                 client,
                 visible: true,
                 observedEl: null,
+                observer: null,
             };
             this.entries.set(client.id, entry);
         } else {
@@ -325,7 +353,7 @@ export class WebGLContextPool {
     release(clientId: string): void {
         const entry = this.entries.get(clientId);
         if (entry?.observedEl) {
-            this.observer?.unobserve(entry.observedEl);
+            entry.observer?.unobserve(entry.observedEl);
         }
         this.entries.delete(clientId);
         this.activeOrder = this.activeOrder.filter((id) => id !== clientId);
@@ -350,37 +378,53 @@ export class WebGLContextPool {
         for (const id of activeIds) {
             this.evictById(id, false);
         }
-        this.observer?.disconnect();
-        this.observer = null;
+        for (const observer of this.activeObservers) {
+            observer.disconnect();
+        }
+        this.activeObservers.clear();
+        this.observersByWindow = new WeakMap<Window, IntersectionObserver>();
         this.entries.clear();
         this.activeOrder = [];
     }
 
-    private ensureObserver(): IntersectionObserver {
-        if (!this.observer) {
-            this.observer = new IntersectionObserver(
-                (records) => {
-                    for (const record of records) {
-                        const id = this.elementToId.get(record.target);
-                        if (!id) continue;
-                        if (record.isIntersecting) {
-                            this.touch(id);
-                        } else {
-                            // Evict off-screen embedded maps proactively once the pool is >50% utilized.
-                            const shouldEvict =
-                                this.activeOrder.length >
-                                Math.max(
-                                    1,
-                                    Math.floor(this.maxActiveContexts / 2),
-                                );
-                            this.markOffscreen(id, shouldEvict);
-                        }
-                    }
-                },
-                { rootMargin: this.rootMargin },
-            );
+    private ensureObserverForWindow(win: Window): IntersectionObserver | null {
+        const existing = this.observersByWindow.get(win);
+        if (existing) {
+            return existing;
         }
-        return this.observer;
+        const winWithIo = win as Window & {
+            IntersectionObserver?: typeof IntersectionObserver;
+        };
+        const ObserverCtor =
+            typeof winWithIo.IntersectionObserver === 'function'
+                ? winWithIo.IntersectionObserver
+                : typeof IntersectionObserver === 'function'
+                  ? IntersectionObserver
+                  : null;
+        if (!ObserverCtor) {
+            return null;
+        }
+        const observer = new ObserverCtor(
+            (records) => {
+                for (const record of records) {
+                    const id = this.elementToId.get(record.target);
+                    if (!id) continue;
+                    if (record.isIntersecting) {
+                        this.touch(id);
+                    } else {
+                        // Evict off-screen embedded maps proactively once the pool is >50% utilized.
+                        const shouldEvict =
+                            this.activeOrder.length >
+                            Math.max(1, Math.floor(this.maxActiveContexts / 2));
+                        this.markOffscreen(id, shouldEvict);
+                    }
+                }
+            },
+            { rootMargin: this.rootMargin },
+        );
+        this.observersByWindow.set(win, observer);
+        this.activeObservers.add(observer);
+        return observer;
     }
 
     private promote(clientId: string): void {

@@ -236,6 +236,7 @@ export class PinDropController {
 
     // Long-press touch tracking for dropping a pin wherever the thumb presses
     private longPressTimer: number | null = null;
+    private longPressTimerWin: Window | null = null;
     private longPressOrigin: { x: number; y: number } | null = null;
     private boundTouchStart: ((ev: TouchEvent) => void) | null = null;
     private boundTouchMove: ((ev: TouchEvent) => void) | null = null;
@@ -333,6 +334,13 @@ export class PinDropController {
         }
     }
 
+    private getOwnerWindow(): Window {
+        return (
+            this.mapContainer.display.mapDiv?.ownerDocument?.defaultView ??
+            window
+        );
+    }
+
     /**
      * Check whether a DOM event target lies inside a floating map UI overlay
      * (bottom sheet, HUD controls, or marker/cluster popups) that must not
@@ -342,10 +350,14 @@ export class PinDropController {
      */
     private isInsideInteractiveChrome(rawTarget: EventTarget | null): boolean {
         const targetEl =
-            rawTarget instanceof Element
-                ? rawTarget
+            rawTarget && typeof (rawTarget as Element).closest === 'function'
+                ? (rawTarget as Element)
                 : ((rawTarget as Node | null)?.parentElement ?? null);
-        return Boolean(targetEl?.closest(INTERACTIVE_UI_EXCLUDE_SELECTOR));
+        return Boolean(
+            targetEl &&
+            typeof targetEl.closest === 'function' &&
+            targetEl.closest(INTERACTIVE_UI_EXCLUDE_SELECTOR),
+        );
     }
 
     /**
@@ -530,8 +542,11 @@ export class PinDropController {
             }
             this.longPressOrigin = { x: touch.clientX, y: touch.clientY };
             this.clearLongPressTimer();
-            this.longPressTimer = window.setTimeout(() => {
+            const ownerWin = this.getOwnerWindow();
+            this.longPressTimerWin = ownerWin;
+            this.longPressTimer = ownerWin.setTimeout(() => {
                 this.longPressTimer = null;
+                this.longPressTimerWin = null;
                 if (!this.longPressOrigin || this.destroyed) return;
                 if (this.isLocked()) {
                     this.longPressOrigin = null;
@@ -1576,8 +1591,10 @@ export class PinDropController {
      */
     private clearLongPressTimer() {
         if (this.longPressTimer !== null) {
-            window.clearTimeout(this.longPressTimer);
+            const ownerWin = this.longPressTimerWin ?? this.getOwnerWindow();
+            ownerWin.clearTimeout(this.longPressTimer);
             this.longPressTimer = null;
+            this.longPressTimerWin = null;
         }
     }
 
@@ -1670,10 +1687,11 @@ export class PinDropController {
         // onClose() synchronously BEFORE onChooseSuggestion().
         return new Promise((resolve) => {
             let resolved = false;
+            const ownerWin = this.getOwnerWindow();
             class PinTargetNoteDialog extends NoteSelectDialog {
                 onClose() {
                     super.onClose();
-                    window.setTimeout(() => {
+                    ownerWin.setTimeout(() => {
                         if (!resolved) {
                             resolved = true;
                             resolve(null);

@@ -842,6 +842,8 @@ interface GpuBatch {
     rgba: [number, number, number, number];
     spacing: number;
     lineWidth: number;
+    originX: number;
+    originY: number;
     vbo: WebGLBuffer;
     ibo: WebGLBuffer;
     vao: WebGLVertexArrayObject | null;
@@ -869,28 +871,43 @@ interface UniformLocations {
 
 /**
  * Extract the 4x4 Web Mercator-to-clip-space projection matrix from MapLibre v5's
- * {@link CustomRenderMethodInput} (or a direct `Float32Array`/`number[]` matrix
- * passed in unit tests).
+ * {@link CustomRenderMethodInput} (or a direct `Float32Array`/`Float64Array`/`number[]`
+ * matrix passed in unit tests).
  *
  * @param options Render input provided by MapLibre GL JS v5.
  * @returns Column-major 16-element matrix, or `null` if unavailable.
  */
 function extractRenderMatrix(
-    options: CustomRenderMethodInput | Float32Array | number[] | undefined,
-): Float32Array | number[] | null {
+    options:
+        | CustomRenderMethodInput
+        | Float32Array
+        | Float64Array
+        | number[]
+        | undefined,
+): Float32Array | Float64Array | number[] | null {
     if (!options) return null;
-    if (Array.isArray(options) || options instanceof Float32Array) {
+    if (
+        Array.isArray(options) ||
+        options instanceof Float32Array ||
+        options instanceof Float64Array
+    ) {
         return options.length >= 16 ? options : null;
     }
     const main = options.defaultProjectionData?.mainMatrix;
     if (main && main.length >= 16) {
-        return main as unknown as Float32Array | number[];
+        return main as unknown as Float32Array | Float64Array | number[];
     }
     const mvp = options.modelViewProjectionMatrix;
     if (mvp && mvp.length >= 16) {
-        return mvp as unknown as Float32Array | number[];
+        return mvp as unknown as Float32Array | Float64Array | number[];
     }
     return null;
+}
+
+/** Optional configuration for {@link ProceduralHatchLayer}. */
+export interface ProceduralHatchLayerOptions {
+    /** Maximum vertices per WebGL1 `UNSIGNED_SHORT` batch (defaults to `65_535`). */
+    maxUint16Vertices?: number;
 }
 
 /**
@@ -906,6 +923,7 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
     /** 2D translucent rendering mode for flat map overlays. */
     public readonly renderingMode = '2d' as const;
 
+    private readonly maxUint16Vertices: number;
     private map: ProceduralHatchMapLike | null = null;
     private gl: WebGLRenderingContext | WebGL2RenderingContext | null = null;
     private isWebGL2 = false;
@@ -922,14 +940,26 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
     private polygons: HatchPolygonFeature[] = [];
     private batches: GpuBatch[] = [];
     private dirty = false;
+    private pendingDispose = false;
+    private overflowed = false;
+    private readonly translatedMatrix = new Float32Array(16);
 
     /**
      * Construct a new {@link ProceduralHatchLayer}.
      *
      * @param id Unique MapLibre layer ID (defaults to `'mv-procedural-hatch'`).
+     * @param options Optional batch capacity configuration.
      */
-    constructor(id: string = 'mv-procedural-hatch') {
+    constructor(
+        id: string = 'mv-procedural-hatch',
+        options?: ProceduralHatchLayerOptions,
+    ) {
         this.id = id;
+        const cap = options?.maxUint16Vertices;
+        this.maxUint16Vertices =
+            typeof cap === 'number' && Number.isFinite(cap) && cap >= 3
+                ? Math.min(MAX_UINT16_VERTICES, Math.floor(cap))
+                : MAX_UINT16_VERTICES;
     }
 
     /**
@@ -982,30 +1012,40 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
     }
 
     /**
+     * Return whether any polygon exceeded the active WebGL index-buffer capacity
+     * (e.g. `> 65,535` vertices on WebGL1 without `OES_element_index_uint`) and
+     * was skipped to prevent `Uint16` index wrap-around corruption.
+     *
+     * @returns `true` if one or more polygons were skipped due to index overflow.
+     */
+    public hasOverflowed(): boolean {
+        return this.overflowed;
+    }
+
+    /**
      * Replace the set of hatched/stippled polygons rendered by this layer.
-     * Projects `[lng, lat]` rings to Web Mercator `[0..1]`, triangulates once,
-     * and marks GPU buffers dirty for static upload on the next frame.
+     * Marks GPU buffers dirty and schedules a repaint without touching WebGL
+     * bindings outside `render()`.
      *
      * @param polygons Array of {@link HatchPolygonFeature} specifications.
      */
     public setPolygons(polygons: readonly HatchPolygonFeature[]): void {
         this.polygons = polygons.slice();
         this.dirty = true;
-        if (this.gl && this.supported) {
-            this.rebuildGpuBuffers(this.gl);
-        }
+        this.pendingDispose = false;
         this.map?.triggerRepaint?.();
     }
 
     /**
-     * Clear all polygons and free associated GPU vertex/index buffers.
+     * Clear all polygons and schedule deferred GPU buffer disposal at the start
+     * of the next `render()` (or `onRemove()`), avoiding WebGL state mutation
+     * outside MapLibre's render pass.
      */
     public clear(): void {
         this.polygons = [];
         this.dirty = false;
-        if (this.gl) {
-            this.disposeBatches(this.gl);
-        }
+        this.pendingDispose = true;
+        this.overflowed = false;
         this.map?.triggerRepaint?.();
     }
 
@@ -1042,13 +1082,14 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
 
         if (this.polygons.length > 0) {
             this.dirty = true;
-            this.rebuildGpuBuffers(gl);
+            this.pendingDispose = false;
+            this.map?.triggerRepaint?.();
         }
     }
 
     /**
      * MapLibre per-frame draw hook rendering all batched hatched polygons with
-     * screen-space `fwidth()` anti-aliasing.
+     * screen-space `fwidth()` anti-aliasing and Float64 batch-origin precision.
      *
      * @param gl Active WebGL1 or WebGL2 rendering context.
      * @param options MapLibre v5 custom render input containing projection matrices.
@@ -1057,18 +1098,17 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
         gl: WebGLRenderingContext | WebGL2RenderingContext,
         options: CustomRenderMethodInput,
     ): void {
-        if (
-            !this.supported ||
-            !this.visible ||
-            !this.program ||
-            !this.uniforms
-        ) {
+        if (!this.supported || !this.program || !this.uniforms) {
             return;
+        }
+        if (this.pendingDispose) {
+            this.disposeBatches(gl);
+            this.pendingDispose = false;
         }
         if (this.dirty) {
             this.rebuildGpuBuffers(gl);
         }
-        if (this.batches.length === 0) {
+        if (!this.visible || this.batches.length === 0) {
             return;
         }
         const matrix = extractRenderMatrix(options);
@@ -1095,13 +1135,25 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
         }
 
         const pixelRatio = Math.max(1, this.map?.getPixelRatio?.() ?? 1);
-
-        gl.uniformMatrix4fv(this.uniforms.matrix, false, matrix);
         gl.uniform1f(this.uniforms.pixelRatio, pixelRatio);
 
         const gl2 = this.isWebGL2 ? (gl as WebGL2RenderingContext) : null;
+        const tm = this.translatedMatrix;
 
         for (const batch of this.batches) {
+            // Pre-translate u_matrix by the batch's Float64 Mercator centroid on the CPU
+            // so Float32 vertex deltas render with 64-bit stability even at zoom 22.
+            const ox = batch.originX;
+            const oy = batch.originY;
+            for (let i = 0; i < 12; i++) {
+                tm[i] = matrix[i];
+            }
+            tm[12] = matrix[12] + matrix[0] * ox + matrix[4] * oy;
+            tm[13] = matrix[13] + matrix[1] * ox + matrix[5] * oy;
+            tm[14] = matrix[14] + matrix[2] * ox + matrix[6] * oy;
+            tm[15] = matrix[15] + matrix[3] * ox + matrix[7] * oy;
+
+            gl.uniformMatrix4fv(this.uniforms.matrix, false, tm);
             gl.uniform4f(
                 this.uniforms.color,
                 batch.rgba[0],
@@ -1170,6 +1222,7 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
         this.supportsUint32Indices = false;
         this.posAttribLoc = -1;
         this.uniforms = null;
+        this.pendingDispose = false;
         this.dirty = this.polygons.length > 0;
     }
 
@@ -1245,13 +1298,15 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
     ): void {
         this.disposeBatches(gl);
         this.dirty = false;
+        this.pendingDispose = false;
+        this.overflowed = false;
         if (this.polygons.length === 0) {
             return;
         }
 
         const maxVertsPerBatch = this.supportsUint32Indices
             ? Number.MAX_SAFE_INTEGER
-            : MAX_UINT16_VERTICES;
+            : this.maxUint16Vertices;
         const grouped = new Map<string, CpuBatchBuilder[]>();
 
         for (const poly of this.polygons) {
@@ -1302,6 +1357,10 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
             }
 
             const vertCount = mesh.vertices.length / 2;
+            if (vertCount > maxVertsPerBatch) {
+                this.overflowed = true;
+                continue;
+            }
             let builder = bucketList[bucketList.length - 1];
             if (
                 !builder ||
@@ -1340,9 +1399,26 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
                     continue;
                 }
 
+                const batchVertCount = builder.vertices.length / 2;
+                let sumX = 0;
+                let sumY = 0;
+                for (let i = 0; i < builder.vertices.length; i += 2) {
+                    sumX += builder.vertices[i];
+                    sumY += builder.vertices[i + 1];
+                }
+                const originX = batchVertCount > 0 ? sumX / batchVertCount : 0;
+                const originY = batchVertCount > 0 ? sumY / batchVertCount : 0;
+                const relativeVertices = new Float32Array(
+                    builder.vertices.length,
+                );
+                for (let i = 0; i < builder.vertices.length; i += 2) {
+                    relativeVertices[i] = builder.vertices[i] - originX;
+                    relativeVertices[i + 1] = builder.vertices[i + 1] - originY;
+                }
+
                 const useUint32 =
                     this.supportsUint32Indices &&
-                    builder.vertices.length / 2 > MAX_UINT16_VERTICES;
+                    batchVertCount > this.maxUint16Vertices;
                 const indexArray = useUint32
                     ? new Uint32Array(builder.indices)
                     : new Uint16Array(builder.indices);
@@ -1361,7 +1437,7 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
                 gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
                 gl.bufferData(
                     gl.ARRAY_BUFFER,
-                    new Float32Array(builder.vertices),
+                    relativeVertices,
                     gl.STATIC_DRAW,
                 );
                 if (vao && this.posAttribLoc >= 0) {
@@ -1392,6 +1468,8 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
                     rgba: builder.rgba,
                     spacing: builder.spacing,
                     lineWidth: builder.lineWidth,
+                    originX,
+                    originY,
                     vbo,
                     ibo,
                     vao,

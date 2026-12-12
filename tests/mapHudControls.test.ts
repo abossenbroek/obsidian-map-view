@@ -621,6 +621,19 @@ describe('MvBasemapQuickSwitcherControl', () => {
         expect(classifyBasemapSource(SAMPLE_SOURCES[4]).kind).toBe('satellite');
         expect(classifyBasemapSource(SAMPLE_SOURCES[5]).kind).toBe('hybrid');
         expect(classifyBasemapSource(SAMPLE_SOURCES[5]).isHybrid).toBe(true);
+
+        // P2-8: Explicit type: 'hybrid' with local PMTiles (no remote hybridLabelStyleUrl) MUST classify as hybrid
+        const localHybrid = classifyBasemapSource({
+            name: 'Satellite + Local PMTiles',
+            type: 'hybrid',
+            styleCategory: 'satellite',
+            urlLight:
+                'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+        });
+        expect(localHybrid.kind).toBe('hybrid');
+        expect(localHybrid.isHybrid).toBe(true);
+        expect(localHybrid.badge).toBe('Hybrid');
+        expect(localHybrid.icon).toBe('layers');
     });
 
     it('lists all configured basemap sources, fires onSelectSource, and updates hybrid opacity live', () => {
@@ -718,13 +731,27 @@ describe('MvBasemapQuickSwitcherControl', () => {
         const outsideEl = document.createElement('div');
         document.body.appendChild(outsideEl);
 
-        // Open and dismiss with Escape
+        // Open and dismiss with Escape (P2-6: capture-phase intercepts Escape before container draw/interaction listeners)
+        const containerEscapeSpy = vi.fn();
+        harness.container.addEventListener('keydown', containerEscapeSpy);
         ctrl.open();
         expect(ctrl.isOpen()).toBe(true);
-        document.dispatchEvent(
+        const escEv = new KeyboardEvent('keydown', {
+            key: 'Escape',
+            bubbles: true,
+            cancelable: true,
+        });
+        harness.container.dispatchEvent(escEv);
+        expect(ctrl.isOpen()).toBe(false);
+        expect(escEv.defaultPrevented).toBe(true);
+        expect(containerEscapeSpy).not.toHaveBeenCalled();
+
+        // Once closed, Escape propagates normally to container listeners
+        harness.container.dispatchEvent(
             new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
         );
-        expect(ctrl.isOpen()).toBe(false);
+        expect(containerEscapeSpy).toHaveBeenCalledTimes(1);
+        harness.container.removeEventListener('keydown', containerEscapeSpy);
 
         // Open and dismiss by clicking outside the control
         ctrl.open();

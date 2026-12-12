@@ -2376,6 +2376,12 @@ export default class MapViewPlugin extends Plugin {
                 this.layerCache.renameFile(oldPath, file.path);
                 this.maintainMapContainersList();
                 if (isExcluded) {
+                    const survivingLayers = this.layerCache.getLayersByFile(
+                        file.path,
+                    );
+                    for (const layer of survivingLayers) {
+                        layer.renameContainingFile(file);
+                    }
                     // Renamed INTO an excluded path: re-key live container caches so delete() finds
                     // the moved path bucket, then evict excluded GeoJSON layers from every open map.
                     for (const mapContainer of this.allMapContainers) {
@@ -2400,12 +2406,6 @@ export default class MapViewPlugin extends Plugin {
                             excluded,
                         );
                     }
-                    const survivingLayers = this.layerCache.getLayersByFile(
-                        file.path,
-                    );
-                    for (const layer of survivingLayers) {
-                        layer.renameContainingFile(file);
-                    }
                 } else {
                     // Renamed OUT OF an excluded path: re-key any existing non-GeoJSON layers,
                     // then parse/load newly un-excluded GeoJSON layers and refresh open maps.
@@ -2425,12 +2425,31 @@ export default class MapViewPlugin extends Plugin {
             }
 
             this.layerCache.renameFile(oldPath, file.path);
-            this.maintainMapContainersList();
-            for (const mapContainer of this.allMapContainers) {
-                mapContainer.display.layers.renameFile(oldPath, file.path);
-            }
             const fileLayers = this.layerCache.getLayersByFile(file.path);
             for (const layer of fileLayers) layer.renameContainingFile(file);
+            this.maintainMapContainersList();
+            for (const mapContainer of this.allMapContainers) {
+                const hadLayersForFile =
+                    mapContainer.display.layers.hasLayersFromFile(oldPath);
+                mapContainer.display.layers.renameFile(oldPath, file.path);
+                if (hadLayersForFile) {
+                    const containerLayers =
+                        mapContainer.display.layers.getLayersByFile(file.path);
+                    for (const layer of containerLayers) {
+                        layer.renameContainingFile(file);
+                    }
+                    try {
+                        mapContainer.updateMapLayers(
+                            Array.from(mapContainer.display.layers.layers),
+                        );
+                    } catch (e) {
+                        console.error(
+                            'Error updating layers on file rename:',
+                            e,
+                        );
+                    }
+                }
+            }
         }
     }
 

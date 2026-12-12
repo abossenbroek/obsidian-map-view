@@ -177,6 +177,8 @@ export interface DrawMapEngineLike {
     removeControl(ctrl: IControl): void;
     /** Return the live underlying MapLibre instance, or `null` when evicted. */
     getRawMap(): MapLibreEngineInstanceLike | null;
+    /** Optional check returning whether interactive map navigation is locked. */
+    isLocked?(): boolean;
 }
 
 /**
@@ -248,7 +250,7 @@ interface ActiveMarkerDragSession {
 }
 
 interface ActiveHandleDrag {
-    kind: 'edit-vertex' | 'marker';
+    kind: 'edit-vertex' | 'marker' | 'circle-radius';
     vertexIndex: number;
     disabledDragPan: boolean;
 }
@@ -895,12 +897,12 @@ export class MapDrawController {
     private markerDragSession: ActiveMarkerDragSession | null = null;
     private activeDrag: ActiveHandleDrag | null = null;
     private suppressNextClick = false;
-    private circleDragStarted = false;
+    private suppressClickTimerId: number | null = null;
 
     private readonly handleMapClick = (rawEvent: unknown): void => {
         if (this.disposed) return;
         if (this.suppressNextClick) {
-            this.suppressNextClick = false;
+            this.clearSuppressNextClick();
             return;
         }
         if (this.mode === 'idle' || this.mode === 'edit') return;
@@ -1037,19 +1039,28 @@ export class MapDrawController {
         ) {
             originalEvent.preventDefault();
         }
+        if (
+            originalEvent &&
+            typeof originalEvent.stopPropagation === 'function'
+        ) {
+            originalEvent.stopPropagation();
+        }
         this.deleteVertexAtIndex(handleHit.handleIndex);
     };
 
     private readonly handleDomPointerDown = (ev: MouseEvent): void => {
         if (this.disposed || !this.containerEl) return;
+        // Clear any stale click suppression from a prior drag that never emitted a click
+        this.clearSuppressNextClick();
 
-        // Circle drag-radius convenience when center is already placed or starting drag
+        // Circle drag-radius convenience when center is already placed
         if (
             this.mode === 'circle' &&
             ev.button === 0 &&
             this.drawVertices.length === 1
         ) {
-            this.circleDragStarted = true;
+            ev.preventDefault();
+            this.beginHandleDrag('circle-radius', 0);
             return;
         }
 
@@ -1064,7 +1075,7 @@ export class MapDrawController {
         if (this.mode === 'edit' && !handleHit.isMidpoint && ev.altKey) {
             ev.preventDefault();
             ev.stopPropagation();
-            this.suppressNextClick = true;
+            this.armSuppressNextClick();
             this.deleteVertexAtIndex(handleHit.handleIndex);
             return;
         }
@@ -1095,78 +1106,75 @@ export class MapDrawController {
     };
 
     private readonly handleDomPointerMove = (ev: MouseEvent): void => {
-        if (this.disposed || !this.containerEl) return;
+        if (this.disposed || !this.containerEl || !this.activeDrag) return;
         const point = this.clientToContainerPoint(ev);
         const coord = this.mapEngine.unproject(point);
 
-        if (this.activeDrag) {
-            ev.preventDefault();
-            if (this.activeDrag.kind === 'edit-vertex' && this.editSession) {
-                const idx = this.activeDrag.vertexIndex;
-                if (idx >= 0 && idx < this.editSession.vertices.length) {
-                    this.editSession.vertices[idx] = roundLngLat(
-                        coord.lng,
-                        coord.lat,
-                    );
-                    this.renderGpuPreview();
-                    const updated = this.buildEditedFeature(this.editSession);
-                    this.editSession.options.onChange?.(updated);
-                }
-            } else if (
-                this.activeDrag.kind === 'marker' &&
-                this.markerDragSession
-            ) {
-                this.markerDragSession.currentCoord = coord.clone();
-                this.renderGpuPreview();
-            }
-            return;
-        }
-
-        if (this.mode !== 'idle' && this.mode !== 'edit') {
+        ev.preventDefault();
+        if (this.activeDrag.kind === 'circle-radius') {
             this.hoverCoord = coord;
             if (this.drawVertices.length > 0) {
                 this.renderGpuPreview();
             }
+            return;
+        }
+
+        if (this.activeDrag.kind === 'edit-vertex' && this.editSession) {
+            const idx = this.activeDrag.vertexIndex;
+            if (idx >= 0 && idx < this.editSession.vertices.length) {
+                this.editSession.vertices[idx] = roundLngLat(
+                    coord.lng,
+                    coord.lat,
+                );
+                this.renderGpuPreview();
+                const updated = this.buildEditedFeature(this.editSession);
+                this.editSession.options.onChange?.(updated);
+            }
+        } else if (
+            this.activeDrag.kind === 'marker' &&
+            this.markerDragSession
+        ) {
+            this.markerDragSession.currentCoord = coord.clone();
+            this.renderGpuPreview();
         }
     };
 
     private readonly handleDomPointerUp = (ev: MouseEvent): void => {
-        if (this.disposed) return;
+        if (this.disposed || !this.activeDrag) return;
+        const drag = this.activeDrag;
+        this.endHandleDrag();
 
-        if (
-            this.circleDragStarted &&
-            this.mode === 'circle' &&
-            this.drawVertices.length === 1
-        ) {
-            this.circleDragStarted = false;
-            const point = this.clientToContainerPoint(ev);
-            const first = this.drawVertices[0];
-            const firstPx = this.mapEngine.project(
-                new GeoLatLng(first[1], first[0]),
-            );
-            const distPx = Math.hypot(point.x - firstPx.x, point.y - firstPx.y);
-            if (distPx >= 8) {
-                const coord = this.mapEngine.unproject(point);
-                const center = new GeoLatLng(first[1], first[0]);
-                const { distanceKm } = geodesicBearingAndDistance(
-                    center,
-                    coord,
+        if (drag.kind === 'circle-radius') {
+            if (this.mode === 'circle' && this.drawVertices.length === 1) {
+                const point = this.clientToContainerPoint(ev);
+                const first = this.drawVertices[0];
+                const firstPx = this.mapEngine.project(
+                    new GeoLatLng(first[1], first[0]),
                 );
-                const circle = buildGeodesicCirclePolygon(
-                    center,
-                    distanceKm,
-                    DEFAULT_CIRCLE_VERTICES,
+                const distPx = Math.hypot(
+                    point.x - firstPx.x,
+                    point.y - firstPx.y,
                 );
-                this.suppressNextClick = true;
-                this.finishDrawCreate(circle, 'circle');
+                if (distPx >= 8) {
+                    const coord = this.mapEngine.unproject(point);
+                    const center = new GeoLatLng(first[1], first[0]);
+                    const { distanceKm } = geodesicBearingAndDistance(
+                        center,
+                        coord,
+                    );
+                    const circle = buildGeodesicCirclePolygon(
+                        center,
+                        distanceKm,
+                        DEFAULT_CIRCLE_VERTICES,
+                    );
+                    this.armSuppressNextClick();
+                    this.finishDrawCreate(circle, 'circle');
+                }
             }
             return;
         }
 
-        if (!this.activeDrag) return;
-        const drag = this.activeDrag;
-        this.endHandleDrag();
-        this.suppressNextClick = true;
+        this.armSuppressNextClick();
 
         if (drag.kind === 'edit-vertex' && this.editSession) {
             const committed = this.buildEditedFeature(this.editSession);
@@ -1182,15 +1190,9 @@ export class MapDrawController {
         }
     };
 
-    private readonly handleDomContextMenu = (ev: MouseEvent): void => {
-        if (this.disposed || this.mode !== 'edit' || !this.editSession) return;
-        const point = this.clientToContainerPoint(ev);
-        const handleHit = this.queryEditHandleAtPoint(point);
-        if (!handleHit || handleHit.isMidpoint) return;
-
-        ev.preventDefault();
-        ev.stopPropagation();
-        this.deleteVertexAtIndex(handleHit.handleIndex);
+    private readonly handleWindowDragAbort = (): void => {
+        if (this.disposed || !this.activeDrag) return;
+        this.endHandleDrag();
     };
 
     private readonly handleKeyDown = (ev: KeyboardEvent): void => {
@@ -1556,6 +1558,7 @@ export class MapDrawController {
      */
     public dispose(): void {
         if (this.disposed) return;
+        this.clearSuppressNextClick();
         this.endHandleDrag();
         this.resetSessionState();
         this.setToolbarVisible(false);
@@ -2006,16 +2009,64 @@ export class MapDrawController {
         return true;
     }
 
+    private suspendDragPan(): boolean {
+        if (this.mapEngine.isLocked?.()) {
+            return false;
+        }
+        const rawMap = this.mapEngine.getRawMap();
+        const dragPan = rawMap?.dragPan;
+        if (!dragPan || typeof dragPan.disable !== 'function') {
+            return false;
+        }
+        if (typeof dragPan.isEnabled === 'function' && !dragPan.isEnabled()) {
+            return false;
+        }
+        dragPan.disable();
+        return true;
+    }
+
+    private restoreDragPan(didDisable: boolean): void {
+        if (!didDisable) return;
+        if (this.mapEngine.isLocked?.()) {
+            return;
+        }
+        const rawMap = this.mapEngine.getRawMap();
+        if (rawMap?.dragPan && typeof rawMap.dragPan.enable === 'function') {
+            rawMap.dragPan.enable();
+        }
+    }
+
+    private armSuppressNextClick(): void {
+        this.clearSuppressNextClick();
+        this.suppressNextClick = true;
+        const win = this.getOwnerWindow();
+        if (win && typeof win.setTimeout === 'function') {
+            this.suppressClickTimerId = win.setTimeout(() => {
+                this.suppressClickTimerId = null;
+                this.suppressNextClick = false;
+            }, 80);
+        }
+    }
+
+    private clearSuppressNextClick(): void {
+        this.suppressNextClick = false;
+        if (this.suppressClickTimerId !== null) {
+            const win = this.getOwnerWindow();
+            if (win && typeof win.clearTimeout === 'function') {
+                win.clearTimeout(this.suppressClickTimerId);
+            }
+            this.suppressClickTimerId = null;
+        }
+    }
+
     private beginHandleDrag(
-        kind: 'edit-vertex' | 'marker',
+        kind: 'edit-vertex' | 'marker' | 'circle-radius',
         vertexIndex: number,
     ): void {
-        const rawMap = this.mapEngine.getRawMap();
-        let disabledDragPan = false;
-        if (rawMap?.dragPan && typeof rawMap.dragPan.disable === 'function') {
-            rawMap.dragPan.disable();
-            disabledDragPan = true;
+        if (this.activeDrag) {
+            this.endHandleDrag();
         }
+        const disabledDragPan = this.suspendDragPan();
 
         this.activeDrag = {
             kind,
@@ -2027,6 +2078,8 @@ export class MapDrawController {
         if (win) {
             win.addEventListener('pointermove', this.handleDomPointerMove);
             win.addEventListener('pointerup', this.handleDomPointerUp);
+            win.addEventListener('pointercancel', this.handleWindowDragAbort);
+            win.addEventListener('blur', this.handleWindowDragAbort);
         }
     }
 
@@ -2039,17 +2092,14 @@ export class MapDrawController {
         if (win) {
             win.removeEventListener('pointermove', this.handleDomPointerMove);
             win.removeEventListener('pointerup', this.handleDomPointerUp);
+            win.removeEventListener(
+                'pointercancel',
+                this.handleWindowDragAbort,
+            );
+            win.removeEventListener('blur', this.handleWindowDragAbort);
         }
 
-        if (drag.disabledDragPan) {
-            const rawMap = this.mapEngine.getRawMap();
-            if (
-                rawMap?.dragPan &&
-                typeof rawMap.dragPan.enable === 'function'
-            ) {
-                rawMap.dragPan.enable();
-            }
-        }
+        this.restoreDragPan(drag.disabledDragPan);
     }
 
     private completeMarkerDrop(coord: GeoLatLng): void {
@@ -2086,11 +2136,11 @@ export class MapDrawController {
     }
 
     private resetSessionState(): void {
+        this.endHandleDrag();
         this.drawVertices = [];
         this.hoverCoord = null;
         this.editSession = null;
         this.markerDragSession = null;
-        this.circleDragStarted = false;
     }
 
     private isShapeDrawMode(mode: DrawMode): mode is DrawShapeMode {
@@ -2175,18 +2225,6 @@ export class MapDrawController {
                 'pointerdown',
                 this.handleDomPointerDown,
             );
-            this.containerEl.addEventListener(
-                'pointermove',
-                this.handleDomPointerMove,
-            );
-            this.containerEl.addEventListener(
-                'pointerup',
-                this.handleDomPointerUp,
-            );
-            this.containerEl.addEventListener(
-                'contextmenu',
-                this.handleDomContextMenu,
-            );
             this.containerEl.addEventListener('keydown', this.handleKeyDown);
         }
     }
@@ -2201,18 +2239,6 @@ export class MapDrawController {
             this.containerEl.removeEventListener(
                 'pointerdown',
                 this.handleDomPointerDown,
-            );
-            this.containerEl.removeEventListener(
-                'pointermove',
-                this.handleDomPointerMove,
-            );
-            this.containerEl.removeEventListener(
-                'pointerup',
-                this.handleDomPointerUp,
-            );
-            this.containerEl.removeEventListener(
-                'contextmenu',
-                this.handleDomContextMenu,
             );
             this.containerEl.removeEventListener('keydown', this.handleKeyDown);
         }

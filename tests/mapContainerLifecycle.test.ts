@@ -1,6 +1,6 @@
-import { App, TFile, WorkspaceLeaf } from 'obsidian';
+import { App, Menu, TFile, WorkspaceLeaf } from 'obsidian';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createMockMapLibreFactory } from './testHelpers';
+import { createMockMapLibreFactory, makeFile } from './testHelpers';
 
 const { registerToLocationUpdatesMock, mapLibreFactory } = vi.hoisted(() => ({
     registerToLocationUpdatesMock: vi.fn(),
@@ -112,9 +112,13 @@ vi.mock('src/realTimeLocation', () => ({
 
 import { BaseMapView } from '../src/baseMapView';
 import { EmbeddedMap } from '../src/embeddedMap';
+import { FileMarker } from '../src/fileMarker';
+import { GeoLatLng } from '../src/geo/latLng';
+import { GeoJsonFeatureHandle, GeoJsonLayer } from '../src/geojsonLayer';
 import { LayerCache } from '../src/layerCache';
 import { MapContainer } from '../src/mapContainer';
-import { DEFAULT_SETTINGS } from '../src/settings';
+import { DEFAULT_SETTINGS, type PluginSettings } from '../src/settings';
+import { combineIterables } from '../src/utils';
 
 function attachObsidianDomHelpers<T extends HTMLElement>(el: T): T {
     const anyEl = el as any;
@@ -167,7 +171,10 @@ function makeTestApp() {
     return app;
 }
 
-async function makeOpenMapContainer(app: App = makeTestApp()) {
+async function makeOpenMapContainer(
+    app: App = makeTestApp(),
+    settingsOverride?: Partial<PluginSettings>,
+) {
     const pluginStub = {
         app,
         layerCache: new LayerCache(),
@@ -182,7 +189,10 @@ async function makeOpenMapContainer(app: App = makeTestApp()) {
 
     const container = new MapContainer(
         parentEl,
-        structuredClone(DEFAULT_SETTINGS),
+        {
+            ...structuredClone(DEFAULT_SETTINGS),
+            ...(settingsOverride ?? {}),
+        },
         {
             showMinimizeButton: false,
             showZoomButtons: true,
@@ -700,5 +710,259 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
         expect(hideTooltipSpy).toHaveBeenCalled();
 
         container.onClose();
+    });
+
+    it('P0-1: preserves existing layers when updateMapLayers receives a lazy combineIterables backed by display.layers.layers', async () => {
+        const { container } = await makeOpenMapContainer();
+        const file1 = makeFile('notes/existing-a.md');
+        const file2 = makeFile('notes/existing-b.md');
+        const file3 = makeFile('notes/new-c.md');
+
+        const existingA = new FileMarker(file1, new GeoLatLng(52.37, 4.89));
+        const existingB = new FileMarker(file2, new GeoLatLng(51.92, 4.48));
+        const newMarker = new FileMarker(file3, new GeoLatLng(52.09, 5.12));
+
+        container.updateMapLayers([existingA, existingB]);
+        expect(container.display.layers.size).toBe(2);
+
+        // Pass lazy iterator backed directly by container.display.layers.layers
+        const lazyCombined = combineIterables(container.display.layers.layers, [
+            newMarker,
+        ]);
+        container.updateMapLayers(lazyCombined);
+
+        expect(container.display.layers.size).toBe(3);
+        expect(container.display.layers.get(existingA.id)).toBe(existingA);
+        expect(container.display.layers.get(existingB.id)).toBe(existingB);
+        expect(container.display.layers.get(newMarker.id)).toBe(newMarker);
+
+        container.onClose();
+    });
+
+    it('P0-2: dynamically enforces offlineOnly transformRequest firewall when switching basemaps online <-> offline', async () => {
+        const mapSources = [
+            {
+                name: 'Online OSM',
+                urlLight: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                maxZoom: 19,
+                offlineOnly: false,
+            },
+            {
+                name: 'Offline Vault Tiles',
+                urlLight: 'https://offline.example.org/{z}/{x}/{y}.png',
+                maxZoom: 18,
+                offlineOnly: true,
+            },
+        ];
+        const { container, harness } = await makeOpenMapContainer(
+            makeTestApp(),
+            { mapSources },
+        );
+        const transformRequest = harness.options.transformRequest;
+        expect(typeof transformRequest).toBe('function');
+
+        // Starts online: outbound https:// requests are permitted
+        expect(transformRequest!('https://tile.example.com/1/2/3.png')).toEqual(
+            { url: 'https://tile.example.com/1/2/3.png' },
+        );
+
+        // Switch online -> offlineOnly: true immediately blocks outbound https:// requests
+        await (
+            container as unknown as {
+                applyBasemapForState: (
+                    state: typeof container.state,
+                    force: boolean,
+                ) => Promise<void>;
+            }
+        ).applyBasemapForState(
+            { ...container.state, chosenMapSource: 1 },
+            true,
+        );
+        expect(() =>
+            transformRequest!('https://tile.example.com/1/2/3.png'),
+        ).toThrow(/Offline Guard/i);
+
+        // Switch offlineOnly: true -> online immediately permits outbound https:// requests again
+        await (
+            container as unknown as {
+                applyBasemapForState: (
+                    state: typeof container.state,
+                    force: boolean,
+                ) => Promise<void>;
+            }
+        ).applyBasemapForState(
+            { ...container.state, chosenMapSource: 0 },
+            true,
+        );
+        expect(transformRequest!('https://tile.example.com/1/2/3.png')).toEqual(
+            { url: 'https://tile.example.com/1/2/3.png' },
+        );
+
+        container.onClose();
+    });
+
+    it('P0-4: handles foreign-realm popout MouseEvent objects for right-click context menus and Ctrl-click modifiers', async () => {
+        const { container } = await makeOpenMapContainer(makeTestApp(), {
+            markerClickBehavior: 'dedicatedPane',
+            markerCtrlClickBehavior: 'alwaysNewTab',
+        });
+        const marker = new FileMarker(
+            makeFile('notes/popout-pin.md'),
+            new GeoLatLng(-26.51, 29.18),
+        );
+        container.updateMapLayers([marker]);
+
+        // Foreign-realm MouseEvent-like objects whose prototype is NOT window.MouseEvent.prototype
+        const foreignRightClick = Object.assign(Object.create(null), {
+            clientX: 120,
+            clientY: 240,
+            button: 2,
+            ctrlKey: false,
+            metaKey: false,
+        });
+        expect(foreignRightClick instanceof MouseEvent).toBe(false);
+
+        const showAtPosSpy = vi.spyOn(Menu.prototype, 'showAtPosition');
+        (
+            container as unknown as {
+                handleMapContextMenu: (target: unknown, meta: unknown) => void;
+            }
+        ).handleMapContextMenu(
+            { kind: 'marker', markerId: marker.id, coord: marker.location },
+            { coord: marker.location, originalEvent: foreignRightClick },
+        );
+        expect(showAtPosSpy).toHaveBeenCalledTimes(1);
+        expect(showAtPosSpy).toHaveBeenCalledWith(foreignRightClick);
+
+        // Foreign-realm Ctrl-click triggers markerCtrlClickBehavior ('newTab')
+        const foreignCtrlClick = Object.assign(Object.create(null), {
+            clientX: 120,
+            clientY: 240,
+            button: 0,
+            ctrlKey: true,
+            metaKey: false,
+        });
+        expect(foreignCtrlClick instanceof MouseEvent).toBe(false);
+
+        const goToMarkerSpy = vi
+            .spyOn(container, 'goToMarker')
+            .mockResolvedValue(undefined);
+        (
+            container as unknown as {
+                handleMapClick: (target: unknown, meta: unknown) => void;
+            }
+        ).handleMapClick(
+            { kind: 'marker', markerId: marker.id, coord: marker.location },
+            { coord: marker.location, originalEvent: foreignCtrlClick },
+        );
+        expect(goToMarkerSpy).toHaveBeenCalledWith(
+            marker,
+            'alwaysNewTab',
+            true,
+        );
+
+        container.onClose();
+    });
+
+    it('P1-3 & P2-2: calls geojsonGpu.setHighlightByFeature on setHighlight and setLabelTheme on onMapModeChange', async () => {
+        const { container } = await makeOpenMapContainer();
+        const setHighlightByFeatureSpy = vi.fn();
+        const setLabelThemeSpy = vi.fn();
+        (container.display.geojsonGpu as any).setHighlightByFeature =
+            setHighlightByFeatureSpy;
+        (container.display.geojsonGpu as any).setLabelTheme = setLabelThemeSpy;
+
+        const geoFile = makeFile('routes/track.geojson');
+        const geoLayer = new GeoJsonLayer(geoFile);
+        const featureHandle = new GeoJsonFeatureHandle(
+            geoLayer,
+            {
+                type: 'Feature',
+                geometry: { type: 'Point', coordinates: [29.18, -26.51] },
+                properties: { name: 'Checkpoint' },
+            },
+            3,
+        );
+
+        container.setHighlight(featureHandle);
+        expect(setHighlightByFeatureSpy).toHaveBeenCalledWith(geoLayer.id, 3);
+
+        container.setHighlight(null);
+        expect(setHighlightByFeatureSpy).toHaveBeenLastCalledWith(null);
+
+        container.settings.chosenMapMode = 'dark';
+        container.onMapModeChange();
+        expect(setLabelThemeSpy).toHaveBeenCalledWith('dark');
+
+        container.settings.chosenMapMode = 'light';
+        container.onMapModeChange();
+        expect(setLabelThemeSpy).toHaveBeenCalledWith('light');
+
+        container.onClose();
+    });
+
+    it('P2-5b: removes touchMoveListener from original popout ownerDocument even if parentEl was detached before onClose()', async () => {
+        const app = makeTestApp();
+        const popoutDoc = document.implementation.createHTMLDocument('popout');
+        const addSpy = vi.spyOn(popoutDoc, 'addEventListener');
+        const removeSpy = vi.spyOn(popoutDoc, 'removeEventListener');
+
+        const parentEl = attachObsidianDomHelpers(
+            document.createElement('div'),
+        );
+        Object.defineProperty(parentEl, 'ownerDocument', {
+            value: popoutDoc,
+            configurable: true,
+        });
+        (parentEl as any).doc = popoutDoc;
+
+        const container = new MapContainer(
+            parentEl,
+            structuredClone(DEFAULT_SETTINGS),
+            {
+                showMinimizeButton: false,
+                showZoomButtons: false,
+                showMapControls: false,
+                showFilters: false,
+                showView: false,
+                showLinks: false,
+                viewTabType: 'mini',
+                showEmbeddedControls: false,
+                showPresets: false,
+                showEdit: false,
+                showSearch: false,
+                showRouting: false,
+                showRealTimeButton: false,
+                showPinDropControls: false,
+                showLockButton: false,
+                showOpenButton: false,
+                autoZoom: false,
+                emptyFitRevertsToDefault: false,
+            },
+            {
+                app,
+                layerCache: new LayerCache(),
+                registerMapContainer: vi.fn(),
+                waitForInitialization: vi.fn(async () => undefined),
+                displayRulesCache: { runOn: vi.fn(() => [{}, {}, []]) },
+            } as any,
+            app,
+        );
+
+        await container.onOpen();
+        const touchAddCall = addSpy.mock.calls.find(
+            (call) => call[0] === 'touchmove',
+        );
+        expect(touchAddCall).toBeDefined();
+
+        // Simulate popout detachment: parentEl now resolves back to main window document
+        Object.defineProperty(parentEl, 'ownerDocument', {
+            value: document,
+            configurable: true,
+        });
+        (parentEl as any).doc = document;
+
+        container.onClose();
+        expect(removeSpy).toHaveBeenCalledWith('touchmove', touchAddCall![1]);
     });
 });

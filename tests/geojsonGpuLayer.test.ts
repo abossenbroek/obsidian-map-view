@@ -1405,6 +1405,145 @@ describe('GeoJsonGpuLayer — O(1) Lookup, GPU feature-state Hover, Animated Flo
         // Second dispose() is an idempotent safe no-op
         expect(() => gpu.dispose()).not.toThrow();
     });
+
+    it('highlights features by (layerId, featureIndex) via GPU feature-state, clears cleanly, avoids quadratic pattern dimming, refreshes labelTheme, and guards pre-style-load sprite uploads', () => {
+        let styleLoaded = true;
+        const mock = createMockEngine();
+        const rawMap = mock.engine.getRawMap()!;
+        rawMap.isStyleLoaded = () => styleLoaded;
+
+        const gpu = new GeoJsonGpuLayer(mock.engine, {
+            supportsProceduralHatch: false,
+            labelTheme: 'light',
+        });
+
+        gpu.syncLayers([
+            {
+                layerId: 'survey-layer',
+                filePath: 'maps/survey.geojson',
+                styleOverride: { opacityMultiplier: 0.5 },
+                geojson: {
+                    type: 'FeatureCollection',
+                    features: [
+                        {
+                            type: 'Feature',
+                            geometry: {
+                                type: 'GeometryCollection',
+                                geometries: [
+                                    makeSquarePolygon(29.1, -26.5),
+                                    {
+                                        type: 'LineString',
+                                        coordinates: [
+                                            [29.1, -26.5],
+                                            [29.2, -26.5],
+                                        ],
+                                    },
+                                ],
+                            },
+                            properties: {
+                                name: 'Compound Site',
+                                'fill-pattern': 'diagonal-ne',
+                                'fill-pattern-opacity': 0.6,
+                                'edge-label': 'Boundary Alpha',
+                            },
+                        },
+                        {
+                            type: 'Feature',
+                            geometry: makeSquarePolygon(29.3, -26.5),
+                            properties: { name: 'Neighbor Block' },
+                        },
+                    ],
+                },
+            },
+        ]);
+
+        // P2-1: _mvPatternOpacity must stay 1 (NOT opacityMultiplier=0.5) to prevent quadratic dimming
+        const polys = mock.getSourceFeatures(GEOJSON_GPU_SOURCE_IDS.POLYS);
+        expect(polys[0].properties?._mvUsePatternFallback).toBe(true);
+        expect(polys[0].properties?._mvPatternOpacity).toBe(1);
+
+        // P1-3: setHighlightByFeature highlights every leaf emitted for featureIndex 0
+        gpu.setHighlightByFeature('survey-layer', 0);
+        const highlighted = gpu.getHighlightedFeatureKeys();
+        expect(highlighted).toHaveLength(2);
+        expect(
+            highlighted.every((k) => k.startsWith('survey-layer::0::')),
+        ).toBe(true);
+        const polyKey = highlighted.find((k) =>
+            gpu
+                .getFeatureByKey(k)
+                ?.sourceIds.includes(GEOJSON_GPU_SOURCE_IDS.POLYS),
+        )!;
+        const lineKey = highlighted.find((k) =>
+            gpu
+                .getFeatureByKey(k)
+                ?.sourceIds.includes(GEOJSON_GPU_SOURCE_IDS.LINES),
+        )!;
+        expect(
+            mock.featureStates.get(
+                `${GEOJSON_GPU_SOURCE_IDS.POLYS}::${polyKey}`,
+            ),
+        ).toEqual({ highlight: true, hover: true });
+        expect(
+            mock.featureStates.get(
+                `${GEOJSON_GPU_SOURCE_IDS.LINES}::${lineKey}`,
+            ),
+        ).toEqual({ highlight: true, hover: true });
+
+        // Switch highlight to featureIndex 1 -> clears prior feature 0 keys
+        gpu.setHighlightByFeature('survey-layer', 1);
+        expect(gpu.getHighlightedFeatureKeys()).toHaveLength(1);
+        expect(
+            mock.featureStates.get(
+                `${GEOJSON_GPU_SOURCE_IDS.POLYS}::${polyKey}`,
+            ),
+        ).toBeUndefined();
+        expect(
+            mock.featureStates.get(
+                `${GEOJSON_GPU_SOURCE_IDS.LINES}::${lineKey}`,
+            ),
+        ).toBeUndefined();
+
+        // Clearing highlight with null clears all highlights while preserving active hover
+        const feat1Key = gpu.getHighlightedFeatureKeys()[0];
+        gpu.setHoveredFeature(feat1Key);
+        gpu.setHighlightByFeature(null);
+        expect(gpu.getHighlightedFeatureKeys()).toHaveLength(0);
+        expect(
+            mock.featureStates.get(
+                `${GEOJSON_GPU_SOURCE_IDS.POLYS}::${feat1Key}`,
+            ),
+        ).toEqual({ hover: true });
+
+        // P2-2: setLabelTheme re-renders active edge-label pills in the new theme
+        const lightLabels = mock.getSourceFeatures(
+            GEOJSON_GPU_SOURCE_IDS.EDGE_LABELS,
+        );
+        expect(lightLabels.length).toBeGreaterThan(0);
+        const lightSpriteId = String(
+            lightLabels[0].properties?._mvLabelSpriteId,
+        );
+        expect(lightSpriteId).toContain(':light:');
+
+        gpu.setLabelTheme('dark');
+        expect(gpu.getLabelTheme()).toBe('dark');
+        const darkLabels = mock.getSourceFeatures(
+            GEOJSON_GPU_SOURCE_IDS.EDGE_LABELS,
+        );
+        const darkSpriteId = String(darkLabels[0].properties?._mvLabelSpriteId);
+        expect(darkSpriteId).toContain(':dark:');
+        expect(darkSpriteId).not.toBe(lightSpriteId);
+        expect(mock.images.has(darkSpriteId)).toBe(true);
+
+        // P2-9b: When style is not yet loaded, uploadSpriteIfLive defers cleanly without throwing or adding
+        styleLoaded = false;
+        const addImageSpy = rawMap.addImage as ReturnType<typeof vi.fn>;
+        const addCallsBefore = addImageSpy.mock.calls.length;
+        expect(() => gpu.setLabelTheme('auto')).not.toThrow();
+        expect(addImageSpy.mock.calls.length).toBe(addCallsBefore);
+
+        gpu.dispose();
+    });
 });
 
 describe('GeoJsonGpuLayer — Pure Cartographic Helper Exports', () => {

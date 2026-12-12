@@ -475,4 +475,82 @@ describe('PinDropController (Pure-WebGL)', () => {
 
         controller.destroy();
     });
+
+    it('P0-4 & P2-5c: handles foreign-realm chrome targets and clears popout longPressTimer on owning window', async () => {
+        const popoutClearTimeout = vi.fn();
+        const popoutSetTimeout = vi.fn(() => 4242);
+        const popoutWin = {
+            setTimeout: popoutSetTimeout,
+            clearTimeout: popoutClearTimeout,
+        };
+        const popoutDoc = {
+            defaultView: popoutWin,
+        };
+        Object.defineProperty(mapDiv, 'ownerDocument', {
+            value: popoutDoc,
+            configurable: true,
+        });
+
+        mapContainer.state = { lock: false, listMode: true } as any;
+        const controller = new PinDropController(
+            app,
+            plugin,
+            settings,
+            mapContainer,
+        );
+        controller.attachToMap();
+
+        // 1. Foreign-realm element target inside interactive HUD chrome must NOT start long-press timer
+        const foreignChromeTarget = Object.assign(Object.create(null), {
+            closest: vi.fn((selector: string) =>
+                selector.includes('.mv-pin-drop-sheet') ? {} : null,
+            ),
+        });
+        expect(foreignChromeTarget instanceof Element).toBe(false);
+
+        const chromeTouch = new Event('touchstart', {
+            bubbles: true,
+            cancelable: true,
+        }) as unknown as TouchEvent;
+        Object.defineProperties(chromeTouch, {
+            touches: { value: [{ clientX: 100, clientY: 100 }] },
+            target: { value: foreignChromeTarget },
+        });
+        // Dispatch via handler lookup by invoking touchstart on mapDiv with custom target override
+        (
+            controller as unknown as {
+                boundTouchStart: (ev: TouchEvent) => void;
+            }
+        ).boundTouchStart(chromeTouch);
+        expect(popoutSetTimeout).not.toHaveBeenCalled();
+
+        // 2. Non-chrome touchstart starts timer on popoutWin, and destroy() clears it on popoutWin
+        // even after mapDiv's ownerDocument changes/detaches
+        const foreignMapTarget = Object.assign(Object.create(null), {
+            closest: vi.fn(() => null),
+        });
+        const mapTouch = new Event('touchstart', {
+            bubbles: true,
+            cancelable: true,
+        }) as unknown as TouchEvent;
+        Object.defineProperties(mapTouch, {
+            touches: { value: [{ clientX: 150, clientY: 160 }] },
+            target: { value: foreignMapTarget },
+        });
+        (
+            controller as unknown as {
+                boundTouchStart: (ev: TouchEvent) => void;
+            }
+        ).boundTouchStart(mapTouch);
+        expect(popoutSetTimeout).toHaveBeenCalledTimes(1);
+
+        // Detach mapDiv back to main document before destroy()
+        Object.defineProperty(mapDiv, 'ownerDocument', {
+            value: document,
+            configurable: true,
+        });
+
+        controller.destroy();
+        expect(popoutClearTimeout).toHaveBeenCalledWith(4242);
+    });
 });

@@ -48,6 +48,7 @@ import type {
 } from 'geojson';
 import type {
     CustomLayerInterface,
+    ExpressionSpecification,
     FilterSpecification,
     LayerSpecification,
     SourceSpecification,
@@ -917,7 +918,7 @@ export class GeoJsonGpuLayer {
     private readonly spriteAtlas: SpriteAtlas;
     private readonly proceduralHatchLayer: ProceduralHatchLayer;
     private readonly supportsHatchOverride?: boolean | (() => boolean);
-    private readonly labelTheme: SpriteTheme;
+    private labelTheme: SpriteTheme;
     private readonly ownerWindow: Window | null;
 
     private readonly layerInputs = new Map<string, GeoJsonGpuInput>();
@@ -925,6 +926,7 @@ export class GeoJsonGpuLayer {
     private readonly featureLookup = new Map<string, GeoJsonFeatureRecord>();
 
     private hoveredKey: string | null = null;
+    private readonly highlightedKeys = new Set<string>();
     private lastUsedProceduralHatch: boolean | null = null;
     private animatedFlowEnabled = false;
     private flowRafId: number | null = null;
@@ -1197,6 +1199,101 @@ export class GeoJsonGpuLayer {
     }
 
     /**
+     * Highlight every GPU geometry emitted for `(layerId, featureIndex)` via
+     * MapLibre GPU `feature-state` (`{ highlight: true, hover: true }`),
+     * clearing any previously highlighted features first.
+     *
+     * Pass `layerId = null` to clear all active highlights. Omit `featureIndex`
+     * to highlight every feature in `layerId`.
+     *
+     * @param layerId Target logical GeoJSON layer ID, or `null` to clear highlights.
+     * @param featureIndex Optional zero-based source feature index within `layerId`.
+     */
+    public setHighlightByFeature(
+        layerId: string | null,
+        featureIndex?: number,
+    ): void {
+        if (this.disposed && layerId !== null) return;
+        this.clearHighlight();
+        if (!layerId) return;
+
+        const prefix =
+            typeof featureIndex === 'number' && Number.isFinite(featureIndex)
+                ? `${layerId}::${featureIndex}::`
+                : `${layerId}::`;
+
+        for (const [key, record] of this.featureLookup.entries()) {
+            if (!key.startsWith(prefix)) continue;
+            this.highlightedKeys.add(key);
+            for (const srcId of record.sourceIds) {
+                this.engine.setFeatureState(srcId, key, {
+                    highlight: true,
+                    hover: true,
+                });
+            }
+        }
+    }
+
+    /**
+     * Clear GPU `feature-state` highlights previously applied by
+     * {@link setHighlightByFeature}, preserving active pointer hover state on
+     * any concurrently hovered feature.
+     */
+    public clearHighlight(): void {
+        if (this.highlightedKeys.size === 0) return;
+        for (const key of this.highlightedKeys) {
+            const record = this.featureLookup.get(key);
+            const targetSources: readonly GeoJsonGpuSourceId[] = record
+                ? record.sourceIds
+                : Object.values(GEOJSON_GPU_SOURCE_IDS);
+            for (const srcId of targetSources) {
+                this.engine.setFeatureState(srcId, key, { highlight: false });
+                this.engine.removeFeatureState(srcId, key, 'highlight');
+                if (this.hoveredKey !== key) {
+                    this.engine.setFeatureState(srcId, key, { hover: false });
+                    this.engine.removeFeatureState(srcId, key, 'hover');
+                }
+            }
+        }
+        this.highlightedKeys.clear();
+    }
+
+    /**
+     * Return all promoted `_mvKey` feature IDs currently highlighted via
+     * {@link setHighlightByFeature}.
+     *
+     * @returns Array of highlighted `_mvKey` strings.
+     */
+    public getHighlightedFeatureKeys(): string[] {
+        return Array.from(this.highlightedKeys);
+    }
+
+    /**
+     * Update the theme used to rasterize offline Canvas2D edge-label and FOV
+     * midpoint pill sprites, immediately re-rendering active pills and
+     * refreshing `mv-geo-edge-labels`.
+     *
+     * @param theme Target label pill theme (`'light'`, `'dark'`, or `'auto'`).
+     */
+    public setLabelTheme(theme: SpriteTheme): void {
+        if (this.disposed) return;
+        if (this.labelTheme === theme) return;
+        this.labelTheme = theme;
+        if (this.layerInputs.size > 0) {
+            this.rebuildGpuState();
+        }
+    }
+
+    /**
+     * Return the active theme used for Canvas2D edge-label and FOV pill sprites.
+     *
+     * @returns Current {@link SpriteTheme}.
+     */
+    public getLabelTheme(): SpriteTheme {
+        return this.labelTheme;
+    }
+
+    /**
      * Enable or disable lightweight rAF-driven animated dash phase & subtle chevron pulse
      * along flow lines. Automatically stays disabled when `prefers-reduced-motion: reduce`
      * is active and restores static paint properties when turned off.
@@ -1235,6 +1332,7 @@ export class GeoJsonGpuLayer {
 
         this.stopFlowAnimation(false);
         this.setHoveredFeature(null);
+        this.clearHighlight();
         this.disposed = true;
 
         this.engine.off('style.load', this.onStyleLoadBound);
@@ -1294,6 +1392,12 @@ export class GeoJsonGpuLayer {
             );
         }
 
+        const activeFeatureExpr: ExpressionSpecification = [
+            'any',
+            ['boolean', ['feature-state', 'hover'], false],
+            ['boolean', ['feature-state', 'highlight'], false],
+        ];
+
         // 2. Polygons stack (fill -> procedural fwidth hatch -> pattern fallback -> outlines)
         this.engine.addOverlayLayer({
             id: GEOJSON_GPU_LAYER_IDS.POLYS_FILL,
@@ -1306,7 +1410,7 @@ export class GeoJsonGpuLayer {
                 'fill-color': ['get', '_mvFillColor'],
                 'fill-opacity': [
                     'case',
-                    ['boolean', ['feature-state', 'hover'], false],
+                    activeFeatureExpr,
                     ['min', 1, ['+', ['get', '_mvFillOpacity'], 0.16]],
                     ['get', '_mvFillOpacity'],
                 ],
@@ -1351,7 +1455,7 @@ export class GeoJsonGpuLayer {
                 'line-color': ['get', '_mvStrokeColor'],
                 'line-width': [
                     'case',
-                    ['boolean', ['feature-state', 'hover'], false],
+                    activeFeatureExpr,
                     ['+', ['get', '_mvStrokeWidth'], 1.2],
                     ['get', '_mvStrokeWidth'],
                 ],
@@ -1398,7 +1502,7 @@ export class GeoJsonGpuLayer {
                 'fill-color': ['get', '_mvFillColor'],
                 'fill-opacity': [
                     'case',
-                    ['boolean', ['feature-state', 'hover'], false],
+                    activeFeatureExpr,
                     ['min', 1, ['+', ['get', '_mvFillOpacity'], 0.12]],
                     ['get', '_mvFillOpacity'],
                 ],
@@ -1419,7 +1523,7 @@ export class GeoJsonGpuLayer {
                 'line-color': ['get', '_mvStrokeColor'],
                 'line-width': [
                     'case',
-                    ['boolean', ['feature-state', 'hover'], false],
+                    activeFeatureExpr,
                     ['+', ['get', '_mvStrokeWidth'], 0.8],
                     ['get', '_mvStrokeWidth'],
                 ],
@@ -1464,7 +1568,7 @@ export class GeoJsonGpuLayer {
                 'line-color': ['get', '_mvStrokeColor'],
                 'line-width': [
                     'case',
-                    ['boolean', ['feature-state', 'hover'], false],
+                    activeFeatureExpr,
                     ['+', ['get', '_mvStrokeWidth'], 1.5],
                     ['get', '_mvStrokeWidth'],
                 ],
@@ -1550,19 +1654,14 @@ export class GeoJsonGpuLayer {
             paint: {
                 'circle-radius': [
                     'case',
-                    ['boolean', ['feature-state', 'hover'], false],
+                    activeFeatureExpr,
                     ['+', ['get', '_mvCircleRadius'], 2],
                     ['get', '_mvCircleRadius'],
                 ],
                 'circle-color': ['get', '_mvCircleColor'],
                 'circle-opacity': ['get', '_mvCircleOpacity'],
                 'circle-stroke-color': ['get', '_mvCircleStrokeColor'],
-                'circle-stroke-width': [
-                    'case',
-                    ['boolean', ['feature-state', 'hover'], false],
-                    2.4,
-                    1.4,
-                ],
+                'circle-stroke-width': ['case', activeFeatureExpr, 2.4, 1.4],
                 'circle-stroke-opacity': ['get', '_mvCircleOpacity'],
             },
         });
@@ -1583,7 +1682,7 @@ export class GeoJsonGpuLayer {
             paint: {
                 'icon-opacity': [
                     'case',
-                    ['boolean', ['feature-state', 'hover'], false],
+                    activeFeatureExpr,
                     1,
                     ['get', '_mvOpacity'],
                 ],
@@ -1751,12 +1850,9 @@ export class GeoJsonGpuLayer {
                                 opacity: style.pattern.opacity,
                             };
                             patternId = buildPatternSpriteId(patternSpec);
-                            patternOpacity = clampNumber(
-                                opacityMultiplier,
-                                0,
-                                1,
-                                1,
-                            );
+                            // `style.pattern.opacity` already incorporates `opacityMultiplier`;
+                            // keep `_mvPatternOpacity = 1` to avoid quadratic opacity dimming.
+                            patternOpacity = 1;
 
                             if (useProceduralHatch) {
                                 const polyRingSets =
@@ -2147,7 +2243,7 @@ export class GeoJsonGpuLayer {
             this.proceduralHatchLayer.setVisible(false);
         }
 
-        // Preserve active hover state if the hovered feature still exists; clear if removed
+        // Preserve active hover & highlight states if features still exist; clear stale ones
         if (prevHoveredKey !== null) {
             const existing = this.featureLookup.get(prevHoveredKey);
             if (!existing) {
@@ -2159,6 +2255,19 @@ export class GeoJsonGpuLayer {
                     );
                 }
                 this.hoveredKey = null;
+            }
+        }
+        if (this.highlightedKeys.size > 0) {
+            for (const key of Array.from(this.highlightedKeys)) {
+                if (!this.featureLookup.has(key)) {
+                    for (const srcId of Object.values(GEOJSON_GPU_SOURCE_IDS)) {
+                        this.engine.removeFeatureState(srcId, key, 'highlight');
+                        if (this.hoveredKey !== key) {
+                            this.engine.removeFeatureState(srcId, key, 'hover');
+                        }
+                    }
+                    this.highlightedKeys.delete(key);
+                }
             }
         }
     }
@@ -2318,12 +2427,21 @@ export class GeoJsonGpuLayer {
     private uploadSpriteIfLive(id: string, image: SpriteImageData): void {
         const rawMap = this.engine.getRawMap();
         if (!rawMap) return;
-        if (!rawMap.hasImage(id)) {
-            rawMap.addImage(
-                id,
-                { width: image.width, height: image.height, data: image.data },
-                { pixelRatio: image.pixelRatio, sdf: Boolean(image.sdf) },
-            );
+        if (rawMap.isStyleLoaded?.() === false) return;
+        try {
+            if (!rawMap.hasImage(id)) {
+                rawMap.addImage(
+                    id,
+                    {
+                        width: image.width,
+                        height: image.height,
+                        data: image.data,
+                    },
+                    { pixelRatio: image.pixelRatio, sdf: Boolean(image.sdf) },
+                );
+            }
+        } catch {
+            // Defer cleanly to SpriteAtlas `styleimagemissing` when the style is mid-load.
         }
     }
 

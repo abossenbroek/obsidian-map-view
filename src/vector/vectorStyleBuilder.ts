@@ -120,6 +120,34 @@ const OFFLINE_ALLOWED_URL_PATTERNS: RegExp[] = [
 ];
 
 /**
+ * Strip query strings (`?...`) and fragments (`#...`) from a URL before
+ * interpolating it into logs or error messages so API keys (`?key=`,
+ * `?access_token=`, etc.) never leak.
+ *
+ * @param rawUrl Candidate URL string.
+ * @returns URL string with query parameters redacted and fragments stripped.
+ */
+export function redactUrlQuery(rawUrl: string): string {
+    if (!rawUrl) return '';
+    const qIdx = rawUrl.indexOf('?');
+    const hIdx = rawUrl.indexOf('#');
+    let cut = -1;
+    if (qIdx >= 0 && hIdx >= 0) {
+        cut = Math.min(qIdx, hIdx);
+    } else if (qIdx >= 0) {
+        cut = qIdx;
+    } else if (hIdx >= 0) {
+        cut = hIdx;
+    }
+    if (cut < 0) {
+        return rawUrl;
+    }
+    return rawUrl[cut] === '?'
+        ? `${rawUrl.slice(0, cut)}?[redacted]`
+        : rawUrl.slice(0, cut);
+}
+
+/**
  * Checks whether `url` satisfies the strict local-only offline allowlist.
  *
  * @param url Candidate URL string.
@@ -206,7 +234,7 @@ export function createOfflineTransformRequest(
                 !OFFLINE_ALLOWED_URL_PATTERNS.some((re) => re.test(trimmed))
             ) {
                 throw new Error(
-                    `[Map View Offline Guard] Blocked outbound ${resourceType ?? 'network'} request: ${trimmed}`,
+                    `[Map View Offline Guard] Blocked outbound ${resourceType ?? 'network'} request: ${redactUrlQuery(trimmed)}`,
                 );
             }
         }
@@ -407,7 +435,7 @@ export async function loadRemoteVectorStyle(
     });
     if (response.status < 200 || response.status >= 300) {
         throw new Error(
-            `Failed to load vector map style (${response.status}) from ${cacheKey}`,
+            `Failed to load vector map style (${response.status}) from ${redactUrlQuery(cacheKey)}`,
         );
     }
 
@@ -435,7 +463,7 @@ export async function loadRemoteVectorStyle(
                       ? err
                       : 'parse error';
             throw new Error(
-                `Invalid JSON in vector map style from ${cacheKey}: ${detail}`,
+                `Invalid JSON in vector map style from ${redactUrlQuery(cacheKey)}: ${detail}`,
                 { cause: err },
             );
         }
@@ -449,7 +477,7 @@ export async function loadRemoteVectorStyle(
         !Array.isArray(style.layers)
     ) {
         throw new Error(
-            `Malformed MapLibre v8 style specification from ${cacheKey}`,
+            `Malformed MapLibre v8 style specification from ${redactUrlQuery(cacheKey)}`,
         );
     }
 
@@ -645,7 +673,7 @@ export async function buildHybridRasterVectorStyle(
     } catch (err) {
         console.warn(
             'Map View: hybrid vector label overlay unavailable, falling back to base imagery.',
-            err,
+            err instanceof Error ? redactUrlQuery(err.message) : err,
         );
         return {
             version: 8,
@@ -780,6 +808,8 @@ export interface BasemapLayerBundle {
     sprite?: StyleSpecification['sprite'];
     /** Resolved remote MapLibre style JSON URL (for `'full-style'` or deferred remote hybrid overlays). */
     remoteStyleUrl?: string;
+    /** Optional pre-fetched, validated MapLibre v8 `StyleSpecification` for `'full-style'` swaps (avoids browser CORS `fetch()`). */
+    resolvedStyle?: StyleSpecification;
     /** Canvas background color matching the basemap palette and theme. */
     backgroundColor: string;
     /** `true` when combining a raster/satellite base with vector road/boundary/contour/label layers. */
@@ -1019,7 +1049,7 @@ function buildRasterBaseComponents(
     } else {
         if (offlineOnly && !isOfflineAllowedUrl(effectiveUrl)) {
             throw new Error(
-                `[Map View Offline Guard] Blocked remote raster tile source in offline-only mode: ${effectiveUrl}`,
+                `[Map View Offline Guard] Blocked remote raster tile source in offline-only mode: ${redactUrlQuery(effectiveUrl)}`,
             );
         }
         tiles = expandRasterTileUrls(effectiveUrl, options.subdomains);
@@ -1100,7 +1130,7 @@ export function buildPersistentBasemapBundle(
         const offlineOnly = Boolean(options.offlineOnly || source.offlineOnly);
         if (offlineOnly && !isOfflineAllowedUrl(effectiveUrl)) {
             throw new Error(
-                `[Map View Offline Guard] Blocked remote vector style in offline-only mode: ${effectiveUrl}`,
+                `[Map View Offline Guard] Blocked remote vector style in offline-only mode: ${redactUrlQuery(effectiveUrl)}`,
             );
         }
         return {
@@ -1124,7 +1154,7 @@ export function buildPersistentBasemapBundle(
         const pmtilesUrl = (options.pmtilesUrl ?? effectiveUrl).trim();
         if (offlineOnly && !isOfflineAllowedUrl(pmtilesUrl)) {
             throw new Error(
-                `[Map View Offline Guard] Blocked remote PMTiles archive in offline-only mode: ${pmtilesUrl}`,
+                `[Map View Offline Guard] Blocked remote PMTiles archive in offline-only mode: ${redactUrlQuery(pmtilesUrl)}`,
             );
         }
         const style = buildProtomapsOfflineStyle({
@@ -1267,7 +1297,7 @@ export function buildPersistentBasemapBundle(
     } else if (hybridPmtilesUrl) {
         if (offlineOnly && !isOfflineAllowedUrl(hybridPmtilesUrl)) {
             throw new Error(
-                `[Map View Offline Guard] Blocked remote hybrid PMTiles archive in offline-only mode: ${hybridPmtilesUrl}`,
+                `[Map View Offline Guard] Blocked remote hybrid PMTiles archive in offline-only mode: ${redactUrlQuery(hybridPmtilesUrl)}`,
             );
         }
         const category = inferStyleCategory(source as TileSource);
@@ -1340,10 +1370,14 @@ export function buildPersistentBasemapBundle(
 }
 
 /**
- * Asynchronous companion to {@link buildPersistentBasemapBundle} that hydrates
- * a remote `source.hybridLabelStyleUrl` via {@link loadRemoteVectorStyle} when
- * online and not already pre-loaded, gracefully falling back to the base raster
- * bundle if fetching the label overlay fails.
+ * Asynchronous companion to {@link buildPersistentBasemapBundle} that:
+ * - For remote `vector-style` sources (`mode: 'full-style'`), fetches,
+ *   validates, and normalizes the style JSON via CORS-free
+ *   {@link loadRemoteVectorStyle} (reusing the LRU cache and captive-portal
+ *   HTML rejection) and populates `bundle.resolvedStyle`.
+ * - For hybrid raster sources with a remote `source.hybridLabelStyleUrl`,
+ *   hydrates the transparent vector overlay via {@link loadRemoteVectorStyle},
+ *   gracefully falling back to the base raster bundle if fetching fails.
  *
  * @param source Active {@link BasemapTileSource} configuration.
  * @param isDark Whether dark mode is active.
@@ -1356,10 +1390,33 @@ export async function resolvePersistentBasemapBundle(
     options: PersistentBasemapBundleOptions = {},
 ): Promise<BasemapLayerBundle> {
     const offlineOnly = Boolean(options.offlineOnly || source.offlineOnly);
+
+    if (source.type === 'vector-style') {
+        const bundle = buildPersistentBasemapBundle(source, isDark, options);
+        if (bundle.remoteStyleUrl && !offlineOnly) {
+            const resolvedStyle = await loadRemoteVectorStyle(
+                bundle.remoteStyleUrl,
+                options.requester,
+                true,
+            );
+            bundle.resolvedStyle = resolvedStyle;
+            bundle.backgroundColor = extractBackgroundColor(
+                resolvedStyle.layers,
+                isDark,
+            );
+            if (typeof resolvedStyle.glyphs === 'string') {
+                bundle.glyphs = resolvedStyle.glyphs;
+            }
+            if (resolvedStyle.sprite) {
+                bundle.sprite = safeDeepClone(resolvedStyle.sprite);
+            }
+        }
+        return bundle;
+    }
+
     const labelUrl = source.hybridLabelStyleUrl?.trim();
 
     if (
-        source.type !== 'vector-style' &&
         source.type !== 'pmtiles' &&
         labelUrl &&
         !offlineOnly &&
@@ -1379,7 +1436,7 @@ export async function resolvePersistentBasemapBundle(
         } catch (err) {
             console.warn(
                 'Map View: persistent hybrid vector label overlay unavailable, falling back to base raster.',
-                err,
+                err instanceof Error ? redactUrlQuery(err.message) : err,
             );
         }
     }

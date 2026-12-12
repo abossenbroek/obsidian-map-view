@@ -38,7 +38,9 @@ import maplibregl, {
     type PaddingOptions,
     type PointLike,
     type QueryRenderedFeaturesOptions,
+    type RequestParameters,
     type RequestTransformFunction,
+    type ResourceType,
     type SourceSpecification,
     type StyleSpecification,
 } from 'maplibre-gl';
@@ -58,6 +60,7 @@ import {
     type SpriteMapLike,
 } from 'src/icons/spriteAtlas';
 import { ensureVectorProtocolsRegistered } from 'src/vector/pmtilesSource';
+import { createOfflineTransformRequest } from 'src/vector/vectorStyleBuilder';
 import {
     getSharedWebGLContextPool,
     type WebGLContextPool,
@@ -71,6 +74,9 @@ export const BASE_BG_LAYER_ID = 'mv-base-bg';
 
 /** Layer ID for the invisible divider separating basemap layers (below) from overlays (above). */
 export const OVERLAY_ANCHOR_LAYER_ID = 'mv-overlay-anchor';
+
+/** Sprite sheet ID managed for persistent-swap basemap sprites (never collides with runtime `SpriteAtlas` images). */
+export const BASEMAP_SPRITE_ID = 'mv-basemap-sprite';
 
 /** Maximum device pixel ratio allocated for the WebGL drawing buffer (caps 3x mobile screens to 2x). */
 export const MAX_ENGINE_PIXEL_RATIO = 2;
@@ -105,6 +111,8 @@ export interface BasemapLayerBundle {
     layers: LayerSpecification[];
     /** Optional remote style JSON URL when `mode === 'full-style'`. */
     remoteStyleUrl?: string;
+    /** Optional pre-fetched, validated MapLibre v8 `StyleSpecification` for `'full-style'` swaps (avoids browser CORS `fetch()`). */
+    resolvedStyle?: StyleSpecification;
     /** Background color applied to `mv-base-bg`. */
     backgroundColor: string;
     /** Optional glyphs PBF URL template. */
@@ -168,6 +176,7 @@ export type MapEngineEventHandler = (event: unknown) => void;
 export interface MapInteractionHandlerLike {
     enable(): void;
     disable(): void;
+    isEnabled?(): boolean;
 }
 
 /** Minimal GeoJSON source subset supporting both `setData` and MapLibre v5 `updateData`. */
@@ -236,6 +245,10 @@ export interface MapLibreEngineInstanceLike extends SpriteMapLike {
         },
     ): unknown;
     setStyle(style: StyleSpecification | string): unknown;
+    setGlyphs?(glyphsUrl: string | null | undefined): unknown;
+    addSprite?(id: string, url: string): unknown;
+    removeSprite?(id: string): unknown;
+    getSprite?(): Array<{ id: string; url: string }>;
     isStyleLoaded?(): boolean;
     getStyle?(): StyleSpecification | undefined;
     addSource(id: string, source: SourceSpecification): unknown;
@@ -339,6 +352,8 @@ export interface MapEngineOptions {
     spriteAtlasOptions?: SpriteAtlasOptions;
     /** Optional MapLibre `transformRequest` (e.g. offline firewall from `vectorStyleBuilder`). */
     transformRequest?: RequestTransformFunction;
+    /** When `true`, blocks all outbound non-local network requests dynamically via the offline firewall. */
+    offlineOnly?: boolean;
     /** Optional callback invoked on MapLibre initialization or runtime errors. */
     onError?: (error: Error) => void;
     /** Optional MapLibre constructor override for headless/JSDOM unit testing. */
@@ -367,6 +382,62 @@ interface FeatureStateBucket {
 }
 
 let nextMapEngineSeq = 1;
+
+/**
+ * Normalize a MapLibre `StyleSpecification['sprite']` declaration into a
+ * deterministic `Map<spriteId, spriteUrl>` using {@link BASEMAP_SPRITE_ID} for
+ * single string URLs so basemap sprite sync never touches `SpriteAtlas` images.
+ *
+ * @param sprite Optional basemap sprite string or sprite array.
+ * @returns Normalized map of sprite ID to URL.
+ */
+function normalizeBasemapSprites(
+    sprite: StyleSpecification['sprite'] | undefined,
+): Map<string, string> {
+    const out = new Map<string, string>();
+    if (!sprite) {
+        return out;
+    }
+    if (typeof sprite === 'string') {
+        const trimmed = sprite.trim();
+        if (trimmed) {
+            out.set(BASEMAP_SPRITE_ID, trimmed);
+        }
+        return out;
+    }
+    if (Array.isArray(sprite)) {
+        for (const entry of sprite) {
+            if (
+                entry &&
+                typeof entry.id === 'string' &&
+                entry.id.trim() &&
+                typeof entry.url === 'string' &&
+                entry.url.trim()
+            ) {
+                out.set(entry.id.trim(), entry.url.trim());
+            }
+        }
+    }
+    return out;
+}
+
+/**
+ * Compare two normalized basemap sprite maps for exact key/value equality.
+ *
+ * @param a First sprite map.
+ * @param b Second sprite map.
+ * @returns `true` if both maps contain identical `(id, url)` entries.
+ */
+function areBasemapSpriteMapsEqual(
+    a: Map<string, string>,
+    b: Map<string, string>,
+): boolean {
+    if (a.size !== b.size) return false;
+    for (const [id, url] of a.entries()) {
+        if (b.get(id) !== url) return false;
+    }
+    return true;
+}
 
 /**
  * Create a minimal persistent root MapLibre v8 `StyleSpecification` with
@@ -410,11 +481,14 @@ function buildPersistentRootStyle(
         sources,
         layers,
     };
-    if (basemap?.glyphs) {
-        style.glyphs = basemap.glyphs;
+    if (basemap?.glyphs?.trim()) {
+        style.glyphs = basemap.glyphs.trim();
     }
-    if (basemap?.sprite) {
-        style.sprite = basemap.sprite;
+    const normalizedSprites = normalizeBasemapSprites(basemap?.sprite);
+    if (normalizedSprites.size > 0) {
+        style.sprite = Array.from(normalizedSprites.entries()).map(
+            ([id, url]) => ({ id, url }),
+        );
     }
     return style;
 }
@@ -429,6 +503,9 @@ function buildPersistentRootStyle(
 function buildFullStyleArgument(
     bundle: BasemapLayerBundle,
 ): StyleSpecification | string {
+    if (bundle.resolvedStyle) {
+        return bundle.resolvedStyle;
+    }
     if (
         bundle.remoteStyleUrl &&
         bundle.layers.length === 0 &&
@@ -640,8 +717,11 @@ export class MapEngine implements WebGLPoolClient {
     private readonly mapFactory: MapEngineFactory;
     private readonly spriteAtlas: SpriteAtlas;
     private readonly ownsSpriteAtlas: boolean;
-    private readonly transformRequest?: RequestTransformFunction;
+    private readonly customTransformRequest?: RequestTransformFunction;
     private readonly onError?: (error: Error) => void;
+    private offlineOnly: boolean;
+    private offlineGuardTransformRequest: RequestTransformFunction | null =
+        null;
 
     private glHostEl: HTMLDivElement | null = null;
     private snapshotImgEl: HTMLImageElement | null = null;
@@ -661,6 +741,8 @@ export class MapEngine implements WebGLPoolClient {
     private activeBasemapSourceIds: string[] = [];
     private activeBasemapLayerIds: string[] = [];
     private activeBasemapLayerTypes = new Map<string, string>();
+    private activeBasemapGlyphs: string | null = null;
+    private activeBasemapSprites = new Map<string, string>();
     private isPersistentRootActive = false;
     private styleReady = false;
     private hybridOverlayOpacity = 1;
@@ -694,7 +776,12 @@ export class MapEngine implements WebGLPoolClient {
         this.id = options.id ?? `mv-map-engine-${nextMapEngineSeq++}`;
         this.isEmbedded = Boolean(options.isEmbedded);
         this.pool = options.pool ?? getSharedWebGLContextPool();
-        this.transformRequest = options.transformRequest;
+        this.customTransformRequest = options.transformRequest;
+        this.offlineOnly = Boolean(options.offlineOnly);
+        if (this.offlineOnly) {
+            this.offlineGuardTransformRequest =
+                createOfflineTransformRequest(true);
+        }
         this.onError = options.onError;
         this.mapFactory =
             options.mapFactory ??
@@ -826,9 +913,7 @@ export class MapEngine implements WebGLPoolClient {
                     preserveDrawingBuffer: false,
                     antialias: true,
                 },
-                ...(this.transformRequest
-                    ? { transformRequest: this.transformRequest }
-                    : {}),
+                transformRequest: this.handleTransformRequest,
             };
 
             const instance = this.mapFactory(mapOpts);
@@ -993,46 +1078,98 @@ export class MapEngine implements WebGLPoolClient {
             this.isPersistentRootActive &&
             this.hasOverlayAnchor(glMap)
         ) {
-            // Technique #1: Zero-flicker in-place swap below mv-overlay-anchor
-            for (let i = this.activeBasemapLayerIds.length - 1; i >= 0; i--) {
-                const layerId = this.activeBasemapLayerIds[i];
-                if (glMap.getLayer(layerId)) {
-                    glMap.removeLayer(layerId);
-                }
-            }
-            for (const srcId of this.activeBasemapSourceIds) {
-                if (glMap.getSource(srcId)) {
-                    glMap.removeSource(srcId);
-                }
-            }
+            const nextGlyphs = bundle.glyphs?.trim() || null;
+            const nextSprites = normalizeBasemapSprites(bundle.sprite);
+            const spritesChanged = !areBasemapSpriteMapsEqual(
+                this.activeBasemapSprites,
+                nextSprites,
+            );
+            const canSyncSpritesInPlace =
+                !spritesChanged ||
+                (typeof glMap.addSprite === 'function' &&
+                    typeof glMap.removeSprite === 'function');
 
-            if (glMap.getLayer(BASE_BG_LAYER_ID)) {
-                glMap.setPaintProperty(
-                    BASE_BG_LAYER_ID,
-                    'background-color',
-                    bundle.backgroundColor,
-                );
-            }
-
-            for (const [srcId, srcSpec] of Object.entries(bundle.sources)) {
-                if (!glMap.getSource(srcId)) {
-                    glMap.addSource(srcId, srcSpec);
+            if (canSyncSpritesInPlace || !Array.isArray(bundle.sprite)) {
+                // Technique #1: Zero-flicker in-place swap below mv-overlay-anchor
+                for (
+                    let i = this.activeBasemapLayerIds.length - 1;
+                    i >= 0;
+                    i--
+                ) {
+                    const layerId = this.activeBasemapLayerIds[i];
+                    if (glMap.getLayer(layerId)) {
+                        glMap.removeLayer(layerId);
+                    }
                 }
-            }
-            for (const layerSpec of bundle.layers) {
-                if (!glMap.getLayer(layerSpec.id)) {
-                    glMap.addLayer(layerSpec, OVERLAY_ANCHOR_LAYER_ID);
+                for (const srcId of this.activeBasemapSourceIds) {
+                    if (glMap.getSource(srcId)) {
+                        glMap.removeSource(srcId);
+                    }
                 }
-            }
 
-            this.recordBasemapTracking(bundle);
-            if (this.hybridOverlayOpacity < 1) {
-                this.applyHybridOverlayOpacity(
-                    glMap,
-                    this.hybridOverlayOpacity,
-                );
+                // Sync style-level glyphs before mounting new symbol layers
+                if (nextGlyphs !== this.activeBasemapGlyphs) {
+                    glMap.setGlyphs?.(nextGlyphs);
+                }
+
+                // Sync style-level basemap sprite sheets without touching SpriteAtlas addImage() sprites
+                if (spritesChanged) {
+                    if (typeof glMap.removeSprite === 'function') {
+                        for (const [
+                            spriteId,
+                            oldUrl,
+                        ] of this.activeBasemapSprites.entries()) {
+                            if (
+                                !nextSprites.has(spriteId) ||
+                                nextSprites.get(spriteId) !== oldUrl
+                            ) {
+                                glMap.removeSprite(spriteId);
+                            }
+                        }
+                    }
+                    if (typeof glMap.addSprite === 'function') {
+                        for (const [
+                            spriteId,
+                            nextUrl,
+                        ] of nextSprites.entries()) {
+                            if (
+                                this.activeBasemapSprites.get(spriteId) !==
+                                nextUrl
+                            ) {
+                                glMap.addSprite(spriteId, nextUrl);
+                            }
+                        }
+                    }
+                }
+
+                if (glMap.getLayer(BASE_BG_LAYER_ID)) {
+                    glMap.setPaintProperty(
+                        BASE_BG_LAYER_ID,
+                        'background-color',
+                        bundle.backgroundColor,
+                    );
+                }
+
+                for (const [srcId, srcSpec] of Object.entries(bundle.sources)) {
+                    if (!glMap.getSource(srcId)) {
+                        glMap.addSource(srcId, srcSpec);
+                    }
+                }
+                for (const layerSpec of bundle.layers) {
+                    if (!glMap.getLayer(layerSpec.id)) {
+                        glMap.addLayer(layerSpec, OVERLAY_ANCHOR_LAYER_ID);
+                    }
+                }
+
+                this.recordBasemapTracking(bundle);
+                if (this.hybridOverlayOpacity < 1) {
+                    this.applyHybridOverlayOpacity(
+                        glMap,
+                        this.hybridOverlayOpacity,
+                    );
+                }
+                return;
             }
-            return;
         }
 
         // Full-style swap or returning from a full style to a persistent root
@@ -1349,6 +1486,7 @@ export class MapEngine implements WebGLPoolClient {
         if (!this.glMap) return;
 
         const skipAnim = this.shouldSkipAnimations(opts?.animate);
+        const effectiveDuration = skipAnim ? 0 : opts?.duration;
         this.glMap.fitBounds(resolved.toMapLibreBounds(), {
             ...(opts?.padding !== undefined ? { padding: opts.padding } : {}),
             ...(opts?.maxZoom !== undefined
@@ -1364,7 +1502,9 @@ export class MapEngine implements WebGLPoolClient {
                   ? { duration: opts.duration }
                   : {}),
         });
-        this.snapshotCameraState(this.glMap);
+        if (skipAnim || effectiveDuration === 0) {
+            this.snapshotCameraState(this.glMap);
+        }
     }
 
     /**
@@ -1961,6 +2101,29 @@ export class MapEngine implements WebGLPoolClient {
     }
 
     /**
+     * Dynamically toggle the strict zero-leak offline request firewall on this
+     * engine without recreating the active WebGL context.
+     *
+     * @param offlineOnly When `true`, blocks all outbound non-local network requests.
+     */
+    public setOfflineOnly(offlineOnly: boolean): void {
+        this.offlineOnly = Boolean(offlineOnly);
+        if (this.offlineOnly && !this.offlineGuardTransformRequest) {
+            this.offlineGuardTransformRequest =
+                createOfflineTransformRequest(true);
+        }
+    }
+
+    /**
+     * Return whether the strict zero-leak offline request firewall is active.
+     *
+     * @returns `true` if offline-only mode is enabled; `false` otherwise.
+     */
+    public isOfflineOnly(): boolean {
+        return this.offlineOnly;
+    }
+
+    /**
      * Trigger a MapLibre canvas resize when mounted (safe no-op while evicted).
      */
     public resize(): void {
@@ -2213,12 +2376,16 @@ export class MapEngine implements WebGLPoolClient {
         for (const layer of bundle.layers) {
             this.activeBasemapLayerTypes.set(layer.id, layer.type);
         }
+        this.activeBasemapGlyphs = bundle.glyphs?.trim() || null;
+        this.activeBasemapSprites = normalizeBasemapSprites(bundle.sprite);
     }
 
     private clearBasemapTracking(): void {
         this.activeBasemapSourceIds = [];
         this.activeBasemapLayerIds = [];
         this.activeBasemapLayerTypes.clear();
+        this.activeBasemapGlyphs = null;
+        this.activeBasemapSprites.clear();
     }
 
     private handleStyleLoad(glMap: MapLibreEngineInstanceLike): void {
@@ -2290,17 +2457,17 @@ export class MapEngine implements WebGLPoolClient {
         glMap: MapLibreEngineInstanceLike,
         opacity: number,
     ): void {
+        if (this.currentBasemap?.isHybrid !== true) {
+            return;
+        }
         const explicitHybridIds = this.activeBasemapLayerIds.filter((id) =>
             /hybrid|overlay/i.test(id),
         );
-        const targetIds =
-            explicitHybridIds.length > 0
-                ? explicitHybridIds
-                : this.activeBasemapLayerIds.filter(
-                      (id) => this.activeBasemapLayerTypes.get(id) === 'raster',
-                  );
+        if (explicitHybridIds.length === 0) {
+            return;
+        }
 
-        for (const id of targetIds) {
+        for (const id of explicitHybridIds) {
             if (!glMap.getLayer(id)) continue;
             const layerType = this.activeBasemapLayerTypes.get(id) ?? 'raster';
             switch (layerType) {
@@ -2447,6 +2614,39 @@ export class MapEngine implements WebGLPoolClient {
         }
         this.glHostEl = null;
     }
+
+    private assertOfflineAllowed(
+        url: string,
+        resourceType?: ResourceType,
+    ): void {
+        if (!this.offlineOnly) return;
+        const guard =
+            this.offlineGuardTransformRequest ??
+            createOfflineTransformRequest(true);
+        this.offlineGuardTransformRequest = guard;
+        void guard(url, resourceType);
+    }
+
+    private readonly handleTransformRequest: RequestTransformFunction = (
+        url,
+        resourceType,
+    ) => {
+        if (this.customTransformRequest) {
+            const transformed = this.customTransformRequest(url, resourceType);
+            if (transformed instanceof Promise) {
+                return transformed.then((resolved: RequestParameters) => {
+                    this.assertOfflineAllowed(resolved.url, resourceType);
+                    return resolved;
+                });
+            }
+            if (transformed) {
+                this.assertOfflineAllowed(transformed.url, resourceType);
+                return transformed;
+            }
+        }
+        this.assertOfflineAllowed(url, resourceType);
+        return { url };
+    };
 
     private readonly handleCameraSync = (): void => {
         if (this.glMap && !this.destroyed) {

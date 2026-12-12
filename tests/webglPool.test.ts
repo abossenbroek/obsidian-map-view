@@ -136,4 +136,107 @@ describe('WebGLContextPool', () => {
         expect(evictSpy3).toHaveBeenCalledWith(false);
         expect(pool.getActiveCount()).toBe(0);
     });
+
+    it('creates isolated per-Window IntersectionObservers for popout windows and disconnects all observers on disposeAll() (P2-5a)', () => {
+        interface MockObserverInstance {
+            winTag: string;
+            observed: Set<Element>;
+            unobserved: Element[];
+            disconnected: boolean;
+            trigger(target: Element, isIntersecting: boolean): void;
+        }
+        const created: MockObserverInstance[] = [];
+
+        const makeObserverClass = (winTag: string) =>
+            class FakeIntersectionObserver {
+                private readonly cb: IntersectionObserverCallback;
+                readonly observed = new Set<Element>();
+                readonly unobserved: Element[] = [];
+                disconnected = false;
+                readonly winTag = winTag;
+
+                constructor(cb: IntersectionObserverCallback) {
+                    this.cb = cb;
+                    created.push(this);
+                }
+                observe(el: Element) {
+                    this.observed.add(el);
+                }
+                unobserve(el: Element) {
+                    this.observed.delete(el);
+                    this.unobserved.push(el);
+                }
+                disconnect() {
+                    this.disconnected = true;
+                    this.observed.clear();
+                }
+                trigger(target: Element, isIntersecting: boolean) {
+                    this.cb(
+                        [
+                            {
+                                target,
+                                isIntersecting,
+                            } as IntersectionObserverEntry,
+                        ],
+                        this as unknown as IntersectionObserver,
+                    );
+                }
+            };
+
+        const origMainIo = window.IntersectionObserver;
+        window.IntersectionObserver = makeObserverClass(
+            'main',
+        ) as unknown as typeof IntersectionObserver;
+
+        try {
+            const popoutDoc =
+                document.implementation.createHTMLDocument('Popout');
+            const popoutWin = {
+                IntersectionObserver: makeObserverClass('popout'),
+            } as unknown as Window;
+            Object.defineProperty(popoutDoc, 'defaultView', {
+                configurable: true,
+                value: popoutWin,
+            });
+
+            const mainEl1 = document.createElement('div');
+            const mainEl2 = document.createElement('div');
+            const popoutEl = popoutDoc.createElement('div');
+
+            const mainClient1 = makeMockClient('main-1', true, mainEl1);
+            const mainClient2 = makeMockClient('main-2', true, mainEl2);
+            const popoutClient = makeMockClient('popout-1', true, popoutEl);
+
+            const pool = new WebGLContextPool({ maxActiveContexts: 4 });
+            pool.registerAndObserve(mainClient1);
+            pool.registerAndObserve(mainClient2);
+            pool.registerAndObserve(popoutClient);
+
+            // Exactly 2 observers created: one for main window (shared by main-1 & main-2) and one for popout window
+            expect(created).toHaveLength(2);
+            const mainObs = created.find((o) => o.winTag === 'main')!;
+            const popoutObs = created.find((o) => o.winTag === 'popout')!;
+            expect(mainObs.observed.has(mainEl1)).toBe(true);
+            expect(mainObs.observed.has(mainEl2)).toBe(true);
+            expect(popoutObs.observed.has(popoutEl)).toBe(true);
+            expect(mainObs.observed.has(popoutEl)).toBe(false);
+
+            // Popout observer intersection mounts popoutClient
+            expect(popoutClient.isWebGLActive()).toBe(false);
+            popoutObs.trigger(popoutEl, true);
+            expect(popoutClient.isWebGLActive()).toBe(true);
+            expect(pool.isVisible('popout-1')).toBe(true);
+
+            // release() unobserves from the matching popout observer
+            pool.release('popout-1');
+            expect(popoutObs.unobserved).toContain(popoutEl);
+
+            // disposeAll() disconnects BOTH main and popout observers
+            pool.disposeAll();
+            expect(mainObs.disconnected).toBe(true);
+            expect(popoutObs.disconnected).toBe(true);
+        } finally {
+            window.IntersectionObserver = origMainIo;
+        }
+    });
 });

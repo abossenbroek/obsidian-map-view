@@ -114,7 +114,7 @@ export const DEFAULT_HIT_LAYER_GROUPS: Readonly<HitLayerGroups> = {
  */
 export type HitTarget =
     | { kind: 'edit-handle'; handleIndex: number; isMidpoint: boolean }
-    | { kind: 'special-pin'; role: string }
+    | { kind: 'special-pin'; role: string; pinId?: string }
     | {
           kind: 'cluster';
           clusterId: number;
@@ -440,7 +440,11 @@ export function areHitTargetsEqual(a: HitTarget, b: HitTarget): boolean {
                 a.isMidpoint === b.isMidpoint
             );
         case 'special-pin':
-            return b.kind === 'special-pin' && a.role === b.role;
+            return (
+                b.kind === 'special-pin' &&
+                a.role === b.role &&
+                a.pinId === b.pinId
+            );
         case 'cluster':
             return (
                 b.kind === 'cluster' &&
@@ -522,14 +526,27 @@ export function classifyHitFeatures(
         }
 
         // Priority 1: Special transient pin
-        if (specialSet.has(layerId) || typeof props.specialRole === 'string') {
+        if (
+            specialSet.has(layerId) ||
+            typeof props._mvKind === 'string' ||
+            typeof props.specialRole === 'string' ||
+            props._mvSpecialPinId !== undefined
+        ) {
             const rank = 1;
             if (rank < bestRank) {
                 bestRank = rank;
                 const role =
-                    readString(props.specialRole ?? props.role ?? props.kind) ??
+                    readString(
+                        props._mvKind ??
+                            props.specialRole ??
+                            props.role ??
+                            props.kind,
+                    ) ??
                     (layerId || 'special');
-                bestTarget = { kind: 'special-pin', role };
+                const pinId = readString(props._mvSpecialPinId);
+                bestTarget = pinId
+                    ? { kind: 'special-pin', role, pinId }
+                    : { kind: 'special-pin', role };
             }
             continue;
         }
@@ -567,7 +584,8 @@ export function classifyHitFeatures(
         if (
             markerSet.has(layerId) ||
             props.markerId !== undefined ||
-            props.marker_id !== undefined
+            props.marker_id !== undefined ||
+            props._mvId !== undefined
         ) {
             const rank = 3;
             if (rank < bestRank) {
@@ -576,6 +594,7 @@ export function classifyHitFeatures(
                     readString(
                         props.markerId ??
                             props.marker_id ??
+                            props._mvId ??
                             props.id ??
                             feature.id,
                     ) ?? '';
@@ -594,6 +613,7 @@ export function classifyHitFeatures(
             geojsonSet.has(layerId) ||
             props.featureKey !== undefined ||
             props.feature_key !== undefined ||
+            props._mvKey !== undefined ||
             layerId.length > 0
         ) {
             const rank = 4;
@@ -603,6 +623,7 @@ export function classifyHitFeatures(
                     readString(
                         props.featureKey ??
                             props.feature_key ??
+                            props._mvKey ??
                             props.id ??
                             feature.id,
                     ) ?? '';

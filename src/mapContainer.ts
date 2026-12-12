@@ -323,6 +323,30 @@ function toGeoLatLng(input: LatLngInput): GeoLatLng {
 }
 
 /**
+ * Realm-safe guard for `MouseEvent`-like objects (including events originating
+ * from Obsidian popout windows where `ev instanceof window.MouseEvent` is `false`).
+ *
+ * @param ev Candidate DOM or synthetic event object.
+ * @returns `true` if `ev` exposes numeric `clientX` and `clientY` coordinates.
+ */
+function isMouseEventLike(ev: unknown): ev is MouseEvent {
+    return Boolean(
+        ev &&
+        typeof ev === 'object' &&
+        typeof (ev as MouseEvent).clientX === 'number' &&
+        typeof (ev as MouseEvent).clientY === 'number',
+    );
+}
+
+type GeoJsonGpuLayerCompat = GeoJsonGpuLayer & {
+    setHighlightByFeature?: (
+        layerId: string | null,
+        featureIndex?: number,
+    ) => void;
+    setLabelTheme?: (theme: 'light' | 'dark') => void;
+};
+
+/**
  * Extract the parent folder path of a vault file for subtitle display.
  *
  * @param filePath Vault-relative file path.
@@ -491,8 +515,10 @@ export class MapContainer {
     private inDragMode = false;
     private awaitingFeaturePickForEdit = false;
     private touchMoveListener: ((ev: TouchEvent) => void) | null = null;
+    private touchMoveDoc: Document | null = null;
     private cssChangeEventRef: EventRef | null = null;
     private offlineProtocolAcquired = false;
+    private activeOfflineOnly = false;
     private hybridOverlayOpacity = 0.9;
     private animatedFlowEnabled = false;
     private activeBasemapKey = '';
@@ -502,6 +528,7 @@ export class MapContainer {
     private popupPinned = false;
     private isPointerOverPopup = false;
     private hoverCloseTimer: number | null = null;
+    private hoverCloseTimerWin: Window | null = null;
     private popupMouseEnterListener: (() => void) | null = null;
     private popupMouseLeaveListener: (() => void) | null = null;
     private mapReadyPromise: Promise<void> | null = null;
@@ -785,6 +812,7 @@ export class MapContainer {
 
         // Keep mobile touch panning inside the map container without triggering Obsidian swipe-back
         const ownerDoc = this.getOwnerDocument();
+        this.touchMoveDoc = ownerDoc;
         this.touchMoveListener = (ev: TouchEvent) => {
             const mapDiv = this.display.mapDiv;
             if (!mapDiv) return;
@@ -821,6 +849,9 @@ export class MapContainer {
         if (!this._isOpen || !this.engine) return;
         const isDark = this.isDarkMode(this.settings);
         this.markersGpu?.setDarkMode(isDark);
+        (
+            this.display.geojsonGpu as GeoJsonGpuLayerCompat | null
+        )?.setLabelTheme?.(isDark ? 'dark' : 'light');
         this.activeBasemapKey = '';
         void this.applyBasemapForState(this.state, true);
     }
@@ -843,11 +874,10 @@ export class MapContainer {
             this.cssChangeEventRef = null;
         }
         if (this.touchMoveListener) {
-            this.getOwnerDocument().removeEventListener(
-                'touchmove',
-                this.touchMoveListener,
-            );
+            const doc = this.touchMoveDoc ?? this.getOwnerDocument();
+            doc.removeEventListener('touchmove', this.touchMoveListener);
             this.touchMoveListener = null;
+            this.touchMoveDoc = null;
         }
 
         this.closeClusterPicker();
@@ -1217,6 +1247,11 @@ export class MapContainer {
         this.closeClusterPicker();
         this.interaction?.hideClusterHoverTooltip();
 
+        // Materialize incoming iterable BEFORE clearing this.display.layers because callers
+        // (e.g. MapViewPlugin.updateMarkersWithRelationToFile) pass lazy combineIterables()
+        // iterators backed by this.display.layers.layers.
+        const incomingLayers = Array.from(newLayers);
+
         this.display.layers.setExcludedGeoJsonPaths(
             this.settings.excludedGeoJsonPaths,
         );
@@ -1226,7 +1261,7 @@ export class MapContainer {
         const floatingMarkers: FloatingMarker[] = [];
         const geoJsonLayers: GeoJsonLayer[] = [];
 
-        for (const layer of newLayers) {
+        for (const layer of incomingLayers) {
             if (!layer) continue;
             this.display.layers.add(layer);
             // Only render layers that survived LayerCache exclusion filters
@@ -1498,20 +1533,24 @@ export class MapContainer {
      */
     public setHighlight(layer: BaseGeoLayer | null): void {
         this.display.highlight = layer ?? null;
+        const geojsonGpu = this.display
+            .geojsonGpu as GeoJsonGpuLayerCompat | null;
         if (!layer) {
             this.markersGpu?.setHoveredMarker(null);
-            this.geojsonGpu?.setHoveredFeature(null);
+            geojsonGpu?.setHighlightByFeature?.(null);
             return;
         }
         if (layer instanceof FileMarker || layer instanceof FloatingMarker) {
-            this.geojsonGpu?.setHoveredFeature(null);
+            geojsonGpu?.setHighlightByFeature?.(null);
             if (layer.id) {
                 this.markersGpu?.setHoveredMarker(layer.id);
             }
         } else if (layer instanceof GeoJsonFeatureHandle) {
             this.markersGpu?.setHoveredMarker(null);
-            const key = `${layer.parentLayer.id}#f${layer.featureIndex}`;
-            this.geojsonGpu?.setHoveredFeature(key);
+            geojsonGpu?.setHighlightByFeature?.(
+                layer.parentLayer.id,
+                layer.featureIndex,
+            );
         }
     }
 
@@ -1655,18 +1694,13 @@ export class MapContainer {
                     this.pinDropController.openExistingMarker(geoLayer);
                     return;
                 }
-                const openBehavior: OpenBehavior =
-                    ev instanceof MouseEvent
-                        ? utils.mouseEventToOpenMode(
-                              this.settings,
-                              ev,
-                              'openNote',
-                          )
-                        : this.settings.markerClickBehavior || 'dedicatedPane';
+                const openBehavior: OpenBehavior = isMouseEventLike(ev)
+                    ? utils.mouseEventToOpenMode(this.settings, ev, 'openNote')
+                    : this.settings.markerClickBehavior || 'dedicatedPane';
                 void this.goToMarker(geoLayer, openBehavior, true);
             } else if (geoLayer instanceof GeoJsonFeatureHandle) {
                 const isModified =
-                    ev instanceof MouseEvent &&
+                    isMouseEventLike(ev) &&
                     (ev.ctrlKey || ev.metaKey || ev.button === 1);
                 if (isModified && geoLayer.file) {
                     const openBehavior = utils.mouseEventToOpenMode(
@@ -1683,14 +1717,9 @@ export class MapContainer {
                     );
                 }
             } else if (geoLayer.file) {
-                const openBehavior: OpenBehavior =
-                    ev instanceof MouseEvent
-                        ? utils.mouseEventToOpenMode(
-                              this.settings,
-                              ev,
-                              'openNote',
-                          )
-                        : this.settings.markerClickBehavior || 'dedicatedPane';
+                const openBehavior: OpenBehavior = isMouseEventLike(ev)
+                    ? utils.mouseEventToOpenMode(this.settings, ev, 'openNote')
+                    : this.settings.markerClickBehavior || 'dedicatedPane';
                 void this.goToMarker(geoLayer, openBehavior, true);
             }
         };
@@ -2505,6 +2534,8 @@ export class MapContainer {
             isEmbedded,
         });
 
+        this.activeOfflineOnly = Boolean(initialSource?.offlineOnly);
+
         const engine = new MapEngine({
             container: this.display.mapDiv,
             id: `mv-map-${this.mapContainerId}`,
@@ -2517,9 +2548,11 @@ export class MapContainer {
             skipAnimations: Boolean(this.viewSettings.skipAnimations),
             locked: Boolean(this.state.lock),
             pool: getSharedWebGLContextPool(),
-            transformRequest: createOfflineTransformRequest(
-                Boolean(initialSource.offlineOnly),
-            ),
+            transformRequest: (url, resourceType) =>
+                createOfflineTransformRequest(this.activeOfflineOnly)(
+                    url,
+                    resourceType,
+                ),
             onError: (error: Error) => {
                 logError('map:webgl', 'MapEngine style/render error', {
                     error: error.message,
@@ -2970,6 +3003,7 @@ export class MapContainer {
     ): Promise<void> {
         if (!this._isOpen || !this.engine) return;
         const source = this.getMapSource(state);
+        this.activeOfflineOnly = Boolean(source?.offlineOnly);
         const isDark = this.isDarkMode(this.settings);
         const key = this.computeBasemapCacheKey(source, isDark);
         if (!force && key === this.activeBasemapKey) return;
@@ -3371,15 +3405,20 @@ export class MapContainer {
 
     private clearHoverCloseTimer(): void {
         if (this.hoverCloseTimer !== null) {
-            this.getOwnerWindow().clearTimeout(this.hoverCloseTimer);
+            const ownerWin = this.hoverCloseTimerWin ?? this.getOwnerWindow();
+            ownerWin.clearTimeout(this.hoverCloseTimer);
             this.hoverCloseTimer = null;
+            this.hoverCloseTimerWin = null;
         }
     }
 
     private scheduleHoverPopupClose(): void {
         this.clearHoverCloseTimer();
-        this.hoverCloseTimer = this.getOwnerWindow().setTimeout(() => {
+        const ownerWin = this.getOwnerWindow();
+        this.hoverCloseTimerWin = ownerWin;
+        this.hoverCloseTimer = ownerWin.setTimeout(() => {
             this.hoverCloseTimer = null;
+            this.hoverCloseTimerWin = null;
             if (!this.popupPinned && !this.isPointerOverPopup) {
                 this.closeMarkerPopup(false);
             }
@@ -3705,10 +3744,9 @@ export class MapContainer {
             }
 
             if (layer instanceof FileMarker) {
-                const mouseEv =
-                    meta.originalEvent instanceof MouseEvent
-                        ? meta.originalEvent
-                        : undefined;
+                const mouseEv = isMouseEventLike(meta.originalEvent)
+                    ? meta.originalEvent
+                    : undefined;
                 const openMode = mouseEv
                     ? utils.mouseEventToOpenMode(
                           this.settings,
@@ -3769,10 +3807,9 @@ export class MapContainer {
         if (!this._isOpen || !this.engine) return;
         if (this.pinDropController?.shouldSuppressContextMenu()) return;
 
-        const mouseEv =
-            meta.originalEvent instanceof MouseEvent
-                ? meta.originalEvent
-                : undefined;
+        const mouseEv = isMouseEventLike(meta.originalEvent)
+            ? meta.originalEvent
+            : undefined;
 
         if (target.kind === 'cluster') {
             void this.handleClusterClick(target.clusterId, target.coord, true);

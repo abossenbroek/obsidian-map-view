@@ -442,6 +442,37 @@ describe('InteractionController', () => {
         expect(classifyHitFeatures([], fallback)).toMatchObject({
             kind: 'none',
         });
+
+        // P1-4: mv-special-pins (_mvKind + _mvSpecialPinId) and _mvId/_mvKey fallbacks when feature.id is absent
+        const mvSpecialFeat = makeMockFeature(
+            'mv-special-pins',
+            { _mvKind: 'search-result', _mvSpecialPinId: 'sr-1' },
+            [4.05, 52.05],
+        );
+        expect(classifyHitFeatures([mvSpecialFeat], fallback)).toEqual({
+            kind: 'special-pin',
+            role: 'search-result',
+            pinId: 'sr-1',
+        });
+
+        const mvMarkerFeat = makeMockFeature(
+            'mv-markers-unclustered',
+            { _mvId: 'vault/note.md#1' },
+            [4.06, 52.06],
+        );
+        expect(classifyHitFeatures([mvMarkerFeat], fallback)).toMatchObject({
+            kind: 'marker',
+            markerId: 'vault/note.md#1',
+        });
+
+        const mvGeoFeat = makeMockFeature('mv-geo-polys-fill', {
+            _mvKey: 'layer-1::2::0',
+        });
+        expect(classifyHitFeatures([mvGeoFeat], fallback)).toMatchObject({
+            kind: 'geojson-feature',
+            featureKey: 'layer-1::2::0',
+            layerId: 'mv-geo-polys-fill',
+        });
     });
 
     it('updates cursor feedback for pointer, grab, grabbing, crosshair, and locked modes', () => {
@@ -1285,5 +1316,188 @@ describe('MapDrawController & MvEditDrawToolbar', () => {
 
         // Idempotent second dispose
         expect(() => draw.dispose()).not.toThrow();
+    });
+
+    it('fixes all P1-2 & P2-7 draw/edit bugs: single right-click delete, no duplicate pointermove, pointercancel/blur abort, locked-map preservation, stale suppressNextClick reset, and circle dragPan suspend/restore', () => {
+        vi.useFakeTimers();
+        try {
+            const onCreate = vi.fn();
+            const onEdit = vi.fn();
+            const onChange = vi.fn();
+            const draw = new MapDrawController(harness.engine, {
+                onCreate,
+                onEdit,
+            });
+
+            // 1. Single right-click vertex deletion (DOM contextmenu + MapEngine contextmenu must delete ONLY 1 vertex)
+            const pentagon: Feature<Polygon> = {
+                type: 'Feature',
+                geometry: {
+                    type: 'Polygon',
+                    coordinates: [
+                        [
+                            [4.0, 52.0],
+                            [4.4, 52.0],
+                            [4.6, 52.2],
+                            [4.4, 52.4],
+                            [4.0, 52.4],
+                            [4.0, 52.0],
+                        ],
+                    ],
+                },
+                properties: {},
+            };
+            draw.startEditingFeature(pentagon, { onChange });
+            harness.setQueryResult([
+                makeMockFeature(
+                    EDIT_VERTICES_LAYER_ID,
+                    { handleIndex: 2, isMidpoint: false, mvEditRole: 'vertex' },
+                    [4.6, 52.2],
+                ),
+            ]);
+
+            // Fire BOTH DOM contextmenu on containerEl AND MapEngine contextmenu (as MapLibre does)
+            harness.containerEl.dispatchEvent(
+                new MouseEvent('contextmenu', {
+                    clientX: 510,
+                    clientY: 320,
+                    bubbles: true,
+                    cancelable: true,
+                }),
+            );
+            harness.emitMapEvent('contextmenu', {
+                point: { x: 460, y: 280 },
+                lngLat: { lng: 4.6, lat: 52.2 },
+                preventDefault: vi.fn(),
+            });
+            // 5 unique vertices -> 4 unique vertices (5 closed coords), NOT 3!
+            expect(
+                (draw.getCurrentEditedFeature() as Feature<Polygon>).geometry
+                    .coordinates[0].length,
+            ).toBe(5);
+
+            // 2. Zero duplicate pointermove processing during drag inside containerEl + pointercancel/blur recovery
+            harness.setQueryResult([
+                makeMockFeature(
+                    EDIT_VERTICES_LAYER_ID,
+                    { handleIndex: 1, isMidpoint: false, mvEditRole: 'vertex' },
+                    [4.4, 52.0],
+                ),
+            ]);
+            harness.containerEl.dispatchEvent(
+                new MouseEvent('pointerdown', {
+                    button: 0,
+                    clientX: 490,
+                    clientY: 340,
+                    bubbles: true,
+                    cancelable: true,
+                }),
+            );
+            expect(harness.dragPan.enabled).toBe(false);
+
+            // Bubbling pointermove starting on containerEl should invoke onChange ONCE (not twice!)
+            onChange.mockClear();
+            harness.containerEl.dispatchEvent(
+                new MouseEvent('pointermove', {
+                    clientX: 500,
+                    clientY: 330,
+                    bubbles: true,
+                    cancelable: true,
+                }),
+            );
+            expect(onChange).toHaveBeenCalledTimes(1);
+
+            // iOS pointercancel aborts drag cleanly and restores dragPan
+            window.dispatchEvent(new Event('pointercancel'));
+            expect(harness.dragPan.enabled).toBe(true);
+
+            // Window blur also aborts an active drag and restores dragPan
+            harness.containerEl.dispatchEvent(
+                new MouseEvent('pointerdown', {
+                    button: 0,
+                    clientX: 490,
+                    clientY: 340,
+                    bubbles: true,
+                    cancelable: true,
+                }),
+            );
+            expect(harness.dragPan.enabled).toBe(false);
+            window.dispatchEvent(new Event('blur'));
+            expect(harness.dragPan.enabled).toBe(true);
+
+            // 3. Respect locked map: dragPan must NEVER be enabled/disabled when map is locked
+            harness.setLocked(true);
+            harness.dragPan.enabled = false;
+            harness.dragPan.disable.mockClear();
+            harness.dragPan.enable.mockClear();
+            harness.containerEl.dispatchEvent(
+                new MouseEvent('pointerdown', {
+                    button: 0,
+                    clientX: 490,
+                    clientY: 340,
+                    bubbles: true,
+                    cancelable: true,
+                }),
+            );
+            window.dispatchEvent(
+                new MouseEvent('pointerup', {
+                    button: 0,
+                    clientX: 500,
+                    clientY: 330,
+                    bubbles: true,
+                    cancelable: true,
+                }),
+            );
+            expect(harness.dragPan.disable).not.toHaveBeenCalled();
+            expect(harness.dragPan.enable).not.toHaveBeenCalled();
+            expect(harness.dragPan.enabled).toBe(false);
+
+            // Unlock and restore dragPan for subsequent checks
+            harness.setLocked(false);
+            harness.dragPan.enabled = true;
+
+            // 4. Stale suppressNextClick cleared after 80ms (and on next pointerdown) so next draw click is never swallowed
+            draw.startDraw('point');
+            vi.advanceTimersByTime(100);
+            clickAtCoord(52.1, 4.1);
+            expect(onCreate).toHaveBeenCalledTimes(1);
+
+            // 5. P2-7: Circle draw drag suspends dragPan on pointerdown and restores on pointerup / pointercancel
+            draw.startDraw('circle');
+            clickAtCoord(52.0, 4.0); // place center
+            const centerPx = harness.engine.project(new GeoLatLng(52.0, 4.0));
+            harness.dragPan.disable.mockClear();
+            harness.dragPan.enable.mockClear();
+
+            harness.containerEl.dispatchEvent(
+                new MouseEvent('pointerdown', {
+                    button: 0,
+                    clientX: 50 + centerPx.x,
+                    clientY: 40 + centerPx.y,
+                    bubbles: true,
+                    cancelable: true,
+                }),
+            );
+            expect(harness.dragPan.disable).toHaveBeenCalledTimes(1);
+            expect(harness.dragPan.enabled).toBe(false);
+
+            window.dispatchEvent(
+                new MouseEvent('pointerup', {
+                    button: 0,
+                    clientX: 50 + centerPx.x + 60,
+                    clientY: 40 + centerPx.y,
+                    bubbles: true,
+                    cancelable: true,
+                }),
+            );
+            expect(harness.dragPan.enable).toHaveBeenCalledTimes(1);
+            expect(harness.dragPan.enabled).toBe(true);
+            expect(onCreate).toHaveBeenCalledTimes(2);
+            expect(onCreate.mock.calls[1][1]).toBe('circle');
+
+            draw.dispose();
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });

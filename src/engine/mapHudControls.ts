@@ -19,6 +19,7 @@ import type {
 } from 'maplibre-gl';
 import { Platform, setIcon } from 'obsidian';
 import type { MapStyleCategory, TileSource } from 'src/settings';
+import type { BasemapTileSource } from 'src/vector/vectorStyleBuilder';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const EARTH_EQUATORIAL_CIRCUMFERENCE_M = 40_075_016.68557849;
@@ -349,13 +350,17 @@ export function isolateMapEvents(element: HTMLElement): () => void {
  * @param source Configured basemap source entry.
  * @returns Structured classification metadata for HUD display.
  */
-export function classifyBasemapSource(source: TileSource): ClassifiedBasemap {
-    const isHybrid = Boolean(source.hybridLabelStyleUrl?.trim());
+export function classifyBasemapSource(
+    source: TileSource | BasemapTileSource,
+): ClassifiedBasemap {
+    const rawType = source.type as string | undefined;
+    const isHybrid =
+        rawType === 'hybrid' || Boolean(source.hybridLabelStyleUrl?.trim());
     const sourceType =
-        source.type === 'vector-style' ||
-        source.type === 'pmtiles' ||
-        source.type === 'raster'
-            ? source.type
+        rawType === 'vector-style' ||
+        rawType === 'pmtiles' ||
+        rawType === 'raster'
+            ? rawType
             : 'raster';
 
     let category: MapStyleCategory;
@@ -1232,6 +1237,7 @@ export class MvBasemapQuickSwitcherControl implements IControl {
 
     private readonly handleDocumentKeyDown = (ev: KeyboardEvent): void => {
         if (ev.key === 'Escape' && this.popoverOpen) {
+            ev.preventDefault();
             ev.stopPropagation();
             this.close();
             this.triggerBtn?.focus();
@@ -1500,7 +1506,9 @@ export class MvBasemapQuickSwitcherControl implements IControl {
 
     private attachDocumentDismissListeners(): void {
         if (!this.doc || this.docListenersAttached) return;
-        this.doc.addEventListener('keydown', this.handleDocumentKeyDown);
+        this.doc.addEventListener('keydown', this.handleDocumentKeyDown, {
+            capture: true,
+        });
         this.doc.addEventListener(
             'pointerdown',
             this.handleDocumentPointerDown,
@@ -1511,7 +1519,9 @@ export class MvBasemapQuickSwitcherControl implements IControl {
 
     private detachDocumentDismissListeners(): void {
         if (!this.doc || !this.docListenersAttached) return;
-        this.doc.removeEventListener('keydown', this.handleDocumentKeyDown);
+        this.doc.removeEventListener('keydown', this.handleDocumentKeyDown, {
+            capture: true,
+        });
         this.doc.removeEventListener(
             'pointerdown',
             this.handleDocumentPointerDown,

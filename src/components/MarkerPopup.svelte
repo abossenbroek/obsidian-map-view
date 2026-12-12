@@ -349,11 +349,22 @@
             return;
         }
         if (anchorElement) {
+            const targetWin =
+                ev.view ??
+                anchorElement.ownerDocument?.defaultView ??
+                (typeof activeWindow !== 'undefined' ? activeWindow : window);
+            const realmCtor = (
+                targetWin as
+                    | (Window & { MouseEvent?: typeof MouseEvent })
+                    | null
+            )?.MouseEvent;
+            const EventCtor = realmCtor ?? MouseEvent;
+            const eventView = realmCtor ? targetWin : window;
             anchorElement.dispatchEvent(
-                new MouseEvent('contextmenu', {
+                new EventCtor('contextmenu', {
                     bubbles: true,
                     cancelable: true,
-                    view: ev.view ?? activeWindow,
+                    view: eventView,
                     button: 2,
                     buttons: 2,
                     clientX: ev.clientX,

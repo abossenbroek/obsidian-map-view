@@ -26,6 +26,7 @@ import {
     createPersistentRootStyle,
     loadRemoteVectorStyle,
     OVERLAY_ANCHOR_LAYER_ID,
+    redactUrlQuery,
     resolvePersistentBasemapBundle,
     resolveProtomapsFlavor,
     resolveTileSourceAttribution,
@@ -677,5 +678,187 @@ describe('createPersistentRootStyle & buildPersistentBasemapBundle (Unified v7 B
         expect(offlineCachedHybrid.mode).toBe('persistent-swap');
         expect(offlineCachedHybrid.isHybrid).toBe(false);
         expect(offlineCachedHybrid.remoteStyleUrl).toBeUndefined();
+    });
+
+    it('redacts query params and fragments from all error messages so API keys never leak (P2-3)', async () => {
+        expect(
+            redactUrlQuery(
+                'https://api.maptiler.com/maps/outdoor/style.json?key=SUPER_SECRET_KEY#top',
+            ),
+        ).toBe('https://api.maptiler.com/maps/outdoor/style.json?[redacted]');
+        expect(
+            redactUrlQuery('https://example.test/style.json#access_token=TOK'),
+        ).toBe('https://example.test/style.json');
+        expect(redactUrlQuery('https://example.test/plain.json')).toBe(
+            'https://example.test/plain.json',
+        );
+
+        const secretUrl =
+            'https://api.maptiler.com/maps/outdoor/style.json?key=SECRET_API_KEY_123';
+
+        // 1. Offline transformRequest redacts query
+        const transform = createOfflineTransformRequest(true);
+        try {
+            transform(secretUrl, 'Style' as ResourceType);
+            expect.unreachable('should have thrown');
+        } catch (err) {
+            const msg = (err as Error).message;
+            expect(msg).not.toContain('SECRET_API_KEY_123');
+            expect(msg).toContain('?[redacted]');
+        }
+
+        // 2. loadRemoteVectorStyle HTTP error, invalid JSON, and malformed v8 style all redact query
+        const errRequester = vi
+            .fn()
+            .mockResolvedValueOnce({ status: 403, text: 'Forbidden' })
+            .mockResolvedValueOnce({ status: 200, text: '<html>nope</html>' })
+            .mockResolvedValueOnce({
+                status: 200,
+                text: '{}',
+                json: { version: 7 },
+            });
+
+        for (let i = 0; i < 3; i++) {
+            await expect(
+                loadRemoteVectorStyle(secretUrl, errRequester, false),
+            ).rejects.toSatisfy((err: Error) => {
+                return (
+                    !err.message.includes('SECRET_API_KEY_123') &&
+                    err.message.includes('?[redacted]')
+                );
+            });
+        }
+
+        // 3. Offline bundle builders redact query in blocked URL errors (raster, vector-style, pmtiles, hybrid)
+        for (const fn of [
+            () =>
+                buildPersistentBasemapBundle(
+                    {
+                        name: 'Raster',
+                        type: 'raster',
+                        urlLight:
+                            'https://tiles.example.test/{z}/{x}/{y}.png?access_token=TOK_RASTER',
+                        offlineOnly: true,
+                    },
+                    false,
+                ),
+            () =>
+                buildPersistentBasemapBundle(
+                    {
+                        name: 'Vector',
+                        type: 'vector-style',
+                        urlLight:
+                            'https://tiles.example.test/style.json?key=TOK_VEC',
+                        offlineOnly: true,
+                    },
+                    false,
+                ),
+            () =>
+                buildPersistentBasemapBundle(
+                    {
+                        name: 'PMTiles',
+                        type: 'pmtiles',
+                        urlLight:
+                            'https://cdn.example.test/planet.pmtiles?key=TOK_PM',
+                        offlineOnly: true,
+                    },
+                    false,
+                ),
+            () =>
+                buildPersistentBasemapBundle(
+                    {
+                        name: 'Hybrid',
+                        type: 'hybrid',
+                        urlLight: 'mv-offline://cached/{z}/{x}/{y}',
+                        offlineOnly: true,
+                    },
+                    false,
+                    {
+                        pmtilesUrl:
+                            'https://cdn.example.test/hybrid.pmtiles?key=TOK_HYB',
+                    },
+                ),
+        ]) {
+            expect(fn).toThrow(/\?\[redacted\]/);
+            try {
+                fn();
+            } catch (err) {
+                expect((err as Error).message).not.toMatch(/TOK_/);
+            }
+        }
+    });
+
+    it('hydrates remote vector-style bundles via CORS-free loadRemoteVectorStyle into bundle.resolvedStyle with LRU caching and captive-portal rejection (P2-4)', async () => {
+        const requester = vi.fn().mockResolvedValue({
+            status: 200,
+            text: '',
+            json: {
+                version: 8,
+                glyphs: '../fonts/{fontstack}/{range}.pbf',
+                sprite: './sprite',
+                sources: {
+                    openmaptiles: {
+                        type: 'vector',
+                        url: '/planet',
+                    },
+                },
+                layers: [
+                    {
+                        id: 'background',
+                        type: 'background',
+                        paint: { 'background-color': '#102030' },
+                    },
+                ],
+            },
+        });
+
+        const src = {
+            name: 'OpenFreeMap Bright',
+            type: 'vector-style' as const,
+            styleCategory: 'light' as const,
+            urlLight: 'https://tiles.openfreemap.org/styles/bright/style.json',
+            maxZoom: 19,
+        };
+
+        const resolved1 = await resolvePersistentBasemapBundle(src, false, {
+            requester,
+        });
+        expect(resolved1.mode).toBe('full-style');
+        expect(resolved1.resolvedStyle).toBeDefined();
+        expect(resolved1.resolvedStyle?.version).toBe(8);
+        expect(resolved1.glyphs).toBe(
+            'https://tiles.openfreemap.org/styles/fonts/{fontstack}/{range}.pbf',
+        );
+        expect(resolved1.sprite).toBe(
+            'https://tiles.openfreemap.org/styles/bright/sprite',
+        );
+        expect(resolved1.backgroundColor).toBe('#102030');
+
+        // Second call reuses the LRU cache without refetching
+        const resolved2 = await resolvePersistentBasemapBundle(src, false, {
+            requester,
+        });
+        expect(requester).toHaveBeenCalledTimes(1);
+        expect(resolved2.resolvedStyle?.version).toBe(8);
+
+        // Captive-portal HTML HTTP 200 rejects cleanly instead of passing broken URL to MapLibre
+        const portalRequester = vi.fn().mockResolvedValue({
+            status: 200,
+            text: '<html><body>WiFi Login</body></html>',
+            get json(): unknown {
+                throw new SyntaxError('Unexpected token <');
+            },
+        });
+        await expect(
+            resolvePersistentBasemapBundle(
+                {
+                    ...src,
+                    urlLight:
+                        'https://tiles.openfreemap.org/styles/captive?key=HIDDEN',
+                },
+                false,
+                { requester: portalRequester },
+            ),
+        ).rejects.toThrow(/Invalid JSON in vector map style/i);
     });
 });

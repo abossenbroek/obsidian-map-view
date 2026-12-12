@@ -4,6 +4,7 @@ import type {
     LayerSpecification,
     Map as MapLibreMap,
     MapOptions,
+    ResourceType,
     SourceSpecification,
     StyleSpecification,
 } from 'maplibre-gl';
@@ -11,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
     applyGeoJsonDiffToCollection,
     BASE_BG_LAYER_ID,
+    BASEMAP_SPRITE_ID,
     type BasemapLayerBundle,
     MapEngine,
     type MapLibreEngineInstanceLike,
@@ -46,6 +48,9 @@ interface MockMapHarness {
     featureStates: Map<string, Record<string, unknown>>;
     controls: Set<IControl>;
     setStyleCalls: Array<StyleSpecification | string>;
+    setGlyphsCalls: Array<string | null | undefined>;
+    addSpriteCalls: Array<{ id: string; url: string }>;
+    removeSpriteCalls: string[];
     jumpToCalls: any[];
     easeToCalls: any[];
     flyToCalls: any[];
@@ -169,6 +174,9 @@ function createMockMapHarness(
         featureStates,
         controls,
         setStyleCalls: [],
+        setGlyphsCalls: [],
+        addSpriteCalls: [],
+        removeSpriteCalls: [],
         jumpToCalls: [],
         easeToCalls: [],
         flyToCalls: [],
@@ -253,6 +261,15 @@ function createMockMapHarness(
             if (autoFireStyleLoad) {
                 harness.completeStyleLoad();
             }
+        }),
+        setGlyphs: vi.fn((glyphsUrl: string | null | undefined) => {
+            harness.setGlyphsCalls.push(glyphsUrl);
+        }),
+        addSprite: vi.fn((id: string, url: string) => {
+            harness.addSpriteCalls.push({ id, url });
+        }),
+        removeSprite: vi.fn((id: string) => {
+            harness.removeSpriteCalls.push(id);
         }),
         isStyleLoaded: () => styleLoaded,
         addSource: vi.fn((id: string, spec: SourceSpecification) => {
@@ -711,13 +728,16 @@ describe('MapEngine (Pure-WebGL v7.0)', () => {
                 },
             ],
         };
-        const hybrid = makeRasterBasemap('hybrid-overlay', '#0f172a', [
-            {
-                id: 'hybrid-labels-overlay',
-                type: 'raster',
-                source: 'src-hybrid-overlay',
-            },
-        ]);
+        const hybrid: BasemapLayerBundle = {
+            ...makeRasterBasemap('hybrid-overlay', '#0f172a', [
+                {
+                    id: 'hybrid-labels-overlay',
+                    type: 'raster',
+                    source: 'src-hybrid-overlay',
+                },
+            ]),
+            isHybrid: true,
+        };
         const dark = makeRasterBasemap('dark-matter', '#090d16');
 
         engine.setBasemap(osm);
@@ -730,6 +750,10 @@ describe('MapEngine (Pure-WebGL v7.0)', () => {
                 ?.get('raster-opacity'),
         ).toBe(0.45);
         engine.setBasemap(dark);
+        // P1-5: swapping to non-hybrid raster MUST NOT dim plain base raster layer
+        expect(
+            harness.paintProps.get('layer-dark-matter')?.get('raster-opacity'),
+        ).toBeUndefined();
 
         // Technique #1 invariant: ZERO setStyle() calls across all 4 swaps!
         expect(harness.setStyleCalls).toHaveLength(0);
@@ -755,6 +779,213 @@ describe('MapEngine (Pure-WebGL v7.0)', () => {
 
         // Base SDF sprites were never wiped
         expect(harness.images.has(SDF_SPRITE_IDS.PIN_CIRCLE)).toBe(true);
+
+        engine.destroy();
+    });
+
+    it('syncs glyphs and sprites on persistent swaps without wiping SpriteAtlas images, preserves them across eviction, and passes resolvedStyle on full-style', () => {
+        const pool = new WebGLContextPool({ maxActiveContexts: 2 });
+        const harnesses: MockMapHarness[] = [];
+        const engine = new MapEngine({
+            container: makeContainer(),
+            initialBasemap: {
+                ...makeRasterBasemap('plain', '#ffffff'),
+            },
+            pool,
+            mapFactory: (opts) => {
+                const h = createMockMapHarness(opts);
+                harnesses.push(h);
+                return h.instance;
+            },
+        });
+
+        const h0 = harnesses[0];
+        expect(h0.images.has(SDF_SPRITE_IDS.PIN_CIRCLE)).toBe(true);
+
+        // Swap to persistent bundle with glyphs + string sprite
+        const hybridWithAssets: BasemapLayerBundle = {
+            ...makeRasterBasemap('sat-hybrid', '#0b1120', [
+                {
+                    id: 'mv-base-hybrid-places',
+                    type: 'symbol',
+                    source: 'src-sat-hybrid',
+                },
+            ]),
+            isHybrid: true,
+            glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
+            sprite: 'https://tiles.openfreemap.org/sprites/ofm_f384/ofm',
+        };
+        engine.setBasemap(hybridWithAssets);
+
+        expect(h0.setStyleCalls).toHaveLength(0);
+        expect(h0.setGlyphsCalls).toEqual([
+            'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
+        ]);
+        expect(h0.addSpriteCalls).toEqual([
+            {
+                id: BASEMAP_SPRITE_ID,
+                url: 'https://tiles.openfreemap.org/sprites/ofm_f384/ofm',
+            },
+        ]);
+        // Runtime SpriteAtlas SDF images remain intact
+        expect(h0.images.has(SDF_SPRITE_IDS.PIN_CIRCLE)).toBe(true);
+
+        // Swap to another persistent bundle with array sprite + local glyphs
+        const multiSpriteBundle: BasemapLayerBundle = {
+            ...makeRasterBasemap('custom-hybrid', '#0f172a'),
+            glyphs: 'mv-asset://fonts/r1/{fontstack}/{range}.pbf',
+            sprite: [
+                { id: 'shields', url: 'https://example.test/shields' },
+                { id: 'poi', url: 'https://example.test/poi' },
+            ],
+        };
+        engine.setBasemap(multiSpriteBundle);
+        expect(h0.setStyleCalls).toHaveLength(0);
+        expect(h0.setGlyphsCalls).toEqual([
+            'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
+            'mv-asset://fonts/r1/{fontstack}/{range}.pbf',
+        ]);
+        expect(h0.removeSpriteCalls).toEqual([BASEMAP_SPRITE_ID]);
+        expect(h0.addSpriteCalls.slice(1)).toEqual([
+            { id: 'shields', url: 'https://example.test/shields' },
+            { id: 'poi', url: 'https://example.test/poi' },
+        ]);
+
+        // Evict & rehydrate -> initial style preserves currentBasemap glyphs and sprite array
+        engine.evictWebGL(false);
+        engine.mountWebGL();
+        const rehydratedStyle = harnesses[1].options
+            .style as StyleSpecification;
+        expect(rehydratedStyle.glyphs).toBe(
+            'mv-asset://fonts/r1/{fontstack}/{range}.pbf',
+        );
+        expect(rehydratedStyle.sprite).toEqual([
+            { id: 'shields', url: 'https://example.test/shields' },
+            { id: 'poi', url: 'https://example.test/poi' },
+        ]);
+
+        // Swap back to plain raster without glyphs/sprites -> clears glyphs to null & removes basemap sprites
+        engine.setBasemap(makeRasterBasemap('plain-2', '#e2e8f0'));
+        expect(harnesses[1].setStyleCalls).toHaveLength(0);
+        expect(harnesses[1].setGlyphsCalls).toEqual([null]);
+        expect(harnesses[1].removeSpriteCalls).toEqual(['shields', 'poi']);
+        expect(harnesses[1].images.has(SDF_SPRITE_IDS.PIN_CIRCLE)).toBe(true);
+
+        // Full-style bundle with pre-fetched resolvedStyle passes object (not URL string) to setStyle
+        const preFetchedStyle: StyleSpecification = {
+            version: 8,
+            glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
+            sprite: 'https://tiles.openfreemap.org/sprites/ofm_f384/ofm',
+            sources: {},
+            layers: [{ id: 'bg', type: 'background' }],
+        };
+        engine.setBasemap({
+            mode: 'full-style',
+            remoteStyleUrl: 'https://tiles.openfreemap.org/styles/bright',
+            resolvedStyle: preFetchedStyle,
+            sources: {},
+            layers: [],
+            backgroundColor: '#ffffff',
+        });
+        expect(harnesses[1].setStyleCalls).toEqual([preFetchedStyle]);
+
+        engine.destroy();
+    });
+
+    it('falls back to setStyle when persistent array sprite cannot be synced via addSprite/removeSprite', () => {
+        const pool = new WebGLContextPool({ maxActiveContexts: 2 });
+        let harness!: MockMapHarness;
+        const engine = new MapEngine({
+            container: makeContainer(),
+            initialBasemap: makeRasterBasemap('plain', '#ffffff'),
+            pool,
+            mapFactory: (opts) => {
+                harness = createMockMapHarness(opts);
+                // Simulate runtime lacking addSprite/removeSprite
+                delete harness.instance.addSprite;
+                delete harness.instance.removeSprite;
+                return harness.instance;
+            },
+        });
+
+        engine.setBasemap({
+            ...makeRasterBasemap('arr-sprite', '#111827'),
+            sprite: [{ id: 'custom', url: 'https://example.test/custom' }],
+        });
+        expect(harness.setStyleCalls).toHaveLength(1);
+        const applied = harness.setStyleCalls[0] as StyleSpecification;
+        expect(applied.sprite).toEqual([
+            { id: 'custom', url: 'https://example.test/custom' },
+        ]);
+
+        engine.destroy();
+    });
+
+    it('does not dim non-hybrid raster basemaps via setHybridOverlayOpacity and preserves animated fitBounds target until moveend', () => {
+        const pool = new WebGLContextPool({ maxActiveContexts: 2 });
+        let harness!: MockMapHarness;
+        const engine = new MapEngine({
+            container: makeContainer(),
+            center: [0, 0],
+            zoom: 5,
+            initialBasemap: makeRasterBasemap('plain-osm', '#ffffff'),
+            pool,
+            mapFactory: (opts) => {
+                harness = createMockMapHarness(opts);
+                // Override fitBounds to simulate real MapLibre animated behavior where
+                // getCenter()/getZoom() remain at pre-animation camera until moveend fires
+                harness.instance.fitBounds = vi.fn(
+                    (
+                        bounds: [[number, number], [number, number]],
+                        fitOpts?: any,
+                    ) => {
+                        harness.fitBoundsCalls.push({ bounds, opts: fitOpts });
+                    },
+                );
+                return harness.instance;
+            },
+        });
+
+        // P1-5: non-hybrid raster basemap must ignore setHybridOverlayOpacity
+        engine.setHybridOverlayOpacity(0.25);
+        expect(
+            harness.paintProps.get('layer-plain-osm')?.get('raster-opacity'),
+        ).toBeUndefined();
+
+        // P2-9a: animated fitBounds must NOT synchronously snapshot pre-animation camera
+        const getCenterSpy = vi.spyOn(harness.instance, 'getCenter');
+        const targetBounds = new GeoLatLngBounds(
+            new GeoLatLng(-27.0, 28.5),
+            new GeoLatLng(-26.0, 29.5),
+        );
+        engine.fitBounds(targetBounds, { animate: true, duration: 600 });
+        expect(harness.fitBoundsCalls).toHaveLength(1);
+        expect(harness.fitBoundsCalls[0].opts.animate).toBe(true);
+        expect(getCenterSpy).not.toHaveBeenCalled();
+
+        // Zero-duration fitBounds DOES snapshot immediately
+        engine.fitBounds(targetBounds, { animate: false, duration: 0 });
+        expect(getCenterSpy).toHaveBeenCalledTimes(1);
+
+        // Dynamic setOfflineOnly toggles live transformRequest without remounting WebGL
+        const tr = harness.options.transformRequest!;
+        const tileResource = 'Tile' as ResourceType;
+        expect(tr('https://example.test/tile.png', tileResource)).toEqual({
+            url: 'https://example.test/tile.png',
+        });
+        engine.setOfflineOnly(true);
+        expect(engine.isOfflineOnly()).toBe(true);
+        expect(() => tr('https://example.test/tile.png', tileResource)).toThrow(
+            /Offline Guard/i,
+        );
+        expect(tr('pmtiles://opfs://site.pmtiles', tileResource)).toEqual({
+            url: 'pmtiles://opfs://site.pmtiles',
+        });
+        engine.setOfflineOnly(false);
+        expect(engine.isOfflineOnly()).toBe(false);
+        expect(tr('https://example.test/tile.png', tileResource)).toEqual({
+            url: 'https://example.test/tile.png',
+        });
 
         engine.destroy();
     });
@@ -1401,9 +1632,11 @@ describe('ProceduralHatchLayer & triangulatePolygonWithHoles (Technique #3)', ()
         for (let cycle = 0; cycle < 25; cycle++) {
             layer.onAdd(mockMap, ctx.gl);
             expect(layer.isSupported()).toBe(true);
-            expect(layer.getBatchCount()).toBe(2);
+            // P1-1: onAdd() must NOT mutate VBO/IBO/VAO bindings before render()
+            expect(layer.getBatchCount()).toBe(0);
 
             layer.render(ctx.gl, renderInput);
+            expect(layer.getBatchCount()).toBe(2);
 
             layer.onRemove(mockMap, ctx.gl);
             const stats = ctx.getStats();
@@ -1425,5 +1658,181 @@ describe('ProceduralHatchLayer & triangulatePolygonWithHoles (Technique #3)', ()
         ).not.toThrow();
         expect(plainCtx.getStats().drawCalls).toBe(0);
         fallbackLayer.onRemove(mockMap, plainCtx.gl);
+    });
+
+    it('never mutates WebGL buffer/VAO bindings outside render() or onRemove(), uses Float64 batch-origin translation, and guards WebGL1 Uint16 overflow', () => {
+        const ctx = createMockWebGLContext('webgl2');
+        const mockMap = {
+            triggerRepaint: vi.fn(),
+            getPixelRatio: () => 2,
+        } as unknown as MapLibreMap;
+
+        const layer = new ProceduralHatchLayer('precision-hatch');
+        layer.onAdd(mockMap, ctx.gl);
+
+        // Zero VBO/VAO mutations during onAdd, setPolygons, or clear
+        expect(ctx.gl.createBuffer).not.toHaveBeenCalled();
+        expect(ctx.gl.bindBuffer).not.toHaveBeenCalled();
+        expect(ctx.gl.bufferData).not.toHaveBeenCalled();
+        expect(ctx.gl.createVertexArray).not.toHaveBeenCalled();
+        expect(ctx.gl.bindVertexArray).not.toHaveBeenCalled();
+
+        // Small zoom-22 polygon near Secunda (~10 meters across)
+        layer.setPolygons([
+            {
+                rings: [
+                    [
+                        [29.205, -26.516],
+                        [29.2051, -26.516],
+                        [29.2051, -26.5161],
+                        [29.205, -26.5161],
+                        [29.205, -26.516],
+                    ],
+                ],
+                pattern: 'diagonal-ne',
+                color: '#ef4444',
+                spacing: 10,
+                opacity: 0.6,
+            },
+        ]);
+        expect(ctx.gl.createBuffer).not.toHaveBeenCalled();
+        expect(ctx.gl.bindBuffer).not.toHaveBeenCalled();
+        expect(ctx.gl.bindVertexArray).not.toHaveBeenCalled();
+        expect(mockMap.triggerRepaint).toHaveBeenCalled();
+
+        // Render with a zoom-22 scale matrix in Float64
+        const scale = 2 ** 22 * 512;
+        const projMatrix = new Float64Array([
+            scale,
+            0,
+            0,
+            0,
+            0,
+            scale,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            -scale * 0.581125,
+            -scale * 0.576444,
+            0,
+            1,
+        ]);
+        const renderInput = {
+            defaultProjectionData: { mainMatrix: projMatrix },
+        } as unknown as CustomRenderMethodInput;
+
+        layer.render(ctx.gl, renderInput);
+        expect(layer.getBatchCount()).toBe(1);
+
+        // Uploaded VBO vertices must be small relative deltas centered near (0, 0)
+        const vboUploadCall = (
+            ctx.gl.bufferData as ReturnType<typeof vi.fn>
+        ).mock.calls.find((call) => call[0] === ctx.gl.ARRAY_BUFFER);
+        expect(vboUploadCall).toBeDefined();
+        const uploadedVerts = vboUploadCall![1] as Float32Array;
+        expect(uploadedVerts).toBeInstanceOf(Float32Array);
+        for (let i = 0; i < uploadedVerts.length; i++) {
+            expect(Math.abs(uploadedVerts[i])).toBeLessThan(1e-5);
+        }
+
+        // Uploaded u_matrix column 3 must reflect Float64 pre-translation by batch centroid
+        const matCall = (
+            ctx.gl.uniformMatrix4fv as ReturnType<typeof vi.fn>
+        ).mock.calls.at(-1);
+        expect(matCall).toBeDefined();
+        const uploadedMat = matCall![2] as Float32Array;
+        // Translation cancels large world offset in Float64 so |tx|, |ty| are bounded (not ~1e9!)
+        expect(Math.abs(uploadedMat[12])).toBeLessThan(1e6);
+        expect(Math.abs(uploadedMat[13])).toBeLessThan(1e6);
+
+        // clear() must defer buffer disposal until next render()
+        const deleteBufBeforeClear = (
+            ctx.gl.deleteBuffer as ReturnType<typeof vi.fn>
+        ).mock.calls.length;
+        layer.clear();
+        expect(
+            (ctx.gl.deleteBuffer as ReturnType<typeof vi.fn>).mock.calls.length,
+        ).toBe(deleteBufBeforeClear);
+
+        layer.render(ctx.gl, renderInput);
+        expect(layer.getBatchCount()).toBe(0);
+        expect(ctx.getStats().liveBuffers).toBe(0);
+        expect(ctx.getStats().liveVaos).toBe(0);
+
+        layer.onRemove(mockMap, ctx.gl);
+
+        // WebGL1 Uint16 overflow guard (without OES_element_index_uint)
+        const webgl1NoUint = createMockWebGLContext('webgl1-deriv');
+        (
+            webgl1NoUint.gl.getExtension as ReturnType<typeof vi.fn>
+        ).mockImplementation((name: string) =>
+            name === 'OES_standard_derivatives' ? {} : null,
+        );
+        const overflowLayer = new ProceduralHatchLayer('uint16-guard', {
+            maxUint16Vertices: 6,
+        });
+        overflowLayer.onAdd(mockMap, webgl1NoUint.gl);
+        expect(overflowLayer.isSupported()).toBe(true);
+
+        // 8-vertex octagon exceeds maxUint16Vertices (6) -> skipped cleanly, overflowed = true
+        const octagon: [number, number][] = [];
+        for (let i = 0; i < 8; i++) {
+            const a = (i * Math.PI * 2) / 8;
+            octagon.push([
+                29.2 + Math.cos(a) * 0.01,
+                -26.5 + Math.sin(a) * 0.01,
+            ]);
+        }
+        octagon.push(octagon[0]);
+        overflowLayer.setPolygons([
+            {
+                rings: [octagon],
+                pattern: 'crosshatch',
+                color: '#dc2626',
+            },
+        ]);
+        overflowLayer.render(webgl1NoUint.gl, renderInput);
+        expect(overflowLayer.hasOverflowed()).toBe(true);
+        expect(overflowLayer.getBatchCount()).toBe(0);
+        expect(webgl1NoUint.getStats().drawCalls).toBe(0);
+
+        // Two 4-vertex squares fit individually (4 <= 6) and split into 2 batches without overflow
+        overflowLayer.setPolygons([
+            {
+                rings: [
+                    [
+                        [29.1, -26.5],
+                        [29.11, -26.5],
+                        [29.11, -26.49],
+                        [29.1, -26.49],
+                        [29.1, -26.5],
+                    ],
+                ],
+                pattern: 'crosshatch',
+                color: '#dc2626',
+            },
+            {
+                rings: [
+                    [
+                        [29.2, -26.5],
+                        [29.21, -26.5],
+                        [29.21, -26.49],
+                        [29.2, -26.49],
+                        [29.2, -26.5],
+                    ],
+                ],
+                pattern: 'crosshatch',
+                color: '#dc2626',
+            },
+        ]);
+        overflowLayer.render(webgl1NoUint.gl, renderInput);
+        expect(overflowLayer.hasOverflowed()).toBe(false);
+        expect(overflowLayer.getBatchCount()).toBe(2);
+        expect(webgl1NoUint.getStats().drawCalls).toBe(2);
+
+        overflowLayer.onRemove(mockMap, webgl1NoUint.gl);
     });
 });
