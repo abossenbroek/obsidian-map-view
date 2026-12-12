@@ -127,6 +127,8 @@ export type PluginSettings = {
     offlineMaxStorageGb: number;
     loadLayersAhead: boolean;
     handleGeoJsonCodeBlocks: boolean;
+    /** Vault folder or path patterns skipped when loading GeoJSON/GPX/KML/TCX layers (default `[]`). */
+    excludedGeoJsonPaths: string[];
     /** One-shot migration guard indicating legacy CartoDB tile sources have already been migrated. */
     migratedFromCarto?: boolean;
     /** One-shot migration guard indicating built-in FOSS vector and 5-style presets have been appended. */
@@ -614,6 +616,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
     offlineMaxStorageGb: 2,
     loadLayersAhead: true,
     handleGeoJsonCodeBlocks: true,
+    excludedGeoJsonPaths: [],
     migratedFromCarto: false,
     vectorPresetsMigrated: false,
     showNotePinDropButton: true,
@@ -1287,6 +1290,245 @@ export function convertMarkerIconRulesToDisplayRules(
     return changed;
 }
 
+/**
+ * Normalize a vault-relative file path or exclusion pattern to forward slashes,
+ * collapsing repeated separators and stripping leading `./` or `/`.
+ *
+ * @param raw Raw file path or pattern string.
+ * @returns Normalized slash-delimited string.
+ */
+function normalizeVaultPathForExclusion(raw: string): string {
+    return raw
+        .trim()
+        .replace(/\\/g, '/')
+        .replace(/\/{2,}/g, '/')
+        .replace(/^(?:\.\/|\/)+/, '');
+}
+
+/**
+ * Bounded two-pointer glob matcher supporting `*` (zero or more chars) and `?`
+ * (exactly one char) in linear time without regex backtracking.
+ *
+ * @param text Candidate lowercase string (path or path segment).
+ * @param pattern Lowercase glob pattern containing `*` and/or `?`.
+ * @returns `true` if `pattern` matches the entire `text`.
+ */
+function matchGlobAnchored(text: string, pattern: string): boolean {
+    let ti = 0;
+    let pi = 0;
+    let starIdx = -1;
+    let matchIdx = 0;
+
+    while (ti < text.length) {
+        if (
+            pi < pattern.length &&
+            (pattern[pi] === '?' || pattern[pi] === text[ti])
+        ) {
+            ti++;
+            pi++;
+        } else if (pi < pattern.length && pattern[pi] === '*') {
+            starIdx = pi;
+            matchIdx = ti;
+            pi++;
+        } else if (starIdx !== -1) {
+            pi = starIdx + 1;
+            matchIdx++;
+            ti = matchIdx;
+        } else {
+            return false;
+        }
+    }
+
+    while (pi < pattern.length && pattern[pi] === '*') {
+        pi++;
+    }
+    return pi === pattern.length;
+}
+
+/**
+ * Polynomial $O(S \cdot P)$ dynamic-programming path-segment glob matcher supporting
+ * `**` (zero or more path segments), `*` (zero or more non-slash chars within a segment),
+ * and `?` (exactly one non-slash char within a segment) with zero exponential backtracking.
+ *
+ * @param pathSegments Lowercase vault-relative path split on `/`.
+ * @param patternSegments Lowercase glob pattern split on `/`.
+ * @returns `true` if `patternSegments` matches `pathSegments`.
+ */
+function matchPathSegmentsGlob(
+    pathSegments: string[],
+    patternSegments: string[],
+): boolean {
+    const m = patternSegments.length;
+    let dp = new Uint8Array(m + 1);
+    dp[0] = 1;
+    for (let j = 0; j < m; j++) {
+        if (isDoubleStarSegment(patternSegments[j]) && dp[j]) {
+            dp[j + 1] = 1;
+        }
+    }
+
+    let next = new Uint8Array(m + 1);
+    for (let i = 0; i < pathSegments.length; i++) {
+        const seg = pathSegments[i];
+        next.fill(0);
+        for (let j = 0; j < m; j++) {
+            const pat = patternSegments[j];
+            if (isDoubleStarSegment(pat)) {
+                if (dp[j] || dp[j + 1] || next[j]) {
+                    next[j + 1] = 1;
+                }
+            } else if (dp[j] && matchGlobAnchored(seg, pat)) {
+                next[j + 1] = 1;
+            }
+        }
+        const swap = dp;
+        dp = next;
+        next = swap;
+    }
+
+    return dp[m] === 1;
+}
+
+/**
+ * Check whether a glob path segment consists solely of two or more `*` wildcards (`**`).
+ * @param segment Normalized path pattern segment.
+ * @returns `true` if the segment acts as a multi-segment `**` wildcard.
+ */
+function isDoubleStarSegment(segment: string): boolean {
+    if (segment.length < 2) return false;
+    for (let i = 0; i < segment.length; i++) {
+        if (segment[i] !== '*') return false;
+    }
+    return true;
+}
+
+/**
+ * Determine whether `filePath` matches any configured GeoJSON exclusion pattern.
+ *
+ * Normalizes Windows backslashes (`\`) to `/` and matches case-insensitively with
+ * segment-aware semantics:
+ * - Glob patterns containing `*` or `?` are evaluated before literal directory rules:
+ *   - Trailing-slash glob directories without internal `/` (e.g. `'draft_*\/'`, `'202?/'`)
+ *     match against any directory segment (`segments.slice(0, -1)`).
+ *   - Trailing-slash multi-segment glob directories (e.g. `'**\/_sources/'`, `'*\/raw/'`)
+ *     match any file nested beneath a matching directory, with `**\/` matching zero or more
+ *     leading/intermediate segments.
+ *   - Multi-segment path globs (e.g. `'**\/_sources/*.geojson'`, `'research/*\/*.geojson'`)
+ *     use polynomial segment-level DP matching where `**` matches zero or more segments.
+ *   - Single-segment globs (e.g. `'*_raw.geojson'`) match against any path segment.
+ * - Literal directory patterns ending in `/` (e.g. `'_sources/'`) match on path-segment boundaries
+ *   so `'_sources/'` matches `'1. Projects/.../_sources/gee/file.geojson'` without matching
+ *   `'my_sources/file.geojson'`.
+ * - Plain multi-segment patterns without wildcards (e.g. `'4. Archive/raw_dump.geojson'` or
+ *   `'research/_sources'`) match exact paths or slash-delimited prefixes/subpaths.
+ * - Plain single-segment patterns without wildcards (e.g. `'_sources'` or `'dump.geojson'`)
+ *   match exact path segments rather than arbitrary substrings (so `'a'` does not exclude
+ *   unrelated paths like `'Secunda/map.geojson'`).
+ *
+ * @param filePath Vault-relative path to evaluate (e.g. `TFile.path`).
+ * @param patterns Optional array of exclusion patterns (`undefined` or `[]` excludes nothing).
+ * @returns `true` if `filePath` matches at least one non-empty pattern; otherwise `false`.
+ */
+export function isPathExcludedByPatterns(
+    filePath: string,
+    patterns?: string[],
+): boolean {
+    if (!filePath || !Array.isArray(patterns) || patterns.length === 0) {
+        return false;
+    }
+    const normPath = normalizeVaultPathForExclusion(filePath).toLowerCase();
+    if (!normPath) return false;
+    const segments = normPath.split('/');
+
+    for (const rawPattern of patterns) {
+        if (typeof rawPattern !== 'string') continue;
+        const normPattern =
+            normalizeVaultPathForExclusion(rawPattern).toLowerCase();
+        if (!normPattern) continue;
+
+        const hasGlob = normPattern.includes('*') || normPattern.includes('?');
+        const endsWithSlash = normPattern.endsWith('/');
+
+        if (hasGlob) {
+            if (endsWithSlash) {
+                const dirGlob = normPattern.slice(0, -1);
+                if (!dirGlob) continue;
+                if (!dirGlob.includes('/')) {
+                    if (
+                        segments
+                            .slice(0, -1)
+                            .some((seg) => matchGlobAnchored(seg, dirGlob))
+                    ) {
+                        return true;
+                    }
+                } else if (
+                    matchPathSegmentsGlob(segments, [
+                        ...dirGlob.split('/'),
+                        '*',
+                        '**',
+                    ])
+                ) {
+                    return true;
+                }
+                continue;
+            }
+
+            if (normPattern.includes('/')) {
+                if (matchPathSegmentsGlob(segments, normPattern.split('/'))) {
+                    return true;
+                }
+            } else if (
+                segments.some((seg) => matchGlobAnchored(seg, normPattern))
+            ) {
+                return true;
+            }
+            continue;
+        }
+
+        if (endsWithSlash) {
+            if (
+                normPath.startsWith(normPattern) ||
+                normPath.includes('/' + normPattern)
+            ) {
+                return true;
+            }
+            continue;
+        }
+
+        if (normPattern.includes('/')) {
+            if (
+                normPath === normPattern ||
+                normPath.startsWith(normPattern + '/') ||
+                normPath.includes('/' + normPattern + '/') ||
+                normPath.endsWith('/' + normPattern)
+            ) {
+                return true;
+            }
+        } else if (segments.includes(normPattern)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Backfill `settings.excludedGeoJsonPaths` with `DEFAULT_SETTINGS.excludedGeoJsonPaths`
+ * (`[]`) when the field is missing (`undefined` / non-array), while strictly preserving
+ * any explicit array configured by the user.
+ *
+ * @param settings Plugin settings object mutated in-place.
+ * @returns `true` if `excludedGeoJsonPaths` was missing and backfilled; `false` otherwise.
+ */
+export function ensureExcludedGeoJsonPaths(settings: PluginSettings): boolean {
+    if (!Array.isArray(settings.excludedGeoJsonPaths)) {
+        settings.excludedGeoJsonPaths = [
+            ...DEFAULT_SETTINGS.excludedGeoJsonPaths,
+        ];
+        return true;
+    }
+    return false;
+}
+
 /*
  * The more Map View evolves, fields get added to the MapState class, leading to old saved states having
  * missing fields.
@@ -1392,6 +1634,10 @@ export async function convertLegacySettings(
         new Notice(
             'Map View: legacy marker icon rules were converted to the new "display rules" format.',
         );
+    }
+
+    if (ensureExcludedGeoJsonPaths(settings)) {
+        changed = true;
     }
 
     completePartialSavedStates(settings);

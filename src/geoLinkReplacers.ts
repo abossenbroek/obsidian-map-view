@@ -181,13 +181,16 @@ export function getLinkReplaceEditorPlugin(mapViewPlugin: MapViewPlugin) {
                     }
                 }
                 // Now do the same for the document front matter -- convert it into a link
-                let frontMatterMatch = text.match(regex.FRONT_MATTER_LOCATION);
-                if (!frontMatterMatch)
-                    frontMatterMatch = text.match(
+                const frontMatterBlock = regex.extractFrontMatterBlock(text);
+                let frontMatterMatch = frontMatterBlock
+                    ? frontMatterBlock.match(regex.FRONT_MATTER_LOCATION)
+                    : null;
+                if (frontMatterBlock && !frontMatterMatch)
+                    frontMatterMatch = frontMatterBlock.match(
                         regex.FRONT_MATTER_LOCATION_V2,
                     );
-                if (!frontMatterMatch)
-                    frontMatterMatch = text.match(
+                if (frontMatterBlock && !frontMatterMatch)
+                    frontMatterMatch = frontMatterBlock.match(
                         regex.FRONT_MATTER_LOCATION_V3,
                     );
                 if (frontMatterMatch) {

@@ -100,22 +100,45 @@ export class FileMarker extends BaseGeoLayer {
      * Remove all logical edges incident to this marker symmetrically from both endpoints,
      * detach their Leaflet polylines from the map, and remove them from `listToRemoveFrom`.
      *
+     * Uses standard JS array removal (no Obsidian `Array.prototype.remove` dependency) and
+     * single-pass polyline filtering when multiple edges are removed at once.
+     *
      * Because `FileMarker` instances are plugin-global while open map views may apply different
      * filters, edges and polylines are rebuilt per filtered view.
      * @param listToRemoveFrom Container polyline tracking array from which detached polylines are removed in place.
      */
     removeEdges(listToRemoveFrom: leaflet.Polyline[]) {
-        for (const edge of this._edges) {
+        if (this._edges.length === 0) return;
+        let removedPolylines: Set<leaflet.Polyline> | null = null;
+        for (let i = 0; i < this._edges.length; i++) {
+            const edge = this._edges[i];
             // Make sure the 2nd marker of the edge doesn't keep holding the edge
-            if (edge.marker1 != this) edge.marker1._edges.remove(edge);
-            if (edge.marker2 != this) edge.marker2._edges.remove(edge);
-            // Remove the polyline from the container's polylines map
-            if (edge.polyline) listToRemoveFrom.remove(edge.polyline);
-            // Remove the polyline of the edge
-            edge.polyline?.remove();
-            edge.polyline = null;
+            if (edge.marker1 !== this) {
+                const idx = edge.marker1._edges.indexOf(edge);
+                if (idx !== -1) edge.marker1._edges.splice(idx, 1);
+            }
+            if (edge.marker2 !== this) {
+                const idx = edge.marker2._edges.indexOf(edge);
+                if (idx !== -1) edge.marker2._edges.splice(idx, 1);
+            }
+            if (edge.polyline) {
+                if (!removedPolylines) removedPolylines = new Set();
+                removedPolylines.add(edge.polyline);
+                edge.polyline.remove();
+                edge.polyline = null;
+            }
         }
         this._edges.length = 0;
+        if (removedPolylines && listToRemoveFrom.length > 0) {
+            let writeIdx = 0;
+            for (let i = 0; i < listToRemoveFrom.length; i++) {
+                const poly = listToRemoveFrom[i];
+                if (!removedPolylines.has(poly)) {
+                    listToRemoveFrom[writeIdx++] = poly;
+                }
+            }
+            listToRemoveFrom.length = writeIdx;
+        }
     }
 
     /**
@@ -484,25 +507,60 @@ export function addEdgesToMarkers(
 ) {
     if (!showLinks) return;
 
-    // The given list of markers above resides in some set of files, and we want to transverse just these files and figure out the
-    // links between them.
-    // Step 1: build a map of the markers we received with the files they belong to.
-    // (along the way we clear the edges from the markers, rebuilding them soon)
-    // Note: the map between layers and files already exists, in LayerCache. However what we want here is a map that includes
-    // *only the markers we just received*. It might be a filtered, much smaller group than all the markers in the system.
+    // Step 1: build a map of the markers we received with the files they belong to,
+    // and batch-clear all pre-existing edges/polylines in O(V + E) instead of O(E^2).
     const filesWithMarkersMap: Map<string, FileWithMarkers> = new Map();
+    const clearingSet = new Set<FileMarker>();
     for (const marker of markers) {
         if (marker instanceof FileMarker) {
+            clearingSet.add(marker);
             const path = marker.file.path;
-            if (!filesWithMarkersMap.has(path)) {
-                filesWithMarkersMap.set(path, {
-                    file: marker.file,
-                    markers: [],
-                });
+            let bucket = filesWithMarkersMap.get(path);
+            if (!bucket) {
+                bucket = { file: marker.file, markers: [] };
+                filesWithMarkersMap.set(path, bucket);
             }
-            marker.removeEdges(allPolylines);
-            filesWithMarkersMap.get(path).markers.push(marker);
+            bucket.markers.push(marker);
         }
+    }
+    const removedPolylines = new Set<leaflet.Polyline>();
+    const externalPeersToPrune = new Set<FileMarker>();
+    for (const marker of clearingSet) {
+        for (let i = 0; i < marker.edges.length; i++) {
+            const edge = marker.edges[i];
+            if (edge.polyline) {
+                removedPolylines.add(edge.polyline);
+                edge.polyline.remove();
+                edge.polyline = null;
+            }
+            if (edge.marker1 !== marker && !clearingSet.has(edge.marker1)) {
+                externalPeersToPrune.add(edge.marker1);
+            }
+            if (edge.marker2 !== marker && !clearingSet.has(edge.marker2)) {
+                externalPeersToPrune.add(edge.marker2);
+            }
+        }
+        marker.edges.length = 0;
+    }
+    for (const peer of externalPeersToPrune) {
+        let writeIdx = 0;
+        for (let i = 0; i < peer.edges.length; i++) {
+            const e = peer.edges[i];
+            if (!clearingSet.has(e.marker1) && !clearingSet.has(e.marker2)) {
+                peer.edges[writeIdx++] = e;
+            }
+        }
+        peer.edges.length = writeIdx;
+    }
+    if (removedPolylines.size > 0 && allPolylines.length > 0) {
+        let writeIdx = 0;
+        for (let i = 0; i < allPolylines.length; i++) {
+            const poly = allPolylines[i];
+            if (!removedPolylines.has(poly)) {
+                allPolylines[writeIdx++] = poly;
+            }
+        }
+        allPolylines.length = writeIdx;
     }
     // Step 2: add edges between markers of linked files, keeping a map of visited notes to avoid cycles.
     const nodesSeen: Set<string> = new Set();

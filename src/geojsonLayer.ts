@@ -28,7 +28,8 @@ import {
 } from 'src/cartography/geojsonStyleResolver';
 import type MapViewPlugin from 'src/main';
 import * as regex from 'src/regex';
-import { type PluginSettings } from 'src/settings';
+import { isPathExcludedByPatterns, type PluginSettings } from 'src/settings';
+export { isPathExcludedByPatterns };
 import {
     appendToNoteAtHeadingOrEnd,
     djb2Hash,
@@ -192,8 +193,10 @@ export class GeoJsonFeatureHandle extends BaseGeoLayer {
     public header: string;
     /** Resolved description text for this feature (`desc` → `description`). */
     public description: string;
-    /** Representative WGS84 coordinate for copy-coords and Google Maps actions. */
-    public location: leaflet.LatLng | null;
+    /** Representative WGS84 coordinate for copy-coords and Google Maps actions (lazily resolved when deferred). */
+    private _location: leaflet.LatLng | null = null;
+    private _locationResolved = false;
+    private _locationResolver: (() => leaflet.LatLng | null) | null = null;
     /** Optional epistemic/evidence tier badge (e.g. `'[EVIDENCE]'`, `'[INFERENCE]'`, `'[GAP]'`). */
     public evidenceTier: string;
     /** Optional unmodeled metrology/fieldwork residue note (`properties.unmodeled_residue`). */
@@ -208,14 +211,14 @@ export class GeoJsonFeatureHandle extends BaseGeoLayer {
      * @param parentLayer Owning `GeoJsonLayer`.
      * @param feature Specific GeoJSON `Feature` bound to the sub-layer.
      * @param featureIndex Zero-based index of `feature` within the parent collection.
-     * @param location Representative geographic anchor coordinate, or `null` if unavailable.
+     * @param location Representative geographic anchor coordinate, a lazy resolver callback, or `null` if unavailable.
      * @param resolvedStyle Optional resolved cartographic style for the feature.
      */
     constructor(
         parentLayer: GeoJsonLayer,
         feature: Feature<Geometry>,
         featureIndex: number,
-        location: leaflet.LatLng | null = null,
+        location: leaflet.LatLng | (() => leaflet.LatLng | null) | null = null,
         resolvedStyle: ResolvedFeatureStyle | null = null,
     ) {
         super(parentLayer.file);
@@ -228,7 +231,15 @@ export class GeoJsonFeatureHandle extends BaseGeoLayer {
         this.fileHeading = parentLayer.fileHeading;
         this.fileBlock = parentLayer.fileBlock;
         this.tags = parentLayer.tags;
-        this.location = location;
+        if (typeof location === 'function') {
+            this._location = null;
+            this._locationResolved = false;
+            this._locationResolver = location;
+        } else {
+            this._location = location;
+            this._locationResolved = true;
+            this._locationResolver = null;
+        }
         this.resolvedStyle = resolvedStyle;
 
         const fallbackTitle =
@@ -248,6 +259,35 @@ export class GeoJsonFeatureHandle extends BaseGeoLayer {
                 : '';
         this.googleMapsUrl = sanitizeGoogleMapsUrl(props.google_maps_url);
         this.generateId();
+    }
+
+    /**
+     * Representative WGS84 coordinate for copy-coords and Google Maps actions.
+     * Evaluates a deferred resolver at most once on first read so dense MultiPolygons
+     * do not pay eager bounds-traversal costs at layer mount time.
+     * @returns Representative `leaflet.LatLng`, or `null` if unavailable.
+     */
+    get location(): leaflet.LatLng | null {
+        if (!this._locationResolved && this._locationResolver) {
+            this._locationResolved = true;
+            try {
+                this._location = this._locationResolver();
+            } catch {
+                this._location = null;
+            }
+            this._locationResolver = null;
+        }
+        return this._location;
+    }
+
+    /**
+     * Override this feature's representative coordinate directly, clearing any pending lazy resolver.
+     * @param value Explicit representative coordinate, or `null` to clear.
+     */
+    set location(value: leaflet.LatLng | null) {
+        this._location = value;
+        this._locationResolved = true;
+        this._locationResolver = null;
     }
 
     /**
@@ -277,6 +317,159 @@ export class GeoJsonFeatureHandle extends BaseGeoLayer {
             other.featureIndex === this.featureIndex
         );
     }
+}
+
+/**
+ * Iteratively extract the first valid finite `[lng, lat]` coordinate from an arbitrary GeoJSON
+ * `Geometry` (including deeply nested `GeometryCollection`s) without risking call-stack overflow
+ * or scanning thousands of vertices.
+ * @param geometry Source GeoJSON geometry to inspect.
+ * @returns First finite `leaflet.LatLng` coordinate, or `null` if none exists.
+ */
+export function extractFirstFiniteGeoJsonCoord(
+    geometry: Geometry | null | undefined,
+): leaflet.LatLng | null {
+    if (!geometry || typeof geometry !== 'object') return null;
+    const geomStack: Geometry[] = [geometry];
+    const visited = new Set<object>();
+    while (geomStack.length > 0) {
+        const g = geomStack.pop();
+        if (!g || typeof g !== 'object' || visited.has(g)) continue;
+        visited.add(g);
+        if (g.type === 'GeometryCollection') {
+            if (Array.isArray(g.geometries)) {
+                for (let i = g.geometries.length - 1; i >= 0; i--) {
+                    const child = g.geometries[i];
+                    if (child && typeof child === 'object') {
+                        geomStack.push(child);
+                    }
+                }
+            }
+            continue;
+        }
+        if (!('coordinates' in g)) continue;
+        const coordStack: unknown[] = [g.coordinates];
+        while (coordStack.length > 0) {
+            const curr = coordStack.pop();
+            if (!Array.isArray(curr) || curr.length === 0) continue;
+            if (
+                typeof curr[0] === 'number' &&
+                typeof curr[1] === 'number' &&
+                Number.isFinite(curr[0]) &&
+                Number.isFinite(curr[1]) &&
+                curr[1] >= -90 &&
+                curr[1] <= 90 &&
+                curr[0] >= -360 &&
+                curr[0] <= 360
+            ) {
+                return leaflet.latLng(curr[1], curr[0]);
+            }
+            for (let i = curr.length - 1; i >= 0; i--) {
+                if (Array.isArray(curr[i])) {
+                    coordStack.push(curr[i]);
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/**
+ * Iteratively verify that a GeoJSON `Geometry` (including arbitrarily deep `GeometryCollection`
+ * trees) contains only recognized RFC 7946 geometry types with non-empty, finite `[lng, lat]`
+ * coordinate tuples so passing the parent feature to `leaflet.geoJSON` can never throw
+ * `Invalid GeoJSON object` or produce `NaN` projections.
+ *
+ * @param geometry Candidate GeoJSON geometry object (or `null`/`undefined`).
+ * @returns `true` if every leaf geometry is a recognized type with finite coordinates and at least one coordinate exists; otherwise `false`.
+ */
+export function hasRenderableFiniteGeometry(
+    geometry: Geometry | null | undefined,
+): boolean {
+    if (!geometry || typeof geometry !== 'object') return false;
+    const stack: unknown[] = [geometry];
+    const visited = new Set<object>();
+    let sawAnyValidCoord = false;
+    const checkPos = (pos: unknown): boolean =>
+        Array.isArray(pos) &&
+        pos.length >= 2 &&
+        typeof pos[0] === 'number' &&
+        typeof pos[1] === 'number' &&
+        Number.isFinite(pos[0]) &&
+        Number.isFinite(pos[1]);
+
+    while (stack.length > 0) {
+        const g = stack.pop();
+        if (!g || typeof g !== 'object') return false;
+        if (visited.has(g)) continue;
+        visited.add(g);
+
+        const geom = g as {
+            type?: unknown;
+            geometries?: unknown;
+            coordinates?: unknown;
+        };
+        if (geom.type === 'GeometryCollection') {
+            if (!Array.isArray(geom.geometries)) return false;
+            const geoms: unknown[] = geom.geometries;
+            for (let i = geoms.length - 1; i >= 0; i--) {
+                const child: unknown = geoms[i];
+                if (!child || typeof child !== 'object') {
+                    return false;
+                }
+                stack.push(child);
+            }
+            continue;
+        }
+        if (!Array.isArray(geom.coordinates)) {
+            return false;
+        }
+        const coords: unknown[] = geom.coordinates;
+
+        if (geom.type === 'Point') {
+            if (!checkPos(coords)) return false;
+            sawAnyValidCoord = true;
+        } else if (geom.type === 'MultiPoint' || geom.type === 'LineString') {
+            if (coords.length === 0) return false;
+            for (let i = 0; i < coords.length; i++) {
+                if (!checkPos(coords[i])) return false;
+            }
+            sawAnyValidCoord = true;
+        } else if (geom.type === 'MultiLineString' || geom.type === 'Polygon') {
+            if (coords.length === 0) return false;
+            for (let r = 0; r < coords.length; r++) {
+                const ring: unknown = coords[r];
+                if (!Array.isArray(ring) || ring.length === 0) {
+                    return false;
+                }
+                for (let i = 0; i < ring.length; i++) {
+                    if (!checkPos(ring[i])) return false;
+                }
+            }
+            sawAnyValidCoord = true;
+        } else if (geom.type === 'MultiPolygon') {
+            if (coords.length === 0) return false;
+            for (let p = 0; p < coords.length; p++) {
+                const poly: unknown = coords[p];
+                if (!Array.isArray(poly) || poly.length === 0) {
+                    return false;
+                }
+                for (let r = 0; r < poly.length; r++) {
+                    const ring: unknown = poly[r];
+                    if (!Array.isArray(ring) || ring.length === 0) {
+                        return false;
+                    }
+                    for (let i = 0; i < ring.length; i++) {
+                        if (!checkPos(ring[i])) return false;
+                    }
+                }
+            }
+            sawAnyValidCoord = true;
+        } else {
+            return false;
+        }
+    }
+    return sawAnyValidCoord;
 }
 
 const fileWriteQueues = new Map<string, Promise<unknown>>();
@@ -655,7 +848,11 @@ export async function buildGeoJsonLayers(
 ): Promise<BaseGeoLayer[]> {
     const layers: BaseGeoLayer[] = [];
     const startTime = settings.debug ? performance.now() : 0;
+    const excludedPaths = settings?.excludedGeoJsonPaths;
     for (const file of files) {
+        if (isPathExcludedByPatterns(file.path, excludedPaths)) {
+            continue;
+        }
         if (file.extension === 'md') {
             const metadata = app.metadataCache.getFileCache(file);
             const frontMatter = metadata?.frontmatter;

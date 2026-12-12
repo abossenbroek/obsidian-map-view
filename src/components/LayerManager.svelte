@@ -1,7 +1,11 @@
 <script lang="ts">
     import { setIcon } from 'obsidian';
     import { onDestroy } from 'svelte';
-    import type { LayerFileSummary } from '../cartography/layerSummary';
+    import {
+        formatVertexCount,
+        HEAVY_LAYER_VERTEX_THRESHOLD,
+        type LayerFileSummary,
+    } from '../cartography/layerSummary';
     import type { MapState } from '../mapState';
 
     let {
@@ -135,6 +139,9 @@
                 {@const fileHidden = isHidden(file.filePath)}
                 {@const opacityPct = getOpacityPercent(file.filePath)}
                 {@const hasSubGroups = file.subGroups.length > 1}
+                {@const vertexCount = file.vertexCount ?? 0}
+                {@const isHeavyLayer =
+                    vertexCount > HEAVY_LAYER_VERTEX_THRESHOLD}
                 <div class="mv-layer-file-card" class:is-hidden={fileHidden}>
                     <div class="mv-layer-file-header">
                         <input
@@ -149,10 +156,18 @@
                         ></span>
                         <span
                             class="mv-layer-file-name"
-                            title={`${file.filePath} (${file.featureCount} features)`}
+                            title={`${file.filePath} (${file.featureCount} features${vertexCount > 0 ? `, ${vertexCount.toLocaleString()} vertices` : ''})`}
                         >
                             {file.displayName}
                         </span>
+                        {#if isHeavyLayer}
+                            <span
+                                class="mv-layer-heavy-badge"
+                                title={`Heavy vector layer: ${vertexCount.toLocaleString()} vertices`}
+                            >
+                                {formatVertexCount(vertexCount)}
+                            </span>
+                        {/if}
                         <span class="mv-layer-count">{file.featureCount}</span>
                         <button
                             type="button"

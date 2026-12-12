@@ -1,10 +1,14 @@
 import type { GeoJSON } from 'geojson';
+import * as leaflet from 'leaflet';
+import { FileMarker } from 'src/fileMarker';
 import {
     buildGeoJsonLayers,
     convertToGeoJson,
     editGeoJson,
     GeoJsonLayer,
+    hasRenderableFiniteGeometry,
 } from 'src/geojsonLayer';
+import { LayerCache } from 'src/layerCache';
 import type MapViewPlugin from 'src/main';
 import type { PluginSettings } from 'src/settings';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -834,5 +838,170 @@ describe('editGeoJson', () => {
         expect(newContent).toContain('"Replaced"');
         // the separator must still be present
         expect(newContent).toContain(separator);
+    });
+});
+
+// ─── excludedGeoJsonPaths filtering in buildGeoJsonLayers & LayerCache ───────
+
+describe('excludedGeoJsonPaths filtering', () => {
+    it('skips excluded folders in buildGeoJsonLayers without reading excluded files from disk', async () => {
+        const excludedFile = makeFile(
+            '1. Projects/Secunda/Research/_sources/raw_dump.geojson',
+        );
+        const curatedFile = makeFile(
+            '1. Projects/Secunda/Research/curated_overlay.geojson',
+        );
+        const { app } = makeApp({
+            fileContent: JSON.stringify(POINT_GEOJSON),
+        });
+        const plugin = makeMockPlugin();
+        const settingsWithExclude = {
+            ...defaultSettings,
+            excludedGeoJsonPaths: ['_sources/'],
+        } as unknown as PluginSettings;
+
+        const layers = await buildGeoJsonLayers(
+            [excludedFile, curatedFile],
+            settingsWithExclude,
+            app,
+            plugin,
+        );
+
+        expect(layers).toHaveLength(1);
+        expect(layers[0].file.path).toBe(curatedFile.path);
+        expect(app.vault.read).toHaveBeenCalledTimes(1);
+        expect(app.vault.read).toHaveBeenCalledWith(curatedFile);
+    });
+
+    it('loads _sources/ files when excludedGeoJsonPaths is explicitly cleared to []', async () => {
+        const rawFile = makeFile('Research/_sources/raw_dump.geojson');
+        const { app } = makeApp({
+            fileContent: JSON.stringify(POINT_GEOJSON),
+        });
+        const plugin = makeMockPlugin();
+        const settingsCleared = {
+            ...defaultSettings,
+            excludedGeoJsonPaths: [],
+        } as unknown as PluginSettings;
+
+        const layers = await buildGeoJsonLayers(
+            [rawFile],
+            settingsCleared,
+            app,
+            plugin,
+        );
+
+        expect(layers).toHaveLength(1);
+        expect(layers[0].file.path).toBe(rawFile.path);
+    });
+
+    it('enforces excludedGeoJsonPaths in LayerCache for GeoJsonLayer without blocking FileMarker', () => {
+        const cache = new LayerCache(undefined, ['_sources/']);
+        const excludedGeo = new GeoJsonLayer(
+            makeFile('1. Projects/Secunda/_sources/raw_cadastre.geojson'),
+        );
+        const curatedGeo = new GeoJsonLayer(
+            makeFile('1. Projects/Secunda/curated.geojson'),
+        );
+        const markerInSources = new FileMarker(
+            makeFile('1. Projects/Secunda/_sources/note.md'),
+            leaflet.latLng(-26.5, 29.1),
+        );
+
+        cache.add(excludedGeo);
+        cache.add(curatedGeo);
+        cache.add(markerInSources);
+
+        expect(cache.get(excludedGeo.id)).toBeUndefined();
+        expect(cache.get(curatedGeo.id)).toBe(curatedGeo);
+        expect(cache.get(markerInSources.id)).toBe(markerInSources);
+
+        // Renaming a curated GeoJSON into _sources/ evicts it from the cache
+        cache.renameFile(
+            curatedGeo.file.path,
+            '1. Projects/Secunda/_sources/curated.geojson',
+        );
+        expect(cache.get(curatedGeo.id)).toBeUndefined();
+
+        // Updating exclusion patterns prunes newly excluded GeoJsonLayers
+        const archiveGeo = new GeoJsonLayer(
+            makeFile('4. Archive/old_track.geojson'),
+        );
+        cache.add(archiveGeo);
+        expect(cache.get(archiveGeo.id)).toBe(archiveGeo);
+        const removed = cache.setExcludedGeoJsonPaths([
+            '_sources/',
+            '4. Archive/',
+        ]);
+        expect(removed).toBe(1);
+        expect(cache.get(archiveGeo.id)).toBeUndefined();
+    });
+
+    it('rejects unknown geometry types and null children inside GeometryCollection without crashing Leaflet', () => {
+        const mixedUnknownCollection = {
+            type: 'GeometryCollection',
+            geometries: [
+                { type: 'Point', coordinates: [29.18, -26.52] },
+                { type: 'UnknownShape', coordinates: [29.19, -26.53] },
+            ],
+        } as unknown as GeoJSON;
+        const mixedNullCollection = {
+            type: 'GeometryCollection',
+            geometries: [{ type: 'Point', coordinates: [29.18, -26.52] }, null],
+        } as unknown as GeoJSON;
+        const bareUnknown = {
+            type: 'Circle',
+            coordinates: [29.18, -26.52],
+        } as unknown as GeoJSON;
+
+        expect(
+            hasRenderableFiniteGeometry(
+                mixedUnknownCollection as unknown as Parameters<
+                    typeof hasRenderableFiniteGeometry
+                >[0],
+            ),
+        ).toBe(false);
+        expect(
+            hasRenderableFiniteGeometry(
+                mixedNullCollection as unknown as Parameters<
+                    typeof hasRenderableFiniteGeometry
+                >[0],
+            ),
+        ).toBe(false);
+        expect(
+            hasRenderableFiniteGeometry(
+                bareUnknown as unknown as Parameters<
+                    typeof hasRenderableFiniteGeometry
+                >[0],
+            ),
+        ).toBe(false);
+
+        const fc = {
+            type: 'FeatureCollection',
+            features: [
+                {
+                    type: 'Feature',
+                    geometry: mixedUnknownCollection,
+                    properties: { name: 'malformed-collection' },
+                },
+                {
+                    type: 'Feature',
+                    geometry: { type: 'Point', coordinates: [29.18, -26.52] },
+                    properties: { name: 'valid-point' },
+                },
+            ],
+        } as unknown as GeoJSON;
+
+        let mountedCount = 0;
+        expect(() => {
+            const gj = leaflet.geoJSON(fc, {
+                filter: (feature) =>
+                    hasRenderableFiniteGeometry(feature?.geometry),
+            });
+            gj.eachLayer(() => {
+                mountedCount++;
+            });
+        }).not.toThrow();
+        expect(mountedCount).toBe(1);
     });
 });

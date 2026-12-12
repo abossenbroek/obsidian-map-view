@@ -7,6 +7,10 @@
 
 import type { Feature, Geometry } from 'geojson';
 import {
+    countGeoJsonVertices,
+    countGeometryVertices,
+} from 'src/cartography/canvasRenderer';
+import {
     type FlowDirection,
     humanizeGroupLabel,
     type MarkerShapeType,
@@ -15,6 +19,35 @@ import {
     resolveFeatureStyle,
 } from 'src/cartography/geojsonStyleResolver';
 import type { GeoJsonLayer } from 'src/geojsonLayer';
+
+export { countGeometryVertices };
+
+const layerVertexCountCache = new WeakMap<
+    GeoJsonLayer,
+    { geojson: unknown; vertexCount: number }
+>();
+
+/**
+ * Retrieve (and cache per `GeoJsonLayer` + `geojson` object reference) the total vertex count
+ * of `layer` using the shared iterative {@link countGeoJsonVertices} walker.
+ * @param layer Source `GeoJsonLayer`.
+ * @returns Cached or freshly computed total vertex count.
+ */
+function getCachedLayerVertexCount(layer: GeoJsonLayer): number {
+    const cached = layerVertexCountCache.get(layer);
+    if (cached && cached.geojson === layer.geojson) {
+        return cached.vertexCount;
+    }
+    const vertexCount = countGeoJsonVertices(layer.geojson);
+    layerVertexCountCache.set(layer, {
+        geojson: layer.geojson,
+        vertexCount,
+    });
+    return vertexCount;
+}
+
+/** Vertex count threshold above which a GeoJSON layer shows a heavy-layer warning badge in Layer Manager. */
+export const HEAVY_LAYER_VERTEX_THRESHOLD = 10_000;
 
 /** Summary of a single semantic sub-group inside a GeoJSON file. */
 export interface LayerSubGroupSummary {
@@ -40,6 +73,8 @@ export interface LayerFileSummary {
     displayName: string;
     /** Total feature count in this file. */
     featureCount: number;
+    /** Total coordinate vertex count across all geometries in this file. */
+    vertexCount: number;
     /** Count of `Point`/`MultiPoint` features in this file. */
     pointCount: number;
     /** Representative accent color for the file row. */
@@ -78,6 +113,25 @@ export interface LegendEntry {
     markerColor: string;
     /** Number of visible features collapsed into this legend row. */
     count: number;
+}
+
+/**
+ * Format a vertex count into a compact warning-pill label (e.g. `100k verts`, `12.5k verts`, `1.2M verts`).
+ *
+ * @param count Total coordinate vertex count.
+ * @returns Compact human-readable vertex summary string.
+ */
+export function formatVertexCount(count: number): string {
+    if (!Number.isFinite(count) || count <= 0) return '0 verts';
+    if (count >= 999_500) {
+        const millions = count / 1_000_000;
+        return `${millions >= 10 ? Math.round(millions) : Number(millions.toFixed(1))}M verts`;
+    }
+    if (count >= 999.5) {
+        const thousands = count / 1_000;
+        return `${thousands >= 10 ? Math.round(thousands) : Number(thousands.toFixed(1))}k verts`;
+    }
+    return `${Math.round(count)} verts`;
 }
 
 /**
@@ -146,6 +200,7 @@ export function buildLayerFileSummaries(
         const baseName = layer.file?.basename ?? layer.file?.name ?? layer.id;
         const groupMap = new Map<string, LayerSubGroupSummary>();
         let pointCount = 0;
+        const vertexCount = getCachedLayerVertexCount(layer);
         let firstColor = '#2563eb';
 
         for (let i = 0; i < features.length; i++) {
@@ -183,6 +238,7 @@ export function buildLayerFileSummaries(
             filePath,
             displayName: baseName,
             featureCount: features.length,
+            vertexCount,
             pointCount,
             accentColor: firstColor,
             subGroups,

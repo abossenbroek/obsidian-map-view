@@ -682,4 +682,47 @@ describe('MapContainer, EmbeddedMap & BaseMapView async close lifecycle guards',
             ),
         ).not.toThrow();
     });
+
+    it('closes open ClusterPickerPopup and hover tooltip when updateMapLayers rebuilds layers', () => {
+        const { container } = makeOpenMapContainer();
+        const viewDiv = attachObsidianDomHelpers(document.createElement('div'));
+        document.body.appendChild(viewDiv);
+
+        const unmountSpy = vi.fn();
+        const keydownCleanupSpy = vi.fn();
+        const pickerOverlay = viewDiv.createDiv('mv-cluster-picker-overlay');
+        const hoverTooltip = viewDiv.createDiv('mv-cluster-hover-tooltip');
+
+        (container as unknown as { _isOpen: boolean })._isOpen = true;
+        container.display.viewDiv = viewDiv;
+        container.display.map = {
+            hasLayer: vi.fn(() => true),
+            removeLayer: vi.fn(),
+        } as unknown as leaflet.Map;
+        container.display.clusterGroup = {
+            addLayers: vi.fn(),
+            removeLayers: vi.fn(),
+            clearLayers: vi.fn(),
+        } as unknown as leaflet.MarkerClusterGroup;
+        container.display.polylines = [];
+        container.display.controls = {
+            refreshLayerSummaries: vi.fn(),
+        } as unknown as typeof container.display.controls;
+        container.display.clusterPickerEl = pickerOverlay;
+        container.display.clusterPickerUnmount = unmountSpy;
+        container.display.clusterPickerKeydownCleanup = keydownCleanupSpy;
+        container.display.clusterHoverTooltip = hoverTooltip;
+
+        // Trigger a cartography/layer rebuild via updateMapLayers
+        container.state = structuredClone(container.defaultState);
+        container.updateMapLayers([]);
+
+        expect(unmountSpy).toHaveBeenCalledTimes(1);
+        expect(keydownCleanupSpy).toHaveBeenCalledTimes(1);
+        expect(container.display.clusterPickerEl).toBeNull();
+        expect(viewDiv.querySelector('.mv-cluster-picker-overlay')).toBeNull();
+        expect(hoverTooltip.classList.contains('mv-hidden')).toBe(true);
+
+        viewDiv.remove();
+    });
 });

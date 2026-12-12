@@ -19,6 +19,7 @@ import { type DisplayRule, type IconBadgeOptions } from 'src/settings';
 export class DisplayRulesCache {
     private displayRuleQueries: Query[] = [];
     private displayRules: DisplayRule[] = [];
+    private defaultRule: DisplayRule | undefined = undefined;
     private app: App;
 
     /**
@@ -42,6 +43,7 @@ export class DisplayRulesCache {
             this.displayRuleQueries.push(query);
         }
         this.displayRules = displayRules;
+        this.defaultRule = displayRules.find((rule) => rule.preset == true);
     }
 
     /**
@@ -50,9 +52,9 @@ export class DisplayRulesCache {
      * @returns A tuple `[iconDetails, pathOptions, badgeOptions]` starting with an empty badge array.
      */
     public getDefaults(): [IconOptions, PathOptions, IconBadgeOptions[]] {
-        const defaultRule = this.displayRules.find(
-            (rule) => rule.preset == true,
-        );
+        const defaultRule =
+            this.defaultRule ??
+            this.displayRules.find((rule) => rule.preset == true);
         const iconDetails: IconOptions = Object.assign(
             {},
             defaultRule.iconDetails as IconOptions,
@@ -78,7 +80,7 @@ export class DisplayRulesCache {
     public runOn(
         layer: BaseGeoLayer,
     ): [IconOptions, PathOptions, IconBadgeOptions[]] {
-        let [iconDetails, pathOptions, badgeOptions] = this.getDefaults();
+        const [iconDetails, pathOptions, badgeOptions] = this.getDefaults();
         if (this.displayRuleQueries.length != this.displayRules.length)
             throw new Error(
                 `Display rules cache is garbled, ${this.displayRuleQueries.length} vs ${this.displayRules.length} rules`,
@@ -89,18 +91,15 @@ export class DisplayRulesCache {
             if (!rule.preset) {
                 const query = this.displayRuleQueries[i];
                 if (query.testLayer(layer)) {
-                    if (rule.iconDetails)
-                        iconDetails = Object.assign(
-                            {},
+                    if (rule.iconDetails) {
+                        Object.assign(
                             iconDetails,
                             rule.iconDetails as IconOptions,
                         );
-                    if (rule.pathOptions)
-                        pathOptions = Object.assign(
-                            {},
-                            pathOptions,
-                            rule.pathOptions,
-                        );
+                    }
+                    if (rule.pathOptions) {
+                        Object.assign(pathOptions, rule.pathOptions);
+                    }
                     // Possible future improvement: allow adding up properties of badges like in icons and paths.
                     if (rule.badgeOptions) badgeOptions.push(rule.badgeOptions);
                 }

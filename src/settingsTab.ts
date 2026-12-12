@@ -67,6 +67,7 @@ import DisplayRules from './components/DisplayRules.svelte';
 export class SettingsTab extends PluginSettingTab {
     plugin: MapViewPlugin;
     private refreshPluginOnHide: boolean = false;
+    private reloadGeoJsonOnHide: boolean = false;
     private debugLogUnsubscribe: (() => void) | null = null;
     private debugLogScheduler: CoalescedScheduler | null = null;
 
@@ -931,6 +932,32 @@ export class SettingsTab extends PluginSettingTab {
                         await this.plugin.saveSettings();
                     });
             });
+        new Setting(containerEl)
+            .setName('Excluded GeoJSON folders/paths')
+            .setDesc(
+                'Folder or path patterns (one per line) to skip when loading GeoJSON, GPX, KML, and TCX layers (e.g. _sources/ or *_raw.geojson). Leave empty to load all.',
+            )
+            .addTextArea((component) => {
+                component
+                    .setPlaceholder('_sources/')
+                    .setValue(
+                        (
+                            this.plugin.settings.excludedGeoJsonPaths ??
+                            DEFAULT_SETTINGS.excludedGeoJsonPaths
+                        ).join('\n'),
+                    )
+                    .onChange(async (value: string) => {
+                        this.plugin.settings.excludedGeoJsonPaths = value
+                            .split(/\r?\n/)
+                            .map((line) => line.trim())
+                            .filter((line) => line.length > 0);
+                        this.reloadGeoJsonOnHide = true;
+                        this.refreshPluginOnHide = true;
+                        await this.plugin.saveSettings();
+                    });
+                component.inputEl.rows = 3;
+                component.inputEl.addClass('mv-setting-textarea-paths');
+            });
 
         new Setting(containerEl).setHeading().setName('Routing');
         new Setting(containerEl)
@@ -1561,7 +1588,14 @@ export class SettingsTab extends PluginSettingTab {
      */
     hide() {
         this.unsubscribeDebugLogs();
+        if (this.reloadGeoJsonOnHide) {
+            this.reloadGeoJsonOnHide = false;
+            this.refreshPluginOnHide = false;
+            void this.plugin.reloadGeoJsonLayers();
+            return;
+        }
         if (this.refreshPluginOnHide) {
+            this.refreshPluginOnHide = false;
             const mapView = this.findMapView();
             if (mapView) void mapView.mapContainer.refreshMap();
         }

@@ -20,6 +20,8 @@ import {
     getIconFromOptions,
     getIconFromRules,
     IconFactory,
+    sanitizeIconHtmlToDocumentFragment,
+    sanitizeImportedNode,
 } from 'src/markerIcons';
 
 describe('checkTagPatternMatch', () => {
@@ -57,6 +59,27 @@ describe('checkTagPatternMatch', () => {
 
     it('returns false for Japanese tag mismatch', () => {
         expect(checkTagPatternMatch('#旅行', ['#旅游'])).toBe(false);
+    });
+
+    it('preserves legacy wildcard semantics for slash hierarchies (#trip/* matches #trip and #trip/sub)', () => {
+        expect(checkTagPatternMatch('#trip/*', ['#trip'])).toBe(true);
+        expect(checkTagPatternMatch('#trip/*', ['#trip/sub'])).toBe(true);
+        expect(checkTagPatternMatch('#trip/*', ['#trip/a/b'])).toBe(true);
+        expect(checkTagPatternMatch('#trip/*', ['#tripping'])).toBe(false);
+    });
+
+    it('preserves legacy wildcard behavior for ? without * (exact equality) and ? alongside *', () => {
+        // Legacy `wildcard` npm package requires `*` to enter wildcard mode; `?` alone is exact equality
+        expect(checkTagPatternMatch('#f?d', ['#f?d'])).toBe(true);
+        expect(checkTagPatternMatch('#f?d', ['#fd'])).toBe(false);
+        expect(checkTagPatternMatch('#f?d', ['#fad'])).toBe(false);
+        // Alongside `*`, `?` matches zero or one char and `*` matches unanchored segments
+        expect(checkTagPatternMatch('#f?d*', ['#fd'])).toBe(true);
+        expect(checkTagPatternMatch('#f?d*', ['#fad'])).toBe(true);
+        expect(checkTagPatternMatch('#f?d*', ['#fads'])).toBe(true);
+        expect(checkTagPatternMatch('#f?d*', ['#faad'])).toBe(false);
+        expect(checkTagPatternMatch('#f*d', ['#foods'])).toBe(true);
+        expect(checkTagPatternMatch('#f*d', ['#bar'])).toBe(false);
     });
 });
 
@@ -462,5 +485,69 @@ describe('getIconFromRules', () => {
         expect(el.querySelector('script')).toBeNull();
         expect(el.querySelector('span')?.textContent).toBe('ok');
         expect(el.querySelector('svg path')).not.toBeNull();
+    });
+
+    it('drops mXSS foreign-content/rawtext tags, template elements, and namespaced attributes via allowlist', () => {
+        const mxssHtml =
+            '<math><mtext><table><mglyph><style><!--</style><img title="--&gt;&lt;img src=1 onerror=alert(1)&gt;"></mglyph></table></mtext></math>' +
+            '<noembed><img src=x onerror=alert(1)></noembed>' +
+            '<xmp><script>alert(1)</script></xmp>' +
+            '<template><img src=x onerror=alert(1)></template>' +
+            '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 24 24">' +
+            '<foreignObject><div onclick="alert(1)">bad</div></foreignObject>' +
+            '<animate attributeName="href" to="javascript:alert(1)" />' +
+            '<use xlink:href="#bad" />' +
+            '<path d="M0 0 L12 12" fill="#2563eb" transform="translate(2, 4)" xlink:href="javascript:alert(1)" />' +
+            '</svg>';
+
+        const frag = sanitizeIconHtmlToDocumentFragment(mxssHtml, document);
+        const wrapper = document.createElement('div');
+        wrapper.appendChild(frag);
+
+        expect(
+            wrapper.querySelector(
+                'math, mtext, mglyph, noembed, xmp, template, style, script, img, foreignObject, animate, use',
+            ),
+        ).toBeNull();
+
+        const svg = wrapper.querySelector('svg');
+        expect(svg).not.toBeNull();
+        expect(svg?.getAttribute('xmlns')).toBe('http://www.w3.org/2000/svg');
+        expect(svg?.getAttribute('xmlns:xlink')).toBeNull();
+        expect(svg?.getAttribute('viewBox')).toBe('0 0 24 24');
+
+        const path = wrapper.querySelector('svg path');
+        expect(path).not.toBeNull();
+        expect(path?.getAttribute('d')).toBe('M0 0 L12 12');
+        expect(path?.getAttribute('fill')).toBe('#2563eb');
+        expect(path?.getAttribute('transform')).toBe('translate(2, 4)');
+        expect(path?.getAttribute('xlink:href')).toBeNull();
+
+        // Direct sanitizeImportedNode rejects disallowed tags and strips unsafe attributes
+        const tpl = document.createElement('template');
+        tpl.innerHTML = '<img src=x onerror=alert(1)>';
+        expect(sanitizeImportedNode(tpl)).toBeNull();
+
+        const badPath = document.createElementNS(
+            'http://www.w3.org/2000/svg',
+            'path',
+        );
+        badPath.setAttribute('d', 'javascript:alert(1)');
+        badPath.setAttribute('transform', 'url(javascript:alert(1))');
+        badPath.setAttributeNS(
+            'http://www.w3.org/1999/xlink',
+            'xlink:href',
+            'javascript:alert(1)',
+        );
+        const sanitizedPath = sanitizeImportedNode(badPath) as Element | null;
+        expect(sanitizedPath).not.toBeNull();
+        expect(sanitizedPath?.getAttribute('d')).toBeNull();
+        expect(sanitizedPath?.getAttribute('transform')).toBeNull();
+        expect(
+            sanitizedPath?.getAttributeNS(
+                'http://www.w3.org/1999/xlink',
+                'href',
+            ),
+        ).toBeNull();
     });
 });

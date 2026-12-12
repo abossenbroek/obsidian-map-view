@@ -489,19 +489,33 @@ export function extractFovSpecFromProperties(
  * @param origin Camera tripod coordinate.
  * @param spec Resolved {@link CameraFovSpec}.
  * @param showMidpointBadge Whether to render a midpoint distance/azimuth pill (defaults to `true`).
+ * @param renderers Optional per-pane Leaflet Canvas/SVG renderers for FOV and line layers.
  * @returns `leaflet.LayerGroup` ready to attach to the map's FOV overlay group.
  */
 export function createFovOverlayGroup(
     origin: leaflet.LatLng,
     spec: CameraFovSpec,
     showMidpointBadge = true,
+    renderers?: {
+        fov?: leaflet.Renderer;
+        lines?: leaflet.Renderer;
+    },
 ): leaflet.LayerGroup {
     const group = leaflet.layerGroup();
     const color = sanitizeCssColor(spec.color) || '#d97706';
 
-    const markPmIgnore = <T extends leaflet.Layer>(l: T): T => {
-        (l.options as leaflet.LayerOptions & { pmIgnore?: boolean }).pmIgnore =
-            true;
+    const markPmIgnore = <T extends leaflet.Layer>(
+        l: T,
+        drawOrder?: number,
+    ): T => {
+        const opts = l.options as leaflet.LayerOptions & {
+            pmIgnore?: boolean;
+            _mvDrawOrder?: number;
+        };
+        opts.pmIgnore = true;
+        if (drawOrder !== undefined) {
+            opts._mvDrawOrder = drawOrder;
+        }
         return l;
     };
 
@@ -524,7 +538,9 @@ export function createFovOverlayGroup(
             fillOpacity: 0.14,
             interactive: false,
             pane: CARTOGRAPHY_PANES.FOV,
+            ...(renderers?.fov ? { renderer: renderers.fov } : {}),
         }),
+        1,
     );
     group.addLayer(cone);
 
@@ -543,7 +559,9 @@ export function createFovOverlayGroup(
             dashArray: '6 4',
             interactive: false,
             pane: CARTOGRAPHY_PANES.LINES,
+            ...(renderers?.lines ? { renderer: renderers.lines } : {}),
         }),
+        2,
     );
     group.addLayer(centerline);
 
@@ -566,8 +584,10 @@ export function createFovOverlayGroup(
                         dashArray: '3 5',
                         interactive: false,
                         pane: CARTOGRAPHY_PANES.FOV,
+                        ...(renderers?.fov ? { renderer: renderers.fov } : {}),
                     },
                 ),
+                1,
             );
             group.addLayer(ring);
         }
