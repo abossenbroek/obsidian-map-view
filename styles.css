@@ -1121,6 +1121,14 @@ a.mv-icon-button.on {
     pointer-events: auto;
 }
 
+.mv-marker-popup-container.mv-popup-pinned {
+    border-color: color-mix(
+        in srgb,
+        var(--interactive-accent, #7c3aed) 55%,
+        var(--background-modifier-border)
+    );
+}
+
 .mv-marker-popup-container .markdown-embed {
     border-left: 0;
     overflow-y: auto;

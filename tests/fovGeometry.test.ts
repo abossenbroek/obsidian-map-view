@@ -178,5 +178,63 @@ describe('fovGeometry (4x5, 6x7, IQ3 100, 35mm optical & geodesic math)', () => 
         expect(generic?.bearingDeg).toBe(270);
         expect(generic?.cameraFormat).toBe('35mm');
         expect(generic?.fovAngleDeg).toBeCloseTo(3.44, 2);
+
+        // Vault Vantages/ + Shotlist/ dist_km fallback (should not clamp to 12 km default)
+        const distKmSpec = extractFovSpecFromProperties({
+            fov_bearing_deg: 112.5,
+            dist_km: 7.14,
+            camera_format: '4x5',
+            focal_length_mm: 150,
+        });
+        expect(distKmSpec).not.toBeNull();
+        expect(distKmSpec?.rangeKm).toBeCloseTo(7.14, 2);
+
+        // Precedence: range_km wins over dist_km
+        const precedenceSpec = extractFovSpecFromProperties({
+            fov_bearing_deg: 112.5,
+            range_km: 9.5,
+            dist_km: 4.2,
+        });
+        expect(precedenceSpec?.rangeKm).toBeCloseTo(9.5, 2);
+
+        // Unit-suffixed kilometer string ("7.14 km") parses cleanly
+        const unitSuffixSpec = extractFovSpecFromProperties({
+            fov_bearing_deg: 112.5,
+            dist_km: '7.14 km',
+        });
+        expect(unitSuffixSpec?.rangeKm).toBeCloseTo(7.14, 2);
+
+        // Non-positive, non-numeric, or non-km values fall through to next key / 12 km default (never clamped to 0.2)
+        expect(
+            extractFovSpecFromProperties({
+                fov_bearing_deg: 112.5,
+                dist_km: 0,
+            })?.rangeKm,
+        ).toBe(12);
+        expect(
+            extractFovSpecFromProperties({
+                fov_bearing_deg: 112.5,
+                dist_km: -5,
+            })?.rangeKm,
+        ).toBe(12);
+        expect(
+            extractFovSpecFromProperties({
+                fov_bearing_deg: 112.5,
+                dist_km: 'not-a-number',
+            })?.rangeKm,
+        ).toBe(12);
+        expect(
+            extractFovSpecFromProperties({
+                fov_bearing_deg: 112.5,
+                dist_km: '10 m',
+            })?.rangeKm,
+        ).toBe(12);
+        expect(
+            extractFovSpecFromProperties({
+                fov_bearing_deg: 112.5,
+                range_km: 0,
+                dist_km: '6.5 km',
+            })?.rangeKm,
+        ).toBeCloseTo(6.5, 2);
     });
 });

@@ -3,12 +3,19 @@ import { App, Menu, TFile, WorkspaceLeaf } from 'obsidian';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createMockMapLibreFactory, makeFile } from './testHelpers';
 
-const { registerToLocationUpdatesMock, mapLibreFactory } = vi.hoisted(() => ({
-    registerToLocationUpdatesMock: vi.fn(),
-    mapLibreFactory: {
-        current: null as ReturnType<typeof createMockMapLibreFactory> | null,
-    },
-}));
+const { registerToLocationUpdatesMock, mapLibreFactory, markerPopupMountSpy } =
+    vi.hoisted(() => ({
+        registerToLocationUpdatesMock: vi.fn(),
+        mapLibreFactory: {
+            current: null as ReturnType<
+                typeof createMockMapLibreFactory
+            > | null,
+        },
+        markerPopupMountSpy: {
+            lastProps: null as Record<string, unknown> | null,
+            setPinned: vi.fn(),
+        },
+    }));
 
 vi.mock('maplibre-gl', () => ({
     default: {
@@ -28,7 +35,12 @@ vi.mock('src/offlineTiles.svelte', () => ({
     openManagerDialog: vi.fn(),
     saveDownloadedTile: vi.fn(),
 }));
-vi.mock('src/components/MarkerPopup.svelte', () => ({ default: {} }));
+vi.mock('src/components/MarkerPopup.svelte', () => ({
+    default: (_anchor: unknown, props: Record<string, unknown>) => {
+        markerPopupMountSpy.lastProps = props;
+        return { setPinned: markerPopupMountSpy.setPinned };
+    },
+}));
 vi.mock('src/components/CartographicLegend.svelte', () => ({ default: {} }));
 vi.mock('src/components/PinDropSheet.svelte', () => ({ default: {} }));
 vi.mock('src/components/ViewControlsPanel.svelte', () => ({ default: {} }));
@@ -36,7 +48,9 @@ vi.mock('src/components/TextBoxDialog.svelte', () => ({ default: {} }));
 vi.mock('src/components/ImportDialog.svelte', () => ({ default: {} }));
 vi.mock('src/components/DisplayRules.svelte', () => ({ default: {} }));
 vi.mock('src/components/OfflineManagerDialog.svelte', () => ({ default: {} }));
-vi.mock('src/components/ClusterPickerPopup.svelte', () => ({ default: {} }));
+vi.mock('src/components/ClusterPickerPopup.svelte', () => ({
+    default: () => ({}),
+}));
 vi.mock('src/settingsReactive.svelte', () => ({
     makeSettingsReactive: (s: unknown) => s,
 }));
@@ -111,8 +125,14 @@ vi.mock('src/realTimeLocation', () => ({
     unregisterLocationUpdates: vi.fn(),
 }));
 
+import type { BaseGeoLayer } from '../src/baseGeoLayer';
 import { BaseMapView } from '../src/baseMapView';
 import { EmbeddedMap } from '../src/embeddedMap';
+import type { HoverPopupController } from '../src/engine/hoverPopupController';
+import type {
+    HitTarget,
+    InteractionEventMeta,
+} from '../src/engine/interactionController';
 import { FileMarker } from '../src/fileMarker';
 import { GeoLatLng } from '../src/geo/latLng';
 import { GeoJsonFeatureHandle, GeoJsonLayer } from '../src/geojsonLayer';
@@ -120,6 +140,53 @@ import { LayerCache } from '../src/layerCache';
 import { MapContainer } from '../src/mapContainer';
 import { DEFAULT_SETTINGS, type PluginSettings } from '../src/settings';
 import { combineIterables } from '../src/utils';
+
+interface TestMapContainerAccess {
+    geojsonGpu: {
+        getFeatureByKey(key: string):
+            | {
+                  key: string;
+                  layerId: string;
+                  featureIndex: number;
+                  feature: GeoJSON.Feature;
+              }
+            | undefined;
+    };
+    markersGpu: {
+        getClusterHoverPreview(
+            clusterId: number,
+            pointCount: number,
+        ): Promise<unknown>;
+    };
+    drawController: {
+        startDraw(mode: string): void;
+        cancel(): void;
+    };
+    hoverController: HoverPopupController;
+    handleHoverChange(
+        next: HitTarget,
+        prev: HitTarget,
+        meta?: InteractionEventMeta,
+    ): void;
+    showMarkerPopup(
+        layer: BaseGeoLayer,
+        coord: GeoLatLng,
+        pinned: boolean,
+    ): void;
+    closeMarkerPopup(hardClose: boolean): void;
+    setPopupPinned(pinned: boolean): void;
+    openLayerContextMenu(
+        layer: BaseGeoLayer,
+        coord: GeoLatLng,
+        ev: MouseEvent,
+        onMenuHide?: () => void,
+    ): void;
+    scheduleHoverPopupClose(forceReset?: boolean): void;
+    resolveClusterHoverPreview(
+        clusterId: number,
+        pointCount: number,
+    ): Promise<unknown>;
+}
 
 function attachObsidianDomHelpers<T extends HTMLElement>(el: T): T {
     const anyEl = el as any;
@@ -1048,6 +1115,472 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
             container.onClose();
         } finally {
             reqSpy.mockRestore();
+        }
+    });
+
+    it('enforces Safe-Corridor lava-floor immunity, on-card immunity, leave-card grace, and Pin/Menu auto-pin in MapContainer', async () => {
+        vi.useFakeTimers();
+        try {
+            const { container } = await makeOpenMapContainer(makeTestApp(), {
+                showNoteNamePopup: true,
+                showNotePreview: false,
+            });
+            const testC = container as unknown as TestMapContainerAccess;
+            const popupDiv = container.display.popupDiv!;
+            expect(popupDiv).toBeTruthy();
+
+            // Mock a positioned popup card directly above the pin at (400, 360)
+            vi.spyOn(popupDiv, 'getBoundingClientRect').mockReturnValue({
+                left: 260,
+                top: 210,
+                right: 540,
+                bottom: 354,
+                width: 280,
+                height: 144,
+                x: 260,
+                y: 210,
+                toJSON: () => ({}),
+            } as DOMRect);
+
+            const file = makeFile('Vantages/ChrisHani.md');
+            const marker = new FileMarker(file, new GeoLatLng(-26.522, 29.15));
+            marker.id = 'marker-chris-hani';
+            container.display.layers.add(marker);
+
+            const gjFile = makeFile('Secunda/plumes.geojson');
+            const polyFeature: GeoJSON.Feature<GeoJSON.Polygon> = {
+                type: 'Feature',
+                properties: { name: 'Plume Hatch A' },
+                geometry: {
+                    type: 'Polygon',
+                    coordinates: [
+                        [
+                            [29.12, -26.54],
+                            [29.17, -26.54],
+                            [29.17, -26.5],
+                            [29.12, -26.5],
+                            [29.12, -26.54],
+                        ],
+                    ],
+                },
+            };
+            const gjLayer = new GeoJsonLayer(gjFile);
+            gjLayer.geojson = {
+                type: 'FeatureCollection',
+                features: [polyFeature],
+            };
+            gjLayer.id = 'gj-plumes';
+            container.display.layers.add(gjLayer);
+
+            vi.spyOn(testC.geojsonGpu, 'getFeatureByKey').mockImplementation(
+                (key: string) =>
+                    key === 'poly-1'
+                        ? {
+                              key: 'poly-1',
+                              layerId: 'gj-plumes',
+                              featureIndex: 0,
+                              feature: polyFeature,
+                          }
+                        : undefined,
+            );
+
+            const showSpy = vi.spyOn(testC, 'showMarkerPopup');
+            const pinCoord = new GeoLatLng(-26.522, 29.15);
+
+            // 1. Hover point marker -> instant open
+            testC.handleHoverChange(
+                { kind: 'marker', markerId: marker.id, coord: pinCoord },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 400, y: 360 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 400, clientY: 360 } as MouseEvent,
+                },
+            );
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            expect(container.display.popupLayer).toBe(marker);
+            expect(showSpy).toHaveBeenCalledTimes(1);
+
+            // 2. Move into Safe Corridor over underlying polygon -> lava-floor immunity locks point popup
+            testC.handleHoverChange(
+                {
+                    kind: 'geojson-feature',
+                    featureKey: 'poly-1',
+                    layerId: 'mv-geo-polys-fill',
+                    coord: pinCoord,
+                },
+                { kind: 'marker', markerId: marker.id, coord: pinCoord },
+                {
+                    point: { x: 460, y: 356 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 460, clientY: 356 } as MouseEvent,
+                },
+            );
+            vi.advanceTimersByTime(350);
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            expect(container.display.popupLayer).toBe(marker);
+            expect(showSpy).toHaveBeenCalledTimes(1);
+
+            // 3. Enter popup card -> on-card immunity cancels all timers and survives 2000 ms + stray canvas hover
+            popupDiv.dispatchEvent(new Event('mouseenter'));
+            testC.handleHoverChange(
+                {
+                    kind: 'geojson-feature',
+                    featureKey: 'poly-1',
+                    layerId: 'mv-geo-polys-fill',
+                    coord: pinCoord,
+                },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 460, y: 260 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 460, clientY: 260 } as MouseEvent,
+                },
+            );
+            vi.advanceTimersByTime(2000);
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            expect(container.display.popupLayer).toBe(marker);
+
+            // 4. Leave-card grace: wobble out for 150 ms -> still visible -> re-enter rescues -> wait 500 ms -> still visible
+            popupDiv.dispatchEvent(new Event('mouseleave'));
+            vi.advanceTimersByTime(150);
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            popupDiv.dispatchEvent(new Event('mouseenter'));
+            vi.advanceTimersByTime(500);
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+
+            // 5. Pin toggle and onOpenMenu temporary auto-pin (restored on menu hide)
+            markerPopupMountSpy.setPinned.mockClear();
+            const onTogglePin = markerPopupMountSpy.lastProps?.onTogglePin as
+                | (() => void)
+                | undefined;
+            const onOpenMenu = markerPopupMountSpy.lastProps?.onOpenMenu as
+                | ((ev: MouseEvent) => void)
+                | undefined;
+            expect(typeof onTogglePin).toBe('function');
+            expect(typeof onOpenMenu).toBe('function');
+            onTogglePin!();
+            expect(popupDiv.classList.contains('mv-popup-pinned')).toBe(true);
+            expect(markerPopupMountSpy.setPinned).toHaveBeenLastCalledWith(
+                true,
+            );
+            popupDiv.dispatchEvent(new Event('mouseleave'));
+            vi.advanceTimersByTime(1000);
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+
+            // Unpin via toggle while outside card schedules 380 ms close grace;
+            // onOpenMenu temporarily pins until menu hides, then restores unpinned state
+            onTogglePin!();
+            expect(popupDiv.classList.contains('mv-popup-pinned')).toBe(false);
+            let capturedHideCb: (() => void) | undefined;
+            const openMenuSpy = vi
+                .spyOn(testC, 'openLayerContextMenu')
+                .mockImplementation((_l, _c, _e, onMenuHide) => {
+                    capturedHideCb = onMenuHide;
+                });
+            onOpenMenu!({ clientX: 400, clientY: 250 } as MouseEvent);
+            expect(popupDiv.classList.contains('mv-popup-pinned')).toBe(true);
+            vi.advanceTimersByTime(600);
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+
+            // Menu closes -> restores unpinned state and schedules 380 ms close grace
+            expect(typeof capturedHideCb).toBe('function');
+            capturedHideCb!();
+            openMenuSpy.mockRestore();
+            expect(popupDiv.classList.contains('mv-popup-pinned')).toBe(false);
+            vi.advanceTimersByTime(200);
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            vi.advanceTimersByTime(200);
+            expect(popupDiv.classList.contains('visible')).toBe(false);
+
+            // 6. Fast polygon sweep (< 110 ms) does NOT open polygon popup; 120 ms dwell DOES
+            testC.handleHoverChange(
+                {
+                    kind: 'geojson-feature',
+                    featureKey: 'poly-1',
+                    layerId: 'mv-geo-polys-fill',
+                    coord: pinCoord,
+                },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 300, y: 300 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 300, clientY: 300 } as MouseEvent,
+                },
+            );
+            vi.advanceTimersByTime(70);
+            testC.handleHoverChange(
+                { kind: 'none', coord: pinCoord },
+                {
+                    kind: 'geojson-feature',
+                    featureKey: 'poly-1',
+                    layerId: 'mv-geo-polys-fill',
+                    coord: pinCoord,
+                },
+            );
+            vi.advanceTimersByTime(200);
+            expect(popupDiv.classList.contains('visible')).toBe(false);
+
+            // Intentional dwell >= 110 ms opens polygon popup
+            testC.handleHoverChange(
+                {
+                    kind: 'geojson-feature',
+                    featureKey: 'poly-1',
+                    layerId: 'mv-geo-polys-fill',
+                    coord: pinCoord,
+                },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 300, y: 300 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 300, clientY: 300 } as MouseEvent,
+                },
+            );
+            vi.advanceTimersByTime(120);
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            expect(container.display.popupLayer).toBeInstanceOf(
+                GeoJsonFeatureHandle,
+            );
+
+            // 7. onClose cleans up all pending timers cleanly without throwing
+            testC.scheduleHoverPopupClose();
+            container.onClose();
+            vi.advanceTimersByTime(2000);
+            expect(testC.hoverController.hasPendingTimers()).toBe(false);
+            expect(testC.hoverController.isCorridorActive()).toBe(false);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('enforces P0-1 close-rehover, P1-3 movestart/zoomstart cleanup, P1-4 Escape focus restore, P2-1 cluster suppression & P2-3 mobile pin omission in MapContainer', async () => {
+        vi.useFakeTimers();
+        try {
+            const { container, harness } = await makeOpenMapContainer(
+                makeTestApp(),
+                {
+                    showNoteNamePopup: true,
+                    showNotePreview: false,
+                    showClusterPreview: true,
+                },
+            );
+            const testC = container as unknown as TestMapContainerAccess;
+            const popupDiv = container.display.popupDiv!;
+            const mapDiv = container.display.mapDiv!;
+            vi.spyOn(popupDiv, 'getBoundingClientRect').mockReturnValue({
+                left: 260,
+                top: 210,
+                right: 540,
+                bottom: 354,
+                width: 280,
+                height: 144,
+                x: 260,
+                y: 210,
+                toJSON: () => ({}),
+            } as DOMRect);
+
+            const file = makeFile('Vantages/SecundaPin.md');
+            const marker = new FileMarker(file, new GeoLatLng(-26.522, 29.15));
+            marker.id = 'marker-secunda-1';
+            container.display.layers.add(marker);
+            const pinCoord = new GeoLatLng(-26.522, 29.15);
+
+            // Desktop: onTogglePin IS passed to MarkerPopup
+            testC.handleHoverChange(
+                { kind: 'marker', markerId: marker.id, coord: pinCoord },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 400, y: 360 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 400, clientY: 360 } as MouseEvent,
+                },
+            );
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            expect(typeof markerPopupMountSpy.lastProps?.onTogglePin).toBe(
+                'function',
+            );
+
+            // P2-1: Cluster hover preview is suppressed while popup has active corridor
+            const clusterPreviewSpy = vi.spyOn(
+                testC.markersGpu,
+                'getClusterHoverPreview',
+            );
+            await expect(
+                testC.resolveClusterHoverPreview(42, 5),
+            ).resolves.toBeNull();
+            expect(clusterPreviewSpy).not.toHaveBeenCalled();
+
+            // P0-1: Clicking Close (doClose) while pointer is over popup resets isPointerOverPopup so re-hover works immediately
+            popupDiv.dispatchEvent(new Event('mouseenter'));
+            expect(testC.hoverController.isPointerOverPopup()).toBe(true);
+            const doClose = markerPopupMountSpy.lastProps
+                ?.doClose as () => void;
+            doClose();
+            expect(popupDiv.classList.contains('visible')).toBe(false);
+            expect(testC.hoverController.isPointerOverPopup()).toBe(false);
+
+            testC.handleHoverChange(
+                { kind: 'marker', markerId: marker.id, coord: pinCoord },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 400, y: 360 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 400, clientY: 360 } as MouseEvent,
+                },
+            );
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+
+            // P2-10: Pressing Escape inside an editable input/contenteditable child does NOT swallow Escape or close popup
+            const embeddedInput = document.createElement('input');
+            popupDiv.appendChild(embeddedInput);
+            const parentKeySpy = vi.fn();
+            container.display.viewDiv.addEventListener('keydown', parentKeySpy);
+            embeddedInput.dispatchEvent(
+                new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+            );
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            expect(parentKeySpy).toHaveBeenCalledTimes(1);
+            container.display.viewDiv.removeEventListener(
+                'keydown',
+                parentKeySpy,
+            );
+            embeddedInput.remove();
+
+            // P1-4: Pressing Escape directly inside popupDiv closes popup and restores focus to mapDiv
+            const focusSpy = vi.spyOn(mapDiv, 'focus');
+            popupDiv.dispatchEvent(
+                new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+            );
+            expect(popupDiv.classList.contains('visible')).toBe(false);
+            expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
+
+            // P1-3: movestart & zoomstart close unpinned hover popups immediately, but preserve pinned popups
+            testC.handleHoverChange(
+                { kind: 'marker', markerId: marker.id, coord: pinCoord },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 400, y: 360 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 400, clientY: 360 } as MouseEvent,
+                },
+            );
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            harness.emit('movestart');
+            expect(popupDiv.classList.contains('visible')).toBe(false);
+
+            testC.handleHoverChange(
+                { kind: 'marker', markerId: marker.id, coord: pinCoord },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 400, y: 360 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 400, clientY: 360 } as MouseEvent,
+                },
+            );
+            harness.emit('zoomstart');
+            expect(popupDiv.classList.contains('visible')).toBe(false);
+
+            // P2-8: webglcontextlost closes unpinned hover popups and clears pending timers
+            testC.handleHoverChange(
+                { kind: 'marker', markerId: marker.id, coord: pinCoord },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 400, y: 360 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 400, clientY: 360 } as MouseEvent,
+                },
+            );
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            harness.emit('webglcontextlost');
+            expect(popupDiv.classList.contains('visible')).toBe(false);
+            expect(testC.hoverController.hasPendingTimers()).toBe(false);
+
+            // P2-7: openClusterPicker closes unpinned hover popups and suppresses hover while open
+            testC.handleHoverChange(
+                { kind: 'marker', markerId: marker.id, coord: pinCoord },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 400, y: 360 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 400, clientY: 360 } as MouseEvent,
+                },
+            );
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            container.openClusterPicker(
+                [
+                    {
+                        id: marker.id,
+                        markerId: marker.id,
+                        title: 'SecundaPin',
+                        location: pinCoord,
+                        fileMarker: marker,
+                    },
+                ],
+                pinCoord,
+            );
+            expect(popupDiv.classList.contains('visible')).toBe(false);
+            // Attempting to hover another pin while cluster picker is open must be suppressed
+            testC.handleHoverChange(
+                { kind: 'marker', markerId: marker.id, coord: pinCoord },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 400, y: 360 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 400, clientY: 360 } as MouseEvent,
+                },
+            );
+            expect(popupDiv.classList.contains('visible')).toBe(false);
+            container.closeClusterPicker();
+
+            // Pinned popup survives movestart
+            testC.showMarkerPopup(marker, pinCoord, true);
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            harness.emit('movestart');
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+
+            // Round-3 P1: Entering draw mode closes an unpinned hover popup (with pending close timer) instead of stranding it
+            testC.closeMarkerPopup(true);
+            testC.handleHoverChange(
+                { kind: 'marker', markerId: marker.id, coord: pinCoord },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 400, y: 360 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 400, clientY: 360 } as MouseEvent,
+                },
+            );
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            // Move off pin toward draw toolbar so 380 ms close timer is ticking
+            testC.handleHoverChange(
+                { kind: 'none', coord: new GeoLatLng(-26.5, 29.1) },
+                { kind: 'marker', markerId: marker.id, coord: pinCoord },
+                {
+                    point: { x: 750, y: 40 },
+                    coord: new GeoLatLng(-26.5, 29.1),
+                    originalEvent: { clientX: 750, clientY: 40 } as MouseEvent,
+                },
+            );
+            testC.drawController.startDraw('polygon');
+            expect(popupDiv.classList.contains('visible')).toBe(false);
+            expect(testC.hoverController.hasPendingTimers()).toBe(false);
+            testC.drawController.cancel();
+
+            // P2-3: Mobile omits onTogglePin so MarkerPopup hides the Pin button
+            const prevIsMobile = obsidian.Platform.isMobile;
+            obsidian.Platform.isMobile = true;
+            try {
+                markerPopupMountSpy.lastProps = null;
+                testC.showMarkerPopup(marker, pinCoord, true);
+                expect(
+                    markerPopupMountSpy.lastProps?.onTogglePin,
+                ).toBeUndefined();
+            } finally {
+                obsidian.Platform.isMobile = prevIsMobile;
+            }
+
+            container.onClose();
+        } finally {
+            vi.useRealTimers();
         }
     });
 });

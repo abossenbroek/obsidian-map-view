@@ -29,10 +29,11 @@
  *   guarded by monotonic `basemapRequestSeq` against out-of-order responses.
  * - **Async-Race & Popout-Document Safe `onClose()`**: invalidates all in-flight async basemap
  *   and cluster-click continuations (`basemapRequestSeq++`, `clusterClickSeq++`), resolves any
- *   pending `mapReadyPromise`, clears `hoverCloseTimer` on its originating `hoverCloseTimerWin`,
- *   detaches `touchmove` from the exact `touchMoveDoc` popout document, tears down popups,
- *   pickers, controllers, and the WebGL stack in dependency order, and releases the ref-counted
- *   `mv-offline://` protocol lease.
+ *   pending `mapReadyPromise`, disposes {@link HoverPopupController} (clearing hover-close,
+ *   corridor-stall, area-dwell, and point-switch timers on their originating window realms),
+ *   detaches `touchmove` from the exact `touchMoveDoc` popout document, tears down popups
+ *   (including keyboard `Escape` and pointer listeners), pickers, controllers, and the WebGL
+ *   stack in dependency order, and releases the ref-counted `mv-offline://` protocol lease.
  */
 
 import {
@@ -79,6 +80,13 @@ import {
     type GeoJsonGpuInput,
     type GeoJsonGpuStyleOverride,
 } from 'src/engine/geojsonGpuLayer';
+import type { CorridorPoint, CorridorRect } from 'src/engine/hoverCorridor';
+import {
+    HoverPopupController,
+    type HoverPopupOpenOptions,
+    type HoverPopupPriority,
+    type HoverPopupTargetInfo,
+} from 'src/engine/hoverPopupController';
 import {
     type ClusterHoverPreview,
     createMapVirtualAnchor,
@@ -200,7 +208,16 @@ type VaultWithConfig = Vault & { getConfig?: (key: string) => unknown };
 type WorkspaceLeafWithParent = WorkspaceLeaf & { parent?: unknown };
 
 const NOTE_FOV_VIRTUAL_LAYER_ID = '__mv-note-fovs__';
-const HOVER_POPUP_CLOSE_DELAY_MS = 140;
+
+interface MarkerPopupComponentApi {
+    setPinned?: (pinned: boolean) => void;
+}
+
+interface HoverPopupOptions {
+    anchorPoint?: CorridorPoint | null;
+    priority?: HoverPopupPriority | null;
+    targetKey?: string | null;
+}
 
 /**
  * Per-view UI and behavior configuration supplied when instantiating a {@link MapContainer}.
@@ -360,6 +377,33 @@ function isMouseEventLike(ev: unknown): ev is MouseEvent {
         typeof (ev as MouseEvent).clientX === 'number' &&
         typeof (ev as MouseEvent).clientY === 'number',
     );
+}
+
+/**
+ * Realm-safe check whether an event target is an editable control or editor
+ * whose `Escape` key handling must not be intercepted by the popup container.
+ *
+ * @param target Event target originating the `keydown` event.
+ * @returns `true` if `target` is an input, textarea, select, or contenteditable element.
+ */
+function isEditableTarget(target: EventTarget | null): boolean {
+    if (!target || typeof target !== 'object') return false;
+    const el = target as HTMLElement;
+    const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+        return true;
+    }
+    if (el.isContentEditable === true) {
+        return true;
+    }
+    if (
+        typeof el.getAttribute === 'function' &&
+        (el.getAttribute('contenteditable') === '' ||
+            el.getAttribute('contenteditable') === 'true')
+    ) {
+        return true;
+    }
+    return false;
 }
 
 type GeoJsonGpuLayerCompat = GeoJsonGpuLayer & {
@@ -549,12 +593,14 @@ export class MapContainer {
     private basemapRequestSeq = 0;
     private clusterClickSeq = 0;
     private routeSeq = 0;
-    private popupPinned = false;
-    private isPointerOverPopup = false;
-    private hoverCloseTimer: number | null = null;
-    private hoverCloseTimerWin: Window | null = null;
+    private popupComponent: MarkerPopupComponentApi | null = null;
+    private readonly hoverController: HoverPopupController;
     private popupMouseEnterListener: (() => void) | null = null;
     private popupMouseLeaveListener: (() => void) | null = null;
+    private popupKeyDownListener: ((ev: KeyboardEvent) => void) | null = null;
+    private popupPointerMoveListener: ((ev: PointerEvent) => void) | null =
+        null;
+    private popupPointerMoveEl: HTMLElement | null = null;
     private mapReadyPromise: Promise<void> | null = null;
     private resolveMapReady: (() => void) | null = null;
     private readonly layerVisibilityOverrides = new Map<string, boolean>();
@@ -600,6 +646,50 @@ export class MapContainer {
             undefined,
             this.settings.excludedGeoJsonPaths,
         );
+
+        this.hoverController = new HoverPopupController({
+            isPopupVisible: () => this.isHoverPopupVisible(),
+            getPopupRect: () => this.getVisiblePopupRect(),
+            isHoverAllowed: () =>
+                this._isOpen &&
+                !this.inDragMode &&
+                !this.drawController?.isActive() &&
+                !this.display.clusterPickerEl &&
+                this.allowDesktopHoverPopup(),
+            isAutoCloseEnabled: () => this._isOpen && !utils.isMobile(this.app),
+            now: () => Date.now(),
+            scheduleTimer: (callback, delayMs) => {
+                const ownerWin = this.getOwnerWindow();
+                const id = ownerWin.setTimeout(callback, delayMs);
+                return {
+                    cancel: () => ownerWin.clearTimeout(id),
+                };
+            },
+            describeTarget: (target) => this.describeHoverTarget(target),
+            resolveViewportPoint: (coord, meta) =>
+                this.resolveViewportPoint(coord, meta),
+            unprojectPointer: (pointer) => {
+                if (!this.engine || !this.display.mapDiv) return null;
+                const mapRect = this.display.mapDiv.getBoundingClientRect();
+                return this.engine.unproject({
+                    x: pointer.x - mapRect.left,
+                    y: pointer.y - mapRect.top,
+                });
+            },
+            openHoverTarget: (target, coord, _meta, opts) => {
+                this.openResolvedHoverTarget(target, coord, opts);
+            },
+            closePopup: (hardClose) => {
+                this.closeMarkerPopup(hardClose);
+            },
+            onPinnedChange: (pinned) => {
+                this.popupComponent?.setPinned?.(pinned);
+                this.display.popupDiv?.classList.toggle(
+                    'mv-popup-pinned',
+                    pinned,
+                );
+            },
+        });
 
         this.cssChangeEventRef = this.app.workspace.on('css-change', () => {
             this.onMapModeChange();
@@ -890,13 +980,15 @@ export class MapContainer {
      * 1. Marks `_isOpen = false` and increments `basemapRequestSeq` and `clusterClickSeq`
      *    so any in-flight async basemap fetch (`applyBasemapForState`) or cluster inspection
      *    (`handleClusterClick`) discards its result upon resumption.
-     * 2. Clears any pending hover-popup close timer on the exact `hoverCloseTimerWin`
-     *    window realm that scheduled it, and resolves any pending `mapReadyPromise` so
-     *    callers awaiting {@link waitForMapReady} never hang indefinitely.
+     * 2. Disposes {@link HoverPopupController} (clearing all hover-close, corridor-stall,
+     *    area-dwell, and point-switch timers on their originating window realms) and
+     *    resolves any pending `mapReadyPromise` so callers awaiting {@link waitForMapReady}
+     *    never hang indefinitely.
      * 3. Detaches the workspace `css-change` ref and removes the `touchmove` listener
      *    from `touchMoveDoc` (the exact popout/main `Document` where it was attached on
      *    {@link onOpen}, even if `parentEl` has already moved or detached).
-     * 4. Closes `ClusterPickerPopup` and `MarkerPopup`, destroys `PinDropController`,
+     * 4. Closes `ClusterPickerPopup` and `MarkerPopup`, tears down popup host listeners
+     *    (hover, pointermove, Escape keydown, Popper), destroys `PinDropController`,
      *    disposes HUD controls, `MapDrawController`, `InteractionController`,
      *    `MarkerClusterGpuLayer`, `GeoJsonGpuLayer`, and `MapEngine`, removes `viewDiv`,
      *    unregisters live GPS updates, and releases the `mv-offline://` protocol lease.
@@ -905,7 +997,7 @@ export class MapContainer {
         this._isOpen = false;
         this.basemapRequestSeq++;
         this.clusterClickSeq++;
-        this.clearHoverCloseTimer();
+        this.hoverController.dispose();
         this.resolvePendingMapReady();
 
         if (this.cssChangeEventRef) {
@@ -1655,6 +1747,15 @@ export class MapContainer {
         if (!items || items.length === 0) return;
 
         this.interaction?.hideClusterHoverTooltip();
+        if (this.isHoverPopupVisible()) {
+            if (!this.hoverController.isPinned()) {
+                this.closeMarkerPopup(true);
+            } else {
+                this.hoverController.clearAllTimers();
+            }
+        } else {
+            this.hoverController.clearAllTimers();
+        }
         this.closeClusterPicker();
 
         const pickerItems: ClusterPickerItem[] = items.map((entry) =>
@@ -2676,6 +2777,13 @@ export class MapContainer {
             onModeChange: (mode, prevMode) => {
                 this.interaction?.setDrawMode(mode !== 'idle');
                 this.inDragMode = mode === 'drag-marker';
+                if (mode !== 'idle') {
+                    if (!this.hoverController.isPinned()) {
+                        this.closeMarkerPopup(true);
+                    } else {
+                        this.hoverController.clearAllTimers();
+                    }
+                }
                 if (prevMode === 'fov' && mode === 'idle') {
                     const tools = this.display.controls?.editModeTools;
                     if (tools) {
@@ -2706,8 +2814,8 @@ export class MapContainer {
             onContextMenu: (target, meta) => {
                 this.handleMapContextMenu(target, meta);
             },
-            onCanvasLeave: () => {
-                this.handleCanvasLeave();
+            onCanvasLeave: (leavePoint) => {
+                this.handleCanvasLeave(leavePoint);
             },
             onSearchFocus: () => {
                 this.openSearch();
@@ -2733,11 +2841,22 @@ export class MapContainer {
             this.ongoingChanges += 1;
             this.interaction?.hideClusterHoverTooltip();
             this.closeClusterPicker();
+            this.hoverController.onCameraMoveStart();
         });
         engine.on('zoomstart', () => {
             this.ongoingChanges += 1;
             this.interaction?.hideClusterHoverTooltip();
             this.closeClusterPicker();
+            this.hoverController.onCameraMoveStart();
+        });
+        engine.on('webglcontextlost', () => {
+            this.interaction?.hideClusterHoverTooltip();
+            this.closeClusterPicker();
+            if (!this.hoverController.isPinned()) {
+                this.closeMarkerPopup(true);
+            } else {
+                this.hoverController.clearAllTimers();
+            }
         });
         engine.on('move', () => {
             void this.display.popperInstance?.update();
@@ -3426,17 +3545,39 @@ export class MapContainer {
         this.display.popupDiv = popupDiv;
 
         this.popupMouseEnterListener = () => {
-            this.isPointerOverPopup = true;
-            this.clearHoverCloseTimer();
+            this.hoverController.handlePopupMouseEnter();
         };
         this.popupMouseLeaveListener = () => {
-            this.isPointerOverPopup = false;
-            if (!this.popupPinned && !utils.isMobile(this.app)) {
-                this.scheduleHoverPopupClose();
+            this.hoverController.handlePopupMouseLeave();
+        };
+        this.popupKeyDownListener = (ev: KeyboardEvent) => {
+            if (ev.key !== 'Escape' || !this.isHoverPopupVisible()) return;
+            if (isEditableTarget(ev.target)) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            this.closeMarkerPopup(true);
+            const mapDiv = this.display.mapDiv;
+            if (mapDiv && mapDiv.isConnected) {
+                mapDiv.focus({ preventScroll: true });
             }
         };
         popupDiv.addEventListener('mouseenter', this.popupMouseEnterListener);
         popupDiv.addEventListener('mouseleave', this.popupMouseLeaveListener);
+        popupDiv.addEventListener('keydown', this.popupKeyDownListener);
+
+        this.popupPointerMoveListener = (ev: PointerEvent) => {
+            if (!this._isOpen || utils.isMobile(this.app)) return;
+            this.hoverController.handlePointerMove({
+                x: ev.clientX,
+                y: ev.clientY,
+            });
+        };
+        this.popupPointerMoveEl = this.display.viewDiv;
+        this.display.viewDiv.addEventListener(
+            'pointermove',
+            this.popupPointerMoveListener,
+            { passive: true },
+        );
 
         if (!utils.isMobile(this.app)) {
             const dummyAnchor = this.display.viewDiv.createDiv('mv-hidden');
@@ -3458,7 +3599,7 @@ export class MapContainer {
                     },
                     {
                         name: 'offset',
-                        options: { offset: [0, 10] },
+                        options: { offset: [0, 6] },
                     },
                 ],
             });
@@ -3466,6 +3607,17 @@ export class MapContainer {
     }
 
     private destroyPopupHost(): void {
+        this.hoverController.clearAllTimers();
+
+        if (this.popupPointerMoveEl && this.popupPointerMoveListener) {
+            this.popupPointerMoveEl.removeEventListener(
+                'pointermove',
+                this.popupPointerMoveListener,
+            );
+        }
+        this.popupPointerMoveEl = null;
+        this.popupPointerMoveListener = null;
+
         if (this.display.popupDiv) {
             if (this.popupMouseEnterListener) {
                 this.display.popupDiv.removeEventListener(
@@ -3479,10 +3631,16 @@ export class MapContainer {
                     this.popupMouseLeaveListener,
                 );
             }
+            if (this.popupKeyDownListener) {
+                this.display.popupDiv.removeEventListener(
+                    'keydown',
+                    this.popupKeyDownListener,
+                );
+            }
         }
         this.popupMouseEnterListener = null;
         this.popupMouseLeaveListener = null;
-        this.isPointerOverPopup = false;
+        this.popupKeyDownListener = null;
 
         if (this.display.popperInstance) {
             this.display.popperInstance.destroy();
@@ -3490,26 +3648,172 @@ export class MapContainer {
         }
     }
 
-    private clearHoverCloseTimer(): void {
-        if (this.hoverCloseTimer !== null) {
-            const ownerWin = this.hoverCloseTimerWin ?? this.getOwnerWindow();
-            ownerWin.clearTimeout(this.hoverCloseTimer);
-            this.hoverCloseTimer = null;
-            this.hoverCloseTimerWin = null;
-        }
+    private scheduleHoverPopupClose(forceReset = true): void {
+        this.hoverController.scheduleHoverPopupClose(forceReset);
     }
 
-    private scheduleHoverPopupClose(): void {
-        this.clearHoverCloseTimer();
-        const ownerWin = this.getOwnerWindow();
-        this.hoverCloseTimerWin = ownerWin;
-        this.hoverCloseTimer = ownerWin.setTimeout(() => {
-            this.hoverCloseTimer = null;
-            this.hoverCloseTimerWin = null;
-            if (!this.popupPinned && !this.isPointerOverPopup) {
-                this.closeMarkerPopup(false);
+    private allowDesktopHoverPopup(): boolean {
+        return (
+            !utils.isMobile(this.app) &&
+            Boolean(
+                this.settings.showNoteNamePopup ||
+                this.settings.showNotePreview,
+            )
+        );
+    }
+
+    private isHoverPopupVisible(): boolean {
+        return Boolean(this.display.popupDiv?.hasClass('visible'));
+    }
+
+    private getVisiblePopupRect(): CorridorRect | null {
+        if (!this.isHoverPopupVisible() || !this.display.popupDiv) {
+            return null;
+        }
+        const rect = this.display.popupDiv.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) {
+            return null;
+        }
+        return rect;
+    }
+
+    private setPopupPinned(pinned: boolean): void {
+        this.hoverController.setPinned(pinned);
+    }
+
+    private classifyGeoJsonFeaturePriority(
+        featureKey: string,
+        layerId?: string,
+    ): HoverPopupPriority {
+        const record = this.geojsonGpu?.getFeatureByKey(featureKey);
+        const geomType = record?.feature?.geometry?.type;
+        if (geomType === 'Point' || geomType === 'MultiPoint') {
+            return 'point';
+        }
+        if (
+            geomType === undefined &&
+            (layerId === 'mv-geo-points-symbols' ||
+                layerId === 'mv-geo-points-circles' ||
+                layerId === 'mv-geojson-points')
+        ) {
+            return 'point';
+        }
+        return 'area';
+    }
+
+    private inferPriorityForLayer(layer: BaseGeoLayer): HoverPopupPriority {
+        if (layer instanceof FileMarker || layer instanceof FloatingMarker) {
+            return 'point';
+        }
+        if (layer instanceof GeoJsonFeatureHandle) {
+            const geomType = layer.feature?.geometry?.type;
+            if (geomType === 'Point' || geomType === 'MultiPoint') {
+                return 'point';
             }
-        }, HOVER_POPUP_CLOSE_DELAY_MS);
+            return 'area';
+        }
+        return 'area';
+    }
+
+    private describeHoverTarget(
+        target: HitTarget,
+    ): HoverPopupTargetInfo | null {
+        if (target.kind === 'marker') {
+            return {
+                key: `marker:${target.markerId}`,
+                priority: 'point',
+                coord: target.coord,
+            };
+        }
+        if (target.kind === 'geojson-feature') {
+            return {
+                key: `geojson:${target.featureKey}`,
+                priority: this.classifyGeoJsonFeaturePriority(
+                    target.featureKey,
+                    target.layerId,
+                ),
+                coord: target.coord,
+            };
+        }
+        if (target.kind === 'special-pin') {
+            const specialLayer = this.resolveSpecialPinLayer(target.role);
+            if (!specialLayer?.location) return null;
+            return {
+                key: `special:${target.role}:${target.pinId ?? ''}`,
+                priority: 'point',
+                coord: specialLayer.location,
+            };
+        }
+        return null;
+    }
+
+    private resolveViewportPoint(
+        coord: GeoLatLng,
+        meta?: InteractionEventMeta,
+    ): CorridorPoint | null {
+        if (isMouseEventLike(meta?.originalEvent)) {
+            const { clientX, clientY } = meta.originalEvent;
+            if (Number.isFinite(clientX) && Number.isFinite(clientY)) {
+                return { x: clientX, y: clientY };
+            }
+        }
+        if (this.engine && this.display.mapDiv) {
+            const projected = this.engine.project(coord);
+            const mapRect = this.display.mapDiv.getBoundingClientRect();
+            const x = mapRect.left + projected.x;
+            const y = mapRect.top + projected.y;
+            if (Number.isFinite(x) && Number.isFinite(y)) {
+                return { x, y };
+            }
+        }
+        return null;
+    }
+
+    private openResolvedHoverTarget(
+        target: HitTarget,
+        coord: GeoLatLng,
+        opts: HoverPopupOpenOptions,
+    ): void {
+        if (target.kind === 'marker') {
+            const layer = this.display.layers.get(target.markerId);
+            if (layer) {
+                this.showMarkerPopup(layer, coord, false, {
+                    anchorPoint: opts.anchorPoint,
+                    priority: opts.priority,
+                    targetKey: opts.targetKey,
+                });
+            }
+            return;
+        }
+        if (target.kind === 'geojson-feature') {
+            const handle = this.resolveGeoJsonFeatureHandle(
+                target.featureKey,
+                coord,
+            );
+            if (handle) {
+                this.showMarkerPopup(handle, coord, false, {
+                    anchorPoint: opts.anchorPoint,
+                    priority: opts.priority,
+                    targetKey: opts.targetKey,
+                });
+            }
+            return;
+        }
+        if (target.kind === 'special-pin') {
+            const specialLayer = this.resolveSpecialPinLayer(target.role);
+            if (specialLayer) {
+                this.showMarkerPopup(
+                    specialLayer,
+                    specialLayer.location,
+                    false,
+                    {
+                        anchorPoint: opts.anchorPoint,
+                        priority: opts.priority,
+                        targetKey: opts.targetKey,
+                    },
+                );
+            }
+        }
     }
 
     private resolveCoordForLayer(
@@ -3577,20 +3881,21 @@ export class MapContainer {
         layer: BaseGeoLayer,
         coord: GeoLatLng,
         pinned: boolean,
+        hoverOpts?: HoverPopupOptions,
     ): void {
         if (
             this.inDragMode ||
             !this._isOpen ||
             !this.engine ||
-            !this.display.popupDiv
+            !this.display.popupDiv ||
+            (!pinned && this.display.clusterPickerEl)
         ) {
             return;
         }
-        this.clearHoverCloseTimer();
         this.closeMarkerPopup(true);
-        this.popupPinned = pinned;
         this.display.popupLayer = layer;
 
+        const isMobile = utils.isMobile(this.app);
         const component = mount(MarkerPopup, {
             target: this.display.popupDiv,
             props: {
@@ -3599,8 +3904,29 @@ export class MapContainer {
                 settings: this.settings,
                 view: this,
                 layer,
+                isPinned: pinned,
+                ...(isMobile
+                    ? {}
+                    : {
+                          onTogglePin: () => {
+                              this.setPopupPinned(
+                                  !this.hoverController.isPinned(),
+                              );
+                          },
+                      }),
                 onOpenMenu: (ev: MouseEvent) => {
-                    this.openLayerContextMenu(layer, coord, ev);
+                    const wasPinned = this.hoverController.isPinned();
+                    const popupLayerAtOpen = this.display.popupLayer;
+                    this.setPopupPinned(true);
+                    this.openLayerContextMenu(layer, coord, ev, () => {
+                        if (
+                            !wasPinned &&
+                            this.isHoverPopupVisible() &&
+                            this.display.popupLayer === popupLayerAtOpen
+                        ) {
+                            this.setPopupPinned(false);
+                        }
+                    });
                 },
                 doClose: () => {
                     this.closeMarkerPopup(true);
@@ -3615,23 +3941,43 @@ export class MapContainer {
                     );
                 },
             },
-        });
+        }) as MarkerPopupComponentApi;
+        this.popupComponent = component;
         this.display.popupElementUnmount = () => {
             void unmount(component);
         };
 
         this.display.popupDiv.addClass('visible');
-        if (this.display.popperInstance && !utils.isMobile(this.app)) {
+        this.display.popupDiv.classList.toggle('mv-popup-pinned', pinned);
+        if (this.display.popperInstance && !isMobile) {
             const virtualAnchor: VirtualElement = createMapVirtualAnchor(
                 this.engine,
                 coord,
             );
             this.display.popperInstance.state.elements.reference =
                 virtualAnchor;
-            void this.display.popperInstance.update();
+            this.display.popperInstance.forceUpdate();
         } else {
             this.display.popupDiv.addClass('simple-placement');
         }
+
+        const resolvedPriority =
+            hoverOpts?.priority ?? this.inferPriorityForLayer(layer);
+        const resolvedTargetKey =
+            hoverOpts?.targetKey ??
+            (layer instanceof FileMarker ? `marker:${layer.id}` : null);
+        const anchorPoint =
+            !pinned && !isMobile
+                ? (hoverOpts?.anchorPoint ?? this.resolveViewportPoint(coord))
+                : null;
+
+        this.hoverController.notifyPopupOpened({
+            pinned,
+            priority: resolvedPriority,
+            targetKey: resolvedTargetKey,
+            anchorPoint,
+            popupRect: this.getVisiblePopupRect(),
+        });
 
         if (
             this.settings.showNativeObsidianHoverPopup &&
@@ -3664,17 +4010,18 @@ export class MapContainer {
     }
 
     private closeMarkerPopup(hardClose: boolean): void {
-        this.clearHoverCloseTimer();
-        this.popupPinned = false;
         this.markersGpu?.setElevationScrubCoord(null);
         this.display.popupDiv?.removeClass('visible');
+        this.display.popupDiv?.removeClass('mv-popup-pinned');
         if (hardClose) {
             this.display.popupLayer = null;
+            this.popupComponent = null;
             if (this.display.popupElementUnmount) {
                 this.display.popupElementUnmount();
                 this.display.popupElementUnmount = null;
             }
         }
+        this.hoverController.notifyPopupClosed(hardClose);
     }
 
     private async resolveClusterHoverPreview(
@@ -3686,7 +4033,8 @@ export class MapContainer {
             !this.markersGpu ||
             !this.settings.showClusterPreview ||
             utils.isMobile(this.app) ||
-            this.display.clusterPickerEl
+            this.display.clusterPickerEl ||
+            this.hoverController.shouldSuppressClusterTooltip()
         ) {
             return null;
         }
@@ -3694,7 +4042,14 @@ export class MapContainer {
             clusterId,
             pointCount,
         );
-        if (!preview || preview.count <= 0) return null;
+        if (
+            !preview ||
+            preview.count <= 0 ||
+            !this._isOpen ||
+            this.hoverController.shouldSuppressClusterTooltip()
+        ) {
+            return null;
+        }
         return {
             count: preview.count,
             items: preview.titles.map((title, idx) => ({
@@ -3707,7 +4062,7 @@ export class MapContainer {
     private handleHoverChange(
         next: HitTarget,
         prev: HitTarget,
-        _meta?: InteractionEventMeta,
+        meta?: InteractionEventMeta,
     ): void {
         if (!this._isOpen || !this.engine) return;
         if (this.drawController?.isActive()) return;
@@ -3730,68 +4085,21 @@ export class MapContainer {
             }
         }
 
-        const allowDesktopHoverPopup =
-            !utils.isMobile(this.app) &&
-            Boolean(
-                this.settings.showNoteNamePopup ||
-                this.settings.showNotePreview,
-            );
-
         if (next.kind === 'marker') {
-            this.clearHoverCloseTimer();
             this.markersGpu?.setHoveredMarker(next.markerId);
-            if (allowDesktopHoverPopup && !this.popupPinned) {
-                const layer = this.display.layers.get(next.markerId);
-                if (layer) {
-                    this.showMarkerPopup(layer, next.coord, false);
-                }
-            }
-            return;
-        }
-
-        if (next.kind === 'geojson-feature') {
-            this.clearHoverCloseTimer();
+        } else if (next.kind === 'geojson-feature') {
             this.geojsonGpu?.setHoveredFeature(next.featureKey);
-            if (allowDesktopHoverPopup && !this.popupPinned) {
-                const handle = this.resolveGeoJsonFeatureHandle(
-                    next.featureKey,
-                    next.coord,
-                );
-                if (handle) {
-                    this.showMarkerPopup(handle, next.coord, false);
-                }
-            }
-            return;
         }
 
-        if (next.kind === 'special-pin') {
-            this.clearHoverCloseTimer();
-            if (allowDesktopHoverPopup && !this.popupPinned) {
-                const specialLayer = this.resolveSpecialPinLayer(next.role);
-                if (specialLayer) {
-                    this.showMarkerPopup(
-                        specialLayer,
-                        specialLayer.location,
-                        false,
-                    );
-                }
-            }
-            return;
-        }
-
-        if (!this.popupPinned && !utils.isMobile(this.app)) {
-            this.scheduleHoverPopupClose();
-        }
+        this.hoverController.handleHoverChange(next, prev, meta);
     }
 
-    private handleCanvasLeave(): void {
+    private handleCanvasLeave(leavePoint?: CorridorPoint | null): void {
         if (!this._isOpen) return;
         this.markersGpu?.setHoveredMarker(null);
         this.geojsonGpu?.setHoveredFeature(null);
         this.interaction?.hideClusterHoverTooltip();
-        if (!this.popupPinned && !this.isPointerOverPopup) {
-            this.scheduleHoverPopupClose();
-        }
+        this.hoverController.handleCanvasLeave(leavePoint);
     }
 
     private handleMapClick(
@@ -3866,7 +4174,10 @@ export class MapContainer {
             }
 
             this.setHighlight(handle);
-            this.showMarkerPopup(handle, target.coord, true);
+            this.showMarkerPopup(handle, target.coord, true, {
+                targetKey: `geojson:${target.featureKey}`,
+                priority: this.inferPriorityForLayer(handle),
+            });
             return;
         }
 
@@ -3874,7 +4185,15 @@ export class MapContainer {
             this.closeClusterPicker();
             const specialLayer = this.resolveSpecialPinLayer(target.role);
             if (specialLayer) {
-                this.showMarkerPopup(specialLayer, specialLayer.location, true);
+                this.showMarkerPopup(
+                    specialLayer,
+                    specialLayer.location,
+                    true,
+                    {
+                        targetKey: `special:${target.role}:${target.pinId ?? ''}`,
+                        priority: 'point',
+                    },
+                );
             }
             return;
         }
@@ -4043,22 +4362,30 @@ export class MapContainer {
         layer: BaseGeoLayer,
         coord: GeoLatLng,
         ev: MouseEvent,
+        onMenuHide?: () => void,
     ): void {
         if (layer instanceof FileMarker) {
-            this.openMarkerContextMenu(layer, ev);
+            this.openMarkerContextMenu(layer, ev, onMenuHide);
         } else if (layer instanceof GeoJsonFeatureHandle) {
-            this.openGeoJsonContextMenu(layer, ev);
+            this.openGeoJsonContextMenu(layer, ev, onMenuHide);
         } else if (layer instanceof FloatingPath) {
-            this.openCalculatedRouteContextMenu(layer, ev);
+            this.openCalculatedRouteContextMenu(layer, ev, onMenuHide);
         } else {
-            this.openBlankMapContextMenu(coord, ev);
+            this.openBlankMapContextMenu(coord, ev, onMenuHide);
         }
     }
 
-    private openMarkerContextMenu(marker: FileMarker, ev?: MouseEvent): void {
+    private openMarkerContextMenu(
+        marker: FileMarker,
+        ev?: MouseEvent,
+        onMenuHide?: () => void,
+    ): void {
         this.setHighlight(marker);
         if (!ev) return;
         const mapPopup = new Menu();
+        if (onMenuHide && typeof mapPopup.onHide === 'function') {
+            mapPopup.onHide(onMenuHide);
+        }
         menus.populateOpenNote(this, marker, mapPopup, this.settings);
         if (this.state?.editMode) {
             menus.populateRename(
@@ -4109,9 +4436,13 @@ export class MapContainer {
     private openGeoJsonContextMenu(
         handle: GeoJsonFeatureHandle,
         ev?: MouseEvent,
+        onMenuHide?: () => void,
     ): void {
         if (!ev) return;
         const menu = new Menu();
+        if (onMenuHide && typeof menu.onHide === 'function') {
+            menu.onHide(onMenuHide);
+        }
         if (
             handle.parentLayer.sourceType === 'geojson' &&
             isEditableGeometry(handle.feature?.geometry)
@@ -4143,9 +4474,13 @@ export class MapContainer {
     private openCalculatedRouteContextMenu(
         routePath: FloatingPath,
         ev?: MouseEvent,
+        onMenuHide?: () => void,
     ): void {
         if (!ev) return;
         const menu = new Menu();
+        if (onMenuHide && typeof menu.onHide === 'function') {
+            menu.onHide(onMenuHide);
+        }
         menus.addPathAddToNote(
             menu,
             routePath.geojson,
@@ -4222,9 +4557,16 @@ export class MapContainer {
         routingSourcePopup.showAtPosition(ev);
     }
 
-    private openBlankMapContextMenu(coord: GeoLatLng, ev?: MouseEvent): void {
+    private openBlankMapContextMenu(
+        coord: GeoLatLng,
+        ev?: MouseEvent,
+        onMenuHide?: () => void,
+    ): void {
         if (!ev) return;
         const mapPopup = new Menu();
+        if (onMenuHide && typeof mapPopup.onHide === 'function') {
+            mapPopup.onHide(onMenuHide);
+        }
         menus.addMapContextMenuItems(
             mapPopup,
             coord,

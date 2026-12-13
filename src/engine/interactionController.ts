@@ -227,8 +227,8 @@ export interface InteractionControllerOptions {
     onDoubleClick?: (target: HitTarget, meta: InteractionEventMeta) => void;
     /** Invoked on map canvas right-click / contextmenu with the highest-priority {@link HitTarget}. */
     onContextMenu?: (target: HitTarget, meta: InteractionEventMeta) => void;
-    /** Invoked immediately when the pointer leaves the map canvas container. */
-    onCanvasLeave?: () => void;
+    /** Invoked immediately when the pointer leaves the map canvas container, with optional viewport leave coordinates. */
+    onCanvasLeave?: (leavePoint?: GeoPoint2D | null) => void;
     /** Invoked when the `/` shortcut requests focusing the search input. */
     onSearchFocus?: () => void;
     /** Invoked when the `l` / `L` shortcut toggles the map legend. */
@@ -722,6 +722,7 @@ export class InteractionController {
     private drawMode = false;
     private dragging = false;
     private disposed = false;
+    private canvasLeaveDispatched = false;
 
     private pendingHoverRafId: number | null = null;
     private pendingHoverRafWin: Window | null = null;
@@ -733,14 +734,21 @@ export class InteractionController {
     private tooltipEl: HTMLDivElement | null = null;
     private addedTabIndex = false;
 
+    private readonly handleDomPointerEnter = (): void => {
+        if (this.disposed) return;
+        this.canvasLeaveDispatched = false;
+    };
+
     private readonly handleDomPointerMove = (ev: MouseEvent): void => {
         if (this.disposed || !this.containerEl) return;
+        this.canvasLeaveDispatched = false;
         const point = this.clientEventToContainerPoint(ev);
         this.scheduleHoverHitTest(point, undefined, ev);
     };
 
     private readonly handleMapMouseMove = (rawEvent: unknown): void => {
         if (this.disposed) return;
+        this.canvasLeaveDispatched = false;
         const ev = rawEvent as MapPointerEventLike | undefined;
         if (!ev?.point) return;
         const coord =
@@ -780,24 +788,87 @@ export class InteractionController {
         this.options.onContextMenu?.(target, meta);
     };
 
-    private readonly handleCanvasLeave = (): void => {
-        if (this.disposed) return;
+    private readonly handleCanvasLeave = (rawEvent?: unknown): void => {
+        if (this.disposed || this.canvasLeaveDispatched) return;
+        this.canvasLeaveDispatched = true;
         this.cancelPendingHoverRaf();
         this.hoverRequestSeq++;
         this.hideClusterHoverTooltip();
 
+        let leavePoint: GeoPoint2D | null = null;
+        let originalEvent: Event | undefined = undefined;
+        let containerPoint: GeoPoint2D | undefined = undefined;
+        let eventCoord: GeoLatLng | undefined = undefined;
+
+        if (this.isMouseEventLike(rawEvent)) {
+            originalEvent = rawEvent as unknown as Event;
+            if (
+                Number.isFinite(rawEvent.clientX) &&
+                Number.isFinite(rawEvent.clientY)
+            ) {
+                leavePoint = { x: rawEvent.clientX, y: rawEvent.clientY };
+                containerPoint = this.clientEventToContainerPoint(rawEvent);
+            }
+        } else if (rawEvent && typeof rawEvent === 'object') {
+            const mapEv = rawEvent as MapPointerEventLike;
+            originalEvent = mapEv.originalEvent;
+            if (
+                mapEv.point &&
+                Number.isFinite(mapEv.point.x) &&
+                Number.isFinite(mapEv.point.y)
+            ) {
+                containerPoint = { x: mapEv.point.x, y: mapEv.point.y };
+            }
+            if (
+                mapEv.lngLat &&
+                Number.isFinite(mapEv.lngLat.lat) &&
+                Number.isFinite(mapEv.lngLat.lng)
+            ) {
+                eventCoord = new GeoLatLng(mapEv.lngLat.lat, mapEv.lngLat.lng);
+            }
+            if (
+                this.isMouseEventLike(originalEvent) &&
+                Number.isFinite(originalEvent.clientX) &&
+                Number.isFinite(originalEvent.clientY)
+            ) {
+                leavePoint = {
+                    x: originalEvent.clientX,
+                    y: originalEvent.clientY,
+                };
+                if (!containerPoint) {
+                    containerPoint =
+                        this.clientEventToContainerPoint(originalEvent);
+                }
+            }
+        }
+
         const prev = this.currentHover;
+        const coord =
+            eventCoord ??
+            (containerPoint
+                ? this.mapEngine.unproject(containerPoint)
+                : this.mapEngine.getCenter());
         const next: HitTarget = {
             kind: 'none',
-            coord: this.mapEngine.getCenter(),
+            coord,
         };
         this.currentHover = next;
         this.updateCursor(next);
 
         if (!areHitTargetsEqual(prev, next)) {
-            this.options.onHoverChange?.(next, prev);
+            const meta: InteractionEventMeta | undefined =
+                containerPoint &&
+                Number.isFinite(containerPoint.x) &&
+                Number.isFinite(containerPoint.y)
+                    ? {
+                          point: containerPoint,
+                          coord,
+                          ...(originalEvent ? { originalEvent } : {}),
+                      }
+                    : undefined;
+            this.options.onHoverChange?.(next, prev, meta);
         }
-        this.options.onCanvasLeave?.();
+        this.options.onCanvasLeave?.(leavePoint);
     };
 
     private readonly handleMapMoveStart = (): void => {
@@ -1173,6 +1244,10 @@ export class InteractionController {
 
         if (this.containerEl) {
             this.containerEl.removeEventListener(
+                'pointerenter',
+                this.handleDomPointerEnter,
+            );
+            this.containerEl.removeEventListener(
                 'pointermove',
                 this.handleDomPointerMove,
             );
@@ -1220,6 +1295,11 @@ export class InteractionController {
                 this.containerEl.setAttribute('tabindex', '0');
                 this.addedTabIndex = true;
             }
+            this.containerEl.addEventListener(
+                'pointerenter',
+                this.handleDomPointerEnter,
+                { passive: true },
+            );
             this.containerEl.addEventListener(
                 'pointermove',
                 this.handleDomPointerMove,
