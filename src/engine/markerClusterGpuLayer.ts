@@ -2,29 +2,48 @@
  * @module engine/markerClusterGpuLayer
  *
  * 100% WebGL GPU engine for Markers, Web Worker Supercluster, Semantic Donut Cluster Rings,
- * Stacked-Cluster Detection, GPU Link Edges with $O(\deg(v))$ `feature-state` Hover Dimming,
+ * Stacked-Cluster Detection, GPU Link Edges with `O(deg(v))` `feature-state` Hover Dimming,
  * Document-Order Routes, Calculated Routes, Live GPS Geodesic Ring, Special Pins
  * (search, routing origin, live `ElevationProfile` scrub dot), and `PinDropController` overlay.
  *
+ * @remarks
  * Implements Techniques #4 and #5 of Map View's Pure-WebGL v7.0 architecture with zero
  * `leaflet` runtime or type dependencies:
- * - **Technique #4 (Incremental Single-Marker Diffs)**: `upsertMarker` and `removeMarker`
- *   dispatch minimal {@link GeoJSONSourceDiff} updates through {@link MapEngine.updateGeoJsonData}
- *   whenever the 7-slot semantic cluster color palette is unchanged, avoiding full
- *   5,000-marker GeoJSON re-serialization on single-note edits.
- * - **Technique #5 ($O(\deg(v))$ GPU `feature-state` Hover Dimming)**: `setHoveredMarker`
- *   mutates `{ focus: true }` strictly on the hovered marker, its adjacent neighbors, and
- *   incident link edges, switching paint expressions on the GPU without rebuilding GeoJSON.
- * - **Web Worker Semantic Donut Rings**: `mv-markers` tracks color buckets `c0..c7` inside
- *   MapLibre's Supercluster Web Worker and evaluates a deterministic `concat` expression for
- *   `icon-image` (`mv-cluster:<gen>-<l|d>:<size>:<slices>:<count>`) synthesized synchronously
- *   by {@link SpriteAtlas} on `styleimagemissing`.
+ * - **Web Worker Supercluster 8-Bucket (`c0..c7`) Semantic Donut Clustering**: `mv-markers`
+ *   assigns each marker `_mvColorBucket` (`0..6` for the frequency-sorted top-7 marker colors,
+ *   `7` for overflow `"other"` colored `#64748b`) and sums `c0..c7` inside MapLibre's Supercluster
+ *   Web Worker via `clusterProperties`. `mv-markers-clusters` evaluates a deterministic `concat`
+ *   `icon-image` expression (`mv-cluster:g<gen>-<l|d>:<size>:<quantizedSlices>:<count>`) quantized
+ *   into 20 steps (5% granularity) to bound sprite cardinality inside `SpriteAtlas`'s 512-entry LRU.
+ * - **Active Sprite Pinning & Stale Cluster Pruning**: every marker, label pill, special pin,
+ *   and PinDrop sprite currently on screen is pinned via `SpriteAtlas.setActiveSprites(ownerKey, ids)`
+ *   so LRU eviction cannot evict live icons, while `SpriteAtlas.pruneStaleClusterSprites(prefix)`
+ *   reclaims obsolete generation/theme cluster donuts on palette changes, theme toggles,
+ *   clustering toggles, and `dispose()`.
+ * - **Technique #4 (Incremental `updateData()` Single-Marker Diffs)**: `upsertMarker()` and
+ *   `removeMarker()` dispatch minimal {@link GeoJSONSourceDiff} updates through
+ *   {@link MapEngine.updateGeoJsonData} whenever the top-7 semantic palette stays stable,
+ *   falling back to a full rebuild ONLY when an upsert introduces/promotes a new top-7 color
+ *   or a removal vacates a top-7 slot while overflow colors exist.
+ * - **Technique #5 (`O(deg(v))` GPU `feature-state` Link-Edge Hover Dimming)**: `setHoveredMarker()`
+ *   sets `{ focus: true }` strictly on the hovered marker, its direct graph neighbors, and
+ *   incident link edges using `markerToEdges`/`markerToNeighbors` adjacency sets, switching
+ *   GPU paint expressions (`0.95` vs `0.12` on links; `100%` vs `25%` on unclustered markers)
+ *   with zero GeoJSON rebuilds.
+ * - **Promise/Callback `inspectCluster()` & Co-Location Threshold**: supports both MapLibre v5
+ *   Promise-returning `GeoJSONSource` cluster queries and callback-based mocks, opening the
+ *   stacked-marker picker when leaves fall within `coLocationEpsDeg` (`< 1e-5` deg ≈ 1.1 m)
+ *   or cannot expand below `maxCanonicalZoom`.
+ * - **Live `ElevationProfile` Scrub Dot Lifecycle**: `setElevationScrubCoord()` manages the
+ *   reserved `'elevation-scrub'` center-anchored dot on `mv-special-pins`, pinning its sprite
+ *   while active and removing it cleanly when scrubbed off or when the popup closes.
  */
 
 import type {
     ExpressionSpecification,
     GeoJSONSourceSpecification,
     LayerSpecification,
+    SymbolLayerSpecification,
 } from 'maplibre-gl';
 import { type GeoJSONSourceDiff, type MapEngine } from 'src/engine/mapEngine';
 import {
@@ -512,7 +531,7 @@ export function buildClusterIconImageExpression(
     darkMode: boolean,
 ): ExpressionSpecification {
     const genToken = `g${Math.max(0, Math.trunc(paletteGeneration))}-${darkMode ? 'd' : 'l'}`;
-    const sizeStepExpr: unknown[] = [
+    const sizeStepExpr: ExpressionSpecification = [
         'step',
         ['get', 'point_count'],
         '36',
@@ -524,7 +543,7 @@ export function buildClusterIconImageExpression(
         '48',
     ];
 
-    const sliceExprs: unknown[] = [];
+    const sliceExprs: Array<string | ExpressionSpecification> = [];
     const activeSlots = Math.min(palette.length, MAX_CLUSTER_PALETTE_SLOTS);
     for (let i = 0; i < activeSlots; i++) {
         sliceExprs.push(buildQuantizedBucketExpr(`c${i}`, palette[i]));
@@ -545,7 +564,7 @@ export function buildClusterIconImageExpression(
         ...sliceExprs,
         ':',
         ['to-string', ['coalesce', ['get', 'point_count'], 0]],
-    ] as unknown as ExpressionSpecification;
+    ];
 }
 
 /**
@@ -559,7 +578,7 @@ export function buildClusterIconImageExpression(
 function buildQuantizedBucketExpr(
     bucketProp: string,
     color: string,
-): unknown[] {
+): ExpressionSpecification {
     const encodedColor = encodeURIComponent(color);
     return [
         'case',
@@ -909,12 +928,20 @@ function resolveSpecialPinVisual(
 
 /**
  * Pure-WebGL GPU overlay manager orchestrating Map View's markers, Web Worker Supercluster,
- * semantic donut cluster rings, inter-note link edges with $O(\deg(v))$ hover dimming,
+ * semantic donut cluster rings, inter-note link edges with `O(deg(v))` hover dimming,
  * document-order and calculated routes, live GPS ring, special pins, and PinDrop overlay.
+ *
+ * @remarks
+ * Owns 7 MapLibre GeoJSON sources (`mv-links`, `mv-order-routes`, `mv-calculated-routes`,
+ * `mv-gps`, `mv-markers`, `mv-special-pins`, `mv-pindrop`) and 13 layers mounted in strict
+ * bottom-to-top cartographic z-order. Coordinates sprite pinning (`setActiveSprites`) and
+ * stale cluster donut pruning (`pruneStaleClusterSprites`) with the hosting {@link SpriteAtlas}
+ * so the 512-entry LRU stays bounded across long sessions and theme/palette transitions.
  */
 export class MarkerClusterGpuLayer {
     private readonly engine: MapEngine;
     private readonly spriteAtlas: SpriteAtlas;
+    private readonly spriteOwnerKey: string;
     private readonly coLocationEpsDeg: number;
     private readonly maxPickerLeaves: number;
 
@@ -931,6 +958,8 @@ export class MarkerClusterGpuLayer {
     private readonly markerToEdges = new Map<string, Set<string>>();
     private readonly markerToNeighbors = new Map<string, Set<string>>();
     private readonly specialPinsById = new Map<string, GpuSpecialPinInput>();
+    private readonly activeSpecialPinSpriteIds = new Set<string>();
+    private activePinDropSpriteId: string | null = null;
 
     private hoveredMarkerId: string | null = null;
     private linkDimActive = false;
@@ -948,6 +977,7 @@ export class MarkerClusterGpuLayer {
     constructor(engine: MapEngine, options: MarkerClusterGpuLayerOptions = {}) {
         this.engine = engine;
         this.spriteAtlas = engine.getSpriteAtlas();
+        this.spriteOwnerKey = `mv-marker-cluster:${engine.id}`;
         this.clusterEnabled = options.clusterEnabled ?? true;
         this.clusterRadius = Math.round(
             clampFinite(
@@ -1048,6 +1078,7 @@ export class MarkerClusterGpuLayer {
             type: 'FeatureCollection',
             features,
         });
+        this.syncPinnedSprites();
 
         if (prevHovered !== null && this.markersById.has(prevHovered)) {
             this.setHoveredMarker(prevHovered);
@@ -1059,8 +1090,18 @@ export class MarkerClusterGpuLayer {
     /**
      * Technique #4 — Insert or update a single marker via `MapEngine.updateGeoJsonData`
      * without re-serializing the full marker collection whenever the semantic cluster
-     * color palette remains unchanged. Falls back to a full marker rebuild only when
-     * the top-7 semantic cluster color palette changes.
+     * color palette remains unchanged.
+     *
+     * @remarks
+     * When clustering is enabled, checks whether `resolvedColor` requires a palette
+     * rebuild (either the top-7 palette has `< 7` slots and doesn't yet include the color,
+     * or the color is an overflow color whose marker count now strictly exceeds the
+     * weakest slot in the top-7 palette). If so, increments `paletteGeneration`, prunes
+     * stale cluster sprites, updates the `mv-markers-clusters` `icon-image` expression,
+     * and pushes a full `FeatureCollection`. Otherwise, dispatches a minimal
+     * `GeoJSONSourceDiff` (`add` for new IDs; `update` with `newGeometry`,
+     * `addOrUpdateProperties`, and `removeProperties: ['_mvLabelSpriteId']` when a
+     * label disappears) and refreshes pinned sprites in {@link SpriteAtlas}.
      *
      * @param marker Marker to insert or update.
      */
@@ -1094,6 +1135,7 @@ export class MarkerClusterGpuLayer {
             this.engine.updateGeoJsonData(GPU_SOURCE_IDS.MARKERS, {
                 add: [feature],
             });
+            this.syncPinnedSprites();
             return;
         }
 
@@ -1118,12 +1160,18 @@ export class MarkerClusterGpuLayer {
             ],
         };
         this.engine.updateGeoJsonData(GPU_SOURCE_IDS.MARKERS, diff);
+        this.syncPinnedSprites();
     }
 
     /**
      * Technique #4 — Remove a single marker via `MapEngine.updateGeoJsonData({ remove: [id] })`
-     * without re-serializing the remaining markers unless removing it promotes an overflow
-     * color into the top-7 semantic cluster palette.
+     * without re-serializing the remaining markers unless removing it vacates a top-7 palette
+     * color while at least one overflow (`c7`) color is present to promote.
+     *
+     * @remarks
+     * Cleans up active hover or neighbor `focus` `feature-state` for `id` before
+     * deleting it from `markersById`, then updates `SpriteAtlas` active-sprite pinning
+     * so orphaned pin/label sprites become eligible for LRU eviction.
      *
      * @param id Unique marker identifier to remove.
      * @returns `true` if the marker existed and was removed; `false` otherwise.
@@ -1153,6 +1201,7 @@ export class MarkerClusterGpuLayer {
         this.engine.updateGeoJsonData(GPU_SOURCE_IDS.MARKERS, {
             remove: [id],
         });
+        this.syncPinnedSprites();
         return true;
     }
 
@@ -1274,12 +1323,18 @@ export class MarkerClusterGpuLayer {
     }
 
     /**
-     * Technique #5 — Apply or clear $O(\deg(v))$ GPU `feature-state` link-hover dimming.
+     * Technique #5 — Apply or clear `O(deg(v))` GPU `feature-state` link-hover dimming.
      *
-     * Sets `{ focus: true }` strictly on `markerId`, its direct graph neighbors, and
-     * incident edges when `markerId` has incident link edges, dimming non-incident edges
-     * to `0.12` and focused edges to `0.95`. Clearing (`null`) removes `focus` strictly
-     * from previously focused IDs in $O(\deg(v))$ time.
+     * @remarks
+     * Uses the precomputed `markerToEdges` and `markerToNeighbors` adjacency indexes:
+     * - First clears `{ focus }` strictly from previously tracked `focusedMarkerIds`
+     *   and `focusedEdgeIds` in `O(deg(v_prev))` time.
+     * - If `markerId` is `null`, unknown, or has no incident link edges, disables
+     *   dimming paint expressions immediately so unrelated maps incur zero dimming.
+     * - Otherwise sets `{ focus: true }` strictly on `markerId`, its direct neighbors,
+     *   and its incident edges, switching `mv-links` `line-opacity` to `0.95` (focused)
+     *   vs. `0.12` (dimmed) and `mv-markers-unclustered` `icon-opacity` to `100%`
+     *   (focused) vs. `25%` of baseline (dimmed) with zero GeoJSON rebuilds.
      *
      * @param markerId Hovered marker ID, or `null` to clear hover dimming.
      */
@@ -1560,8 +1615,16 @@ export class MarkerClusterGpuLayer {
     }
 
     /**
-     * Place or clear (`null`) the live `ElevationProfile` scrub highlight dot
+     * Place, move, or clear (`null`) the live `ElevationProfile` scrub highlight dot
      * on `mv-special-pins`.
+     *
+     * @remarks
+     * Upserts the reserved {@link ELEVATION_SCRUB_PIN_ID} (`'elevation-scrub'`) special
+     * pin, which {@link resolveSpecialPinVisual} rasterizes as a center-anchored circular
+     * dot sprite (`#f97316` fill with white halo) and pins in `SpriteAtlas` via
+     * `syncPinnedSprites()`. Passing `null` or a non-finite coordinate immediately removes
+     * the feature from `mv-special-pins` and unpins its sprite (called on chart pointer
+     * leave and when `MarkerPopup` closes).
      *
      * @param coord Active scrubbed track coordinate, or `null` to hide the dot.
      */
@@ -1588,6 +1651,8 @@ export class MarkerClusterGpuLayer {
     public setPinDropState(state: GpuPinDropState | null): void {
         if (this.disposed) return;
         if (!state || !GeoLatLng.isFinite(state.location)) {
+            this.activePinDropSpriteId = null;
+            this.syncPinnedSprites();
             this.engine.setGeoJsonData(
                 GPU_SOURCE_IDS.PINDROP,
                 EMPTY_FEATURE_COLLECTION,
@@ -1604,6 +1669,8 @@ export class MarkerClusterGpuLayer {
             icon: 'lucide:map-pin',
         };
         const { id: spriteId } = this.spriteAtlas.getOrCreatePinSprite(pinSpec);
+        this.activePinDropSpriteId = spriteId;
+        this.syncPinnedSprites();
         const anchor = resolvePinAnchor(pinSpec.shape);
 
         const features: GeoJSON.Feature[] = [];
@@ -1657,11 +1724,21 @@ export class MarkerClusterGpuLayer {
      * Inspect a clicked Web Worker Supercluster node to decide whether to zoom in
      * (`kind: 'zoom'`) or open the stacked-marker picker (`kind: 'picker'`).
      *
-     * Returns `kind: 'picker'` (with PNG `iconDataUrl`s from {@link SpriteAtlas.renderPinToDataUrl})
-     * whenever:
-     * - All leaves lie within `coLocationEpsDeg` (`< 1e-5` deg spread by default), OR
-     * - MapLibre's `getClusterExpansionZoom(clusterId)` exceeds `canonicalZoomToMapLibre(maxCanonicalZoom)`, OR
+     * @remarks
+     * Queries `getClusterExpansionZoom` and `getClusterLeaves` in parallel via
+     * dual-mode adapters that handle both MapLibre GL v5 Promise-returning sources
+     * and legacy callback-based (or synchronous) test mocks without double-settling.
+     *
+     * Returns `kind: 'picker'` (with synchronous PNG `iconDataUrl`s from
+     * {@link SpriteAtlas.renderPinToDataUrl}) whenever any of the following holds:
+     * - All resolved leaves have `maxLat - minLat < coLocationEpsDeg` AND
+     *   `maxLng - minLng < coLocationEpsDeg` (default `1e-5` deg ≈ 1.1 m at equator), OR
+     * - MapLibre's `getClusterExpansionZoom(clusterId)` exceeds
+     *   `canonicalZoomToMapLibre(maxCanonicalZoom)`, OR
      * - `currentCanonicalZoom >= maxCanonicalZoom`.
+     *
+     * Otherwise returns `kind: 'zoom'` advancing at least `+1` canonical zoom level
+     * (`+2` fallback if expansion zoom is unavailable), clamped to `maxCanonicalZoom`.
      *
      * @param clusterId Supercluster cluster ID from the clicked feature.
      * @param clusterCoord Geographic coordinate of the clicked cluster.
@@ -1815,6 +1892,10 @@ export class MarkerClusterGpuLayer {
 
         this.clusterEnabled = nextEnabled;
         this.clusterRadius = nextRadius;
+        if (nextEnabled) {
+            this.paletteGeneration += 1;
+        }
+        this.pruneStaleClusterSprites();
 
         // Recreate mv-markers source & its 3 layers in exact z-order so MapLibre rebuilds Supercluster
         this.engine.removeOverlayLayer(GPU_LAYER_IDS.MARKERS_CLUSTERS);
@@ -1902,6 +1983,12 @@ export class MarkerClusterGpuLayer {
      * Toggle light vs. dark theme for semantic donut cluster center badges and
      * offline Canvas2D marker label pills.
      *
+     * @remarks
+     * Updates the `mv-markers-clusters` `icon-image` expression (`-d` vs `-l` token),
+     * calls `SpriteAtlas.pruneStaleClusterSprites()` to evict the opposite theme's
+     * cluster donuts immediately, and re-rasterizes + re-pins active marker label
+     * pills when `markerLabelsMode !== 'off'`.
+     *
      * @param isDark `true` for dark theme, `false` for light theme.
      */
     public setDarkMode(isDark: boolean): void {
@@ -1953,8 +2040,9 @@ export class MarkerClusterGpuLayer {
     }
 
     /**
-     * Remove all GPU layers, sources, and active `feature-state` entries from {@link MapEngine}
-     * and release all internal indexes with zero dangling leaks. Idempotent.
+     * Remove all GPU layers, sources, and active `feature-state` entries from {@link MapEngine},
+     * prune cluster donuts and unpin owned sprites in {@link SpriteAtlas}, and release all
+     * internal indexes with zero dangling leaks. Idempotent.
      */
     public dispose(): void {
         if (this.disposed) return;
@@ -1995,11 +2083,16 @@ export class MarkerClusterGpuLayer {
             this.engine.removeOverlaySource(srcId);
         }
 
+        this.spriteAtlas.pruneStaleClusterSprites();
+        this.spriteAtlas.clearActiveSprites(this.spriteOwnerKey);
+
         this.markersById.clear();
         this.edgesById.clear();
         this.markerToEdges.clear();
         this.markerToNeighbors.clear();
         this.specialPinsById.clear();
+        this.activeSpecialPinSpriteIds.clear();
+        this.activePinDropSpriteId = null;
         this.focusedMarkerIds.clear();
         this.focusedEdgeIds.clear();
         this.clusterPalette = [];
@@ -2159,21 +2252,18 @@ export class MarkerClusterGpuLayer {
 
         this.registerMarkerLayers();
 
-        this.engine.addOverlayLayer({
+        const specialPinsSpec: SymbolLayerSpecification = {
             id: GPU_LAYER_IDS.SPECIAL_PINS,
             type: 'symbol',
             source: GPU_SOURCE_IDS.SPECIAL_PINS,
             layout: {
                 'icon-image': ['get', '_mvSpriteId'],
-                'icon-anchor': [
-                    'coalesce',
-                    ['get', '_mvAnchor'],
-                    'bottom',
-                ] as unknown as 'bottom',
+                'icon-anchor': ['coalesce', ['get', '_mvAnchor'], 'bottom'],
                 'icon-allow-overlap': true,
                 'icon-ignore-placement': true,
             },
-        });
+        };
+        this.engine.addOverlayLayer(specialPinsSpec);
 
         this.engine.addOverlayLayer({
             id: GPU_LAYER_IDS.PINDROP_RING_FILL,
@@ -2207,28 +2297,25 @@ export class MarkerClusterGpuLayer {
             },
         });
 
-        this.engine.addOverlayLayer({
+        const pinDropPinSpec: SymbolLayerSpecification = {
             id: GPU_LAYER_IDS.PINDROP_PIN,
             type: 'symbol',
             source: GPU_SOURCE_IDS.PINDROP,
             filter: ['==', ['get', '_mvPinDropPart'], 'pin'],
             layout: {
                 'icon-image': ['get', '_mvSpriteId'],
-                'icon-anchor': [
-                    'coalesce',
-                    ['get', '_mvAnchor'],
-                    'bottom',
-                ] as unknown as 'bottom',
+                'icon-anchor': ['coalesce', ['get', '_mvAnchor'], 'bottom'],
                 'icon-allow-overlap': true,
                 'icon-ignore-placement': true,
             },
-        });
+        };
+        this.engine.addOverlayLayer(pinDropPinSpec);
     }
 
     private registerMarkerLayers(beforeId?: string): void {
         const labelLayout = getLabelPlacementLayout(this.markerLabelsMode);
 
-        const unclusteredSpec: LayerSpecification = {
+        const unclusteredSpec: SymbolLayerSpecification = {
             id: GPU_LAYER_IDS.MARKERS_UNCLUSTERED,
             type: 'symbol',
             source: GPU_SOURCE_IDS.MARKERS,
@@ -2237,7 +2324,7 @@ export class MarkerClusterGpuLayer {
                 'icon-image': ['get', '_mvSpriteId'],
                 'icon-allow-overlap': true,
                 'icon-ignore-placement': true,
-                'icon-anchor': ['get', '_mvAnchor'] as unknown as 'bottom',
+                'icon-anchor': ['get', '_mvAnchor'],
             },
             paint: {
                 'icon-opacity': this.linkDimActive
@@ -2458,9 +2545,42 @@ export class MarkerClusterGpuLayer {
             GPU_SOURCE_IDS.MARKERS,
             this.buildAllMarkerFeatureCollection(),
         );
+        this.syncPinnedSprites();
+    }
+
+    private getCurrentClusterPrefix(): string {
+        return `mv-cluster:g${Math.max(0, Math.trunc(this.paletteGeneration))}-${this.darkMode ? 'd' : 'l'}:`;
+    }
+
+    private pruneStaleClusterSprites(): void {
+        if (this.clusterEnabled) {
+            this.spriteAtlas.pruneStaleClusterSprites(
+                this.getCurrentClusterPrefix(),
+            );
+        } else {
+            this.spriteAtlas.pruneStaleClusterSprites();
+        }
+    }
+
+    private syncPinnedSprites(): void {
+        const activeIds = new Set<string>();
+        for (const rec of this.markersById.values()) {
+            activeIds.add(rec.spriteId);
+            if (rec.labelSpriteId) {
+                activeIds.add(rec.labelSpriteId);
+            }
+        }
+        for (const id of this.activeSpecialPinSpriteIds) {
+            activeIds.add(id);
+        }
+        if (this.activePinDropSpriteId) {
+            activeIds.add(this.activePinDropSpriteId);
+        }
+        this.spriteAtlas.setActiveSprites(this.spriteOwnerKey, activeIds);
     }
 
     private updateClusterLayerExpression(): void {
+        this.pruneStaleClusterSprites();
         this.engine.setLayoutProperty(
             GPU_LAYER_IDS.MARKERS_CLUSTERS,
             'icon-image',
@@ -2505,6 +2625,7 @@ export class MarkerClusterGpuLayer {
             GPU_SOURCE_IDS.MARKERS,
             this.buildAllMarkerFeatureCollection(),
         );
+        this.syncPinnedSprites();
     }
 
     private indexEdgeAdjacency(edge: StoredLinkEdge): void {
@@ -2614,12 +2735,14 @@ export class MarkerClusterGpuLayer {
 
     private syncSpecialPinsSource(): void {
         const features: GeoJSON.Feature[] = [];
+        this.activeSpecialPinSpriteIds.clear();
         for (const pin of this.specialPinsById.values()) {
             const coord = GeoLatLng.from(pin.location);
             const { spriteId, anchor } = resolveSpecialPinVisual(
                 pin,
                 this.spriteAtlas,
             );
+            this.activeSpecialPinSpriteIds.add(spriteId);
             features.push({
                 type: 'Feature',
                 id: pin.id,
@@ -2636,6 +2759,7 @@ export class MarkerClusterGpuLayer {
                 },
             });
         }
+        this.syncPinnedSprites();
         this.engine.setGeoJsonData(GPU_SOURCE_IDS.SPECIAL_PINS, {
             type: 'FeatureCollection',
             features,

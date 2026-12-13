@@ -3,14 +3,30 @@
  *
  * Obsidian-native, zero-Leaflet MapLibre GL `IControl` HUD suite for Pure-WebGL v7.0.
  *
+ * @remarks
  * Provides popout-window-safe, desktop- and mobile-ready HUD controls styled with
  * `.mv-hud-group` / `.mv-hud-btn` classes and Obsidian CSS variables:
- * - {@link MvZoomCompassControl}: zoom in/out, live rotating compass/north+pitch reset, and 2D/3D tilt toggle.
- * - {@link MvFullscreenControl}: pure standard Fullscreen API (with `webkit*` fallback and iOS auto-hide).
- * - {@link MvBasemapQuickSwitcherControl}: glassmorphic pill + popover for 1-click basemap switching and live Hybrid overlay opacity.
+ * - **Popout-Window `ownerDocument` Safety**: every control resolves its `Document`
+ *   exclusively via `map.getContainer()?.ownerDocument`, allocates elements via
+ *   `doc.win.createEl` (falling back to `doc.createElement`), and attaches document
+ *   fullscreen/dismiss listeners to that owning document so popout windows never
+ *   leak listeners or mis-target the main Electron window.
+ * - {@link MvZoomCompassControl}: zoom in/out, live rotating compass/north+pitch reset,
+ *   and 2D/3D tilt toggle respecting `prefers-reduced-motion: reduce` (switching
+ *   camera transitions to instant `jumpTo` / `duration: 0`).
+ * - {@link MvFullscreenControl}: pure standard Fullscreen API with `webkit*` prefix
+ *   fallback (`webkitFullscreenEnabled`, `webkitRequestFullscreen`, `webkitExitFullscreen`,
+ *   `webkitfullscreenchange`) and automatic hidden degradation on unsupported hosts
+ *   (e.g. iOS Safari / WKWebView).
+ * - {@link MvBasemapQuickSwitcherControl}: glassmorphic pill + popover for 1-click
+ *   basemap switching and live Hybrid overlay opacity, using a capture-phase `Escape`
+ *   listener (`{ capture: true }`) to close only the popover without triggering
+ *   underlying map or Obsidian modal `Escape` handlers.
  * - {@link MvLocateControl}: live GPS locate/follow button with `idle` / `locating` / `following` / `error` states.
  * - {@link MvSvelteHostControl}: generic `IControl` adapter for mounting Svelte/Obsidian panels with pointer/wheel event isolation.
- * - {@link MvScaleBarControl}: dynamic metric/imperial scale bar with {@link computeScaleBarSpec} and {@link computeScaleBarWidth}.
+ * - {@link MvScaleBarControl}: dynamic metric/imperial geodesic scale bar using
+ *   live `map.unproject` + Haversine ground-resolution sampling and 1-2-5 rounding
+ *   ({@link computeScaleBarSpec} and {@link computeScaleBarWidth}).
  */
 import type {
     ControlPosition,
@@ -469,6 +485,15 @@ function formatScaleNumber(value: number): string {
 /**
  * Compute a crisp 1-2-5 cartographic scale bar specification (distance, unit suffix,
  * formatted label, ground meters, and rendered CSS pixel width) from ground resolution.
+ *
+ * @remarks
+ * Computes the maximum representable ground span `metersPerPixel * maxWidthPx`,
+ * converts to `'m'`/`'km'` (crossing at `1000 m`) or `'ft'`/`'mi'` (crossing at
+ * `5280 ft`), and rounds down to the largest `1`, `2`, or `5 × 10^n` step via
+ * `roundNice125` (with a `1e-12` boundary epsilon to avoid floating-point drop-downs
+ * on exact powers). Returns a zeroed spec if `metersPerPixel` or `maxWidthPx` is
+ * non-positive or non-finite.
+ *
  * @param metersPerPixel Ground meters represented by one CSS pixel at the viewport center.
  * @param maxWidthPx Maximum allowed bar width in CSS pixels (default `100`).
  * @param unit Measurement unit system (`'metric'` or `'imperial'`, default `'metric'`).
@@ -709,6 +734,14 @@ function createHudButton(
  * Obsidian-native MapLibre `IControl` combining Zoom In (`+`), Zoom Out (`−`),
  * a live-rotating Compass / North & Pitch Reset button, and an optional 2D/3D
  * tilt toggle button.
+ *
+ * @remarks
+ * Evaluates `(prefers-reduced-motion: reduce)` against the owning popout/main
+ * window (`doc.defaultView.matchMedia`) on every camera action alongside
+ * `options.skipAnimations`. When reduced motion is active, zoom calls pass
+ * `duration: 0` and north-reset / 2D-3D tilt transitions route through `map.jumpTo()`
+ * instead of `map.easeTo()`. Also disables Zoom In/Out buttons automatically when
+ * the map reaches `maxZoom`/`minZoom`.
  */
 export class MvZoomCompassControl implements IControl {
     private readonly options: MvZoomCompassOptions;
@@ -1003,6 +1036,16 @@ export class MvZoomCompassControl implements IControl {
  * Pure standard Fullscreen API MapLibre `IControl` with `webkit*` fallback and
  * zero `leaflet-fullscreen` dependency. Automatically hides when the host
  * browser disables Fullscreen (e.g. iOS Safari / WKWebView).
+ *
+ * @remarks
+ * Checks both standard (`doc.fullscreenEnabled`, `requestFullscreen`, `exitFullscreen`,
+ * `fullscreenElement`) and WebKit-prefixed (`webkitFullscreenEnabled`,
+ * `webkitRequestFullscreen`, `webkitExitFullscreen`, `webkitFullscreenElement`)
+ * properties on the map container's owning `Document`. When unsupported (such as
+ * iOS WKWebView), marks `dataset.supported = 'false'`, hides the control with
+ * `.mv-hidden` + `aria-hidden="true"`, and skips attaching fullscreen listeners.
+ * When supported, listens to both `fullscreenchange` and `webkitfullscreenchange`
+ * and swallows rejected fullscreen promises in sandboxed hosts.
  */
 export class MvFullscreenControl implements IControl {
     private readonly options: MvFullscreenOptions;
@@ -1215,6 +1258,15 @@ export class MvFullscreenControl implements IControl {
  * live switching across all configured basemap sources (Satellite, Raster,
  * Offline PMTiles, Remote Vector, and Hybrid Satellite+Vector) plus a live
  * Hybrid overlay opacity slider when a Hybrid basemap is active.
+ *
+ * @remarks
+ * When expanded via {@link open}, attaches a **capture-phase** `keydown` listener
+ * (`{ capture: true }`) on the owning `Document` so pressing `Escape` calls
+ * `preventDefault()` + `stopPropagation()`, closes only the basemap popover, and
+ * returns keyboard focus to the trigger pill—preventing `InteractionController` or
+ * Obsidian modals/draw mode from dismissing on the same keypress. Outside clicks
+ * (`pointerdown`/`mousedown`) also close the popover, and all document listeners
+ * detach immediately on {@link close} and {@link onRemove}.
  */
 export class MvBasemapQuickSwitcherControl implements IControl {
     private readonly options: MvBasemapQuickSwitcherOptions;
@@ -1280,7 +1332,12 @@ export class MvBasemapQuickSwitcherControl implements IControl {
     }
 
     /**
-     * Opens the basemap picker popover and registers Escape / outside-click dismissal.
+     * Opens the basemap picker popover and registers capture-phase `Escape` and
+     * outside-click dismissal listeners on the map's owning `Document`.
+     *
+     * @remarks
+     * Capture-phase `Escape` interception ensures closing the popover never bubbles
+     * into `InteractionController` or Obsidian's workspace escape handlers.
      */
     open(): void {
         if (this.popoverOpen || !this.popoverEl || !this.triggerBtn) return;
@@ -1876,6 +1933,14 @@ export class MvSvelteHostControl implements IControl {
  * Obsidian-themed dynamic metric/imperial scale bar MapLibre `IControl`.
  * Updates automatically on `'zoom'`, `'move'`, and `'resize'` events and uses
  * custom `.mv-hud-scale-*` classes to avoid MapLibre default CSS clashes.
+ *
+ * @remarks
+ * Estimates live center-of-viewport ground resolution by unprojecting two points
+ * horizontally across the container midpoint and computing their Haversine
+ * great-circle distance (falling back to the 512 px Web Mercator zoom/latitude
+ * formula in headless tests), then applies 1-2-5 cartographic rounding via
+ * {@link computeScaleBarSpec}. Clicking or pressing `Enter`/`Space` on the pill
+ * toggles between `'metric'` and `'imperial'` when `clickableToggleUnit !== false`.
  */
 export class MvScaleBarControl implements IControl {
     private readonly options: MvScaleBarOptions;

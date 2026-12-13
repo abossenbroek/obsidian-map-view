@@ -5,19 +5,28 @@
  * anchoring, XSS-safe cluster hover tooltips, and accessible keyboard
  * shortcuts for Map View's MapLibre GL v5 engine.
  *
- * Key guarantees:
+ * @remarks
+ * Key behavioral guarantees:
  * - **Zero Leaflet dependencies**: operates strictly over {@link MapEngine}
  *   (or any structural {@link InteractionMapEngineLike}).
- * - **rAF-Coalesced Hit Testing**: coalesces bursty `pointermove` and
+ * - **rAF-Coalesced Top-Down Hit Testing**: coalesces bursty `pointermove` and
  *   `mousemove` events down to at most one `queryRenderedFeatures()` call per
- *   animation frame, strictly resolving hits in top-down priority order
- *   (`edit-handle > special-pin > cluster > marker > geojson-feature > none`).
- * - **Instant Leave Dismissal**: immediately clears hover state and tooltips
- *   on `mouseleave`, eliminating legacy polling timers.
- * - **Popout-Window Safe**: resolves `Document`, `Window`, `DOMRect`, and
- *   `requestAnimationFrame` exclusively via `containerEl.ownerDocument`.
+ *   animation frame, filtering to currently mounted layers (`rawMap.getLayer`)
+ *   and classifying strictly in top-down priority order:
+ *   `edit-handle (vertex > midpoint) > special-pin > cluster > marker > geojson-feature > none`.
+ * - **Detachment-Safe Popout-Window Cleanup**: resolves `Document`, `Window`,
+ *   `DOMRect`, and `requestAnimationFrame` exclusively via `containerEl.ownerDocument`,
+ *   pins the scheduling `Window` in `pendingHoverRafWin` so `cancelAnimationFrame`
+ *   targets the exact originating popout realm even if the container has already been
+ *   detached, and uses a realm-safe structural `isMouseEventLike` check (numeric
+ *   `clientX`/`clientY`) instead of `instanceof MouseEvent` (which returns `false`
+ *   for events dispatched inside Obsidian popout windows).
+ * - **Instant `mouseleave` / `mouseout` Dismissal**: immediately cancels any pending
+ *   hover rAF, increments `hoverRequestSeq` to drop in-flight async cluster previews,
+ *   hides the tooltip, resets hover state to `none`, and fires `onHoverChange` /
+ *   `onCanvasLeave` with zero legacy polling timers.
  * - **XSS-Safe Tooltips**: renders cluster hover summaries strictly via DOM
- *   nodes and `textContent` (zero `innerHTML`).
+ *   nodes and `textContent` (zero `innerHTML`) with regex-validated dot colors.
  */
 
 import type { VirtualElement } from '@popperjs/core';
@@ -693,6 +702,15 @@ export function createMapVirtualAnchor(
  * Pure-WebGL interaction orchestrator uniting rAF-throttled GPU hit-testing,
  * cursor state management, XSS-safe cluster hover tooltips, and accessible
  * keyboard navigation on top of {@link MapEngine}.
+ *
+ * @remarks
+ * Attaches passive `pointermove`, `mouseleave`, and `keydown` listeners to the
+ * map container alongside MapLibre `mousemove`, `click`, `dblclick`, `contextmenu`,
+ * `mouseout`, `movestart`, `dragstart`, and `dragend` events. Hover hit-tests are
+ * coalesced per animation frame using `pendingHoverRafWin` so teardown cancels on
+ * the originating popout `Window` even after DOM detachment. Event coordinate
+ * extraction relies on structural `isMouseEventLike` checks rather than
+ * `instanceof MouseEvent` so Obsidian popout windows work seamlessly.
  */
 export class InteractionController {
     private readonly mapEngine: InteractionMapEngineLike;
@@ -993,6 +1011,13 @@ export class InteractionController {
 
     /**
      * Synchronously run a top-down GPU hit-test at container pixel `point`.
+     *
+     * @remarks
+     * Filters {@link getOrderedHitLayers} to layers currently mounted on the live
+     * MapLibre style (`rawMap.getLayer`) so querying before overlays finish mounting
+     * never throws, then classifies via {@link classifyHitFeatures} in strict order:
+     * `edit-handle (vertex > midpoint) > special-pin > cluster > marker > geojson-feature > none`.
+     *
      * @param point Container-relative CSS pixel coordinate `{ x, y }`.
      * @param fallbackCoord Optional precomputed WGS84 coordinate at `point`.
      * @returns Highest-priority {@link HitTarget}.
@@ -1131,6 +1156,13 @@ export class InteractionController {
     /**
      * Permanently detach every DOM listener, MapEngine listener, pending rAF,
      * and tooltip element with zero leaks. Safe to invoke multiple times.
+     *
+     * @remarks
+     * Cancels any queued hover animation frame on the exact `pendingHoverRafWin`
+     * `Window` that scheduled it (safe even if `containerEl` was already detached
+     * from a closing Obsidian popout window), increments `hoverRequestSeq` to ignore
+     * in-flight async cluster previews, clears inline cursor styles, and removes any
+     * controller-added `tabindex`.
      */
     public dispose(): void {
         if (this.disposed) return;

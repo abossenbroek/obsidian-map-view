@@ -514,7 +514,7 @@ export function createMockMapLibreHarness(
             }
             set.add(listener);
         }),
-        _render: vi.fn(() => {
+        redraw: vi.fn(() => {
             harness.renderCalls++;
         }),
         ...handlers,

@@ -1,7 +1,15 @@
 /**
  * @module geo/pathStyle
+ *
  * Leaflet-free vector stroke and fill styling primitives for routes, GeoJSON
  * overlays, and MapLibre GL line/fill layers.
+ *
+ * @remarks
+ * Provides {@link VectorPathStyle} (a drop-in structural replacement for legacy
+ * `leaflet.PathOptions`) and {@link normalizeDashArray}, which sanitizes CSS/SVG
+ * dash strings (`'6, 4'`, `'8px 4px'`) or numeric arrays into valid non-negative
+ * finite dash-length arrays suitable for MapLibre `line-dasharray` and Canvas2D,
+ * returning `undefined` (solid stroke) for `'none'`, empty, or all-zero inputs.
  */
 
 /** SVG/Canvas line-cap rendering style for stroked vector paths. */
@@ -56,8 +64,14 @@ const NUMERIC_DASH_TOKEN_PATTERN = /^(?:\d+\.?\d*|\.\d+)(?:px)?$/i;
  * array into a clean array of non-negative finite dash lengths suitable for
  * MapLibre GL `line-dasharray` and canvas rendering.
  *
- * Returns `undefined` when `dash` is empty, `'none'`, invalid, or contains only
- * zero-length segments.
+ * @remarks
+ * String tokens are split on whitespace/commas and validated against a strict
+ * unsigned-number pattern (with optional `px` suffix); non-numeric, negative, or
+ * non-finite values are silently dropped. Returns `undefined` (representing a solid
+ * stroke) whenever `dash` is `undefined`, empty, `'none'` (case-insensitive), or
+ * contains no strictly positive (`> 0`) dash segment—preventing invalid all-zero
+ * `line-dasharray` arrays from breaking MapLibre or Canvas2D rendering.
+ *
  * @param dash Raw dash-array string or numeric array, or `undefined`.
  * @returns Normalized non-empty array of dash lengths, or `undefined` for a solid line.
  */

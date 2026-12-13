@@ -11,6 +11,7 @@ import {
     buildShapeSpriteId,
     type GeoJsonShapeKind,
     type HatchPatternKind,
+    MAX_CLUSTER_SPRITES,
     MAX_SPRITES,
     resolveMarkerColor,
     SDF_SPRITE_IDS,
@@ -152,7 +153,7 @@ function createMockMap() {
             options?: { pixelRatio?: number; sdf?: boolean };
         }
     >();
-    const listeners = new Set<(event: { id: string }) => void>();
+    const listeners = new Set<(event: unknown) => void>();
 
     const map: SpriteMapLike & {
         images: typeof images;
@@ -873,5 +874,215 @@ describe('SpriteAtlas', () => {
         } finally {
             HTMLCanvasElement.prototype.getContext = origGetContext;
         }
+    });
+
+    it('bounds GPU ImageManager residency via deferred map.removeImage() without synchronous styleimagemissing livelock, protects pinned static sprites, caps dynamic clusters <= MAX_CLUSTER_SPRITES (256), and prunes stale cluster generations', () => {
+        withMockCanvas(
+            () => createMockCanvas2dContext({ fillMaskOnDraw: true }),
+            () => {
+                expect(MAX_CLUSTER_SPRITES).toBe(256);
+                expect(MAX_SPRITES).toBe(512);
+
+                // 1. Bounded GPU eviction + active sprite pinning + anti-livelock deferred flush
+                const atlas = new SpriteAtlas({
+                    maxSprites: 16,
+                    maxClusterSprites: 6,
+                    pixelRatio: 2,
+                });
+                const map = createMockMap();
+                atlas.attachToMap(map);
+
+                // Pin 2 active static marker pins
+                const staticPinA = atlas.getOrCreatePinSprite({
+                    markerColor: '#ef4444',
+                    icon: 'A',
+                });
+                const staticPinB = atlas.getOrCreatePinSprite({
+                    markerColor: '#16a34a',
+                    icon: 'B',
+                });
+                map.emitMissing(staticPinA.id);
+                map.emitMissing(staticPinB.id);
+                atlas.setActiveSprites('markers', [
+                    staticPinA.id,
+                    staticPinB.id,
+                ]);
+                atlas.flushGpuEvictions();
+
+                // Emit 20 shapes in Frame 1 -> ZERO synchronous map.removeImage() during styleimagemissing!
+                for (let i = 0; i < 20; i++) {
+                    const shapeId = buildShapeSpriteId({
+                        shape: 'circle',
+                        fill: '#2563eb',
+                        stroke: '#ffffff',
+                        size: 20,
+                        symbol: `S${i}`,
+                    });
+                    map.emitMissing(shapeId);
+                }
+                expect(map.removeImage).not.toHaveBeenCalled();
+
+                // End Frame 1 (releases frameProtectedIds) and emit Frame 2 shapes -> old Frame 1 shapes queue for deferred eviction
+                atlas.flushGpuEvictions();
+                for (let i = 20; i < 28; i++) {
+                    const shapeId = buildShapeSpriteId({
+                        shape: 'circle',
+                        fill: '#2563eb',
+                        stroke: '#ffffff',
+                        size: 20,
+                        symbol: `S${i}`,
+                    });
+                    map.emitMissing(shapeId);
+                }
+                // Still ZERO synchronous removeImage during Frame 2's styleimagemissing burst
+                expect(map.removeImage).not.toHaveBeenCalled();
+
+                // Deferred flush drains pending GPU evictions -> GPU residency <= maxSprites (16)
+                const flushedShapes = atlas.flushGpuEvictions();
+                expect(flushedShapes).toBeGreaterThan(0);
+                expect(map.removeImage).toHaveBeenCalled();
+                expect(map.images.size).toBeLessThanOrEqual(16);
+
+                // Base SDF sprites and pinned static marker pins survive eviction!
+                for (const sdfId of Object.values(SDF_SPRITE_IDS)) {
+                    expect(map.hasImage(sdfId)).toBe(true);
+                }
+                expect(map.hasImage(staticPinA.id)).toBe(true);
+                expect(map.hasImage(staticPinB.id)).toBe(true);
+
+                // 2. Dynamic mv-cluster:* hard cap (<= maxClusterSprites) across zoom/pan frames + pruneStaleClusterSprites
+                (map.removeImage as ReturnType<typeof vi.fn>).mockClear();
+                // Frame A: 10 clusters visible simultaneously (> maxClusterSprites = 6) -> zero synchronous removeImage!
+                const frameAClusters: string[] = [];
+                for (let i = 2; i <= 11; i++) {
+                    const cid = buildClusterSpriteId(
+                        [{ color: '#ef4444', count: i }],
+                        i,
+                        { paletteGen: 'g1', theme: 'light' },
+                    );
+                    frameAClusters.push(cid);
+                    map.emitMissing(cid);
+                }
+                expect(map.removeImage).not.toHaveBeenCalled();
+                atlas.flushGpuEvictions(); // Frame A settles (drains displaced prior-frame shapes)
+                (map.removeImage as ReturnType<typeof vi.fn>).mockClear();
+
+                // Frame B: pan/zoom brings in 6 new clusters -> Frame A's 10 clusters queue for deferred eviction
+                for (let i = 12; i <= 17; i++) {
+                    const cid = buildClusterSpriteId(
+                        [{ color: '#ef4444', count: i }],
+                        i,
+                        { paletteGen: 'g1', theme: 'light' },
+                    );
+                    map.emitMissing(cid);
+                }
+                // Still zero synchronous removeImage inside styleimagemissing
+                expect(map.removeImage).not.toHaveBeenCalled();
+                // Resurrect one Frame A cluster before flush -> must NOT be removed from GPU!
+                map.emitMissing(frameAClusters[0]);
+
+                atlas.flushGpuEvictions();
+                expect(map.hasImage(frameAClusters[0])).toBe(true);
+                const liveG1Clusters = Array.from(map.images.keys()).filter(
+                    (k) => k.startsWith('mv-cluster:g1-l:'),
+                );
+                expect(liveG1Clusters.length).toBeLessThanOrEqual(7); // 6 Frame B + 1 resurrected
+
+                // Frame C with 6 fresh clusters evicts everything down strictly <= maxClusterSprites (6)
+                for (let i = 18; i <= 23; i++) {
+                    const cid = buildClusterSpriteId(
+                        [{ color: '#ef4444', count: i }],
+                        i,
+                        { paletteGen: 'g1', theme: 'light' },
+                    );
+                    map.emitMissing(cid);
+                }
+                atlas.flushGpuEvictions();
+                expect(
+                    Array.from(map.images.keys()).filter((k) =>
+                        k.startsWith('mv-cluster:g1-l:'),
+                    ).length,
+                ).toBeLessThanOrEqual(6);
+
+                // Synthesize g2-d cluster sprites, then prune stale g1-l sprites IMMEDIATELY (synchronously safe)
+                const g2Id = buildClusterSpriteId(
+                    [{ color: '#2563eb', count: 12 }],
+                    12,
+                    { paletteGen: 'g2', theme: 'dark' },
+                );
+                map.emitMissing(g2Id);
+                const pruned =
+                    atlas.pruneStaleClusterSprites('mv-cluster:g2-d:');
+                expect(pruned).toBeGreaterThan(0);
+                expect(
+                    Array.from(map.images.keys()).filter((k) =>
+                        k.startsWith('mv-cluster:g1-l:'),
+                    ),
+                ).toHaveLength(0);
+                expect(map.hasImage(g2Id)).toBe(true);
+
+                // 3. Default MAX_CLUSTER_SPRITES = 256: single-frame 300-cluster burst never livelocks,
+                //    and subsequent pan/zoom frame after 'idle' brings GPU clusters strictly <= 256
+                const idleHandlers = new Set<(ev: unknown) => void>();
+                const defaultAtlas = new SpriteAtlas({ pixelRatio: 2 });
+                const defaultMap = createMockMap();
+                defaultMap.once = vi.fn(
+                    (type: string, cb: (ev: unknown) => void) => {
+                        if (type === 'idle') idleHandlers.add(cb);
+                    },
+                );
+                const emitIdle = () => {
+                    for (const fn of Array.from(idleHandlers)) {
+                        idleHandlers.delete(fn);
+                        fn(undefined);
+                    }
+                };
+                defaultAtlas.attachToMap(defaultMap);
+
+                // Single-frame burst of 300 clusters (exceeds MAX_CLUSTER_SPRITES = 256)
+                for (let i = 2; i <= 301; i++) {
+                    const cid = buildClusterSpriteId(
+                        [{ color: '#2563eb', count: i }],
+                        i,
+                        { paletteGen: 'g0', theme: 'light' },
+                    );
+                    defaultMap.emitMissing(cid);
+                }
+                // All 300 survive the active frame with ZERO synchronous removeImage calls (zero livelock)
+                expect(defaultMap.removeImage).not.toHaveBeenCalled();
+                expect(
+                    Array.from(defaultMap.images.keys()).filter((k) =>
+                        k.startsWith('mv-cluster:'),
+                    ),
+                ).toHaveLength(300);
+
+                // Map settles on 'idle' -> frame protection ends cleanly without evicting active viewport
+                emitIdle();
+                expect(defaultMap.removeImage).not.toHaveBeenCalled();
+
+                // Next pan/zoom requests 40 new clusters -> obsolete prior-frame clusters evict cleanly on idle
+                for (let i = 302; i <= 341; i++) {
+                    const cid = buildClusterSpriteId(
+                        [{ color: '#16a34a', count: i }],
+                        i,
+                        { paletteGen: 'g0', theme: 'light' },
+                    );
+                    defaultMap.emitMissing(cid);
+                }
+                expect(defaultMap.removeImage).not.toHaveBeenCalled();
+                emitIdle();
+
+                const liveDefaultClusters = Array.from(
+                    defaultMap.images.keys(),
+                ).filter((k) => k.startsWith('mv-cluster:'));
+                expect(liveDefaultClusters.length).toBeLessThanOrEqual(
+                    MAX_CLUSTER_SPRITES,
+                );
+                expect(defaultMap.images.size).toBeLessThanOrEqual(MAX_SPRITES);
+
+                atlas.clear();
+                defaultAtlas.clear();
+            },
+        );
     });
 });

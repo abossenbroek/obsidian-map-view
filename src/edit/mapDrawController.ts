@@ -4,16 +4,28 @@
  * Lean, Pure-WebGL MapLibre GL v5 interactive draw & vertex-editing controller
  * replacing every legacy `leaflet-geoman` call with zero Leaflet dependencies.
  *
- * Capabilities:
+ * @remarks
+ * Key capabilities and behavioral invariants:
  * - **Interactive Draw Modes**: `'point'`, `'line'`, `'polygon'`, `'rectangle'`,
- *   `'circle'` (64-vertex WGS84 geodesic ring), and `'fov'` (2-click geodesic
- *   camera tripod -> target sightline wedge with optical metadata).
- * - **Live GPU Vertex Editing (`startEditingFeature`)**: renders editable
- *   `Point`, `LineString`, and `Polygon` geometries into declarative MapEngine
- *   sources (`mv-edit-preview`, `mv-edit-vertices`, `mv-edit-midpoints`) with
- *   60 FPS vertex dragging (suspending/restoring `dragPan`), midpoint segment
- *   splitting, and `Alt+Click` / right-click vertex deletion with strict
- *   minimum-vertex guards (`2` for `LineString`, `3` for `Polygon`).
+ *   `'circle'` (64-vertex WGS84 geodesic ring with click-or-drag radius), and `'fov'`
+ *   (2-click geodesic camera tripod -> target sightline wedge with optical metadata).
+ *   Polygon draws auto-close in RFC 7946 CCW order via {@link ensureClosedCcwRing}.
+ * - **Live GPU Vertex Editing (`startEditingFeature`)**: renders editable `Point`,
+ *   `LineString`, and `Polygon` geometries into declarative MapEngine sources
+ *   (`mv-edit-preview`, `mv-edit-vertices`, `mv-edit-midpoints`) with 60 FPS vertex
+ *   dragging, midpoint segment splitting (`pointerdown` on a midpoint splices a new
+ *   vertex at `afterIndex + 1` and immediately begins dragging it), and single
+ *   right-click (`contextmenu`) or `Alt+Click` vertex deletion with strict
+ *   minimum-vertex guards (`3` for `Polygon`, `2` for `LineString`, `1` for `Point`).
+ * - **Locked-Map-Safe `dragPan` Suspend/Restore**: `suspendDragPan()` checks both
+ *   `mapEngine.isLocked?.()` and `dragPan.isEnabled?.()` before temporarily disabling
+ *   `dragPan` during a handle drag, and `restoreDragPan()` refuses to re-enable
+ *   `dragPan` if the map was already locked or became locked mid-drag.
+ * - **Detachment-Safe Popout Cleanup & Realm-Safe Events**: stores the exact window
+ *   realm in `activeDrag.dragWindow` (for `pointermove`/`pointerup`/`pointercancel`/`blur`)
+ *   and `suppressClickTimerWin` (for the 80 ms post-drag click-suppression timer) so
+ *   teardown works cleanly even after a popout container is detached, and uses a
+ *   realm-safe structural `isMouseEventLike` check rather than `instanceof MouseEvent`.
  * - **Marker Drag Mode (`startDraggingMarker`)**: drags any note/file marker
  *   to a new WGS84 coordinate directly on the WebGL canvas.
  * - **Obsidian-Themed Toolbar (`MvEditDrawToolbar`)**: popout-safe MapLibre
@@ -877,6 +889,12 @@ export class MvEditDrawToolbar implements IControl {
 /**
  * Pure-WebGL interactive drawing, vertex-editing, and marker-dragging controller
  * operating directly over {@link MapEngine} declarative GeoJSON GPU overlays.
+ *
+ * @remarks
+ * Coordinates handle dragging safely across both locked and unlocked maps
+ * (`suspendDragPan` / `restoreDragPan`), isolates popout-window event realms
+ * (`isMouseEventLike`, `activeDrag.dragWindow`, `suppressClickTimerWin`), and
+ * enforces strict geometry invariants during vertex insertion, deletion, and commit.
  */
 export class MapDrawController {
     private readonly mapEngine: DrawMapEngineLike;
@@ -1295,6 +1313,23 @@ export class MapDrawController {
      * Load an existing GeoJSON `Point`, `LineString`, or `Polygon` into interactive
      * GPU vertex-editing mode with draggable vertex handles and segment midpoints.
      *
+     * @remarks
+     * Interaction rules while editing:
+     * - **Vertex drag**: `pointerdown` on a vertex handle suspends `dragPan` (only if
+     *   the map is unlocked and `dragPan` was enabled), tracks `pointermove`/`pointerup`
+     *   on `activeDrag.dragWindow` (emitting live `onChange` updates), restores `dragPan`
+     *   if still unlocked, arms an 80 ms click-suppression timer on `suppressClickTimerWin`,
+     *   and emits `onCommit` / `onEdit`.
+     * - **Midpoint insertion**: `pointerdown` on a translucent segment midpoint handle
+     *   unprojects the pointer, splices a new rounded vertex at `afterIndex + 1`, fires
+     *   `onChange`, and transitions seamlessly into dragging the newly inserted vertex.
+     * - **Vertex deletion**: a single right-click (`contextmenu`) or `Alt+Click` on any
+     *   real vertex handle deletes it immediately and commits, subject to strict
+     *   minimum-vertex guards (`>= 3` exterior vertices for `Polygon`, `>= 2` for
+     *   `LineString`, `>= 1` for `Point`).
+     * - Polygon interior holes are preserved verbatim and the exterior ring is re-closed
+     *   automatically whenever {@link getCurrentEditedFeature} or `onCommit` builds output.
+     *
      * @param feature GeoJSON feature to edit (cloned internally; caller object is never mutated).
      * @param options Optional per-session `onChange`, `onCommit`, and `onCancel` hooks.
      */
@@ -1391,6 +1426,12 @@ export class MapDrawController {
     /**
      * Commit the current multi-vertex draw (`line` or `polygon`) or finalize an
      * active vertex-editing session.
+     *
+     * @remarks
+     * Enforces minimum-vertex guards (`>= 2` vertices for `'line'`, `>= 3` vertices
+     * for `'polygon'`), closing polygons in RFC 7946 counter-clockwise order via
+     * {@link ensureClosedCcwRing} before invoking `onCreate`.
+     *
      * @returns `true` if a valid feature was committed; `false` if insufficient vertices.
      */
     public commitCurrentDraw(): boolean {
@@ -1557,6 +1598,12 @@ export class MapDrawController {
     /**
      * Permanently clean up every GPU edit source/layer, active drag lock,
      * toolbar control, and DOM/MapEngine event listener. Safe to invoke repeatedly.
+     *
+     * @remarks
+     * Clears any pending 80 ms post-drag click-suppression timer on the exact
+     * `suppressClickTimerWin` window that scheduled it, detaches any in-progress
+     * window drag listeners on `activeDrag.dragWindow`, and restores `dragPan`
+     * safely without unlocking a locked map.
      */
     public dispose(): void {
         if (this.disposed) return;

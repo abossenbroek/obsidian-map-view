@@ -260,4 +260,42 @@ describe('WebGLContextPool', () => {
             window.IntersectionObserver = origMainIo;
         }
     });
+
+    it('frees active slot cleanly on notifyContextLost() without double-evicting and reclaims capacity on notifyContextRestored()', () => {
+        const pool = new WebGLContextPool({ maxActiveContexts: 2 });
+        const c1 = makeMockClient('c1', false);
+        const c2 = makeMockClient('c2', true);
+        const c3 = makeMockClient('c3', true);
+
+        pool.acquire(c1);
+        pool.acquire(c2);
+        expect(pool.getActiveCount()).toBe(2);
+
+        // Context loss frees c1's slot without calling evictWebGL() or dropping registration
+        pool.notifyContextLost('c1');
+        expect(pool.isActive('c1')).toBe(false);
+        expect(pool.has('c1')).toBe(true);
+        expect(pool.getActiveCount()).toBe(1);
+        expect(c1.evictCount).toBe(0);
+
+        // Acquiring c3 now fits without evicting c2
+        pool.acquire(c3);
+        expect(pool.getActiveCount()).toBe(2);
+        expect(c2.evictCount).toBe(0);
+
+        // Restoring c1 evicts LRU victim c2 so pool stays strictly <= maxActiveContexts
+        pool.notifyContextRestored('c1');
+        expect(pool.getActiveCount()).toBe(2);
+        expect(pool.isActive('c1')).toBe(true);
+        expect(pool.isActive('c2')).toBe(false);
+        expect(c2.evictCount).toBe(1);
+
+        // Unknown IDs are safe no-ops
+        expect(() => {
+            pool.notifyContextLost('does-not-exist');
+            pool.notifyContextRestored('does-not-exist');
+        }).not.toThrow();
+
+        pool.disposeAll();
+    });
 });

@@ -418,11 +418,7 @@ export function lookupObsidianLucideIcon(
 ): SVGElement | null {
     const trimmed = lucideName.trim();
     if (!trimmed) return null;
-    const maybeGetIcon = (
-        obsidian as unknown as {
-            getIcon?: (name: string) => SVGElement | null;
-        }
-    ).getIcon;
+    const maybeGetIcon = obsidian.getIcon;
     if (typeof maybeGetIcon !== 'function') {
         return null;
     }

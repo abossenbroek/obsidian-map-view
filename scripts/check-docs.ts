@@ -776,7 +776,7 @@ export function checkSourceText(
                 );
             const jsdoc = getLeadingJsDoc(stmt, sourceFile);
             const hasPriorDocumentedOverload =
-                Boolean(stmt.name) &&
+                stmt.name !== undefined &&
                 documentedFunctionOverloads.has(stmt.name.text);
 
             if (jsdoc && stmt.name && !stmt.body) {

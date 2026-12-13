@@ -21,7 +21,9 @@ import {
 } from '../src/engine/mapEngine';
 import {
     ProceduralHatchLayer,
+    projectRingsToUnwrappedMercator01,
     supportsProceduralHatch,
+    triangulateLngLatPolygonWithHoles,
     triangulatePolygonWithHoles,
 } from '../src/engine/proceduralHatchLayer';
 import { GeoLatLng, GeoLatLngBounds } from '../src/geo/latLng';
@@ -418,7 +420,7 @@ function createMockMapHarness(
             }
             set.add(listener);
         }),
-        _render: vi.fn(() => {
+        redraw: vi.fn(() => {
             harness.renderCalls++;
         }),
         ...handlers,
@@ -476,14 +478,35 @@ function computeTriangulatedArea(
 
 function createMockWebGLContext(
     mode: 'webgl2' | 'webgl1-deriv' | 'webgl1-plain',
+    options?: {
+        withVaoExt?: boolean;
+        viewportWidth?: number;
+        viewportHeight?: number;
+    },
 ) {
     const liveBuffers = new Set<object>();
     const liveVaos = new Set<object>();
     const liveShaders = new Set<object>();
     const livePrograms = new Set<object>();
+    const callOrder: string[] = [];
     let drawCalls = 0;
 
+    const vaoExt =
+        mode !== 'webgl2' && options?.withVaoExt
+            ? {
+                  bindVertexArrayOES: vi.fn((vao: unknown) => {
+                      callOrder.push(
+                          vao === null ? 'bindVaoOES(null)' : 'bindVaoOES(obj)',
+                      );
+                  }),
+                  createVertexArrayOES: vi.fn(() => ({ kind: 'vao-oes' })),
+                  deleteVertexArrayOES: vi.fn(),
+              }
+            : null;
+
     const base: Record<string, any> = {
+        drawingBufferWidth: options?.viewportWidth ?? 800,
+        drawingBufferHeight: options?.viewportHeight ?? 600,
         VERTEX_SHADER: 0x8b31,
         FRAGMENT_SHADER: 0x8b30,
         COMPILE_STATUS: 0x8b81,
@@ -516,6 +539,9 @@ function createMockWebGLContext(
             }
             if (mode === 'webgl1-deriv' && name === 'OES_element_index_uint') {
                 return {};
+            }
+            if (name === 'OES_vertex_array_object') {
+                return vaoExt;
             }
             return null;
         }),
@@ -552,18 +578,29 @@ function createMockWebGLContext(
         deleteBuffer: vi.fn((b: object) => {
             liveBuffers.delete(b);
         }),
-        bindBuffer: vi.fn(),
+        bindBuffer: vi.fn((target: number) => {
+            callOrder.push(
+                target === 0x8892 ? 'bindBuffer(ARRAY)' : 'bindBuffer(ELEMENT)',
+            );
+        }),
         bufferData: vi.fn(),
-        enableVertexAttribArray: vi.fn(),
+        enableVertexAttribArray: vi.fn(() => {
+            callOrder.push('enableVertexAttribArray');
+        }),
+        disableVertexAttribArray: vi.fn(() => {
+            callOrder.push('disableVertexAttribArray');
+        }),
         vertexAttribPointer: vi.fn(),
         uniformMatrix4fv: vi.fn(),
         uniform4f: vi.fn(),
+        uniform2f: vi.fn(),
         uniform1f: vi.fn(),
         uniform1i: vi.fn(),
         disable: vi.fn(),
         enable: vi.fn(),
         blendFunc: vi.fn(),
         drawElements: vi.fn(() => {
+            callOrder.push('drawElements');
             drawCalls++;
         }),
     };
@@ -582,6 +619,8 @@ function createMockWebGLContext(
 
     return {
         gl: base as unknown as WebGL2RenderingContext,
+        vaoExt,
+        callOrder,
         getStats: () => ({
             liveBuffers: liveBuffers.size,
             liveVaos: liveVaos.size,
@@ -1491,16 +1530,19 @@ describe('MapEngine (Pure-WebGL v7.0)', () => {
             }
 
             // Multiple ResizeObserver notifications coalesce to a single rAF resize
-            resizeCallback?.();
-            resizeCallback?.();
-            resizeCallback?.();
+            const fireResize = () => {
+                (resizeCallback as (() => void) | null)?.();
+            };
+            fireResize();
+            fireResize();
+            fireResize();
             expect(window.requestAnimationFrame).toHaveBeenCalledTimes(1);
             expect(harness.resizeCalls).toBe(0);
-            scheduledRaf?.(16);
+            (scheduledRaf as FrameRequestCallback | null)?.(16);
             expect(harness.resizeCalls).toBe(1);
 
             // Trigger one more pending resize, then destroy -> cancels rAF & disconnects observer
-            resizeCallback?.();
+            fireResize();
             const atlas = engine.getSpriteAtlas();
             expect(atlas.size).toBeGreaterThan(0);
 
@@ -1878,5 +1920,437 @@ describe('ProceduralHatchLayer & triangulatePolygonWithHoles (Technique #3)', ()
         expect(webgl1NoUint.getStats().drawCalls).toBe(2);
 
         overflowLayer.onRemove(mockMap, webgl1NoUint.gl);
+    });
+
+    it('triangulates 30 m 32-vertex squares (30 tris), 50 m L-shapes (4 tris), and 8,000-vertex rings (< 25 ms) via scale-invariant earcut', () => {
+        // 30 m x 30 m 32-vertex square at lat 52° (8 vertices per side)
+        const lat0 = 52.0;
+        const lng0 = 4.9;
+        const dLat30m = 30 / 111_320;
+        const dLng30m = 30 / (111_320 * Math.cos((lat0 * Math.PI) / 180));
+        const square32: [number, number][] = [];
+        for (let i = 0; i < 8; i++) {
+            square32.push([lng0 + (dLng30m * i) / 8, lat0]);
+        }
+        for (let i = 0; i < 8; i++) {
+            square32.push([lng0 + dLng30m, lat0 + (dLat30m * i) / 8]);
+        }
+        for (let i = 0; i < 8; i++) {
+            square32.push([lng0 + dLng30m * (1 - i / 8), lat0 + dLat30m]);
+        }
+        for (let i = 0; i < 8; i++) {
+            square32.push([lng0, lat0 + dLat30m * (1 - i / 8)]);
+        }
+        square32.push(square32[0]);
+
+        const tri30m = triangulateLngLatPolygonWithHoles([square32]);
+        expect(tri30m.indices.length / 3).toBe(30);
+
+        // 50 m L-shaped polygon at lat 52° -> must produce 4 triangles (not 2!)
+        const dLat50m = 50 / 111_320;
+        const dLng50m = 50 / (111_320 * Math.cos((lat0 * Math.PI) / 180));
+        const lShape50m: [number, number][] = [
+            [lng0, lat0],
+            [lng0 + dLng50m, lat0],
+            [lng0 + dLng50m, lat0 + dLat50m * 0.4],
+            [lng0 + dLng50m * 0.4, lat0 + dLat50m * 0.4],
+            [lng0 + dLng50m * 0.4, lat0 + dLat50m],
+            [lng0, lat0 + dLat50m],
+            [lng0, lat0],
+        ];
+        const tri50mL = triangulateLngLatPolygonWithHoles([lShape50m]);
+        expect(tri50mL.indices.length / 3).toBe(4);
+
+        // 8,000-vertex concave star-ring triangulates in < 25 ms (steady-state ~6-8 ms vs old 427 ms O(n^3))
+        const ring8k: [number, number][] = [];
+        for (let i = 0; i < 8_000; i++) {
+            const a = (i * Math.PI * 2) / 8_000;
+            const r = 0.01 + 0.002 * Math.sin(a * 19);
+            ring8k.push([lng0 + Math.cos(a) * r, lat0 + Math.sin(a) * r]);
+        }
+        ring8k.push(ring8k[0]);
+        const mercator8k = projectRingsToUnwrappedMercator01([ring8k]);
+        // Warm up earcut's Z-order hashing branch (> 80 vertices), then take best of 3 to avoid parallel-worker preemption jitter
+        triangulatePolygonWithHoles(mercator8k);
+        let bestElapsedMs = Number.POSITIVE_INFINITY;
+        let tri8k = triangulatePolygonWithHoles(mercator8k);
+        for (let run = 0; run < 3; run++) {
+            const t0 = performance.now();
+            tri8k = triangulatePolygonWithHoles(mercator8k);
+            const dt = performance.now() - t0;
+            if (dt < bestElapsedMs) bestElapsedMs = dt;
+        }
+        expect(tri8k.indices.length / 3).toBe(7_998);
+        expect(bestElapsedMs).toBeLessThan(25);
+    });
+
+    it('partitions cross-continent polygons into spatial-cell batches (|delta| < 2^-10), unwraps antimeridian rings, renders world copies, isolates WebGL1 VAO, and updates terrain-locked u_patternAnchor', () => {
+        const ctx = createMockWebGLContext('webgl2', {
+            viewportWidth: 800,
+            viewportHeight: 600,
+        });
+        let mockBounds = { west: -180, east: 180 };
+        const mockMap = {
+            triggerRepaint: vi.fn(),
+            getPixelRatio: () => 2,
+            getRenderWorldCopies: () => true,
+            getBounds: () => ({
+                getWest: () => mockBounds.west,
+                getEast: () => mockBounds.east,
+            }),
+        } as unknown as MapLibreMap;
+
+        const layer = new ProceduralHatchLayer('spatial-batch-test');
+        layer.onAdd(mockMap, ctx.gl);
+
+        // Two identical-style polygons on opposite continents (Amsterdam & Secunda)
+        layer.setPolygons([
+            {
+                rings: [
+                    [
+                        [4.88, 52.36],
+                        [4.9, 52.36],
+                        [4.9, 52.38],
+                        [4.88, 52.38],
+                        [4.88, 52.36],
+                    ],
+                ],
+                pattern: 'diagonal-ne',
+                color: '#ef4444',
+                spacing: 10,
+                opacity: 0.6,
+            },
+            {
+                rings: [
+                    [
+                        [29.19, -26.52],
+                        [29.21, -26.52],
+                        [29.21, -26.5],
+                        [29.19, -26.5],
+                        [29.19, -26.52],
+                    ],
+                ],
+                pattern: 'diagonal-ne',
+                color: '#ef4444',
+                spacing: 10,
+                opacity: 0.6,
+            },
+        ]);
+
+        const identityMat = new Float64Array([
+            1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+        ]);
+        const renderInput = {
+            defaultProjectionData: { mainMatrix: identityMat },
+        } as unknown as CustomRenderMethodInput;
+
+        layer.render(ctx.gl, renderInput);
+        // Must split into 2 spatial-cell batches even though styles are identical!
+        expect(layer.getBatchCount()).toBe(2);
+
+        const vboCalls = (
+            ctx.gl.bufferData as ReturnType<typeof vi.fn>
+        ).mock.calls.filter((call) => call[0] === ctx.gl.ARRAY_BUFFER);
+        expect(vboCalls).toHaveLength(2);
+        const maxCellDelta = 2 ** -10;
+        for (const call of vboCalls) {
+            const verts = call[1] as Float32Array;
+            for (let i = 0; i < verts.length; i++) {
+                expect(Math.abs(verts[i])).toBeLessThan(maxCellDelta);
+            }
+        }
+
+        // Antimeridian unwrap: [179.5 -> -179.5] spans 1° (~0.00278 Mercator), NOT 359°!
+        const antimeridianRings = projectRingsToUnwrappedMercator01([
+            [
+                [179.5, -18.0],
+                [-179.5, -18.0],
+                [-179.5, -17.0],
+                [179.5, -17.0],
+                [179.5, -18.0],
+            ],
+        ]);
+        const xs = antimeridianRings[0].map((p) => p[0]);
+        const spanX = Math.max(...xs) - Math.min(...xs);
+        expect(spanX).toBeCloseTo(1 / 360, 5);
+        const antiMesh = triangulatePolygonWithHoles(antimeridianRings);
+        expect(antiMesh.indices.length / 3).toBe(2);
+
+        // Multi-world copies: when viewport spans [-360, 360], batches draw at multiple world offsets
+        const drawsBeforeWide = ctx.getStats().drawCalls;
+        mockBounds = { west: -360, east: 360 };
+        layer.render(ctx.gl, renderInput);
+        expect(ctx.getStats().drawCalls - drawsBeforeWide).toBeGreaterThan(2);
+
+        // Terrain-locked u_patternAnchor shifts smoothly when map pans
+        mockBounds = { west: -180, east: 180 };
+        const panMatA = new Float64Array([
+            2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, -1.0, -1.0, 0, 1,
+        ]);
+        const panMatB = new Float64Array([
+            2,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            -1.0 + 0.02,
+            -1.0 - 0.01,
+            0,
+            1,
+        ]);
+        (ctx.gl.uniform2f as ReturnType<typeof vi.fn>).mockClear();
+        layer.render(ctx.gl, {
+            defaultProjectionData: { mainMatrix: panMatA },
+        } as unknown as CustomRenderMethodInput);
+        const anchorA = (
+            ctx.gl.uniform2f as ReturnType<typeof vi.fn>
+        ).mock.calls[0].slice(1) as [number, number];
+
+        (ctx.gl.uniform2f as ReturnType<typeof vi.fn>).mockClear();
+        layer.render(ctx.gl, {
+            defaultProjectionData: { mainMatrix: panMatB },
+        } as unknown as CustomRenderMethodInput);
+        const anchorB = (
+            ctx.gl.uniform2f as ReturnType<typeof vi.fn>
+        ).mock.calls[0].slice(1) as [number, number];
+
+        expect(anchorA[0]).not.toBeCloseTo(anchorB[0], 3);
+        expect(anchorA[1]).not.toBeCloseTo(anchorB[1], 3);
+
+        layer.onRemove(mockMap, ctx.gl);
+
+        // WebGL1 VAO isolation + disableVertexAttribArray after draw
+        const gl1 = createMockWebGLContext('webgl1-deriv', {
+            withVaoExt: true,
+        });
+        const gl1Layer = new ProceduralHatchLayer('gl1-vao-isolation');
+        gl1Layer.onAdd(mockMap, gl1.gl);
+        gl1Layer.setPolygons([
+            {
+                rings: [
+                    [
+                        [4.88, 52.36],
+                        [4.9, 52.36],
+                        [4.9, 52.38],
+                        [4.88, 52.38],
+                        [4.88, 52.36],
+                    ],
+                ],
+                pattern: 'horizontal',
+                color: '#2563eb',
+            },
+        ]);
+        gl1.callOrder.length = 0;
+        gl1Layer.render(gl1.gl, renderInput);
+
+        expect(gl1.vaoExt?.bindVertexArrayOES).toHaveBeenCalledWith(null);
+        expect(gl1.gl.disableVertexAttribArray).toHaveBeenCalledWith(0);
+        // Verify VAO unbind precedes bindBuffer(ARRAY) and disableVertexAttribArray follows drawElements
+        const firstUnbind = gl1.callOrder.indexOf('bindVaoOES(null)');
+        const firstBindBuf = gl1.callOrder.indexOf('bindBuffer(ARRAY)');
+        const lastDraw = gl1.callOrder.lastIndexOf('drawElements');
+        const lastDisable = gl1.callOrder.lastIndexOf(
+            'disableVertexAttribArray',
+        );
+        expect(firstUnbind).toBeGreaterThanOrEqual(0);
+        expect(firstUnbind).toBeLessThan(firstBindBuf);
+        expect(lastDisable).toBeGreaterThan(lastDraw);
+
+        gl1Layer.onRemove(mockMap, gl1.gl);
+    });
+
+    it('recovers cleanly across webglcontextlost and webglcontextrestored without calling gl.delete* on dead contexts, and normalizes feature-state IDs', () => {
+        const pool = new WebGLContextPool({ maxActiveContexts: 2 });
+        let harness!: MockMapHarness;
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+
+        try {
+            const engine = new MapEngine({
+                container,
+                id: 'ctx-loss-engine',
+                pool,
+                mapFactory: (opts) => {
+                    harness = createMockMapHarness(opts);
+                    return harness.instance;
+                },
+            });
+
+            // 1. String(featureId) normalization: numeric 1 and string '1' share one state entry with zero ghost replay
+            engine.setOverlaySource('norm-src', {
+                type: 'geojson',
+                data: { type: 'FeatureCollection', features: [] },
+            });
+            engine.setFeatureState('norm-src', 1, { hover: true });
+            engine.setFeatureState('norm-src', '1', { selected: true });
+            expect(harness.featureStates.get('norm-src::1')).toEqual({
+                hover: true,
+                selected: true,
+            });
+            engine.removeFeatureState('norm-src', '1');
+            expect(harness.featureStates.has('norm-src::1')).toBe(false);
+
+            // Re-hydrate after eviction -> deleted numeric-1 state must NOT reappear as a ghost
+            engine.evictWebGL(false);
+            engine.mountWebGL();
+            expect(harness.featureStates.has('norm-src::1')).toBe(false);
+
+            // 2. Register ProceduralHatchLayer custom layer and mount it on a mock WebGL2 context
+            const hatch = new ProceduralHatchLayer('ctx-hatch');
+            hatch.setPolygons([
+                {
+                    rings: [
+                        [
+                            [29.1, -26.6],
+                            [29.2, -26.6],
+                            [29.2, -26.5],
+                            [29.1, -26.5],
+                            [29.1, -26.6],
+                        ],
+                    ],
+                    pattern: 'crosshatch',
+                    color: '#dc2626',
+                },
+            ]);
+            engine.addOverlayLayer(hatch);
+
+            const ctx1 = createMockWebGLContext('webgl2');
+            const mockGlMap = {
+                triggerRepaint: vi.fn(),
+                getPixelRatio: () => 2,
+            } as unknown as MapLibreMap;
+            const identityMat = new Float64Array([
+                1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+            ]);
+            const renderInput = {
+                defaultProjectionData: { mainMatrix: identityMat },
+            } as unknown as CustomRenderMethodInput;
+
+            hatch.onAdd(mockGlMap, ctx1.gl);
+            hatch.render(ctx1.gl, renderInput);
+            expect(hatch.getBatchCount()).toBe(1);
+            expect(pool.isActive('ctx-loss-engine')).toBe(true);
+
+            // Simulate browser webglcontextlost
+            (ctx1.gl.deleteBuffer as ReturnType<typeof vi.fn>).mockClear();
+            (ctx1.gl.deleteProgram as ReturnType<typeof vi.fn>).mockClear();
+            (ctx1.gl.deleteVertexArray as ReturnType<typeof vi.fn>).mockClear();
+            harness.images.clear(); // Context loss wipes GPU textures
+
+            harness.emit('webglcontextlost');
+
+            // Must NOT call gl.delete* on dead context; pool slot freed; layer marks GPU handles cleared
+            expect(ctx1.gl.deleteBuffer).not.toHaveBeenCalled();
+            expect(ctx1.gl.deleteProgram).not.toHaveBeenCalled();
+            expect(ctx1.gl.deleteVertexArray).not.toHaveBeenCalled();
+            expect(hatch.getBatchCount()).toBe(0);
+            expect(pool.isActive('ctx-loss-engine')).toBe(false);
+            expect(engine.isWebGLActive()).toBe(false);
+
+            // Simulate browser webglcontextrestored
+            const removeLayerSpy = harness.instance.removeLayer as ReturnType<
+                typeof vi.fn
+            >;
+            const addLayerSpy = harness.instance.addLayer as ReturnType<
+                typeof vi.fn
+            >;
+            removeLayerSpy.mockClear();
+            addLayerSpy.mockClear();
+
+            harness.emit('webglcontextrestored');
+
+            // Pool slot restored, SDF sprites re-registered, custom layer removed & re-added
+            expect(pool.isActive('ctx-loss-engine')).toBe(true);
+            expect(engine.isWebGLActive()).toBe(true);
+            expect(harness.images.has(SDF_SPRITE_IDS.PIN_CIRCLE)).toBe(true);
+            expect(removeLayerSpy).toHaveBeenCalledWith('ctx-hatch');
+            expect(addLayerSpy).toHaveBeenCalledWith(hatch, undefined);
+
+            // Fresh WebGL context onAdd + render seamlessly re-uploads cached CPU meshes
+            const ctx2 = createMockWebGLContext('webgl2');
+            hatch.onAdd(mockGlMap, ctx2.gl);
+            hatch.render(ctx2.gl, renderInput);
+            expect(hatch.getBatchCount()).toBe(1);
+            expect(ctx2.getStats().drawCalls).toBe(1);
+
+            hatch.onRemove(mockGlMap, ctx2.gl);
+            engine.destroy();
+        } finally {
+            container.remove();
+        }
+    });
+
+    it('defers custom-layer reattachment to style.load when isStyleLoaded() is false during webglcontextrestored', () => {
+        const pool = new WebGLContextPool({ maxActiveContexts: 2 });
+        let harness!: MockMapHarness;
+        let simulatedStyleLoaded = true;
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+        try {
+            const engine = new MapEngine({
+                container,
+                id: 'ctx-deferred-restore-engine',
+                pool,
+                mapFactory: (opts) => {
+                    harness = createMockMapHarness(opts);
+                    harness.instance.isStyleLoaded = () => simulatedStyleLoaded;
+                    const origAddLayer = harness.instance.addLayer;
+                    harness.instance.addLayer = vi.fn(
+                        (layer: any, beforeId?: string) => {
+                            if (!simulatedStyleLoaded) {
+                                throw new Error('Style is not done loading.');
+                            }
+                            return origAddLayer(layer, beforeId);
+                        },
+                    );
+                    return harness.instance;
+                },
+            });
+
+            const hatch = new ProceduralHatchLayer('ctx-deferred-hatch');
+            engine.addOverlayLayer(hatch);
+
+            const addLayerSpy = harness.instance.addLayer as ReturnType<
+                typeof vi.fn
+            >;
+            const removeLayerSpy = harness.instance.removeLayer as ReturnType<
+                typeof vi.fn
+            >;
+            addLayerSpy.mockClear();
+            removeLayerSpy.mockClear();
+
+            // Simulate real MapLibre v5 WEBGL_lose_context -> restore: style is reloading asynchronously
+            harness.images.clear();
+            simulatedStyleLoaded = false;
+            harness.emit('webglcontextlost');
+            harness.emit('webglcontextrestored');
+
+            // Must NOT throw or warn 'Style is not done loading.' and must defer addLayer until style.load
+            expect(engine.isWebGLActive()).toBe(true);
+            expect(pool.isActive('ctx-deferred-restore-engine')).toBe(true);
+            expect(addLayerSpy).not.toHaveBeenCalled();
+            expect(warnSpy).not.toHaveBeenCalled();
+
+            // Once MapLibre finishes reloading the style, custom layer and SDF sprites reattach cleanly
+            simulatedStyleLoaded = true;
+            harness.completeStyleLoad();
+            expect(harness.images.has(SDF_SPRITE_IDS.PIN_CIRCLE)).toBe(true);
+            expect(addLayerSpy).toHaveBeenCalledWith(hatch, undefined);
+            expect(warnSpy).not.toHaveBeenCalled();
+
+            engine.destroy();
+        } finally {
+            warnSpy.mockRestore();
+            container.remove();
+        }
     });
 });

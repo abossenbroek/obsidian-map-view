@@ -31,6 +31,9 @@ import type { IconBadgeOptions } from 'src/settings';
 /** Default bounded LRU capacity for cached GPU sprites. */
 export const MAX_SPRITES = 512;
 
+/** Hard cap on concurrent dynamic `mv-cluster:*` sprites retained in CPU/GPU memory. */
+export const MAX_CLUSTER_SPRITES = 256;
+
 /** Default HiDPI pixel density multiplier for crisp Retina sprite rasterization. */
 export const DEFAULT_PIXEL_RATIO = 2;
 
@@ -209,21 +212,19 @@ export interface SpriteMapLike {
     /** Optional image removal hook on the map style. */
     removeImage?(id: string): void;
     /** Optional MapLibre event subscription hook for `styleimagemissing`. */
-    on?(
-        type: 'styleimagemissing',
-        listener: (event: { id: string }) => void,
-    ): void;
-    /** Optional MapLibre event unsubscription hook for `styleimagemissing`. */
-    off?(
-        type: 'styleimagemissing',
-        listener: (event: { id: string }) => void,
-    ): void;
+    on?(type: string, listener: (event: unknown) => void): unknown;
+    /** Optional MapLibre event unsubscription hook for `styleimagemissing` and `idle`. */
+    off?(type: string, listener: (event: unknown) => void): unknown;
+    /** Optional one-shot MapLibre event subscription hook used to release frame burst protection on `idle`. */
+    once?(type: string, listener: (event: unknown) => void): unknown;
 }
 
 /** Configuration options for {@link SpriteAtlas}. */
 export interface SpriteAtlasOptions {
     /** Maximum cached sprites retained in the LRU map before eviction (default `512`). */
     maxSprites?: number;
+    /** Maximum concurrent dynamic `mv-cluster:*` sprites retained before LRU eviction (default `256`). */
+    maxClusterSprites?: number;
     /** Rasterization pixel density multiplier (default `2`). */
     pixelRatio?: number;
     /** Optional owning `Document` used to create offscreen `<canvas>` elements (popout-window safe). */
@@ -1021,19 +1022,54 @@ export function buildLabelSpriteId(
  * Manages synchronous Canvas2D rasterization of SDF pin silhouettes, composite pins
  * with Lucide glyphs & corner badges, GeoJSON point shapes, 7 repeating hatch/stipple
  * fill patterns, semantic donut cluster rings, and offline-safe label pills.
+ *
+ * ### Re-Entrancy & Anti-Livelock Invariant
+ * MapLibre GL's `ImageManager._getImagesForIds()` emits `styleimagemissing` synchronously
+ * for every missing sprite in the active viewport. Calling `map.removeImage()` synchronously
+ * inside {@link handleStyleImageMissing} when a viewport renders more unique sprites than the
+ * residency cap (`MAX_CLUSTER_SPRITES = 256`, `MAX_SPRITES = 512`) triggers an infinite
+ * `styleimagemissing -> addImage -> removeImage -> styleimagemissing` livelock.
+ *
+ * To preserve bounded GPU residency with zero livelock:
+ * 1. Every sprite requested or touched during {@link handleStyleImageMissing} is protected in
+ *    `frameProtectedIds` until the map reaches `'idle'` (or the next macrotask when `map.once`
+ *    is unavailable), spanning multi-tile viewport loads cleanly.
+ * 2. LRU and cluster-cap evictions never call `map.removeImage()` synchronously; they enqueue
+ *    unprotected victims into `pendingGpuEvictions` and drain them asynchronously via
+ *    {@link flushGpuEvictions} after MapLibre finishes its `_getImagesForIds()` pass.
+ * 3. If a queued victim is re-requested or pinned before flush, it is rescued from
+ *    `pendingGpuEvictions` without touching GPU residency.
+ * 4. If every currently resident cluster sprite belongs to the active viewport burst, eviction
+ *    waits gracefully until `'idle'` releases `frameProtectedIds` and a subsequent pan/zoom
+ *    introduces new cluster IDs.
  */
 export class SpriteAtlas {
     private readonly maxSprites: number;
+    private readonly maxClusterSprites: number;
     private readonly pixelRatio: number;
     private readonly doc: Document | undefined;
     private readonly iconResolver: LucideIconLookup;
     private readonly cache = new Map<string, CacheEntry>();
     private readonly pinSpecs = new Map<string, PinSpriteSpec>();
     private readonly labelSpecs = new Map<string, LabelPillSpec>();
+    private readonly mountedMaps = new Set<SpriteMapLike>();
+    private readonly activeSpritesByOwner = new Map<string, Set<string>>();
+    private readonly activeSpriteRefCounts = new Map<string, number>();
+    private readonly liveClusterIds = new Set<string>();
+    private readonly liveGpuSpriteIds = new Set<string>();
+    private readonly frameProtectedIds = new Set<string>();
+    private readonly pendingGpuEvictions = new Set<string>();
+    private readonly pendingIdleListeners = new Map<
+        SpriteMapLike,
+        () => void
+    >();
     private readonly attachedListeners = new Map<
         SpriteMapLike,
-        (event: { id: string }) => void
+        (event: unknown) => void
     >();
+    private styleImageMissingDepth = 0;
+    private gpuEvictionFlushTimer: ReturnType<typeof setTimeout> | null = null;
+    private frameReleaseTimer: ReturnType<typeof setTimeout> | null = null;
 
     /**
      * Create a new {@link SpriteAtlas} instance.
@@ -1043,6 +1079,13 @@ export class SpriteAtlas {
         this.maxSprites = Math.max(
             8,
             Math.trunc(options.maxSprites ?? MAX_SPRITES),
+        );
+        this.maxClusterSprites = Math.min(
+            this.maxSprites,
+            Math.max(
+                1,
+                Math.trunc(options.maxClusterSprites ?? MAX_CLUSTER_SPRITES),
+            ),
         );
         this.pixelRatio = Math.min(
             4,
@@ -1124,15 +1167,26 @@ export class SpriteAtlas {
     /**
      * Attach this atlas to a MapLibre map: pre-registers all 6 base SDF sprites and
      * installs a `styleimagemissing` listener for lazy on-demand sprite synthesis.
+     * Tracks the mounted map so LRU and cluster eviction removes stale textures
+     * from MapLibre's GPU `ImageManager` via `map.removeImage()`.
      * @param map Active MapLibre map instance.
      */
     public attachToMap(map: SpriteMapLike): void {
         this.detachFromMap(map);
+        this.mountedMaps.add(map);
         this.registerBaseSdfSprites(map);
         if (typeof map.on === 'function') {
-            const listener = (event: { id: string }) => {
-                if (event && typeof event.id === 'string') {
-                    this.handleStyleImageMissing(map, event.id);
+            const listener = (event: unknown) => {
+                if (
+                    event &&
+                    typeof event === 'object' &&
+                    'id' in event &&
+                    typeof (event as { id?: unknown }).id === 'string'
+                ) {
+                    this.handleStyleImageMissing(
+                        map,
+                        (event as { id: string }).id,
+                    );
                 }
             };
             this.attachedListeners.set(map, listener);
@@ -1141,7 +1195,8 @@ export class SpriteAtlas {
     }
 
     /**
-     * Detach a previously installed `styleimagemissing` listener from `map`.
+     * Detach a previously installed `styleimagemissing` listener (and any pending
+     * `'idle'` frame-protection listener) and stop tracking GPU residency for `map`.
      * @param map MapLibre map instance to detach.
      */
     public detachFromMap(map: SpriteMapLike): void {
@@ -1152,6 +1207,140 @@ export class SpriteAtlas {
             }
             this.attachedListeners.delete(map);
         }
+        const idleListener = this.pendingIdleListeners.get(map);
+        if (idleListener) {
+            if (typeof map.off === 'function') {
+                map.off('idle', idleListener);
+            }
+            this.pendingIdleListeners.delete(map);
+        }
+        this.mountedMaps.delete(map);
+    }
+
+    /**
+     * Pin the currently active static sprite IDs owned by `ownerKey` (e.g. active
+     * marker pins, GeoJSON point shapes, or label pills) using reference counting
+     * so transient dynamic sprites (`mv-cluster:*`) evict before active layer sprites.
+     *
+     * @param ownerKey Unique owner namespace identifier.
+     * @param ids Iterable of sprite IDs currently referenced by `ownerKey`.
+     */
+    public setActiveSprites(ownerKey: string, ids: Iterable<string>): void {
+        const prev = this.activeSpritesByOwner.get(ownerKey);
+        const next = new Set<string>();
+        for (const id of ids) {
+            if (typeof id === 'string' && id.length > 0) {
+                next.add(id);
+            }
+        }
+
+        if (prev) {
+            for (const oldId of prev) {
+                if (!next.has(oldId)) {
+                    const count =
+                        (this.activeSpriteRefCounts.get(oldId) ?? 1) - 1;
+                    if (count <= 0) {
+                        this.activeSpriteRefCounts.delete(oldId);
+                    } else {
+                        this.activeSpriteRefCounts.set(oldId, count);
+                    }
+                }
+            }
+        }
+
+        for (const newId of next) {
+            this.pendingGpuEvictions.delete(newId);
+            if (!prev || !prev.has(newId)) {
+                this.activeSpriteRefCounts.set(
+                    newId,
+                    (this.activeSpriteRefCounts.get(newId) ?? 0) + 1,
+                );
+            }
+        }
+
+        if (next.size > 0) {
+            this.activeSpritesByOwner.set(ownerKey, next);
+        } else {
+            this.activeSpritesByOwner.delete(ownerKey);
+        }
+    }
+
+    /**
+     * Release all sprite pins previously registered for `ownerKey`.
+     *
+     * @param ownerKey Unique owner namespace identifier.
+     */
+    public clearActiveSprites(ownerKey: string): void {
+        this.setActiveSprites(ownerKey, []);
+    }
+
+    /**
+     * Immediately prune obsolete `mv-cluster:*` sprites (any cluster sprite that
+     * does not start with `activePrefix`, or ALL cluster sprites when `activePrefix`
+     * is omitted) from BOTH the CPU LRU cache and every attached map's GPU
+     * `ImageManager` via `map.removeImage()`.
+     *
+     * Immediate synchronous GPU removal is strictly safe here because callers invoke
+     * `pruneStaleClusterSprites(activePrefix)` only after advancing the cluster layer's
+     * palette/theme generation expression, so obsolete prior-generation prefixes can
+     * never be re-requested by MapLibre's `_getImagesForIds()` pass.
+     *
+     * @param activePrefix Optional active generation/theme prefix (e.g. `'mv-cluster:g2-d:'`).
+     * @returns Number of stale cluster sprites removed.
+     */
+    public pruneStaleClusterSprites(activePrefix?: string): number {
+        const candidates = new Set<string>(this.liveClusterIds);
+        for (const key of this.cache.keys()) {
+            if (key.startsWith('mv-cluster:')) {
+                candidates.add(key);
+            }
+        }
+        for (const key of this.pendingGpuEvictions) {
+            if (key.startsWith('mv-cluster:')) {
+                candidates.add(key);
+            }
+        }
+        let removed = 0;
+        for (const id of candidates) {
+            if (activePrefix && id.startsWith(activePrefix)) {
+                continue;
+            }
+            const existedInCache = this.cache.delete(id);
+            const existedInLive = this.liveClusterIds.delete(id);
+            this.liveGpuSpriteIds.delete(id);
+            this.frameProtectedIds.delete(id);
+            this.pendingGpuEvictions.delete(id);
+            this.removeImageFromMountedMaps(id);
+            if (existedInCache || existedInLive) {
+                removed++;
+            }
+        }
+        return removed;
+    }
+
+    /**
+     * Drain all deferred GPU image evictions queued by bounded-LRU or cluster-cap
+     * pressure and end the current frame-burst protection window.
+     *
+     * This method enforces the anti-livelock boundary:
+     * - If invoked re-entrantly while inside {@link handleStyleImageMissing}, it
+     *   returns `0` immediately without calling `map.removeImage()`.
+     * - Any sprite ID that was pinned via {@link setActiveSprites}, protected in
+     *   the current frame burst, or re-inserted into the CPU LRU cache is skipped.
+     * - After removing eligible stale sprites from every mounted map's GPU
+     *   `ImageManager`, `frameProtectedIds` is cleared so prior-viewport sprites
+     *   become eligible for eviction on subsequent zoom/pan frames.
+     *
+     * @returns Number of stale GPU sprites removed from mounted maps.
+     */
+    public flushGpuEvictions(): number {
+        if (this.styleImageMissingDepth > 0) {
+            return 0;
+        }
+        this.cancelScheduledFlushes();
+        const removed = this.flushPendingGpuEvictionsOnly();
+        this.frameProtectedIds.clear();
+        return removed;
     }
 
     /**
@@ -1187,93 +1376,116 @@ export class SpriteAtlas {
      * - `mv-cluster:<paletteGen>:<size>:<slices>:<count>`
      * - `mv-label:<theme>:<hashOrEncodedText>`
      *
+     * **Re-entrancy invariant**: Never calls `map.removeImage()` synchronously. Every
+     * requested or already-present sprite is recorded in `frameProtectedIds` (and rescued
+     * from `pendingGpuEvictions`) until the viewport settles on `'idle'` (or the next
+     * macrotask when `map.once` is unavailable), preventing MapLibre `_getImagesForIds()`
+     * eviction livelocks when a single frame displays more than `MAX_CLUSTER_SPRITES`
+     * simultaneous clusters.
+     *
      * @param map Active MapLibre map instance.
      * @param id Missing image identifier reported by MapLibre.
      * @returns `true` if the sprite was already present or synthesized and added; `false` if unrelated/unknown.
      */
     public handleStyleImageMissing(map: SpriteMapLike, id: string): boolean {
         if (typeof id !== 'string' || !id) return false;
-        if (map.hasImage(id)) return true;
-
-        // 1. Fast path: already in atlas LRU cache
-        const cached = this.get(id);
-        if (cached) {
-            this.addImageToMap(map, id, cached);
+        if (map.hasImage(id)) {
+            this.protectForCurrentFrame(map, id);
             return true;
         }
 
-        if (!id.startsWith('mv-')) {
-            return false;
-        }
+        this.styleImageMissingDepth++;
+        try {
+            // 1. Fast path: already in atlas LRU cache
+            const cached = this.get(id);
+            if (cached) {
+                this.protectForCurrentFrame(map, id);
+                this.addImageToMap(map, id, cached);
+                return true;
+            }
 
-        // 2. SDF base silhouettes & chevron
-        if (SDF_ID_SET.has(id)) {
-            const img = this.getOrCreateSdfSprite(id as SdfSpriteId);
-            this.addImageToMap(map, id, img);
-            return true;
-        }
+            if (!id.startsWith('mv-')) {
+                return false;
+            }
 
-        // 3. Re-synthesize evicted composite marker pin from spec registry
-        if (id.startsWith('mv-pin:')) {
-            const spec = this.pinSpecs.get(id);
-            if (!spec) return false;
-            const { image } = this.getOrCreatePinSprite(spec);
-            this.addImageToMap(map, id, image);
-            return true;
-        }
+            // 2. SDF base silhouettes & chevron
+            if (SDF_ID_SET.has(id)) {
+                this.protectForCurrentFrame(map, id);
+                const img = this.getOrCreateSdfSprite(id as SdfSpriteId);
+                this.addImageToMap(map, id, img);
+                return true;
+            }
 
-        // 4. Parse & synthesize GeoJSON geometric shape
-        if (id.startsWith('mv-shape:')) {
-            const parsed = this.parseShapeSpriteId(id);
-            if (!parsed) return false;
-            const image = this.rasterizeGeoJsonShape(parsed);
-            this.put(id, image, null);
-            this.addImageToMap(map, id, image);
-            return true;
-        }
-
-        // 5. Parse & synthesize repeating hatch/stipple fill-pattern
-        if (id.startsWith('mv-pat:')) {
-            const parsed = this.parsePatternSpriteId(id);
-            if (!parsed) return false;
-            const image = this.rasterizeHatchPattern(parsed);
-            this.put(id, image, null);
-            this.addImageToMap(map, id, image);
-            return true;
-        }
-
-        // 6. Parse & synthesize semantic donut cluster ring
-        if (id.startsWith('mv-cluster:')) {
-            const parsed = this.parseClusterSpriteId(id);
-            if (!parsed) return false;
-            const image = this.rasterizeClusterRing(
-                parsed.slices,
-                parsed.count,
-                parsed.sizePx,
-                parsed.theme,
-            );
-            this.put(id, image, null);
-            this.addImageToMap(map, id, image);
-            return true;
-        }
-
-        // 7. Re-synthesize evicted or inline offline label pill
-        if (id.startsWith('mv-label:')) {
-            const stored = this.labelSpecs.get(id);
-            if (stored) {
-                const { image } = this.getOrCreateLabelSprite(stored);
+            // 3. Re-synthesize evicted composite marker pin from spec registry
+            if (id.startsWith('mv-pin:')) {
+                const spec = this.pinSpecs.get(id);
+                if (!spec) return false;
+                this.protectForCurrentFrame(map, id);
+                const { image } = this.getOrCreatePinSprite(spec);
                 this.addImageToMap(map, id, image);
                 return true;
             }
-            const parsed = this.parseInlineLabelSpriteId(id);
-            if (!parsed) return false;
-            const image = this.rasterizeLabelPill(parsed);
-            this.put(id, image, null);
-            this.addImageToMap(map, id, image);
-            return true;
-        }
 
-        return false;
+            // 4. Parse & synthesize GeoJSON geometric shape
+            if (id.startsWith('mv-shape:')) {
+                const parsed = this.parseShapeSpriteId(id);
+                if (!parsed) return false;
+                this.protectForCurrentFrame(map, id);
+                const image = this.rasterizeGeoJsonShape(parsed);
+                this.put(id, image, null);
+                this.addImageToMap(map, id, image);
+                return true;
+            }
+
+            // 5. Parse & synthesize repeating hatch/stipple fill-pattern
+            if (id.startsWith('mv-pat:')) {
+                const parsed = this.parsePatternSpriteId(id);
+                if (!parsed) return false;
+                this.protectForCurrentFrame(map, id);
+                const image = this.rasterizeHatchPattern(parsed);
+                this.put(id, image, null);
+                this.addImageToMap(map, id, image);
+                return true;
+            }
+
+            // 6. Parse & synthesize semantic donut cluster ring
+            if (id.startsWith('mv-cluster:')) {
+                const parsed = this.parseClusterSpriteId(id);
+                if (!parsed) return false;
+                this.protectForCurrentFrame(map, id);
+                const image = this.rasterizeClusterRing(
+                    parsed.slices,
+                    parsed.count,
+                    parsed.sizePx,
+                    parsed.theme,
+                );
+                this.put(id, image, null);
+                this.addImageToMap(map, id, image);
+                return true;
+            }
+
+            // 7. Re-synthesize evicted or inline offline label pill
+            if (id.startsWith('mv-label:')) {
+                const stored = this.labelSpecs.get(id);
+                if (stored) {
+                    this.protectForCurrentFrame(map, id);
+                    const { image } = this.getOrCreateLabelSprite(stored);
+                    this.addImageToMap(map, id, image);
+                    return true;
+                }
+                const parsed = this.parseInlineLabelSpriteId(id);
+                if (!parsed) return false;
+                this.protectForCurrentFrame(map, id);
+                const image = this.rasterizeLabelPill(parsed);
+                this.put(id, image, null);
+                this.addImageToMap(map, id, image);
+                return true;
+            }
+
+            return false;
+        } finally {
+            this.styleImageMissingDepth--;
+        }
     }
 
     /**
@@ -1390,20 +1602,272 @@ export class SpriteAtlas {
     }
 
     /**
-     * Clear all cached sprites and stored spec registries, and detach any attached map listeners.
+     * Clear all cached sprites, pending GPU evictions, frame protection state, and
+     * stored spec registries, and detach any attached map listeners.
      */
     public clear(): void {
-        for (const map of Array.from(this.attachedListeners.keys())) {
+        this.cancelScheduledFlushes();
+        const mapsToDetach = new Set<SpriteMapLike>([
+            ...this.mountedMaps,
+            ...this.attachedListeners.keys(),
+            ...this.pendingIdleListeners.keys(),
+        ]);
+        for (const map of mapsToDetach) {
             this.detachFromMap(map);
         }
+        this.mountedMaps.clear();
         this.cache.clear();
         this.pinSpecs.clear();
         this.labelSpecs.clear();
+        this.activeSpritesByOwner.clear();
+        this.activeSpriteRefCounts.clear();
+        this.liveClusterIds.clear();
+        this.liveGpuSpriteIds.clear();
+        this.frameProtectedIds.clear();
+        this.pendingGpuEvictions.clear();
     }
 
     /**
-     * Insert a sprite into the bounded LRU cache, evicting the least-recently-used entry
-     * whenever capacity (`maxSprites`) is reached.
+     * Protect a sprite ID for the duration of the current viewport frame burst,
+     * rescuing it from any pending deferred GPU eviction and scheduling frame
+     * protection release on the map's next `'idle'` event (or macrotask fallback).
+     *
+     * @param map Active MapLibre map instance requesting the sprite.
+     * @param id Sprite identifier touched during `styleimagemissing`.
+     */
+    private protectForCurrentFrame(map: SpriteMapLike, id: string): void {
+        this.frameProtectedIds.add(id);
+        this.pendingGpuEvictions.delete(id);
+        if (!SDF_ID_SET.has(id)) {
+            this.liveGpuSpriteIds.delete(id);
+            this.liveGpuSpriteIds.add(id);
+        }
+        if (id.startsWith('mv-cluster:')) {
+            this.liveClusterIds.delete(id);
+            this.liveClusterIds.add(id);
+        }
+        this.scheduleFrameProtectionRelease(map);
+    }
+
+    /**
+     * Schedule release of `frameProtectedIds` once MapLibre finishes loading all
+     * visible tiles for the current frame (`map.once('idle', ...)`), falling back
+     * to a macrotask timer when a map mock does not implement `once()`.
+     *
+     * @param map Active MapLibre map instance.
+     */
+    private scheduleFrameProtectionRelease(map: SpriteMapLike): void {
+        if (typeof map.once === 'function') {
+            if (this.pendingIdleListeners.has(map)) {
+                return;
+            }
+            const onIdle = () => {
+                this.pendingIdleListeners.delete(map);
+                if (this.pendingIdleListeners.size === 0) {
+                    this.flushPendingGpuEvictionsOnly();
+                    this.frameProtectedIds.clear();
+                }
+            };
+            this.pendingIdleListeners.set(map, onIdle);
+            map.once('idle', onIdle);
+            return;
+        }
+        if (this.frameReleaseTimer !== null) {
+            return;
+        }
+        this.frameReleaseTimer = setTimeout(() => {
+            this.frameReleaseTimer = null;
+            this.flushPendingGpuEvictionsOnly();
+            this.frameProtectedIds.clear();
+        }, 0);
+    }
+
+    /**
+     * Queue an evicted sprite ID for asynchronous GPU removal (`map.removeImage`)
+     * after MapLibre's synchronous `_getImagesForIds()` pass completes.
+     *
+     * Never queues sprites that are currently pinned or protected by the active
+     * frame burst.
+     *
+     * @param id Evicted sprite identifier.
+     */
+    private queueGpuEviction(id: string): void {
+        if (this.isPinned(id) || this.frameProtectedIds.has(id)) {
+            return;
+        }
+        this.liveGpuSpriteIds.delete(id);
+        this.liveClusterIds.delete(id);
+        if (this.mountedMaps.size === 0) {
+            return;
+        }
+        this.pendingGpuEvictions.add(id);
+        this.scheduleGpuEvictionFlush();
+    }
+
+    /**
+     * Schedule a single asynchronous macrotask flush for `pendingGpuEvictions`.
+     */
+    private scheduleGpuEvictionFlush(): void {
+        if (this.gpuEvictionFlushTimer !== null) {
+            return;
+        }
+        this.gpuEvictionFlushTimer = setTimeout(() => {
+            this.gpuEvictionFlushTimer = null;
+            this.flushPendingGpuEvictionsOnly();
+        }, 0);
+    }
+
+    /**
+     * Drain `pendingGpuEvictions` without clearing `frameProtectedIds`, skipping
+     * any sprite that is pinned, frame-protected, or resident in the CPU cache.
+     *
+     * @returns Number of stale GPU sprites removed from mounted maps.
+     */
+    private flushPendingGpuEvictionsOnly(): number {
+        if (
+            this.styleImageMissingDepth > 0 ||
+            this.pendingGpuEvictions.size === 0
+        ) {
+            return 0;
+        }
+        let removed = 0;
+        for (const id of Array.from(this.pendingGpuEvictions)) {
+            this.pendingGpuEvictions.delete(id);
+            if (
+                this.isPinned(id) ||
+                this.frameProtectedIds.has(id) ||
+                this.cache.has(id)
+            ) {
+                continue;
+            }
+            this.removeImageFromMountedMaps(id);
+            removed++;
+        }
+        return removed;
+    }
+
+    /**
+     * Cancel any scheduled flush/release timers and detach pending `'idle'` hooks.
+     */
+    private cancelScheduledFlushes(): void {
+        if (this.gpuEvictionFlushTimer !== null) {
+            clearTimeout(this.gpuEvictionFlushTimer);
+            this.gpuEvictionFlushTimer = null;
+        }
+        if (this.frameReleaseTimer !== null) {
+            clearTimeout(this.frameReleaseTimer);
+            this.frameReleaseTimer = null;
+        }
+        for (const [map, idleListener] of Array.from(
+            this.pendingIdleListeners.entries(),
+        )) {
+            if (typeof map.off === 'function') {
+                map.off('idle', idleListener);
+            }
+            this.pendingIdleListeners.delete(map);
+        }
+    }
+
+    /**
+     * Check whether a sprite ID is currently pinned (built-in SDF sprite or
+     * actively referenced by a mounted overlay owner).
+     *
+     * @param id Sprite identifier.
+     * @returns `true` if pinned; `false` otherwise.
+     */
+    private isPinned(id: string): boolean {
+        return (
+            SDF_ID_SET.has(id) || (this.activeSpriteRefCounts.get(id) ?? 0) > 0
+        );
+    }
+
+    /**
+     * Remove an evicted sprite from every mounted MapLibre map's GPU `ImageManager`.
+     *
+     * @param id Evicted sprite identifier.
+     */
+    private removeImageFromMountedMaps(id: string): void {
+        for (const map of this.mountedMaps) {
+            if (typeof map.removeImage !== 'function') continue;
+            try {
+                if (map.hasImage(id)) {
+                    map.removeImage(id);
+                }
+            } catch {
+                // Ignore errors from torn-down or context-lost MapLibre instances.
+            }
+        }
+    }
+
+    /**
+     * Enforce the hard ceiling (`maxClusterSprites`, default `256`) on concurrent
+     * dynamic `mv-cluster:*` sprites by queuing unpinned, non-frame-protected victims
+     * into `pendingGpuEvictions` for asynchronous removal.
+     *
+     * If all resident cluster sprites are protected by the active frame burst
+     * (`frameProtectedIds`), eviction waits gracefully until the next zoom/pan
+     * after `'idle'` clears `frameProtectedIds`, preventing synchronous
+     * `styleimagemissing` livelocks.
+     */
+    private enforceClusterSpriteCap(): void {
+        if (this.liveClusterIds.size <= this.maxClusterSprites) {
+            return;
+        }
+        // Queue oldest unpinned, non-frame-protected cluster sprites in cache LRU order first
+        for (const key of Array.from(this.cache.keys())) {
+            if (this.liveClusterIds.size <= this.maxClusterSprites) break;
+            if (
+                !key.startsWith('mv-cluster:') ||
+                this.isPinned(key) ||
+                this.frameProtectedIds.has(key)
+            ) {
+                continue;
+            }
+            this.cache.delete(key);
+            this.queueGpuEviction(key);
+        }
+        // Fallback: queue any tracked GPU cluster IDs outside cache order
+        for (const key of Array.from(this.liveClusterIds)) {
+            if (this.liveClusterIds.size <= this.maxClusterSprites) break;
+            if (this.isPinned(key) || this.frameProtectedIds.has(key)) continue;
+            this.cache.delete(key);
+            this.queueGpuEviction(key);
+        }
+    }
+
+    /**
+     * Reclaim any prior-frame GPU sprites that overflowed the CPU LRU cache during
+     * an extreme single-frame burst once `frameProtectedIds` has been released.
+     */
+    private pruneOverflowGpuSprites(): void {
+        const nonSdfBudget = Math.max(0, this.maxSprites - SDF_ID_SET.size);
+        if (this.liveGpuSpriteIds.size <= nonSdfBudget) {
+            return;
+        }
+        for (const candidate of Array.from(this.liveGpuSpriteIds)) {
+            if (this.liveGpuSpriteIds.size <= nonSdfBudget) break;
+            if (
+                this.cache.has(candidate) ||
+                this.isPinned(candidate) ||
+                this.frameProtectedIds.has(candidate)
+            ) {
+                continue;
+            }
+            this.queueGpuEviction(candidate);
+        }
+    }
+
+    /**
+     * Insert a sprite into the bounded CPU LRU cache (`<= maxSprites`), queuing
+     * the oldest unpinned, non-frame-protected victim for asynchronous GPU removal
+     * (`pendingGpuEvictions` -> {@link flushGpuEvictions}) whenever capacity is reached.
+     *
+     * Never invokes `map.removeImage()` synchronously, ensuring MapLibre's
+     * `_getImagesForIds()` pass cannot re-enter `styleimagemissing` for an active
+     * viewport sprite. When every cached entry is pinned or frame-protected during
+     * an extreme burst, CPU cache capacity is still bounded while GPU eviction is
+     * deferred until the burst settles.
+     *
      * @param id Sprite identifier.
      * @param image Rasterized RGBA bitmap payload.
      * @param dataUrl Optional PNG data URL for UI previews.
@@ -1413,20 +1877,62 @@ export class SpriteAtlas {
         image: SpriteImageData,
         dataUrl: string | null,
     ): void {
+        this.pendingGpuEvictions.delete(id);
         if (this.cache.has(id)) {
             this.cache.delete(id);
         } else {
             while (this.cache.size >= this.maxSprites) {
-                let evicted = false;
-                for (const oldestKey of this.cache.keys()) {
-                    this.cache.delete(oldestKey);
-                    evicted = true;
-                    break;
+                let victimKey: string | undefined;
+                let evictFromGpu = true;
+                for (const candidate of this.cache.keys()) {
+                    if (
+                        !this.isPinned(candidate) &&
+                        !this.frameProtectedIds.has(candidate)
+                    ) {
+                        victimKey = candidate;
+                        break;
+                    }
                 }
-                if (!evicted) break;
+                // Extreme burst fallback: prefer unpinned frame-protected entries over pinned static sprites
+                if (victimKey === undefined) {
+                    evictFromGpu = false;
+                    for (const candidate of this.cache.keys()) {
+                        if (!this.isPinned(candidate)) {
+                            victimKey = candidate;
+                            break;
+                        }
+                    }
+                }
+                if (victimKey === undefined) {
+                    evictFromGpu = false;
+                    for (const candidate of this.cache.keys()) {
+                        if (!SDF_ID_SET.has(candidate)) {
+                            victimKey = candidate;
+                            break;
+                        }
+                    }
+                }
+                if (victimKey === undefined) {
+                    evictFromGpu = false;
+                    for (const candidate of this.cache.keys()) {
+                        victimKey = candidate;
+                        break;
+                    }
+                }
+                if (victimKey === undefined) break;
+                this.cache.delete(victimKey);
+                if (evictFromGpu) {
+                    this.queueGpuEviction(victimKey);
+                }
             }
         }
         this.cache.set(id, { image, dataUrl });
+        this.pruneOverflowGpuSprites();
+        if (id.startsWith('mv-cluster:')) {
+            this.liveClusterIds.delete(id);
+            this.liveClusterIds.add(id);
+            this.enforceClusterSpriteCap();
+        }
     }
 
     /**
@@ -1468,7 +1974,8 @@ export class SpriteAtlas {
     }
 
     /**
-     * Upload a {@link SpriteImageData} to `map` if not already registered.
+     * Upload a {@link SpriteImageData} to `map` if not already registered, and
+     * record non-SDF GPU residency for deferred cap enforcement.
      * @param map Active MapLibre map instance.
      * @param id Sprite identifier.
      * @param image Sprite bitmap payload.
@@ -1478,12 +1985,23 @@ export class SpriteAtlas {
         id: string,
         image: SpriteImageData,
     ): void {
-        if (map.hasImage(id)) return;
-        map.addImage(
-            id,
-            { width: image.width, height: image.height, data: image.data },
-            { pixelRatio: image.pixelRatio, sdf: Boolean(image.sdf) },
-        );
+        this.pendingGpuEvictions.delete(id);
+        if (!map.hasImage(id)) {
+            map.addImage(
+                id,
+                { width: image.width, height: image.height, data: image.data },
+                { pixelRatio: image.pixelRatio, sdf: Boolean(image.sdf) },
+            );
+        }
+        if (!SDF_ID_SET.has(id)) {
+            this.liveGpuSpriteIds.delete(id);
+            this.liveGpuSpriteIds.add(id);
+        }
+        if (id.startsWith('mv-cluster:')) {
+            this.liveClusterIds.delete(id);
+            this.liveClusterIds.add(id);
+            this.enforceClusterSpriteCap();
+        }
     }
 
     /**
@@ -1508,9 +2026,8 @@ export class SpriteAtlas {
         if (!targetDoc) {
             return { canvas: null, ctx: null, width, height };
         }
-        const obsidianDoc = targetDoc as unknown as {
+        const obsidianDoc = targetDoc as Document & {
             win?: { createEl?: (tag: 'canvas') => HTMLCanvasElement };
-            createElement: (tag: 'canvas') => HTMLCanvasElement;
         };
         const canvas =
             typeof obsidianDoc.win?.createEl === 'function'

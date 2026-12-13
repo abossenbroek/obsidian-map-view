@@ -5,6 +5,22 @@
  * raster tile storage (`mv-offline-tiles`) with seamless read-through migration
  * fallback from legacy `leaflet.offline` (`tileStore`) caches and an optional
  * in-memory adapter for environments where IndexedDB is unavailable.
+ *
+ * @remarks
+ * Key behavioral invariants:
+ * - **Legacy `leaflet.offline` IDB Read-Through Migration**: on primary cache miss
+ *   in `mv-offline-tiles` (`tiles` store), {@link OfflineTileStore.getTile} checks
+ *   whether `leaflet.offline` exists (via `indexedDB.databases()` where supported to
+ *   avoid creating empty ghost DBs), reads legacy `Blob`/`ArrayBuffer` tiles from
+ *   `tileStore`, returns the bytes immediately, and asynchronously migrates a cloned
+ *   copy into `mv-offline-tiles` without blocking tile rendering.
+ * - **Subdomain-Invariant Canonical Keys**: {@link getCanonicalTileKey} pins `{s}` to
+ *   `subdomains[0]` so lookups survive subdomain rotation and stay 100% key-compatible
+ *   with pre-v7 `leaflet.offline` entries.
+ * - **Worker-Transfer Safety & Graceful Fallback**: every read/write clones its
+ *   `ArrayBuffer` so transferring tile bytes to MapLibre Web Workers never detaches
+ *   in-memory records, and blocked/missing IndexedDB falls back seamlessly to an
+ *   in-memory `Map` without throwing.
  */
 
 /** Maximum Web Mercator latitude (degrees) for slippy-map projection clamping. */
@@ -560,10 +576,15 @@ export class OfflineTileStore {
     /**
      * Retrieves raw raster tile bytes for `key`.
      *
-     * Checks the primary `mv-offline-tiles` store first. On a cache miss, when
-     * legacy fallback is enabled, queries the legacy `leaflet.offline`
-     * (`tileStore`) database and asynchronously migrates any hit into the
-     * primary store.
+     * @remarks
+     * Checks the primary `mv-offline-tiles` store first. On a cache miss (or transient
+     * primary read error) when `enableLegacyFallback` is `true`, probes the legacy
+     * `leaflet.offline` (`tileStore`) database—using `indexedDB.databases()` when
+     * available to avoid creating empty ghost databases—decodes legacy `Blob` or
+     * `ArrayBuffer` payloads, returns the bytes immediately, and triggers a best-effort
+     * asynchronous background write into `mv-offline-tiles` so subsequent reads hit the
+     * primary store directly. Always returns a fresh `ArrayBuffer` copy safe for Web
+     * Worker transfer.
      *
      * @param key Canonical tile key string.
      * @returns Promise resolving to a fresh `ArrayBuffer` copy, or `null` if not cached.

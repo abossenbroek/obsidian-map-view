@@ -1,5 +1,7 @@
 #!/usr/bin/env -S oxnode
 /**
+ * @module stress-test-browser
+ *
  * Real Headless Google Chrome Heavy Map Stress Harness (Secunda Vault Scale — Pure-WebGL v7.0).
  *
  * Runs the real Chrome WebGL2 MapLibre GL v5 engine (`MapEngine`, `GeoJsonGpuLayer`,

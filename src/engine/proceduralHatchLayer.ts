@@ -6,23 +6,42 @@
  * Implements MapLibre GL JS v5's {@link CustomLayerInterface} (`type: 'custom'`,
  * `renderingMode: '2d'`) to render hatched and stippled GeoJSON polygons directly
  * on the GPU using GLSL screen-space `fwidth()` / `smoothstep()` anti-aliasing
- * on `gl_FragCoord.xy`.
+ * anchored to terrain coordinates via `u_patternAnchor`.
  *
- * Key invariants:
- * - Zero texture memory: patterns (`diagonal-ne`, `diagonal-nw`, `crosshatch`,
- *   `horizontal`, `vertical`, `dots`, `sparse-dots`) are evaluated analytically
- *   per fragment and stay razor-sharp at every zoom, rotation, pitch, and DPR.
- * - Zero new npm dependencies: includes a self-contained ear-clipping + Eberly
- *   hole-bridging polygon triangulator ({@link triangulatePolygonWithHoles}).
- * - Automatic capability detection ({@link supportsProceduralHatch}): runs on
- *   WebGL2 (GLSL ES 3.00) or WebGL1 with `OES_standard_derivatives` (GLSL ES 1.00),
- *   and degrades cleanly to a safe no-op otherwise so callers can fall back to
- *   `SpriteAtlas` HiDPI `fill-pattern` sprites.
- * - Full deterministic WebGL resource disposal in `onRemove()` (buffers, VAOs,
- *   shaders, program) with safe re-initialization if re-mounted after style swap
- *   or WebGL pool eviction.
+ * @remarks
+ * Key behavioral invariants:
+ * - **Zero texture memory & continuous `fwidth()` anti-aliasing**: all 7 patterns
+ *   (`diagonal-ne`, `diagonal-nw`, `crosshatch`, `horizontal`, `vertical`, `dots`,
+ *   `sparse-dots`) are evaluated analytically per fragment via `fwidth()` + `smoothstep()`,
+ *   staying razor-sharp across arbitrary zoom, rotation, pitch, and DPR without mipmap blur.
+ * - **Terrain-locked phase anchoring (`u_patternAnchor`)**: each batch's Float64 origin is
+ *   projected to viewport pixel space on CPU and wrapped modulo `spacing * 2 * pixelRatio`
+ *   (the LCM of single-period hatches and the `2x`-period `sparse-dots` checkerboard), keeping
+ *   screen-space patterns locked to map terrain during panning without Float32 phase drift.
+ * - **Scale-invariant `[0, 1]` normalization + eager `earcut` triangulation**: `setPolygons()`
+ *   unwraps antimeridian crossings and normalizes every polygon's outer+hole rings into a
+ *   per-polygon `[0, 1]` bounding frame before invoking `earcut`. Raw Web Mercator `[0, 1]`
+ *   deltas for sub-40 m parcels or building footprints are `~1e-7..1e-6`, where unnormalized
+ *   triangulation loses precision or drops ears. All CPU meshing runs eagerly in `setPolygons()`
+ *   and NEVER inside `render()`, keeping pan/zoom frames allocation- and triangulation-free.
+ * - **Spatial-cell (`2^-10` ≈ 39.1 km) Float64 origin pre-translation**: WebGL `Float32`
+ *   attributes have only ~24 bits of mantissa (~2.4 m quantization globally), so batches are
+ *   partitioned into `2^-10` Mercator cells (with dedicated solo batches for spans `> 2^-10`)
+ *   and translated relative to a Float64 `(originX, originY)` on CPU; column 3 of `u_matrix`
+ *   is shifted in Float64 per frame for sub-millimeter z22 stability across multi-continent datasets.
+ * - **Antimeridian unwrapping & world-copy loop**: rings unwrap consecutive longitudes so
+ *   `|deltaLng| <= 180°` and `render()` draws every integer world-copy offset `k` in `[-4, 4]`
+ *   intersecting the visible Mercator X span (plus `±1` wrapped copies for dateline-crossing
+ *   batches even when `renderWorldCopies` is disabled).
+ * - **WebGL1 isolation, `Uint16` overflow guard, & context-loss recovery**: runs on WebGL2
+ *   (GLSL ES 3.00) or WebGL1 + `OES_standard_derivatives` (GLSL ES 1.00), unbinds MapLibre's
+ *   WebGL1 `OES_vertex_array_object` VAO and disables `a_pos` after draws, skips solo polygons
+ *   exceeding `maxUint16Vertices` (`65,535`) on WebGL1 without `OES_element_index_uint` (setting
+ *   `hasOverflowed()`), and nulls dead handles in {@link ProceduralHatchLayer.handleContextLost}
+ *   without calling `gl.delete*` on the lost context.
  */
 
+import earcut from 'earcut';
 import type {
     CustomLayerInterface,
     CustomRenderMethodInput,
@@ -77,6 +96,12 @@ export interface TriangulatedMesh {
 interface ProceduralHatchMapLike {
     triggerRepaint?: () => void;
     getPixelRatio?: () => number;
+    getRenderWorldCopies?: () => boolean;
+    getBounds?: () => {
+        getWest(): number;
+        getEast(): number;
+    };
+    getCanvas?: () => { width: number; height: number };
 }
 
 const PATTERN_CODE: Readonly<Record<ProceduralHatchPattern, number>> = {
@@ -89,8 +114,15 @@ const PATTERN_CODE: Readonly<Record<ProceduralHatchPattern, number>> = {
     'sparse-dots': 6,
 };
 
-const EPSILON = 1e-12;
 const MAX_UINT16_VERTICES = 65_535;
+/** Spatial cell grid resolution (`2^10 = 1024`, cell width `2^-10` ≈ 39.1 km at equator). */
+const SPATIAL_CELL_SCALE = 1024;
+/** Maximum polygon bbox span allowed inside a shared spatial cell (`2^-10`). */
+const SPATIAL_CELL_WIDTH = 1 / SPATIAL_CELL_SCALE;
+/** Relative tolerance inside normalized `[0, 1]` polygon space for deduplication and degeneracy checks. */
+const NORMALIZED_EPSILON = 1e-12;
+/** Maximum absolute world copy shift rendered per frame to guard extreme/invalid bounds. */
+const MAX_WORLD_COPY_OFFSET = 4;
 
 /**
  * Normalize a hatch/stipple pattern input (including short aliases `'diagonal'`,
@@ -187,10 +219,11 @@ export function supportsProceduralHatch(
 /**
  * Project a WGS84 `[lng, lat]` pair into normalized Web Mercator `[0..1]` space
  * matching MapLibre GL's `MercatorCoordinate` world coordinates.
+ * Unwrapped longitudes outside `[-180, 180]` continue linearly outside `[0, 1]`.
  *
- * @param lng Longitude in degrees.
+ * @param lng Longitude in degrees (may be unwrapped past `±180°`).
  * @param lat Latitude in degrees.
- * @returns `[x, y]` in `[0..1]` Web Mercator space.
+ * @returns `[x, y]` in Web Mercator space.
  */
 export function lngLatToMercator01(lng: number, lat: number): [number, number] {
     const x = (lng + 180) / 360;
@@ -198,6 +231,72 @@ export function lngLatToMercator01(lng: number, lat: number): [number, number] {
     const sin = Math.sin((clamped * Math.PI) / 180);
     const y = 0.5 - (0.25 * Math.log((1 + sin) / (1 - sin))) / Math.PI;
     return [x, y];
+}
+
+/**
+ * Unwrap GeoJSON `[lng, lat]` polygon rings across the `±180°` antimeridian
+ * and project them into continuous Web Mercator `[0..1]` space.
+ *
+ * @remarks
+ * Consecutive vertices are shifted by multiples of `360°` so `|lng - prevLng| <= 180°`;
+ * hole rings unwrap relative to the outer ring's first vertex so holes remain co-located
+ * with their parent shell in unwrapped space (`x < 0` or `x > 1`) instead of spanning
+ * across the entire globe as degenerate slivers. Non-finite coordinates are skipped, and
+ * rings with `< 3` surviving vertices are dropped (returning `[]` if the outer ring fails).
+ *
+ * @param rings GeoJSON polygon rings (`rings[0]` outer, `rings[1..]` holes).
+ * @returns Projected Mercator-01 rings with continuous unwrapped X coordinates.
+ */
+export function projectRingsToUnwrappedMercator01(
+    rings: readonly (readonly (readonly number[])[])[],
+): [number, number][][] {
+    if (!rings || rings.length === 0) {
+        return [];
+    }
+
+    const projectedRings: [number, number][][] = [];
+    let outerStartLng: number | null = null;
+
+    for (let r = 0; r < rings.length; r++) {
+        const ring = rings[r];
+        if (!ring || ring.length < 3) {
+            if (r === 0) return [];
+            continue;
+        }
+        const projected: [number, number][] = [];
+        let prevLng: number | null = r === 0 ? null : outerStartLng;
+
+        for (let i = 0; i < ring.length; i++) {
+            const coord = ring[i];
+            if (
+                !coord ||
+                coord.length < 2 ||
+                !Number.isFinite(coord[0]) ||
+                !Number.isFinite(coord[1])
+            ) {
+                continue;
+            }
+            let lng = coord[0];
+            const lat = coord[1];
+            if (prevLng !== null) {
+                while (lng - prevLng > 180) lng -= 360;
+                while (lng - prevLng < -180) lng += 360;
+            }
+            if (r === 0 && outerStartLng === null) {
+                outerStartLng = lng;
+            }
+            prevLng = lng;
+            projected.push(lngLatToMercator01(lng, lat));
+        }
+
+        if (projected.length >= 3) {
+            projectedRings.push(projected);
+        } else if (r === 0) {
+            return [];
+        }
+    }
+
+    return projectedRings;
 }
 
 /**
@@ -264,237 +363,145 @@ export function parseCssColorToRgba(
 }
 
 // ============================================================================
-// Pure Zero-Dependency Ear-Clipping Triangulator with Hole Bridging
+// Scale-Invariant Earcut Triangulator with Per-Polygon [0, 1] Normalization
 // ============================================================================
 
-interface Vec2 {
-    x: number;
-    y: number;
-}
-
 /**
- * Strip duplicate consecutive / closing vertices and validate finiteness.
+ * Validate a raw coordinate ring for finiteness and accumulate its axis-aligned
+ * bounding box without allocating intermediate point objects.
  *
  * @param ring Raw 2D coordinate ring.
- * @returns Cleaned ring of finite 2D points, or empty array if invalid.
+ * @param bbox Mutable bounding box updated in place on success.
+ * @returns `true` if `ring` has `>= 3` finite 2D coordinates; `false` otherwise.
  */
-function cleanRing(ring: readonly (readonly number[])[]): Vec2[] {
-    const out: Vec2[] = [];
-    for (const pt of ring) {
-        if (!pt || pt.length < 2) return [];
+function validateRingAndExpandBbox(
+    ring: readonly (readonly number[])[],
+    bbox: { minX: number; maxX: number; minY: number; maxY: number },
+): boolean {
+    if (!ring || ring.length < 3) {
+        return false;
+    }
+    let minX = bbox.minX;
+    let maxX = bbox.maxX;
+    let minY = bbox.minY;
+    let maxY = bbox.maxY;
+    for (let i = 0; i < ring.length; i++) {
+        const pt = ring[i];
+        if (!pt || pt.length < 2) return false;
         const x = pt[0];
         const y = pt[1];
-        if (!Number.isFinite(x) || !Number.isFinite(y)) return [];
-        const prev = out[out.length - 1];
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+    }
+    bbox.minX = minX;
+    bbox.maxX = maxX;
+    bbox.minY = minY;
+    bbox.maxY = maxY;
+    return true;
+}
+
+/**
+ * Append a deduplicated, normalized ring directly onto flat `vertices` and
+ * `flatNorm` buffers, rolling back cleanly if the ring has `< 3` distinct
+ * vertices or negligible normalized signed area (collinear/degenerate).
+ *
+ * @param ring Raw 2D coordinate ring (already validated finite).
+ * @param minX Polygon bounding-box minimum X.
+ * @param minY Polygon bounding-box minimum Y.
+ * @param invSpan Reciprocal of the polygon bounding-box span (`1 / span`).
+ * @param tol Scale-relative deduplication tolerance.
+ * @param vertices Destination flat interleaved original vertices.
+ * @param flatNorm Destination flat interleaved `[0, 1]` normalized vertices.
+ * @returns Number of vertices appended (`0` if degenerate and rolled back).
+ */
+function appendNormalizedRing(
+    ring: readonly (readonly number[])[],
+    minX: number,
+    minY: number,
+    invSpan: number,
+    tol: number,
+    vertices: number[],
+    flatNorm: number[],
+): number {
+    const startLen = vertices.length;
+    let prevX = Number.NaN;
+    let prevY = Number.NaN;
+    let count = 0;
+
+    for (let i = 0; i < ring.length; i++) {
+        const pt = ring[i];
+        const x = pt[0];
+        const y = pt[1];
         if (
-            prev &&
-            Math.abs(prev.x - x) <= EPSILON &&
-            Math.abs(prev.y - y) <= EPSILON
+            count > 0 &&
+            Math.abs(x - prevX) <= tol &&
+            Math.abs(y - prevY) <= tol
         ) {
             continue;
         }
-        out.push({ x, y });
-    }
-    if (out.length >= 2) {
-        const first = out[0];
-        const last = out[out.length - 1];
-        if (
-            Math.abs(first.x - last.x) <= EPSILON &&
-            Math.abs(first.y - last.y) <= EPSILON
-        ) {
-            out.pop();
-        }
-    }
-    return out;
-}
-
-/**
- * Compute twice the signed area of a closed 2D ring (`> 0` for CCW, `< 0` for CW).
- *
- * @param ring Cleaned 2D vertex ring.
- * @returns Twice the signed area.
- */
-function signedArea2(ring: readonly Vec2[]): number {
-    let sum = 0;
-    const n = ring.length;
-    for (let i = 0; i < n; i++) {
-        const a = ring[i];
-        const b = ring[(i + 1) % n];
-        sum += a.x * b.y - b.x * a.y;
-    }
-    return sum;
-}
-
-/**
- * Compute the 2D cross product `(b - a) x (c - a)`.
- *
- * @param a First point.
- * @param b Second point.
- * @param c Third point.
- * @returns Scalar z-component of the cross product.
- */
-function cross2(a: Vec2, b: Vec2, c: Vec2): number {
-    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-}
-
-/**
- * Check whether two 2D points are coincident within `EPSILON`.
- *
- * @param a First point.
- * @param b Second point.
- * @returns `true` if coincident.
- */
-function pointsEqual(a: Vec2, b: Vec2): boolean {
-    return Math.abs(a.x - b.x) <= EPSILON && Math.abs(a.y - b.y) <= EPSILON;
-}
-
-/**
- * Test whether point `p` lies inside or on the boundary of CCW triangle `(a, b, c)`.
- *
- * @param p Query point.
- * @param a Triangle vertex A.
- * @param b Triangle vertex B.
- * @param c Triangle vertex C.
- * @returns `true` when `p` is inside or on `(a, b, c)`.
- */
-function pointInTriangle(p: Vec2, a: Vec2, b: Vec2, c: Vec2): boolean {
-    const c1 = cross2(a, b, p);
-    const c2 = cross2(b, c, p);
-    const c3 = cross2(c, a, p);
-    return c1 >= -EPSILON && c2 >= -EPSILON && c3 >= -EPSILON;
-}
-
-/**
- * Find the bridge vertex index on `outer` visible from a hole's rightmost vertex `m`
- * using David Eberly's horizontal `+x` ray intersection algorithm.
- *
- * @param outer Current outer polygon ring (CCW).
- * @param m Rightmost vertex of the hole being bridged.
- * @returns Index into `outer` for splicing the bridge edge.
- */
-function findHoleBridgeIndex(outer: readonly Vec2[], m: Vec2): number {
-    const n = outer.length;
-    let bestIntersectX = Number.POSITIVE_INFINITY;
-    let edgeIdx = -1;
-
-    for (let i = 0; i < n; i++) {
-        const a = outer[i];
-        const b = outer[(i + 1) % n];
-        // Consider edges straddling m.y (horizontal ray +x from m)
-        const minY = Math.min(a.y, b.y);
-        const maxY = Math.max(a.y, b.y);
-        if (m.y < minY - EPSILON || m.y > maxY + EPSILON) {
-            continue;
-        }
-        const dy = b.y - a.y;
-        if (Math.abs(dy) <= EPSILON) {
-            // Horizontal edge at m.y
-            const candidateX = Math.max(a.x, b.x);
-            if (candidateX >= m.x - EPSILON) {
-                const nearX =
-                    Math.min(a.x, b.x) >= m.x - EPSILON
-                        ? Math.min(a.x, b.x)
-                        : candidateX;
-                if (nearX < bestIntersectX) {
-                    bestIntersectX = nearX;
-                    edgeIdx = i;
-                }
-            }
-            continue;
-        }
-        const t = (m.y - a.y) / dy;
-        if (t < -EPSILON || t > 1 + EPSILON) {
-            continue;
-        }
-        const ix = a.x + t * (b.x - a.x);
-        if (ix >= m.x - EPSILON && ix < bestIntersectX) {
-            bestIntersectX = ix;
-            edgeIdx = i;
-        }
+        vertices.push(x, y);
+        flatNorm.push((x - minX) * invSpan, (y - minY) * invSpan);
+        prevX = x;
+        prevY = y;
+        count++;
     }
 
-    if (edgeIdx < 0) {
-        // Fallback: closest outer vertex to m
-        let closestIdx = 0;
-        let closestDistSq = Number.POSITIVE_INFINITY;
-        for (let i = 0; i < n; i++) {
-            const dx = outer[i].x - m.x;
-            const dy = outer[i].y - m.y;
-            const d2 = dx * dx + dy * dy;
-            if (d2 < closestDistSq) {
-                closestDistSq = d2;
-                closestIdx = i;
-            }
-        }
-        return closestIdx;
+    if (
+        count >= 2 &&
+        Math.abs(vertices[startLen] - prevX) <= tol &&
+        Math.abs(vertices[startLen + 1] - prevY) <= tol
+    ) {
+        vertices.length -= 2;
+        flatNorm.length -= 2;
+        count--;
     }
 
-    const ea = outer[edgeIdx];
-    const eb = outer[(edgeIdx + 1) % n];
-    const intersectPt: Vec2 = { x: bestIntersectX, y: m.y };
-
-    // Choose candidate bridge vertex P as endpoint of intersected edge with larger x
-    let pIdx: number;
-    if (Math.abs(ea.x - eb.x) <= EPSILON) {
-        const da = (ea.x - m.x) * (ea.x - m.x) + (ea.y - m.y) * (ea.y - m.y);
-        const db = (eb.x - m.x) * (eb.x - m.x) + (eb.y - m.y) * (eb.y - m.y);
-        pIdx = da <= db ? edgeIdx : (edgeIdx + 1) % n;
-    } else {
-        pIdx = ea.x > eb.x ? edgeIdx : (edgeIdx + 1) % n;
+    if (count < 3) {
+        vertices.length = startLen;
+        flatNorm.length = startLen;
+        return 0;
     }
 
-    const p = outer[pIdx];
-    if (pointsEqual(intersectPt, p)) {
-        return pIdx;
+    // Check twice the signed area in normalized [0, 1] space
+    let area2 = 0;
+    const endLen = startLen + count * 2;
+    let ax = flatNorm[endLen - 2];
+    let ay = flatNorm[endLen - 1];
+    for (let i = startLen; i < endLen; i += 2) {
+        const bx = flatNorm[i];
+        const by = flatNorm[i + 1];
+        area2 += ax * by - bx * ay;
+        ax = bx;
+        ay = by;
+    }
+    if (Math.abs(area2) <= NORMALIZED_EPSILON) {
+        vertices.length = startLen;
+        flatNorm.length = startLen;
+        return 0;
     }
 
-    // Check reflex vertices inside triangle (m, intersectPt, p)
-    const triCCW = cross2(m, intersectPt, p) >= 0;
-    const tA = m;
-    const tB = triCCW ? intersectPt : p;
-    const tC = triCCW ? p : intersectPt;
-
-    let bestIdx = pIdx;
-    let bestAngle = Number.POSITIVE_INFINITY;
-    let bestDistSq = Number.POSITIVE_INFINITY;
-
-    for (let i = 0; i < n; i++) {
-        if (i === pIdx) continue;
-        const v = outer[i];
-        if (pointsEqual(v, m) || pointsEqual(v, p)) continue;
-        const prev = outer[(i - 1 + n) % n];
-        const next = outer[(i + 1) % n];
-        // Reflex vertex in CCW outer ring has cross(prev, v, next) < 0
-        if (cross2(prev, v, next) >= 0) continue;
-        if (!pointInTriangle(v, tA, tB, tC)) continue;
-
-        const dx = v.x - m.x;
-        const dy = Math.abs(v.y - m.y);
-        const angle = Math.atan2(dy, Math.max(dx, EPSILON));
-        const distSq = dx * dx + dy * dy;
-        if (
-            angle < bestAngle - EPSILON ||
-            (Math.abs(angle - bestAngle) <= EPSILON && distSq < bestDistSq)
-        ) {
-            bestAngle = angle;
-            bestDistSq = distSq;
-            bestIdx = i;
-        }
-    }
-
-    return bestIdx;
+    return count;
 }
 
 /**
  * Triangulate a 2D polygon with optional interior holes into triangle vertex and
- * index arrays using Eberly hole bridging and ear clipping.
+ * index arrays using `earcut` over a per-polygon `[0, 1]` normalized bounding frame.
  *
- * Safely handles convex polygons, concave polygons, multiple holes, reversed
- * winding orders, closing duplicate points, and degenerate rings (returning an
- * empty mesh instead of throwing or looping).
+ * @remarks
+ * Raw Web Mercator `[0, 1]` coordinate spans for sub-40 m parcels, buildings, or
+ * survey footprints are `~1e-7..1e-6`, where running `earcut` directly suffers from
+ * z-order bit quantization and collinearity precision loss. Normalizing the outer ring
+ * and all valid holes into `[0, 1]` by `1 / max(dx, dy)` before earcut—while preserving
+ * the original unnormalized `vertices` array—guarantees scale-invariant triangulation
+ * down to sub-meter footprints. Consecutive duplicates within `span * 1e-12`, explicit
+ * closing vertices, and collinear/zero-area rings are stripped cleanly; malformed or
+ * non-finite inputs safely yield an empty mesh without throwing.
  *
  * @param rings Array of 2D rings (`rings[0]` outer ring, `rings[1..]` optional hole rings).
- * @returns Flat `{ vertices, indices }` triangle mesh.
+ * @returns Flat `{ vertices, indices }` triangle mesh in the original input coordinate space.
  */
 export function triangulatePolygonWithHoles(
     rings: readonly (readonly (readonly number[])[])[],
@@ -503,196 +510,89 @@ export function triangulatePolygonWithHoles(
         return { vertices: [], indices: [] };
     }
 
-    let outer = cleanRing(rings[0]);
-    if (outer.length < 3) {
+    const bbox = {
+        minX: Number.POSITIVE_INFINITY,
+        maxX: Number.NEGATIVE_INFINITY,
+        minY: Number.POSITIVE_INFINITY,
+        maxY: Number.NEGATIVE_INFINITY,
+    };
+    if (!validateRingAndExpandBbox(rings[0], bbox)) {
         return { vertices: [], indices: [] };
-    }
-    const outerArea = signedArea2(outer);
-    if (Math.abs(outerArea) <= 1e-18) {
-        return { vertices: [], indices: [] };
-    }
-    if (outerArea < 0) {
-        outer = outer.slice().reverse();
     }
 
-    // Collect valid holes oriented CW (negative signedArea2) and sort by max-x descending
-    const holes: { ring: Vec2[]; maxXIdx: number; maxX: number }[] = [];
+    const validHoleRings: (readonly (readonly number[])[])[] = [];
     for (let r = 1; r < rings.length; r++) {
-        let hole = cleanRing(rings[r]);
-        if (hole.length < 3) continue;
-        const area = signedArea2(hole);
-        if (Math.abs(area) <= 1e-18) continue;
-        if (area > 0) {
-            hole = hole.slice().reverse();
+        if (validateRingAndExpandBbox(rings[r], bbox)) {
+            validHoleRings.push(rings[r]);
         }
-        let maxXIdx = 0;
-        let maxX = hole[0].x;
-        for (let i = 1; i < hole.length; i++) {
-            if (hole[i].x > maxX) {
-                maxX = hole[i].x;
-                maxXIdx = i;
-            }
-        }
-        holes.push({ ring: hole, maxXIdx, maxX });
     }
 
-    holes.sort((a, b) => b.maxX - a.maxX);
-
-    // Bridge each hole into the outer ring to form a single simple polygon
-    for (const hole of holes) {
-        const m = hole.ring[hole.maxXIdx];
-        const bridgeIdx = findHoleBridgeIndex(outer, m);
-        const hLen = hole.ring.length;
-        const spliced: Vec2[] = [];
-        for (let i = 0; i <= bridgeIdx; i++) {
-            spliced.push(outer[i]);
-        }
-        for (let k = 0; k < hLen; k++) {
-            spliced.push(hole.ring[(hole.maxXIdx + k) % hLen]);
-        }
-        // Return bridge edge back to bridge vertex
-        spliced.push(hole.ring[hole.maxXIdx]);
-        spliced.push(outer[bridgeIdx]);
-        for (let i = bridgeIdx + 1; i < outer.length; i++) {
-            spliced.push(outer[i]);
-        }
-        outer = spliced;
+    const span = Math.max(bbox.maxX - bbox.minX, bbox.maxY - bbox.minY);
+    if (!Number.isFinite(span) || span <= 0) {
+        return { vertices: [], indices: [] };
     }
 
-    // Build flat vertex buffer and active polygon index cycle
+    const invSpan = 1 / span;
+    const tol = span * NORMALIZED_EPSILON;
     const vertices: number[] = [];
-    const active: number[] = [];
-    for (let i = 0; i < outer.length; i++) {
-        vertices.push(outer[i].x, outer[i].y);
-        active.push(i);
+    const flatNorm: number[] = [];
+    const holeIndices: number[] = [];
+
+    const outerCount = appendNormalizedRing(
+        rings[0],
+        bbox.minX,
+        bbox.minY,
+        invSpan,
+        tol,
+        vertices,
+        flatNorm,
+    );
+    if (outerCount < 3) {
+        return { vertices: [], indices: [] };
     }
 
-    const indices: number[] = [];
-    const maxIterations = Math.max(active.length * active.length, 64);
-    let iterations = 0;
-
-    while (active.length > 3 && iterations < maxIterations) {
-        iterations++;
-        let earClipped = false;
-        const len = active.length;
-
-        // First collapse any adjacent coincident vertices created by bridge clipping
-        let collapsed = false;
-        for (let i = 0; i < len; i++) {
-            const curr = outer[active[i]];
-            const next = outer[active[(i + 1) % len]];
-            if (pointsEqual(curr, next)) {
-                active.splice(i, 1);
-                collapsed = true;
-                break;
-            }
-        }
-        if (collapsed) {
-            continue;
-        }
-
-        // Strict ear pass (convex vertex with no other polygon vertex inside triangle)
-        for (let i = 0; i < len; i++) {
-            const prevIdx = active[(i - 1 + len) % len];
-            const currIdx = active[i];
-            const nextIdx = active[(i + 1) % len];
-            const a = outer[prevIdx];
-            const b = outer[currIdx];
-            const c = outer[nextIdx];
-
-            if (cross2(a, b, c) <= EPSILON) {
-                continue;
-            }
-
-            let containsOther = false;
-            for (let j = 0; j < len; j++) {
-                const testIdx = active[j];
-                if (
-                    testIdx === prevIdx ||
-                    testIdx === currIdx ||
-                    testIdx === nextIdx
-                ) {
-                    continue;
-                }
-                const p = outer[testIdx];
-                if (
-                    pointsEqual(p, a) ||
-                    pointsEqual(p, b) ||
-                    pointsEqual(p, c)
-                ) {
-                    continue;
-                }
-                if (pointInTriangle(p, a, b, c)) {
-                    containsOther = true;
-                    break;
-                }
-            }
-
-            if (!containsOther) {
-                indices.push(prevIdx, currIdx, nextIdx);
-                active.splice(i, 1);
-                earClipped = true;
-                break;
-            }
-        }
-
-        if (!earClipped) {
-            // Relaxed pass: drop collinear/degenerate spike vertices to guarantee termination
-            let droppedCollinear = false;
-            for (let i = 0; i < len; i++) {
-                const prevIdx = active[(i - 1 + len) % len];
-                const currIdx = active[i];
-                const nextIdx = active[(i + 1) % len];
-                const a = outer[prevIdx];
-                const b = outer[currIdx];
-                const c = outer[nextIdx];
-                const area = cross2(a, b, c);
-                if (Math.abs(area) <= EPSILON) {
-                    active.splice(i, 1);
-                    droppedCollinear = true;
-                    break;
-                }
-            }
-            if (!droppedCollinear) {
-                // Final fallback: clip the sharpest convex vertex so self-touching bridges finish cleanly
-                let bestI = -1;
-                let bestCross = 0;
-                for (let i = 0; i < len; i++) {
-                    const a = outer[active[(i - 1 + len) % len]];
-                    const b = outer[active[i]];
-                    const c = outer[active[(i + 1) % len]];
-                    const cr = cross2(a, b, c);
-                    if (cr > bestCross) {
-                        bestCross = cr;
-                        bestI = i;
-                    }
-                }
-                if (bestI >= 0) {
-                    const prevIdx = active[(bestI - 1 + len) % len];
-                    const currIdx = active[bestI];
-                    const nextIdx = active[(bestI + 1) % len];
-                    indices.push(prevIdx, currIdx, nextIdx);
-                    active.splice(bestI, 1);
-                } else {
-                    break;
-                }
-            }
+    for (let r = 0; r < validHoleRings.length; r++) {
+        const holeStartVertex = vertices.length / 2;
+        const holeCount = appendNormalizedRing(
+            validHoleRings[r],
+            bbox.minX,
+            bbox.minY,
+            invSpan,
+            tol,
+            vertices,
+            flatNorm,
+        );
+        if (holeCount >= 3) {
+            holeIndices.push(holeStartVertex);
         }
     }
 
-    if (active.length === 3) {
-        const a = outer[active[0]];
-        const b = outer[active[1]];
-        const c = outer[active[2]];
-        if (Math.abs(cross2(a, b, c)) > 1e-18) {
-            indices.push(active[0], active[1], active[2]);
-        }
-    }
-
+    const indices = earcut(
+        flatNorm,
+        holeIndices.length > 0 ? holeIndices : undefined,
+        2,
+    );
     if (indices.length === 0) {
         return { vertices: [], indices: [] };
     }
     return { vertices, indices };
+}
+
+/**
+ * Project GeoJSON `[lng, lat]` polygon rings (with antimeridian unwrapping) into
+ * Web Mercator `[0..1]` space and triangulate them via {@link triangulatePolygonWithHoles}.
+ *
+ * @param rings GeoJSON polygon rings (`rings[0]` outer, `rings[1..]` holes).
+ * @returns Flat `{ vertices, indices }` triangle mesh in unwrapped Mercator-01 coordinates.
+ */
+export function triangulateLngLatPolygonWithHoles(
+    rings: readonly (readonly (readonly number[])[])[],
+): TriangulatedMesh {
+    const mercatorRings = projectRingsToUnwrappedMercator01(rings);
+    if (mercatorRings.length === 0) {
+        return { vertices: [], indices: [] };
+    }
+    return triangulatePolygonWithHoles(mercatorRings);
 }
 
 // ============================================================================
@@ -715,6 +615,7 @@ uniform float u_spacing;
 uniform float u_pixelRatio;
 uniform float u_lineWidth;
 uniform int u_pattern;
+uniform vec2 u_patternAnchor;
 out vec4 fragColor;
 
 float lineCoverage(float coord, float period, float halfStroke, float invDpr) {
@@ -725,7 +626,7 @@ float lineCoverage(float coord, float period, float halfStroke, float invDpr) {
 
 void main() {
     float invDpr = 1.0 / max(u_pixelRatio, 1.0);
-    vec2 p = gl_FragCoord.xy * invDpr;
+    vec2 p = (gl_FragCoord.xy - u_patternAnchor) * invDpr;
     float s = max(u_spacing, 4.0);
     float halfStroke = max(0.35, u_lineWidth * 0.5);
     float cov = 0.0;
@@ -784,6 +685,7 @@ uniform float u_spacing;
 uniform float u_pixelRatio;
 uniform float u_lineWidth;
 uniform int u_pattern;
+uniform vec2 u_patternAnchor;
 
 float lineCoverage(float coord, float period, float halfStroke, float invDpr) {
     float dist = abs(mod(coord + period * 0.5, period) - period * 0.5);
@@ -793,7 +695,7 @@ float lineCoverage(float coord, float period, float halfStroke, float invDpr) {
 
 void main() {
     float invDpr = 1.0 / max(u_pixelRatio, 1.0);
-    vec2 p = gl_FragCoord.xy * invDpr;
+    vec2 p = (gl_FragCoord.xy - u_patternAnchor) * invDpr;
     float s = max(u_spacing, 4.0);
     float halfStroke = max(0.35, u_lineWidth * 0.5);
     float cov = 0.0;
@@ -837,20 +739,6 @@ void main() {
 }
 `;
 
-interface GpuBatch {
-    patternCode: number;
-    rgba: [number, number, number, number];
-    spacing: number;
-    lineWidth: number;
-    originX: number;
-    originY: number;
-    vbo: WebGLBuffer;
-    ibo: WebGLBuffer;
-    vao: WebGLVertexArrayObject | null;
-    indexCount: number;
-    indexType: number;
-}
-
 interface CpuBatchBuilder {
     patternCode: number;
     rgba: [number, number, number, number];
@@ -858,6 +746,40 @@ interface CpuBatchBuilder {
     lineWidth: number;
     vertices: number[];
     indices: number[];
+    minX: number;
+    maxX: number;
+    minY: number;
+    maxY: number;
+}
+
+interface CpuPreparedBatch {
+    patternCode: number;
+    rgba: [number, number, number, number];
+    spacing: number;
+    lineWidth: number;
+    originX: number;
+    originY: number;
+    minX: number;
+    maxX: number;
+    relativeVertices: Float32Array;
+    indices: number[];
+    vertexCount: number;
+}
+
+interface GpuBatch {
+    patternCode: number;
+    rgba: [number, number, number, number];
+    spacing: number;
+    lineWidth: number;
+    originX: number;
+    originY: number;
+    minX: number;
+    maxX: number;
+    vbo: WebGLBuffer;
+    ibo: WebGLBuffer;
+    vao: WebGLVertexArrayObject | null;
+    indexCount: number;
+    indexType: number;
 }
 
 interface UniformLocations {
@@ -867,39 +789,32 @@ interface UniformLocations {
     pixelRatio: WebGLUniformLocation | null;
     lineWidth: WebGLUniformLocation | null;
     pattern: WebGLUniformLocation | null;
+    patternAnchor: WebGLUniformLocation | null;
 }
 
 /**
  * Extract the 4x4 Web Mercator-to-clip-space projection matrix from MapLibre v5's
- * {@link CustomRenderMethodInput} (or a direct `Float32Array`/`Float64Array`/`number[]`
- * matrix passed in unit tests).
+ * {@link CustomRenderMethodInput} (or a direct `ArrayLike<number>` matrix passed
+ * in unit tests).
  *
  * @param options Render input provided by MapLibre GL JS v5.
  * @returns Column-major 16-element matrix, or `null` if unavailable.
  */
 function extractRenderMatrix(
-    options:
-        | CustomRenderMethodInput
-        | Float32Array
-        | Float64Array
-        | number[]
-        | undefined,
-): Float32Array | Float64Array | number[] | null {
+    options: CustomRenderMethodInput | ArrayLike<number> | undefined,
+): ArrayLike<number> | null {
     if (!options) return null;
-    if (
-        Array.isArray(options) ||
-        options instanceof Float32Array ||
-        options instanceof Float64Array
-    ) {
+    if ('length' in options && typeof options.length === 'number') {
         return options.length >= 16 ? options : null;
     }
-    const main = options.defaultProjectionData?.mainMatrix;
+    const renderInput = options as CustomRenderMethodInput;
+    const main = renderInput.defaultProjectionData?.mainMatrix;
     if (main && main.length >= 16) {
-        return main as unknown as Float32Array | Float64Array | number[];
+        return main;
     }
-    const mvp = options.modelViewProjectionMatrix;
+    const mvp = renderInput.modelViewProjectionMatrix;
     if (mvp && mvp.length >= 16) {
-        return mvp as unknown as Float32Array | Float64Array | number[];
+        return mvp;
     }
     return null;
 }
@@ -912,8 +827,16 @@ export interface ProceduralHatchLayerOptions {
 
 /**
  * Custom MapLibre GL v5 WebGL layer rendering mathematically anti-aliased
- * screen-space hatch and stipple fills (`fwidth()` + `smoothstep()`) with
- * zero texture memory.
+ * screen-space hatch and stipple fills (`fwidth()` + `smoothstep()`) anchored
+ * to terrain coordinates with zero texture memory.
+ *
+ * @remarks
+ * CPU triangulation and spatial-cell Float64 origin pre-translation run strictly
+ * inside {@link setPolygons}, while {@link render} only performs dirty VBO/IBO/VAO
+ * uploads (never triangulation), Float64 matrix column translation, world-copy
+ * iteration, and `gl.drawElements` calls. On unsupported contexts (WebGL1 without
+ * `OES_standard_derivatives`) or after shader link failure, {@link isSupported}
+ * returns `false` so {@link GeoJsonGpuLayer} can fall back cleanly to `fill-pattern`.
  */
 export class ProceduralHatchLayer implements CustomLayerInterface {
     /** Unique MapLibre layer identifier. */
@@ -926,6 +849,7 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
     private readonly maxUint16Vertices: number;
     private map: ProceduralHatchMapLike | null = null;
     private gl: WebGLRenderingContext | WebGL2RenderingContext | null = null;
+    private vaoExt: OES_vertex_array_object | null = null;
     private isWebGL2 = false;
     private supportsUint32Indices = false;
     private supported = false;
@@ -938,8 +862,9 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
     private uniforms: UniformLocations | null = null;
 
     private polygons: HatchPolygonFeature[] = [];
+    private cpuBatches: CpuPreparedBatch[] = [];
     private batches: GpuBatch[] = [];
-    private dirty = false;
+    private gpuDirty = false;
     private pendingDispose = false;
     private overflowed = false;
     private readonly translatedMatrix = new Float32Array(16);
@@ -1024,15 +949,23 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
 
     /**
      * Replace the set of hatched/stippled polygons rendered by this layer.
-     * Marks GPU buffers dirty and schedules a repaint without touching WebGL
-     * bindings outside `render()`.
+     *
+     * @remarks
+     * Runs all antimeridian unwrapping, per-polygon `[0, 1]` bbox normalization,
+     * `earcut` triangulation, spatial-cell (`2^-10` ≈ 39.1 km) grouping, and Float64
+     * origin pre-translation eagerly here on CPU—NEVER inside {@link render}—so
+     * interactive pan/zoom frames incur zero triangulation overhead. Marks `gpuDirty`
+     * and calls `map.triggerRepaint()` without touching WebGL bindings outside
+     * MapLibre's render pass.
      *
      * @param polygons Array of {@link HatchPolygonFeature} specifications.
      */
     public setPolygons(polygons: readonly HatchPolygonFeature[]): void {
         this.polygons = polygons.slice();
-        this.dirty = true;
+        this.cpuBatches = this.buildCpuBatches(this.polygons);
+        this.gpuDirty = true;
         this.pendingDispose = false;
+        this.overflowed = false;
         this.map?.triggerRepaint?.();
     }
 
@@ -1043,16 +976,53 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
      */
     public clear(): void {
         this.polygons = [];
-        this.dirty = false;
+        this.cpuBatches = [];
+        this.gpuDirty = false;
         this.pendingDispose = true;
         this.overflowed = false;
         this.map?.triggerRepaint?.();
     }
 
     /**
+     * Reset all WebGL handles after a browser `webglcontextlost` event WITHOUT
+     * calling `gl.delete*` on the dead context.
+     *
+     * @remarks
+     * Calling `gl.deleteBuffer`/`gl.deleteProgram` on a lost context produces spurious
+     * driver warnings and invalid-operation errors. Nulling all GPU handles while
+     * preserving `cpuBatches` and flagging `gpuDirty = this.cpuBatches.length > 0`
+     * allows the subsequent {@link onAdd} after `webglcontextrestored` to recompile
+     * shaders and re-upload all polygons without re-triangulating.
+     */
+    public handleContextLost(): void {
+        this.gl = null;
+        this.vaoExt = null;
+        this.program = null;
+        this.vertexShader = null;
+        this.fragmentShader = null;
+        this.uniforms = null;
+        this.posAttribLoc = -1;
+        this.batches = [];
+        this.supported = false;
+        this.isWebGL2 = false;
+        this.supportsUint32Indices = false;
+        this.pendingDispose = false;
+        this.gpuDirty = this.cpuBatches.length > 0;
+    }
+
+    /**
+     * Alias for {@link handleContextLost} invoked by {@link MapEngine} on
+     * `webglcontextlost`.
+     */
+    public contextLost(): void {
+        this.handleContextLost();
+    }
+
+    /**
      * MapLibre lifecycle hook invoked when the layer is added to the map.
-     * Detects WebGL2 / `OES_standard_derivatives`, compiles the procedural
-     * hatch shader program, and uploads any polygons set prior to mounting.
+     * Detects WebGL2 / `OES_standard_derivatives` / `OES_vertex_array_object`,
+     * compiles the procedural hatch shader program, and marks cached CPU batches
+     * ready for GPU upload on the next `render()`.
      *
      * @param map Hosting MapLibre GL map instance.
      * @param gl Active WebGL1 or WebGL2 rendering context.
@@ -1069,6 +1039,10 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
         }
 
         this.isWebGL2 = isWebGL2Context(gl);
+        this.vaoExt =
+            !this.isWebGL2 && typeof gl.getExtension === 'function'
+                ? gl.getExtension('OES_vertex_array_object')
+                : null;
         this.supportsUint32Indices =
             this.isWebGL2 ||
             (typeof gl.getExtension === 'function' &&
@@ -1080,16 +1054,33 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
             return;
         }
 
-        if (this.polygons.length > 0) {
-            this.dirty = true;
+        if (this.cpuBatches.length > 0) {
+            this.gpuDirty = true;
             this.pendingDispose = false;
             this.map?.triggerRepaint?.();
         }
     }
 
     /**
-     * MapLibre per-frame draw hook rendering all batched hatched polygons with
-     * screen-space `fwidth()` anti-aliasing and Float64 batch-origin precision.
+     * MapLibre per-frame draw hook rendering all spatially-batched hatched polygons
+     * with terrain-locked screen-space `fwidth()` anti-aliasing, Float64 batch-origin
+     * precision, and multi-world copy support.
+     *
+     * @remarks
+     * Per-frame behavior and WebGL state isolation:
+     * 1. Flushes any deferred {@link clear} disposal or dirty CPU->GPU buffer upload
+     *    (performing zero triangulation).
+     * 2. Configures premultiplied-alpha blending (`ONE`, `ONE_MINUS_SRC_ALPHA`) and
+     *    disables face culling so CW/CCW rings render identically.
+     * 3. For each batch, computes visible integer world-copy offsets `k` in `[-4, 4]`
+     *    (including `±1` wrapped copies for dateline-crossing batches even when world
+     *    copies are disabled), shifts `u_matrix` column 3 in Float64 by `(originX + k, originY)`,
+     *    and computes `u_patternAnchor` modulo `spacing * 2 * pixelRatio` so hatches stay
+     *    locked to terrain during panning.
+     * 4. On WebGL2, binds and unbinds each batch's dedicated VAO; on WebGL1, explicitly
+     *    calls `vaoExt?.bindVertexArrayOES(null)` before binding buffers and calls
+     *    `gl.disableVertexAttribArray(posAttribLoc)` afterward so MapLibre's own WebGL1
+     *    VAO/attribute state is never polluted.
      *
      * @param gl Active WebGL1 or WebGL2 rendering context.
      * @param options MapLibre v5 custom render input containing projection matrices.
@@ -1105,8 +1096,8 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
             this.disposeBatches(gl);
             this.pendingDispose = false;
         }
-        if (this.dirty) {
-            this.rebuildGpuBuffers(gl);
+        if (this.gpuDirty) {
+            this.uploadGpuBuffers(gl);
         }
         if (!this.visible || this.batches.length === 0) {
             return;
@@ -1137,23 +1128,20 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
         const pixelRatio = Math.max(1, this.map?.getPixelRatio?.() ?? 1);
         gl.uniform1f(this.uniforms.pixelRatio, pixelRatio);
 
+        const [vpWidth, vpHeight] = this.resolveViewportSize(gl);
+        const visibleSpan = this.resolveVisibleMercatorXSpan();
         const gl2 = this.isWebGL2 ? (gl as WebGL2RenderingContext) : null;
         const tm = this.translatedMatrix;
 
         for (const batch of this.batches) {
-            // Pre-translate u_matrix by the batch's Float64 Mercator centroid on the CPU
-            // so Float32 vertex deltas render with 64-bit stability even at zoom 22.
-            const ox = batch.originX;
-            const oy = batch.originY;
-            for (let i = 0; i < 12; i++) {
-                tm[i] = matrix[i];
+            const worldOffsets = this.computeBatchWorldOffsets(
+                batch,
+                visibleSpan,
+            );
+            if (worldOffsets.length === 0) {
+                continue;
             }
-            tm[12] = matrix[12] + matrix[0] * ox + matrix[4] * oy;
-            tm[13] = matrix[13] + matrix[1] * ox + matrix[5] * oy;
-            tm[14] = matrix[14] + matrix[2] * ox + matrix[6] * oy;
-            tm[15] = matrix[15] + matrix[3] * ox + matrix[7] * oy;
 
-            gl.uniformMatrix4fv(this.uniforms.matrix, false, tm);
             gl.uniform4f(
                 this.uniforms.color,
                 batch.rgba[0],
@@ -1165,16 +1153,32 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
             gl.uniform1f(this.uniforms.lineWidth, batch.lineWidth);
             gl.uniform1i(this.uniforms.pattern, batch.patternCode);
 
+            const wrapPx = batch.spacing * 2 * pixelRatio;
+
             if (gl2 && batch.vao) {
                 gl2.bindVertexArray(batch.vao);
-                gl.drawElements(
-                    gl.TRIANGLES,
-                    batch.indexCount,
-                    batch.indexType,
-                    0,
-                );
+                for (let w = 0; w < worldOffsets.length; w++) {
+                    this.bindBatchTransformAndAnchor(
+                        gl,
+                        matrix,
+                        tm,
+                        batch.originX + worldOffsets[w],
+                        batch.originY,
+                        vpWidth,
+                        vpHeight,
+                        wrapPx,
+                    );
+                    gl.drawElements(
+                        gl.TRIANGLES,
+                        batch.indexCount,
+                        batch.indexType,
+                        0,
+                    );
+                }
                 gl2.bindVertexArray(null);
             } else {
+                // Unbind any active MapLibre WebGL1 VAO before mutating global buffer/attrib bindings
+                this.vaoExt?.bindVertexArrayOES(null);
                 gl.bindBuffer(gl.ARRAY_BUFFER, batch.vbo);
                 if (this.posAttribLoc >= 0) {
                     gl.enableVertexAttribArray(this.posAttribLoc);
@@ -1188,12 +1192,30 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
                     );
                 }
                 gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, batch.ibo);
-                gl.drawElements(
-                    gl.TRIANGLES,
-                    batch.indexCount,
-                    batch.indexType,
-                    0,
-                );
+                for (let w = 0; w < worldOffsets.length; w++) {
+                    this.bindBatchTransformAndAnchor(
+                        gl,
+                        matrix,
+                        tm,
+                        batch.originX + worldOffsets[w],
+                        batch.originY,
+                        vpWidth,
+                        vpHeight,
+                        wrapPx,
+                    );
+                    gl.drawElements(
+                        gl.TRIANGLES,
+                        batch.indexCount,
+                        batch.indexType,
+                        0,
+                    );
+                }
+                if (
+                    this.posAttribLoc >= 0 &&
+                    typeof gl.disableVertexAttribArray === 'function'
+                ) {
+                    gl.disableVertexAttribArray(this.posAttribLoc);
+                }
             }
         }
     }
@@ -1216,6 +1238,7 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
             this.disposeProgram(targetGl);
         }
         this.gl = null;
+        this.vaoExt = null;
         this.map = null;
         this.supported = false;
         this.isWebGL2 = false;
@@ -1223,7 +1246,176 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
         this.posAttribLoc = -1;
         this.uniforms = null;
         this.pendingDispose = false;
-        this.dirty = this.polygons.length > 0;
+        this.gpuDirty = this.cpuBatches.length > 0;
+    }
+
+    private resolveViewportSize(
+        gl: WebGLRenderingContext | WebGL2RenderingContext,
+    ): [number, number] {
+        const bufW = gl.drawingBufferWidth;
+        const bufH = gl.drawingBufferHeight;
+        if (
+            typeof bufW === 'number' &&
+            Number.isFinite(bufW) &&
+            bufW > 0 &&
+            typeof bufH === 'number' &&
+            Number.isFinite(bufH) &&
+            bufH > 0
+        ) {
+            return [bufW, bufH];
+        }
+        const canvas = this.map?.getCanvas?.();
+        if (
+            canvas &&
+            Number.isFinite(canvas.width) &&
+            canvas.width > 0 &&
+            Number.isFinite(canvas.height) &&
+            canvas.height > 0
+        ) {
+            return [canvas.width, canvas.height];
+        }
+        return [0, 0];
+    }
+
+    private resolveVisibleMercatorXSpan(): {
+        worldCopiesEnabled: boolean;
+        westX: number;
+        eastX: number;
+        hasBounds: boolean;
+    } | null {
+        const hasRenderWorldCopies =
+            typeof this.map?.getRenderWorldCopies === 'function';
+        const hasGetBounds = typeof this.map?.getBounds === 'function';
+        if (!hasRenderWorldCopies && !hasGetBounds) {
+            return null;
+        }
+        const worldCopiesEnabled = hasRenderWorldCopies
+            ? Boolean(this.map?.getRenderWorldCopies?.())
+            : true;
+        if (!hasGetBounds) {
+            return {
+                worldCopiesEnabled,
+                westX: 0,
+                eastX: 1,
+                hasBounds: false,
+            };
+        }
+        const bounds = this.map?.getBounds?.();
+        if (!bounds) {
+            return {
+                worldCopiesEnabled,
+                westX: 0,
+                eastX: 1,
+                hasBounds: false,
+            };
+        }
+        const west = bounds.getWest();
+        let east = bounds.getEast();
+        if (!Number.isFinite(west) || !Number.isFinite(east)) {
+            return {
+                worldCopiesEnabled,
+                westX: 0,
+                eastX: 1,
+                hasBounds: false,
+            };
+        }
+        if (east < west) {
+            east += 360;
+        }
+        return {
+            worldCopiesEnabled,
+            westX: (west + 180) / 360,
+            eastX: (east + 180) / 360,
+            hasBounds: true,
+        };
+    }
+
+    private computeBatchWorldOffsets(
+        batch: GpuBatch,
+        visibleSpan: {
+            worldCopiesEnabled: boolean;
+            westX: number;
+            eastX: number;
+            hasBounds: boolean;
+        } | null,
+    ): number[] {
+        if (!visibleSpan) {
+            return [0];
+        }
+        if (!visibleSpan.worldCopiesEnabled) {
+            // Even without repeated worlds, include wrapped copy if polygon crosses ±180°
+            const offsets = [0];
+            if (batch.maxX > 1) offsets.unshift(-1);
+            if (batch.minX < 0) offsets.push(1);
+            return offsets;
+        }
+        if (!visibleSpan.hasBounds) {
+            return [-1, 0, 1];
+        }
+        const minK = Math.max(
+            -MAX_WORLD_COPY_OFFSET,
+            Math.ceil(visibleSpan.westX - batch.maxX),
+        );
+        const maxK = Math.min(
+            MAX_WORLD_COPY_OFFSET,
+            Math.floor(visibleSpan.eastX - batch.minX),
+        );
+        const offsets: number[] = [];
+        for (let k = minK; k <= maxK; k++) {
+            offsets.push(k);
+        }
+        return offsets;
+    }
+
+    private bindBatchTransformAndAnchor(
+        gl: WebGLRenderingContext | WebGL2RenderingContext,
+        matrix: ArrayLike<number>,
+        tm: Float32Array,
+        ox: number,
+        oy: number,
+        vpWidth: number,
+        vpHeight: number,
+        wrapPx: number,
+    ): void {
+        if (!this.uniforms) return;
+        for (let i = 0; i < 12; i++) {
+            tm[i] = matrix[i];
+        }
+        const clipX = matrix[12] + matrix[0] * ox + matrix[4] * oy;
+        const clipY = matrix[13] + matrix[1] * ox + matrix[5] * oy;
+        const clipZ = matrix[14] + matrix[2] * ox + matrix[6] * oy;
+        const clipW = matrix[15] + matrix[3] * ox + matrix[7] * oy;
+        tm[12] = clipX;
+        tm[13] = clipY;
+        tm[14] = clipZ;
+        tm[15] = clipW;
+
+        gl.uniformMatrix4fv(this.uniforms.matrix, false, tm);
+
+        if (this.uniforms.patternAnchor && typeof gl.uniform2f === 'function') {
+            let anchorX = 0;
+            let anchorY = 0;
+            if (
+                vpWidth > 0 &&
+                vpHeight > 0 &&
+                Number.isFinite(clipW) &&
+                Math.abs(clipW) > 1e-6
+            ) {
+                const ndcX = clipX / clipW;
+                const ndcY = clipY / clipW;
+                const rawX = (ndcX * 0.5 + 0.5) * vpWidth;
+                const rawY = (ndcY * 0.5 + 0.5) * vpHeight;
+                if (
+                    Number.isFinite(rawX) &&
+                    Number.isFinite(rawY) &&
+                    wrapPx > 0
+                ) {
+                    anchorX = ((rawX % wrapPx) + wrapPx) % wrapPx;
+                    anchorY = ((rawY % wrapPx) + wrapPx) % wrapPx;
+                }
+            }
+            gl.uniform2f(this.uniforms.patternAnchor, anchorX, anchorY);
+        }
     }
 
     private compileProgram(
@@ -1273,6 +1465,7 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
             pixelRatio: gl.getUniformLocation(prog, 'u_pixelRatio'),
             lineWidth: gl.getUniformLocation(prog, 'u_lineWidth'),
             pattern: gl.getUniformLocation(prog, 'u_pattern'),
+            patternAnchor: gl.getUniformLocation(prog, 'u_patternAnchor'),
         };
         return true;
     }
@@ -1293,46 +1486,53 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
         return shader;
     }
 
-    private rebuildGpuBuffers(
-        gl: WebGLRenderingContext | WebGL2RenderingContext,
-    ): void {
-        this.disposeBatches(gl);
-        this.dirty = false;
-        this.pendingDispose = false;
-        this.overflowed = false;
-        if (this.polygons.length === 0) {
-            return;
+    /**
+     * Triangulate all polygons and group them into spatially localized CPU
+     * batches keyed by `(style, spatialCell)` so Float32 vertex deltas never
+     * exceed `2^-10` (≈ 39.1 km at the equator) for cell-batched polygons.
+     *
+     * @remarks
+     * Runs eagerly inside {@link setPolygons} (never in `render()`). Polygons whose
+     * bounding-box span exceeds `2^-10` or whose vertex count exceeds `maxUint16Vertices`
+     * are isolated into dedicated solo batches so a single huge polygon never inflates
+     * another cell's Float32 origin offset or overflows a shared `Uint16` index buffer.
+     * Each finalized batch pre-translates vertices by subtracting its Float64 midpoint
+     * `(originX, originY)` before narrowing to `Float32Array`.
+     *
+     * @param polygons Active polygon feature descriptors.
+     * @returns Ready-to-upload CPU batches with Float32 relative vertices and Float64 origins.
+     */
+    private buildCpuBatches(
+        polygons: readonly HatchPolygonFeature[],
+    ): CpuPreparedBatch[] {
+        if (polygons.length === 0) {
+            return [];
         }
 
-        const maxVertsPerBatch = this.supportsUint32Indices
-            ? Number.MAX_SAFE_INTEGER
-            : this.maxUint16Vertices;
         const grouped = new Map<string, CpuBatchBuilder[]>();
+        let soloSeq = 0;
 
-        for (const poly of this.polygons) {
+        for (const poly of polygons) {
             if (!poly.rings || poly.rings.length === 0) continue;
-            const mercatorRings: [number, number][][] = [];
-            for (const ring of poly.rings) {
-                const projected: [number, number][] = [];
-                for (const coord of ring) {
-                    if (
-                        !coord ||
-                        coord.length < 2 ||
-                        !Number.isFinite(coord[0]) ||
-                        !Number.isFinite(coord[1])
-                    ) {
-                        continue;
-                    }
-                    projected.push(lngLatToMercator01(coord[0], coord[1]));
-                }
-                if (projected.length >= 3) {
-                    mercatorRings.push(projected);
-                }
-            }
-            if (mercatorRings.length === 0) continue;
-
-            const mesh = triangulatePolygonWithHoles(mercatorRings);
+            const mesh = triangulateLngLatPolygonWithHoles(poly.rings);
             if (mesh.indices.length === 0) continue;
+
+            const vertCount = mesh.vertices.length / 2;
+            let polyMinX = Number.POSITIVE_INFINITY;
+            let polyMaxX = Number.NEGATIVE_INFINITY;
+            let polyMinY = Number.POSITIVE_INFINITY;
+            let polyMaxY = Number.NEGATIVE_INFINITY;
+            for (let i = 0; i < mesh.vertices.length; i += 2) {
+                const vx = mesh.vertices[i];
+                const vy = mesh.vertices[i + 1];
+                if (vx < polyMinX) polyMinX = vx;
+                if (vx > polyMaxX) polyMaxX = vx;
+                if (vy < polyMinY) polyMinY = vy;
+                if (vy > polyMaxY) polyMaxY = vy;
+            }
+            const polySpan = Math.max(polyMaxX - polyMinX, polyMaxY - polyMinY);
+            const centroidX = (polyMinX + polyMaxX) * 0.5;
+            const centroidY = (polyMinY + polyMaxY) * 0.5;
 
             const canonicalPattern = normalizeProceduralHatchPattern(
                 poly.pattern,
@@ -1348,7 +1548,16 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
                 defaultLineWidth,
             );
             const rgba = parseCssColorToRgba(poly.color, opacity);
-            const key = `${patternCode}|${spacing}|${lineWidth.toFixed(2)}|${rgba[0].toFixed(3)},${rgba[1].toFixed(3)},${rgba[2].toFixed(3)},${rgba[3].toFixed(3)}`;
+            const styleKey = `${patternCode}|${spacing}|${lineWidth.toFixed(2)}|${rgba[0].toFixed(3)},${rgba[1].toFixed(3)},${rgba[2].toFixed(3)},${rgba[3].toFixed(3)}`;
+
+            // Spatial-cell key (2^-10 ≈ 39 km cells); large or >maxUint16 polygons get dedicated batches
+            const isSolo =
+                polySpan > SPATIAL_CELL_WIDTH ||
+                vertCount > this.maxUint16Vertices;
+            const spatialKey = isSolo
+                ? `solo:${soloSeq++}`
+                : `${Math.floor(centroidX * SPATIAL_CELL_SCALE)},${Math.floor(centroidY * SPATIAL_CELL_SCALE)}`;
+            const key = `${styleKey}|${spatialKey}`;
 
             let bucketList = grouped.get(key);
             if (!bucketList) {
@@ -1356,15 +1565,11 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
                 grouped.set(key, bucketList);
             }
 
-            const vertCount = mesh.vertices.length / 2;
-            if (vertCount > maxVertsPerBatch) {
-                this.overflowed = true;
-                continue;
-            }
             let builder = bucketList[bucketList.length - 1];
             if (
                 !builder ||
-                builder.vertices.length / 2 + vertCount > maxVertsPerBatch
+                isSolo ||
+                builder.vertices.length / 2 + vertCount > this.maxUint16Vertices
             ) {
                 builder = {
                     patternCode,
@@ -1373,8 +1578,17 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
                     lineWidth,
                     vertices: [],
                     indices: [],
+                    minX: polyMinX,
+                    maxX: polyMaxX,
+                    minY: polyMinY,
+                    maxY: polyMaxY,
                 };
                 bucketList.push(builder);
+            } else {
+                if (polyMinX < builder.minX) builder.minX = polyMinX;
+                if (polyMaxX > builder.maxX) builder.maxX = polyMaxX;
+                if (polyMinY < builder.minY) builder.minY = polyMinY;
+                if (polyMaxY > builder.maxY) builder.maxY = polyMaxY;
             }
 
             const baseVertex = builder.vertices.length / 2;
@@ -1386,28 +1600,12 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
             }
         }
 
-        const gl2 = this.isWebGL2 ? (gl as WebGL2RenderingContext) : null;
-
+        const prepared: CpuPreparedBatch[] = [];
         for (const bucketList of grouped.values()) {
             for (const builder of bucketList) {
                 if (builder.indices.length === 0) continue;
-                const vbo = gl.createBuffer();
-                const ibo = gl.createBuffer();
-                if (!vbo || !ibo) {
-                    if (vbo) gl.deleteBuffer(vbo);
-                    if (ibo) gl.deleteBuffer(ibo);
-                    continue;
-                }
-
-                const batchVertCount = builder.vertices.length / 2;
-                let sumX = 0;
-                let sumY = 0;
-                for (let i = 0; i < builder.vertices.length; i += 2) {
-                    sumX += builder.vertices[i];
-                    sumY += builder.vertices[i + 1];
-                }
-                const originX = batchVertCount > 0 ? sumX / batchVertCount : 0;
-                const originY = batchVertCount > 0 ? sumY / batchVertCount : 0;
+                const originX = (builder.minX + builder.maxX) * 0.5;
+                const originY = (builder.minY + builder.maxY) * 0.5;
                 const relativeVertices = new Float32Array(
                     builder.vertices.length,
                 );
@@ -1415,68 +1613,127 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
                     relativeVertices[i] = builder.vertices[i] - originX;
                     relativeVertices[i + 1] = builder.vertices[i + 1] - originY;
                 }
-
-                const useUint32 =
-                    this.supportsUint32Indices &&
-                    batchVertCount > this.maxUint16Vertices;
-                const indexArray = useUint32
-                    ? new Uint32Array(builder.indices)
-                    : new Uint16Array(builder.indices);
-                const indexType = useUint32
-                    ? gl.UNSIGNED_INT
-                    : gl.UNSIGNED_SHORT;
-
-                let vao: WebGLVertexArrayObject | null = null;
-                if (gl2) {
-                    vao = gl2.createVertexArray();
-                    if (vao) {
-                        gl2.bindVertexArray(vao);
-                    }
-                }
-
-                gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-                gl.bufferData(
-                    gl.ARRAY_BUFFER,
-                    relativeVertices,
-                    gl.STATIC_DRAW,
-                );
-                if (vao && this.posAttribLoc >= 0) {
-                    gl.enableVertexAttribArray(this.posAttribLoc);
-                    gl.vertexAttribPointer(
-                        this.posAttribLoc,
-                        2,
-                        gl.FLOAT,
-                        false,
-                        0,
-                        0,
-                    );
-                }
-
-                gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
-                gl.bufferData(
-                    gl.ELEMENT_ARRAY_BUFFER,
-                    indexArray,
-                    gl.STATIC_DRAW,
-                );
-
-                if (gl2 && vao) {
-                    gl2.bindVertexArray(null);
-                }
-
-                this.batches.push({
+                prepared.push({
                     patternCode: builder.patternCode,
                     rgba: builder.rgba,
                     spacing: builder.spacing,
                     lineWidth: builder.lineWidth,
                     originX,
                     originY,
-                    vbo,
-                    ibo,
-                    vao,
-                    indexCount: indexArray.length,
-                    indexType,
+                    minX: builder.minX,
+                    maxX: builder.maxX,
+                    relativeVertices,
+                    indices: builder.indices,
+                    vertexCount: builder.vertices.length / 2,
                 });
             }
+        }
+
+        return prepared;
+    }
+
+    /**
+     * Upload pre-built CPU batches to WebGL VBOs/IBOs/VAOs at the start of `render()`.
+     *
+     * @remarks
+     * Performs ZERO polygon triangulation. Guards against `Uint16` index wrap-around
+     * corruption on WebGL1 contexts lacking `OES_element_index_uint` by skipping any
+     * batch with `vertexCount > maxUint16Vertices` and setting `overflowed = true`.
+     * On WebGL1, explicitly unbinds MapLibre's active `OES_vertex_array_object` VAO
+     * (`bindVertexArrayOES(null)`) before uploading buffers.
+     *
+     * @param gl Active WebGL rendering context.
+     */
+    private uploadGpuBuffers(
+        gl: WebGLRenderingContext | WebGL2RenderingContext,
+    ): void {
+        this.disposeBatches(gl);
+        this.gpuDirty = false;
+        this.pendingDispose = false;
+        this.overflowed = false;
+        if (this.cpuBatches.length === 0) {
+            return;
+        }
+
+        const gl2 = this.isWebGL2 ? (gl as WebGL2RenderingContext) : null;
+
+        for (const cpu of this.cpuBatches) {
+            if (cpu.indices.length === 0) continue;
+            if (
+                cpu.vertexCount > this.maxUint16Vertices &&
+                !this.supportsUint32Indices
+            ) {
+                this.overflowed = true;
+                continue;
+            }
+
+            const vbo = gl.createBuffer();
+            const ibo = gl.createBuffer();
+            if (!vbo || !ibo) {
+                if (vbo) gl.deleteBuffer(vbo);
+                if (ibo) gl.deleteBuffer(ibo);
+                continue;
+            }
+
+            const useUint32 =
+                this.supportsUint32Indices &&
+                cpu.vertexCount > this.maxUint16Vertices;
+            const indexArray = useUint32
+                ? new Uint32Array(cpu.indices)
+                : new Uint16Array(cpu.indices);
+            const indexType = useUint32 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT;
+
+            let vao: WebGLVertexArrayObject | null = null;
+            if (gl2) {
+                vao = gl2.createVertexArray();
+                if (vao) {
+                    gl2.bindVertexArray(vao);
+                }
+            } else {
+                // Prevent polluting MapLibre's active WebGL1 VAO during buffer uploads
+                this.vaoExt?.bindVertexArrayOES(null);
+            }
+
+            gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+            gl.bufferData(
+                gl.ARRAY_BUFFER,
+                cpu.relativeVertices,
+                gl.STATIC_DRAW,
+            );
+            if (vao && this.posAttribLoc >= 0) {
+                gl.enableVertexAttribArray(this.posAttribLoc);
+                gl.vertexAttribPointer(
+                    this.posAttribLoc,
+                    2,
+                    gl.FLOAT,
+                    false,
+                    0,
+                    0,
+                );
+            }
+
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indexArray, gl.STATIC_DRAW);
+
+            if (gl2 && vao) {
+                gl2.bindVertexArray(null);
+            }
+
+            this.batches.push({
+                patternCode: cpu.patternCode,
+                rgba: cpu.rgba,
+                spacing: cpu.spacing,
+                lineWidth: cpu.lineWidth,
+                originX: cpu.originX,
+                originY: cpu.originY,
+                minX: cpu.minX,
+                maxX: cpu.maxX,
+                vbo,
+                ibo,
+                vao,
+                indexCount: indexArray.length,
+                indexType,
+            });
         }
     }
 

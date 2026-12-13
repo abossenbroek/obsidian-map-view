@@ -9,6 +9,30 @@
  * {@link GeoJsonGpuLayer}, {@link MarkerClusterGpuLayer},
  * {@link InteractionController}, {@link MapDrawController}, and Obsidian-native
  * HUD controls with zero legacy DOM tile-renderer dependencies.
+ *
+ * @remarks
+ * Critical behavioral invariants:
+ * - **Lazy-Iterator Materialization in `updateMapLayers()`**: incoming `Iterable<BaseGeoLayer>`
+ *   arguments are materialized via `Array.from(newLayers)` BEFORE `this.display.layers.clear()`,
+ *   because callers such as `MapViewPlugin.updateMarkersWithRelationToFile` pass lazy
+ *   `combineIterables()` iterators backed directly by `this.display.layers.layers` (clearing
+ *   first would truncate the iterator and wipe existing markers).
+ * - **Dynamic `resolveSourceOfflineOnly()`**: PMTiles basemaps default to `offlineOnly: true`
+ *   (`source.offlineOnly ?? true`) unless explicitly disabled, while raster and remote
+ *   `vector-style` sources default to `false`; the active flag is tracked dynamically in
+ *   `activeOfflineOnly`, read by `MapEngine`'s `transformRequest` closure, and synced via
+ *   `engine.setOfflineOnly()` on every basemap switch.
+ * - **CORS-Free Initial `vector-style` Hydration**: `createMap()` skips synchronous
+ *   `initialBasemap` construction for online `vector-style` sources so MapLibre never issues
+ *   a browser CORS `fetch()` against the raw style URL; instead `applyBasemapForState()`
+ *   hydrates the style asynchronously via `resolvePersistentBasemapBundle` (`Obsidian.requestUrl`),
+ *   guarded by monotonic `basemapRequestSeq` against out-of-order responses.
+ * - **Async-Race & Popout-Document Safe `onClose()`**: invalidates all in-flight async basemap
+ *   and cluster-click continuations (`basemapRequestSeq++`, `clusterClickSeq++`), resolves any
+ *   pending `mapReadyPromise`, clears `hoverCloseTimer` on its originating `hoverCloseTimerWin`,
+ *   detaches `touchmove` from the exact `touchMoveDoc` popout document, tears down popups,
+ *   pickers, controllers, and the WebGL stack in dependency order, and releases the ref-counted
+ *   `mv-offline://` protocol lease.
  */
 
 import {
@@ -235,13 +259,13 @@ export type ViewSettings = {
  */
 export class MapContainerDisplay {
     /** Main HTML container element holding the entire view (map and controls). */
-    public viewDiv: HTMLDivElement;
+    public viewDiv: HTMLDivElement | null = null;
     /** HTML element hosting the MapLibre GL WebGL canvas. */
-    public mapDiv: HTMLDivElement;
+    public mapDiv: HTMLDivElement | null = null;
     /** Indeterminate loading progress bar overlay shown during initial vault indexing. */
-    public loadAnimationDiv: HTMLDivElement;
+    public loadAnimationDiv: HTMLDivElement | null = null;
     /** Managed popover element hosting `MarkerPopup.svelte`. */
-    public popupDiv: HTMLDivElement;
+    public popupDiv: HTMLDivElement | null = null;
     /** Active Popper.js v2 instance anchoring `popupDiv` to a virtual map coordinate. */
     public popperInstance: PopperInstance | null = null;
     /** Currently active logical layer shown in `MarkerPopup.svelte`. */
@@ -506,11 +530,11 @@ export class MapContainer {
     /** Controller for GPS & thumb pin dropping with zoom-scale accuracy rings. */
     public pinDropController: PinDropController | null = null;
     /** On an embedded map view, set by the parent view so the Save button can persist changes. */
-    public updateCodeBlockCallback: () => Promise<void>;
+    public updateCodeBlockCallback?: () => Promise<void>;
     /** On an embedded map view, set by the parent view to sync from Map View. */
-    public updateCodeBlockFromMapViewCallback: () => Promise<void>;
+    public updateCodeBlockFromMapViewCallback?: () => Promise<void>;
     /** On a Bases map view, invoked to persist user-led camera changes into `.base` config. */
-    public onStateChangedByUserCallback: (newState: MapState) => void;
+    public onStateChangedByUserCallback?: (newState: MapState) => void;
 
     private inDragMode = false;
     private awaitingFeaturePickForEdit = false;
@@ -570,6 +594,7 @@ export class MapContainer {
             DEFAULT_SETTINGS.defaultState,
             this.settings.defaultState,
         );
+        this.state = cloneMapState(this.defaultState);
         this.parentEl = parentEl;
         this.display.layers = new LayerCache(
             undefined,
@@ -613,12 +638,12 @@ export class MapContainer {
      *
      * @param state Partial state fields to merge onto `this.state`.
      * @param forceUpdate When `true`, forces an update even when `state` is empty.
-     * @returns Promise resolving to the updated `MapState`.
+     * @returns Promise resolving to the updated `MapState`, or `null` when skipped or unavailable.
      */
     public async setState(
         state: Partial<MapState>,
         forceUpdate: boolean = false,
-    ): Promise<MapState> {
+    ): Promise<MapState | null> {
         return this.highLevelSetViewStateAsync(state, forceUpdate);
     }
 
@@ -857,10 +882,24 @@ export class MapContainer {
     }
 
     /**
-     * Tears down all container-owned resources with zero leaks: cancels async basemap/cluster
-     * operations, detaches Obsidian and DOM listeners, closes popups/pickers, disposes
-     * `PinDropController`, `MapDrawController`, `InteractionController`, `MarkerClusterGpuLayer`,
-     * `GeoJsonGpuLayer`, all HUD controls, `MapEngine`, and releases the offline protocol lease.
+     * Tears down all container-owned resources with zero leaks and full async-race
+     * and popout-window safety.
+     *
+     * @remarks
+     * Teardown ordering and race invariants:
+     * 1. Marks `_isOpen = false` and increments `basemapRequestSeq` and `clusterClickSeq`
+     *    so any in-flight async basemap fetch (`applyBasemapForState`) or cluster inspection
+     *    (`handleClusterClick`) discards its result upon resumption.
+     * 2. Clears any pending hover-popup close timer on the exact `hoverCloseTimerWin`
+     *    window realm that scheduled it, and resolves any pending `mapReadyPromise` so
+     *    callers awaiting {@link waitForMapReady} never hang indefinitely.
+     * 3. Detaches the workspace `css-change` ref and removes the `touchmove` listener
+     *    from `touchMoveDoc` (the exact popout/main `Document` where it was attached on
+     *    {@link onOpen}, even if `parentEl` has already moved or detached).
+     * 4. Closes `ClusterPickerPopup` and `MarkerPopup`, destroys `PinDropController`,
+     *    disposes HUD controls, `MapDrawController`, `InteractionController`,
+     *    `MarkerClusterGpuLayer`, `GeoJsonGpuLayer`, and `MapEngine`, removes `viewDiv`,
+     *    unregisters live GPS updates, and releases the `mv-offline://` protocol lease.
      */
     public onClose(): void {
         this._isOpen = false;
@@ -901,11 +940,11 @@ export class MapContainer {
 
         if (this.display.viewDiv) {
             this.display.viewDiv.remove();
-            this.display.viewDiv = undefined;
+            this.display.viewDiv = null;
         }
-        this.display.mapDiv = undefined;
-        this.display.popupDiv = undefined;
-        this.display.loadAnimationDiv = undefined;
+        this.display.mapDiv = null;
+        this.display.popupDiv = null;
+        this.display.loadAnimationDiv = null;
 
         unregisterLocationUpdates(this);
 
@@ -969,13 +1008,13 @@ export class MapContainer {
      *
      * @param partialState Partial state fields to apply.
      * @param forceUpdate When `true`, runs an update even if `partialState` has no keys.
-     * @returns Merged `MapState`, `undefined` when skipped as empty, or `null` if no state exists.
+     * @returns Merged `MapState`, or `null` when skipped as empty or if no state exists.
      */
     public highLevelSetViewState(
         partialState: Partial<MapState>,
         forceUpdate: boolean = false,
-    ): MapState {
-        if (Object.keys(partialState).length === 0 && !forceUpdate) return;
+    ): MapState | null {
+        if (Object.keys(partialState).length === 0 && !forceUpdate) return null;
         const state = this.getState();
         if (state) {
             const newState = mergeStates(state, partialState);
@@ -990,13 +1029,13 @@ export class MapContainer {
      *
      * @param partialState Partial state fields to merge.
      * @param forceUpdate When `true`, runs an update even if `partialState` is empty.
-     * @returns Promise resolving to the merged `MapState`, `undefined` when skipped, or `null` if no state exists.
+     * @returns Promise resolving to the merged `MapState`, or `null` when skipped as empty or if no state exists.
      */
     public async highLevelSetViewStateAsync(
         partialState: Partial<MapState>,
         forceUpdate: boolean = false,
-    ): Promise<MapState> {
-        if (Object.keys(partialState).length === 0 && !forceUpdate) return;
+    ): Promise<MapState | null> {
+        if (Object.keys(partialState).length === 0 && !forceUpdate) return null;
         const state = this.getState();
         if (state) {
             const newState = mergeStates(state, partialState);
@@ -1015,7 +1054,9 @@ export class MapContainer {
     public updateStateAfterMapChange(partialState: Partial<MapState>): void {
         if (!this.state) return;
         const mergedState = mergeStates(this.state, partialState);
-        if (!areStatesEqual(this.state, mergedState, this.engine)) {
+        if (
+            !areStatesEqual(this.state, mergedState, this.engine ?? undefined)
+        ) {
             this.state = mergedState;
             this.freezeMap = true;
             this.highLevelSetViewState(partialState);
@@ -1128,7 +1169,7 @@ export class MapContainer {
         }
 
         const allLayers = this.filterAndPrepareMarkers(
-            this.plugin.layerCache.layers,
+            this.plugin.layerCache?.layers ?? [],
             state,
         );
         this.state = cloneMapState(state);
@@ -1236,6 +1277,16 @@ export class MapContainer {
      * `MarkerClusterGpuLayer`) with `newLayers`: markers, semantic clusters, link edges,
      * document-order routes, GeoJSON tracks/polygons/FOVs/hatches/arrows, legend, and
      * Layer Manager summaries.
+     *
+     * @remarks
+     * **Lazy-iterator materialization invariant**: closes stale cluster overlays and
+     * materializes `Array.from(newLayers)` BEFORE calling `this.display.layers.clear()`.
+     * Callers such as `MapViewPlugin.updateMarkersWithRelationToFile` pass lazy
+     * `combineIterables()` iterators backed directly by `this.display.layers.layers`;
+     * clearing the cache before materializing would empty the iterator in place and drop
+     * all surviving layers. Under active Map View queries, filtered GeoJSON features are
+     * stamped with `_mvOrigFeatureIndex` so edits and highlights still target the original
+     * on-disk feature index.
      *
      * @param newLayers Complete iterable of logical layers that should be displayed.
      */
@@ -2503,6 +2554,19 @@ export class MapContainer {
         }
     }
 
+    /**
+     * Instantiates the Pure-WebGL {@link MapEngine}, GPU overlay stack, draw/interaction
+     * controllers, HUD controls, and `PinDropController`.
+     *
+     * @remarks
+     * Computes `activeOfflineOnly` dynamically via {@link resolveSourceOfflineOnly} and
+     * wires `MapEngine`'s `transformRequest` closure to read `this.activeOfflineOnly` live
+     * on every request. For online remote `vector-style` sources (`type === 'vector-style'`
+     * and `!activeOfflineOnly`), intentionally omits synchronous `initialBasemap` so
+     * MapLibre never issues a browser CORS `fetch()` on the raw style URL; instead, kicks
+     * off asynchronous CORS-free hydration via {@link applyBasemapForState} (which fetches
+     * via `Obsidian.requestUrl` and guards stale responses with `basemapRequestSeq`).
+     */
     private async createMap(): Promise<void> {
         if (!this._isOpen || !this.display.mapDiv) return;
 
@@ -2797,7 +2861,7 @@ export class MapContainer {
         }
 
         this.display.fullscreenControl = new MvFullscreenControl({
-            targetElement: this.display.viewDiv,
+            targetElement: this.display.viewDiv ?? undefined,
         });
         engine.addControl(this.display.fullscreenControl, 'top-right');
 
@@ -2912,6 +2976,17 @@ export class MapContainer {
         this.activeBasemapKey = '';
     }
 
+    /**
+     * Resolves the effective zero-leak `offlineOnly` firewall state for a basemap source.
+     *
+     * @remarks
+     * Local `.pmtiles` archives default to `true` (`source.offlineOnly ?? true`) so
+     * offline vector maps never leak outbound requests unless the user explicitly opts out;
+     * raster and remote `vector-style` sources default to `false` (`Boolean(source.offlineOnly)`).
+     *
+     * @param source Candidate basemap {@link TileSource}, or `undefined`.
+     * @returns Effective `offlineOnly` boolean.
+     */
     private resolveSourceOfflineOnly(source: TileSource | undefined): boolean {
         if (!source) return false;
         return getMapSourceType(source) === 'pmtiles'
@@ -3982,6 +4057,7 @@ export class MapContainer {
 
     private openMarkerContextMenu(marker: FileMarker, ev?: MouseEvent): void {
         this.setHighlight(marker);
+        if (!ev) return;
         const mapPopup = new Menu();
         menus.populateOpenNote(this, marker, mapPopup, this.settings);
         if (this.state?.editMode) {
@@ -4027,13 +4103,14 @@ export class MapContainer {
             marker.name,
             this.settings,
         );
-        if (ev) mapPopup.showAtPosition(ev);
+        mapPopup.showAtPosition(ev);
     }
 
     private openGeoJsonContextMenu(
         handle: GeoJsonFeatureHandle,
         ev?: MouseEvent,
     ): void {
+        if (!ev) return;
         const menu = new Menu();
         if (
             handle.parentLayer.sourceType === 'geojson' &&
@@ -4060,13 +4137,14 @@ export class MapContainer {
             this.app,
             this.plugin,
         );
-        if (ev) menu.showAtPosition(ev);
+        menu.showAtPosition(ev);
     }
 
     private openCalculatedRouteContextMenu(
         routePath: FloatingPath,
         ev?: MouseEvent,
     ): void {
+        if (!ev) return;
         const menu = new Menu();
         menus.addPathAddToNote(
             menu,
@@ -4101,10 +4179,11 @@ export class MapContainer {
                 this.clearAllRouting(false);
             });
         });
-        if (ev) menu.showAtPosition(ev);
+        menu.showAtPosition(ev);
     }
 
     private openRoutingSourceContextMenu(ev?: MouseEvent): void {
+        if (!ev) return;
         const routingSourcePopup = new Menu();
         routingSourcePopup.addItem((item: MenuItem) => {
             item.setTitle('Remove routing source');
@@ -4135,15 +4214,16 @@ export class MapContainer {
                             menu,
                             this.settings,
                         );
-                        if (ev) menu.showAtMouseEvent(ev);
+                        menu.showAtMouseEvent(ev);
                     }
                 })();
             });
         });
-        if (ev) routingSourcePopup.showAtPosition(ev);
+        routingSourcePopup.showAtPosition(ev);
     }
 
     private openBlankMapContextMenu(coord: GeoLatLng, ev?: MouseEvent): void {
+        if (!ev) return;
         const mapPopup = new Menu();
         menus.addMapContextMenuItems(
             mapPopup,
@@ -4154,7 +4234,7 @@ export class MapContainer {
             this.plugin,
             ev,
         );
-        if (ev) mapPopup.showAtPosition(ev);
+        mapPopup.showAtPosition(ev);
     }
 
     // ========================================================================
@@ -4313,7 +4393,13 @@ export class MapContainer {
     }
 
     private createLoadAnimationDiv(): void {
-        if (this.display.loadAnimationDiv || this.plugin.layerCache) return;
+        if (
+            this.display.loadAnimationDiv ||
+            this.plugin.layerCache ||
+            !this.display.mapDiv
+        ) {
+            return;
+        }
         this.display.loadAnimationDiv =
             this.display.mapDiv.createDiv('mv-load-bar');
         const bar = this.display.loadAnimationDiv.createDiv(

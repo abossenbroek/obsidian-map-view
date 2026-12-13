@@ -85,6 +85,9 @@ export default {
         }),
         typescript({
             outDir: process.env.BUILD === 'development' ? '.' : './dist',
+            allowImportingTsExtensions: false,
+            include: ['src/**/*.ts'],
+            noEmitOnError: true,
         }),
         commonjs(),
         postcss({

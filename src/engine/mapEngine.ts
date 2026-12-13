@@ -34,6 +34,7 @@ import maplibregl, {
     type IControl,
     type LayerSpecification,
     type MapGeoJSONFeature,
+    type MapLayerEventType,
     type MapOptions,
     type PaddingOptions,
     type PointLike,
@@ -316,7 +317,137 @@ export interface MapLibreEngineInstanceLike extends SpriteMapLike {
     keyboard?: MapInteractionHandlerLike;
     dragRotate?: MapInteractionHandlerLike;
     touchPitch?: MapInteractionHandlerLike;
-    _render?: (time?: number) => void;
+    redraw?: () => unknown;
+}
+
+/** Custom WebGL layer interface supporting dead-context recovery hooks. */
+interface ContextLossAwareCustomLayer extends CustomLayerInterface {
+    handleContextLost?: () => void;
+    contextLost?: () => void;
+}
+
+const MAP_LAYER_EVENT_TYPES = new Set<string>([
+    'mousedown',
+    'mouseup',
+    'click',
+    'dblclick',
+    'mousemove',
+    'mouseenter',
+    'mouseleave',
+    'mouseover',
+    'mouseout',
+    'contextmenu',
+    'touchstart',
+    'touchend',
+    'touchcancel',
+]);
+
+function isMapLayerEventType(type: string): type is keyof MapLayerEventType {
+    return MAP_LAYER_EVENT_TYPES.has(type);
+}
+
+/**
+ * Wrap a live `maplibregl.Map` instance into {@link MapLibreEngineInstanceLike}
+ * with full `strictFunctionTypes` compliance and zero unsafe type assertions.
+ *
+ * @param map Native MapLibre GL JS v5 map instance.
+ * @returns Strictly typed {@link MapLibreEngineInstanceLike} adapter.
+ */
+function adaptMapLibreMap(map: maplibregl.Map): MapLibreEngineInstanceLike {
+    return {
+        getCenter: () => map.getCenter(),
+        getZoom: () => map.getZoom(),
+        getBounds: () => map.getBounds(),
+        getBearing: () => map.getBearing(),
+        getPitch: () => map.getPitch(),
+        getMinZoom: () => map.getMinZoom(),
+        getMaxZoom: () => map.getMaxZoom(),
+        setMinZoom: (zoom) => map.setMinZoom(zoom),
+        setMaxZoom: (zoom) => map.setMaxZoom(zoom),
+        jumpTo: (options) => {
+            const { padding, ...rest } = options;
+            const normalizedPadding: PaddingOptions | undefined =
+                typeof padding === 'number'
+                    ? {
+                          top: padding,
+                          bottom: padding,
+                          left: padding,
+                          right: padding,
+                      }
+                    : padding;
+            return map.jumpTo(
+                normalizedPadding !== undefined
+                    ? { ...rest, padding: normalizedPadding }
+                    : rest,
+            );
+        },
+        easeTo: (options) => map.easeTo(options),
+        flyTo: (options) => map.flyTo(options),
+        fitBounds: (bounds, options) => map.fitBounds(bounds, options),
+        setStyle: (style) => map.setStyle(style),
+        setGlyphs: (glyphsUrl) => map.setGlyphs(glyphsUrl),
+        addSprite: (id, url) => map.addSprite(id, url),
+        removeSprite: (id) => map.removeSprite(id),
+        getSprite: () => map.getSprite(),
+        isStyleLoaded: () => Boolean(map.isStyleLoaded()),
+        getStyle: () => map.getStyle(),
+        addSource: (id, source) => map.addSource(id, source),
+        getSource: (id) => map.getSource(id),
+        removeSource: (id) => map.removeSource(id),
+        addLayer: (layer, beforeId) => map.addLayer(layer, beforeId),
+        getLayer: (id) => map.getLayer(id),
+        removeLayer: (id) => map.removeLayer(id),
+        setPaintProperty: (layerId, name, value) =>
+            map.setPaintProperty(layerId, name, value),
+        setLayoutProperty: (layerId, name, value) =>
+            map.setLayoutProperty(layerId, name, value),
+        setFilter: (layerId, filter) => map.setFilter(layerId, filter),
+        setFeatureState: (feature, state) =>
+            map.setFeatureState(feature, state),
+        removeFeatureState: (target, key) =>
+            map.removeFeatureState(target, key),
+        hasImage: (id) => map.hasImage(id),
+        addImage: (id, image, options) => map.addImage(id, image, options),
+        removeImage: (id) => map.removeImage(id),
+        addControl: (control, position) => map.addControl(control, position),
+        removeControl: (control) => map.removeControl(control),
+        project: (lnglat) => map.project(lnglat),
+        unproject: (point) => map.unproject(point),
+        queryRenderedFeatures: (geometry, options) =>
+            map.queryRenderedFeatures(geometry, options),
+        resize: () => map.resize(),
+        getCanvas: () => map.getCanvas(),
+        triggerRepaint: () => map.triggerRepaint(),
+        redraw: () => map.redraw(),
+        remove: () => map.remove(),
+        on: (type, listenerOrLayer, listener) => {
+            if (typeof listenerOrLayer === 'string') {
+                if (listener && isMapLayerEventType(type)) {
+                    return map.on(type, listenerOrLayer, listener);
+                }
+                return map;
+            }
+            return map.on(type, listenerOrLayer);
+        },
+        off: (type, listenerOrLayer, listener) => {
+            if (typeof listenerOrLayer === 'string') {
+                if (listener && isMapLayerEventType(type)) {
+                    return map.off(type, listenerOrLayer, listener);
+                }
+                return map;
+            }
+            return map.off(type, listenerOrLayer);
+        },
+        once: (type, listener) => map.once(type, listener),
+        dragPan: map.dragPan,
+        scrollZoom: map.scrollZoom,
+        boxZoom: map.boxZoom,
+        doubleClickZoom: map.doubleClickZoom,
+        touchZoomRotate: map.touchZoomRotate,
+        keyboard: map.keyboard,
+        dragRotate: map.dragRotate,
+        touchPitch: map.touchPitch,
+    };
 }
 
 /** Factory signature creating a MapLibre GL map instance (overridable for deterministic unit tests). */
@@ -384,7 +515,7 @@ interface TrackedEventRegistration {
 interface FeatureStateBucket {
     sourceId: string;
     sourceLayer?: string;
-    states: Map<string | number, Record<string, unknown>>;
+    states: Map<string, Record<string, unknown>>;
 }
 
 let nextMapEngineSeq = 1;
@@ -769,6 +900,13 @@ export class MapEngine implements WebGLPoolClient {
     private resizeObserver: ResizeObserver | null = null;
     private pendingResizeRafId: number | null = null;
     private rehydrateListener: (() => void) | null = null;
+    private instanceStyleLoadHandler: (() => void) | null = null;
+    private instanceErrorHandler: ((ev: unknown) => void) | null = null;
+    private instanceContextLostHandler: ((ev: unknown) => void) | null = null;
+    private instanceContextRestoredHandler: ((ev: unknown) => void) | null =
+        null;
+    private pendingContextRestoreStyleLoadHandler: (() => void) | null = null;
+    private contextLost = false;
     private lastMountFailureAt = 0;
     private destroyed = false;
 
@@ -792,9 +930,7 @@ export class MapEngine implements WebGLPoolClient {
         this.mapFactory =
             options.mapFactory ??
             ((mapOpts: MapOptions) =>
-                new maplibregl.Map(
-                    mapOpts,
-                ) as unknown as MapLibreEngineInstanceLike);
+                adaptMapLibreMap(new maplibregl.Map(mapOpts)));
 
         this.cachedCenter = options.center
             ? GeoLatLng.from(options.center)
@@ -865,7 +1001,7 @@ export class MapEngine implements WebGLPoolClient {
      * @returns `true` if live WebGL is active; `false` when evicted or destroyed.
      */
     public isWebGLActive(): boolean {
-        return !this.destroyed && this.glMap !== null;
+        return !this.destroyed && this.glMap !== null && !this.contextLost;
     }
 
     /**
@@ -924,6 +1060,7 @@ export class MapEngine implements WebGLPoolClient {
 
             const instance = this.mapFactory(mapOpts);
             this.glMap = instance;
+            this.contextLost = false;
 
             // Attach SpriteAtlas for SDF pins and lazy `styleimagemissing` synthesis
             this.spriteAtlas.attachToMap(instance);
@@ -934,14 +1071,30 @@ export class MapEngine implements WebGLPoolClient {
             instance.on('zoomend', this.handleCameraSync);
 
             // Rehydrate overlays deterministically on every `style.load`
-            instance.on('style.load', () => {
+            this.instanceStyleLoadHandler = () => {
                 if (this.glMap === instance && !this.destroyed) {
                     this.handleStyleLoad(instance);
                 }
-            });
+            };
+            instance.on('style.load', this.instanceStyleLoadHandler);
+
+            // Recover custom WebGL layers, SpriteAtlas SDF sprites, and pool slots on WebGL context loss/restore
+            this.instanceContextLostHandler = () => {
+                if (this.glMap !== instance || this.destroyed) return;
+                this.handleWebGLContextLost();
+            };
+            this.instanceContextRestoredHandler = () => {
+                if (this.glMap !== instance || this.destroyed) return;
+                this.handleWebGLContextRestored(instance);
+            };
+            instance.on('webglcontextlost', this.instanceContextLostHandler);
+            instance.on(
+                'webglcontextrestored',
+                this.instanceContextRestoredHandler,
+            );
 
             // Forward runtime map errors cleanly
-            instance.on('error', (ev) => {
+            this.instanceErrorHandler = (ev: unknown) => {
                 if (this.glMap !== instance || this.destroyed) return;
                 const maybeErr = (ev as { error?: unknown } | undefined)?.error;
                 if (maybeErr) {
@@ -960,7 +1113,8 @@ export class MapEngine implements WebGLPoolClient {
                     );
                     this.onError?.(error);
                 }
-            });
+            };
+            instance.on('error', this.instanceErrorHandler);
 
             // Hide eviction snapshot once the first real WebGL frame settles
             if (typeof instance.once === 'function') {
@@ -1047,17 +1201,28 @@ export class MapEngine implements WebGLPoolClient {
     // ========================================================================
 
     /**
-     * Switch the active basemap bundle.
+     * Switch the active basemap bundle using either Technique #1 in-place swapping
+     * or full-style replacement with deterministic overlay rehydration.
      *
-     * - When `bundle.mode === 'persistent-swap'` and `mv-overlay-anchor` is
-     *   present in the persistent root style, removes ONLY the tracked basemap
-     *   layers and sources, updates `mv-base-bg`, and inserts the new basemap
-     *   below `mv-overlay-anchor` with **zero `setStyle()` calls**, zero flicker,
-     *   and zero overlay or sprite invalidation.
-     * - When `bundle.mode === 'full-style'` (or transitioning back from a full
-     *   style), invokes `glMap.setStyle(...)` and deterministically rehydrates
-     *   `mv-overlay-anchor`, all overlay sources, layers, custom layers, feature
-     *   states, and base SDF sprites on `style.load`.
+     * ### Persistent-Swap vs. Full-Style Contract
+     * - **`mode: 'persistent-swap'`** (raster, PMTiles, hybrid, offline styles):
+     *   When the persistent root style is active (`mv-overlay-anchor` exists) and
+     *   any changed style-level `glyphs` or `sprite` sheets can be synchronized in
+     *   place (`setGlyphs`, `addSprite`, `removeSprite`), removes ONLY the previously
+     *   tracked basemap layers and sources, updates `mv-base-bg`, and inserts the new
+     *   basemap layers beneath `mv-overlay-anchor` with **zero `setStyle()` calls**,
+     *   zero canvas flicker, zero overlay re-tiling, and zero `SpriteAtlas` image
+     *   invalidation. String basemap sprites are isolated under {@link BASEMAP_SPRITE_ID}
+     *   (`'default'`) so `removeSprite('default')` never deletes runtime `addImage()` sprites.
+     * - **`mode: 'full-style'`** (remote MapLibre style JSON, or transitioning back
+     *   from a full style to the persistent root, or when in-place glyph/sprite sync
+     *   APIs are unavailable): marks `styleReady = false`, invokes `glMap.setStyle(...)`,
+     *   and deterministically rehydrates `mv-overlay-anchor`, built-in SDF sprites,
+     *   every `OverlayRegistry` source/layer/custom-layer, paint/layout/filter overrides,
+     *   and GPU `feature-state` entries on `'style.load'`.
+     * - **While evicted (`glMap === null`)**: stores `bundle` and updates `maxZoom`
+     *   against logical state without throwing; the next {@link mountWebGL} mounts
+     *   directly with `bundle`.
      *
      * @param bundle Target basemap layer bundle.
      */
@@ -1855,21 +2020,22 @@ export class MapEngine implements WebGLPoolClient {
         sourceLayer?: string,
     ): void {
         if (this.destroyed) return;
+        const normalizedId = String(featureId);
         const key = featureStateBucketKey(sourceId, sourceLayer);
         let bucket = this.featureStates.get(key);
         if (!bucket) {
             bucket = { sourceId, sourceLayer, states: new Map() };
             this.featureStates.set(key, bucket);
         }
-        const prev = bucket.states.get(featureId) ?? {};
-        bucket.states.set(featureId, { ...prev, ...state });
+        const prev = bucket.states.get(normalizedId) ?? {};
+        bucket.states.set(normalizedId, { ...prev, ...state });
 
         if (this.glMap && this.styleReady && this.glMap.getSource(sourceId)) {
             this.glMap.setFeatureState(
                 {
                     source: sourceId,
                     ...(sourceLayer ? { sourceLayer } : {}),
-                    id: featureId,
+                    id: normalizedId,
                 },
                 state,
             );
@@ -1891,25 +2057,27 @@ export class MapEngine implements WebGLPoolClient {
         key?: string,
         sourceLayer?: string,
     ): void {
+        const normalizedId =
+            featureId !== undefined ? String(featureId) : undefined;
         const bucketKey = featureStateBucketKey(sourceId, sourceLayer);
         const bucket = this.featureStates.get(bucketKey);
         if (bucket) {
-            if (featureId === undefined) {
+            if (normalizedId === undefined) {
                 this.featureStates.delete(bucketKey);
             } else if (key === undefined) {
-                bucket.states.delete(featureId);
+                bucket.states.delete(normalizedId);
                 if (bucket.states.size === 0) {
                     this.featureStates.delete(bucketKey);
                 }
             } else {
-                const current = bucket.states.get(featureId);
+                const current = bucket.states.get(normalizedId);
                 if (current) {
                     const next = { ...current };
                     delete next[key];
                     if (Object.keys(next).length === 0) {
-                        bucket.states.delete(featureId);
+                        bucket.states.delete(normalizedId);
                     } else {
-                        bucket.states.set(featureId, next);
+                        bucket.states.set(normalizedId, next);
                     }
                     if (bucket.states.size === 0) {
                         this.featureStates.delete(bucketKey);
@@ -1923,7 +2091,7 @@ export class MapEngine implements WebGLPoolClient {
                 {
                     source: sourceId,
                     ...(sourceLayer ? { sourceLayer } : {}),
-                    ...(featureId !== undefined ? { id: featureId } : {}),
+                    ...(normalizedId !== undefined ? { id: normalizedId } : {}),
                 },
                 key,
             );
@@ -2527,14 +2695,130 @@ export class MapEngine implements WebGLPoolClient {
         }
     }
 
+    /**
+     * Handle browser `webglcontextlost` events on the active MapLibre canvas.
+     *
+     * Marks this engine inactive (`contextLost = true`), notifies every registered
+     * custom WebGL layer (`handleContextLost()` / `contextLost()`) so it drops stale
+     * WebGL handles in JS without invoking `gl.delete*()` on a dead context, and
+     * releases this engine's active slot in {@link WebGLContextPool}.
+     */
+    private handleWebGLContextLost(): void {
+        this.contextLost = true;
+        for (const record of this.overlayLayers.values()) {
+            if (record.spec.type === 'custom') {
+                const custom = record.spec as ContextLossAwareCustomLayer;
+                if (typeof custom.handleContextLost === 'function') {
+                    custom.handleContextLost();
+                } else if (typeof custom.contextLost === 'function') {
+                    custom.contextLost();
+                }
+            }
+        }
+        this.pool.notifyContextLost(this.id);
+    }
+
+    /**
+     * Handle browser `webglcontextrestored` events on the active MapLibre canvas.
+     *
+     * Restores pool accounting (`pool.notifyContextRestored(id)`), re-registers
+     * built-in SDF sprites, and reattaches all registered `CustomLayerInterface`
+     * overlays so their shaders and GPU buffers recompile against the fresh context.
+     *
+     * **Style-load deferral invariant**: During `WEBGL_lose_context` restoration,
+     * MapLibre GL v5 internally invokes `setStyle(lostStyle, { diff: false })`
+     * asynchronously before firing `webglcontextrestored`, leaving
+     * `glMap.isStyleLoaded() === false` at callback time. When `isStyleLoaded()`
+     * returns `false`, custom-layer reattachment is deferred to
+     * `glMap.once('style.load', ...)` (guarded against teardown/replacement) so
+     * recovery never throws `Error: Style is not done loading.`.
+     *
+     * @param glMap Active MapLibre instance whose WebGL context was restored.
+     */
+    private handleWebGLContextRestored(
+        glMap: MapLibreEngineInstanceLike,
+    ): void {
+        this.contextLost = false;
+        this.pool.notifyContextRestored(this.id);
+
+        if (glMap.isStyleLoaded?.() === false) {
+            if (this.pendingContextRestoreStyleLoadHandler) {
+                glMap.off(
+                    'style.load',
+                    this.pendingContextRestoreStyleLoadHandler,
+                );
+                this.pendingContextRestoreStyleLoadHandler = null;
+            }
+            const onStyleLoadAfterRestore = () => {
+                this.pendingContextRestoreStyleLoadHandler = null;
+                if (this.glMap !== glMap || this.destroyed) return;
+                this.spriteAtlas.registerBaseSdfSprites(glMap);
+                this.reattachCustomLayersAfterContextRestore(glMap);
+            };
+            this.pendingContextRestoreStyleLoadHandler =
+                onStyleLoadAfterRestore;
+            glMap.once('style.load', onStyleLoadAfterRestore);
+            return;
+        }
+
+        this.spriteAtlas.registerBaseSdfSprites(glMap);
+        this.reattachCustomLayersAfterContextRestore(glMap);
+    }
+
+    /**
+     * Remove and re-add every registered `CustomLayerInterface` overlay so MapLibre
+     * invokes `onAdd(map, gl)` on the newly restored WebGL context, preserving
+     * `beforeId` z-order and scheduling an immediate repaint.
+     *
+     * @param glMap Active MapLibre instance with a loaded style and live WebGL context.
+     */
+    private reattachCustomLayersAfterContextRestore(
+        glMap: MapLibreEngineInstanceLike,
+    ): void {
+        for (const [layerId, record] of this.overlayLayers.entries()) {
+            if (record.spec.type !== 'custom') continue;
+            try {
+                if (glMap.getLayer(layerId)) {
+                    glMap.removeLayer(layerId);
+                }
+                const beforeId =
+                    record.beforeId && glMap.getLayer(record.beforeId)
+                        ? record.beforeId
+                        : undefined;
+                glMap.addLayer(record.spec, beforeId);
+            } catch (err) {
+                logWarn(
+                    'engine:map',
+                    `MapEngine "${this.id}" failed to restore custom layer "${layerId}"`,
+                    err,
+                );
+            }
+        }
+        glMap.triggerRepaint?.();
+    }
+
+    /**
+     * Synchronously capture a PNG data-URL snapshot of the live WebGL canvas prior
+     * to {@link WebGLContextPool} eviction.
+     *
+     * **Synchronous `redraw()` contract**: Because `MapEngine` mounts WebGL with
+     * `preserveDrawingBuffer: false` (Technique #8 VRAM discipline), the browser
+     * may clear the WebGL backbuffer immediately after compositing. Invoking
+     * MapLibre's public `glMap.redraw()` synchronously right before
+     * `canvas.toDataURL('image/png')` in the same JS turn guarantees fresh pixels
+     * without retaining a double-buffered drawing buffer across idle frames.
+     *
+     * @param glMap Live MapLibre instance being evicted.
+     * @returns `data:image/png;...` URL, or `null` if readback is unavailable or fails.
+     */
     private captureCanvasSnapshot(
         glMap: MapLibreEngineInstanceLike,
     ): string | null {
         try {
             // With `preserveDrawingBuffer: false`, trigger a synchronous frame draw
             // right before readback so the WebGL backbuffer holds fresh pixels.
-            if (typeof glMap._render === 'function') {
-                glMap._render();
+            if (typeof glMap.redraw === 'function') {
+                glMap.redraw();
             }
             const canvas = glMap.getCanvas();
             if (canvas && typeof canvas.toDataURL === 'function') {
@@ -2591,6 +2875,19 @@ export class MapEngine implements WebGLPoolClient {
         const instance = this.glMap;
         this.glMap = null;
         this.styleReady = false;
+        this.contextLost = false;
+
+        const styleLoadHandler = this.instanceStyleLoadHandler;
+        const errorHandler = this.instanceErrorHandler;
+        const contextLostHandler = this.instanceContextLostHandler;
+        const contextRestoredHandler = this.instanceContextRestoredHandler;
+        const pendingRestoreStyleHandler =
+            this.pendingContextRestoreStyleLoadHandler;
+        this.instanceStyleLoadHandler = null;
+        this.instanceErrorHandler = null;
+        this.instanceContextLostHandler = null;
+        this.instanceContextRestoredHandler = null;
+        this.pendingContextRestoreStyleLoadHandler = null;
 
         if (instance) {
             this.spriteAtlas.detachFromMap(instance);
@@ -2598,6 +2895,24 @@ export class MapEngine implements WebGLPoolClient {
                 instance.off('move', this.handleCameraSync);
                 instance.off('moveend', this.handleCameraSync);
                 instance.off('zoomend', this.handleCameraSync);
+                if (styleLoadHandler) {
+                    instance.off('style.load', styleLoadHandler);
+                }
+                if (pendingRestoreStyleHandler) {
+                    instance.off('style.load', pendingRestoreStyleHandler);
+                }
+                if (errorHandler) {
+                    instance.off('error', errorHandler);
+                }
+                if (contextLostHandler) {
+                    instance.off('webglcontextlost', contextLostHandler);
+                }
+                if (contextRestoredHandler) {
+                    instance.off(
+                        'webglcontextrestored',
+                        contextRestoredHandler,
+                    );
+                }
                 for (const reg of this.eventListeners) {
                     if (reg.layerId) {
                         instance.off(reg.event, reg.layerId, reg.handler);

@@ -1,19 +1,32 @@
 /**
  * @module vectorStyleBuilder
  *
- * Builds MapLibre GL JS v8 `StyleSpecification` objects for:
- * 1. 100% offline Protomaps `.pmtiles` vector archives via `@protomaps/basemaps`
- *    with zero-CDN `TinySDF` local OS-font label synthesis (or optional per-source
- *    local `mv-asset://fonts/<rootId>/{fontstack}/{range}.pbf` glyphs) and
- *    stripped external sprites.
- * 2. Online FOSS vector style URLs (OpenFreeMap, VersaTiles, etc.) fetched
- *    via `Obsidian.requestUrl` (CORS-free) with bounded in-memory style caching,
- *    relative `sources[id].tiles[]` normalization, and safe JSON parsing.
- * 3. Hybrid raster + transparent FOSS vector road/place-label overlays (for
- *    Satellite Hybrid and Terrain Relief / Height styles).
- * 4. Strict allowlist zero-leak offline `transformRequest` firewall permitting
- *    ONLY local `pmtiles://(desktop-fs|opfs|vault-mem)://`, `mv-asset://`,
- *    `data:`, and `blob:` URLs whenever `offlineOnly === true`.
+ * Builds MapLibre GL JS v8 `StyleSpecification` objects and persistent-root
+ * {@link BasemapLayerBundle} descriptors for all five Map View basemap families.
+ *
+ * @remarks
+ * Key subsystems and behavioral invariants:
+ * 1. **100% Offline Protomaps `.pmtiles` Vector Styles**: builds self-contained
+ *    `@protomaps/basemaps` styles with zero external sprites and zero-CDN `TinySDF`
+ *    local OS-font label synthesis (or per-source `mv-asset://fonts/<rootId>/{fontstack}/{range}.pbf`
+ *    local glyphs), prefixing layers with `mv-base-` for flicker-free persistent swaps.
+ * 2. **CORS-Free `Obsidian.requestUrl` Style Hydration**: {@link loadRemoteVectorStyle}
+ *    and {@link resolvePersistentBasemapBundle} fetch remote FOSS styles (OpenFreeMap,
+ *    VersaTiles, self-hosted styles) and hybrid vector overlays via `Obsidian.requestUrl`
+ *    (`throw: false`), guard Obsidian's throwing `response.json` getter against HTML
+ *    captive-portal HTTP 200 responses, normalize relative `sources[id].url`,
+ *    `sources[id].tiles[]`, `glyphs`, and `sprite` URLs while preserving `{z}/{x}/{y}`
+ *    and `{fontstack}/{range}` templates, and serve deep clones from a 16-entry LRU cache.
+ * 3. **Hybrid Raster + Transparent Vector Overlays**: combines `tileSize: 256` raster
+ *    imagery (with WebGL `raster-brightness-max` dark dimming and zero CSS inversion)
+ *    with filtered `mv-base-hybrid-*` road/boundary/contour/label layers controlled by
+ *    `hybridOverlayOpacity`.
+ * 4. **Strict Zero-Leak `offlineOnly` Firewall**: {@link createOfflineTransformRequest}
+ *    and {@link buildPersistentBasemapBundle} enforce `OFFLINE_ALLOWED_URL_PATTERNS`
+ *    (`pmtiles://(desktop-fs|opfs|vault-mem)://`, `mv-asset://`, `mv-offline://`,
+ *    `data:`, `blob:`), reject ASCII control characters (`0x00–0x1f`, `0x7f`), and
+ *    redact query strings/fragments via {@link redactUrlQuery} (`?[redacted]`) in every
+ *    blocked-request or fetch error message so API keys never leak.
  */
 
 import { layers as protomapsLayers, namedFlavor } from '@protomaps/basemaps';
@@ -210,13 +223,16 @@ export interface HybridRasterStyleOptions {
  * Creates a strict allowlist MapLibre GL `transformRequest` callback that
  * enforces a zero-leak offline network firewall whenever `offlineOnly === true`.
  *
+ * @remarks
  * When `offlineOnly` is enabled:
- * - Rejects any URL containing ASCII control characters (`0x00-0x1f`, `0x7f`).
- * - Permits ONLY `pmtiles://desktop-fs://...`, `pmtiles://opfs://...`,
- *   `pmtiles://vault-mem://...`, `mv-asset://...`, `data:...`, and `blob:...`.
+ * - Rejects empty strings and any URL containing ASCII control characters (`0x00–0x1f`, `0x7f`).
+ * - Permits ONLY URLs matching `OFFLINE_ALLOWED_URL_PATTERNS`:
+ *   `pmtiles://desktop-fs://...`, `pmtiles://opfs://...`, `pmtiles://vault-mem://...`,
+ *   `mv-asset://...`, `mv-offline://...`, `data:...`, and `blob:...`.
  * - Hard-throws on EVERY other URL, including `http://`, `https://`, `https:/`,
  *   `https:\\`, protocol-relative `//`, relative `/tiles/...`, `pmtiles://https://`,
- *   `ws://`, `wss://`, and `ftp://`.
+ *   `ws://`, `wss://`, and `ftp://`, redacting query parameters and fragments via
+ *   {@link redactUrlQuery} before constructing the error message.
  *
  * @param offlineOnly When `true`, enforces the strict local-only allowlist.
  * @returns MapLibre `RequestTransformFunction` ready for `new maplibregl.Map({ transformRequest })`.
@@ -402,10 +418,18 @@ export function clearRemoteStyleCache(): void {
  * JSON document via `Obsidian.requestUrl({ url, throw: false })` so CORS
  * restrictions never block OpenFreeMap, VersaTiles, or self-hosted FOSS styles.
  *
- * Normalizes both `sources[id].url` and `sources[id].tiles[]` relative URLs,
- * safely guards Obsidian's throwing `response.json` getter (e.g. HTML captive
- * portals returning HTTP 200), and returns a cloned specification from a bounded
- * LRU cache to avoid redundant network fetches on mount/rehydrate/theme swaps.
+ * @remarks
+ * - Guards Obsidian's throwing `response.json` getter inside `try/catch` and falls
+ *   back to `JSON.parse(response.text)` so HTML captive-portal HTTP 200 responses
+ *   produce a clear error rather than an uncaught getter exception.
+ * - Normalizes relative `sources[id].url`, `sources[id].tiles[]`, `glyphs`, and
+ *   `sprite` URLs against `styleUrl` while preserving `{z}`, `{x}`, `{y}`,
+ *   `{fontstack}`, and `{range}` placeholders intact.
+ * - Redacts query strings and fragments via {@link redactUrlQuery} in every thrown
+ *   error message so API keys never leak.
+ * - Stores normalized specs in a bounded 16-entry LRU cache (`remoteStyleCache`)
+ *   and always returns a deep clone (`safeDeepClone`) so caller mutations cannot
+ *   corrupt cached entries.
  *
  * @param styleUrl Remote MapLibre style JSON URL.
  * @param requester Optional requester override for unit testing (defaults to `Obsidian.requestUrl`).

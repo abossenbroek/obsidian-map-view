@@ -620,9 +620,10 @@ describe('MarkerClusterGpuLayer (Pure-WebGL v7.0)', () => {
         expect(lightImg.width).toBe(40 * 2); // 40px @ 2x pixelRatio
         expect(lightImg.height).toBe(40 * 2);
 
-        // Toggle dark mode -> cluster layer icon-image switches to `-d` suffix
+        // Toggle dark mode -> cluster layer icon-image switches to `-d` suffix AND prunes stale `-l` GPU cluster sprites
         gpuLayer.setDarkMode(true);
         expect(gpuLayer.isDarkMode()).toBe(true);
+        expect(harness.images.has(lightClusterId)).toBe(false);
         const updatedExpr = harness.layoutProps
             .get(GPU_LAYER_IDS.MARKERS_CLUSTERS)
             ?.get('icon-image') as unknown[];
@@ -639,6 +640,11 @@ describe('MarkerClusterGpuLayer (Pure-WebGL v7.0)', () => {
         harness.emit('styleimagemissing', { id: darkClusterId });
         expect(harness.images.has(darkClusterId)).toBe(true);
         expect(harness.images.get(darkClusterId).img.width).toBe(44 * 2);
+
+        // Disabling clustering prunes all remaining mv-cluster:* sprites from GPU memory
+        gpuLayer.setClusteringEnabled(false);
+        expect(harness.images.has(darkClusterId)).toBe(false);
+        gpuLayer.setClusteringEnabled(true);
 
         // Verify quantization: 100/50 and 101/49 produce identical quantized bucket weights
         const qA = evaluateClusterSpriteIdFromProps(

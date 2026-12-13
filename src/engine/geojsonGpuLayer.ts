@@ -5,22 +5,27 @@
  * overlays on {@link MapEngine}.
  *
  * Replaces legacy Leaflet vector renderers, SVG `<pattern>` defs, and JS per-frame
- * arrow decorators (`arrowDecorators.ts`) with a unified 5-source MapLibre GL JS v5
- * declarative overlay pipeline + custom WebGL2 `fwidth()` hatch shader:
+ * arrow decorators (`arrowDecorators.ts`) with a unified 5-source, 22-layer MapLibre
+ * GL JS v5 declarative overlay pipeline + custom WebGL2 `fwidth()` hatch shader.
  *
+ * @remarks
+ * Bottom-to-top 5-source batched GPU stack z-order (within each source, features sort
+ * stably by `_mvSortKey = layerRank * 10_000 + round(style.zIndex)`):
  * 1. **`mv-geo-polys`** (`promoteId: '_mvKey'`, `maxzoom: 16`, `tolerance: 0.5`):
- *    - `mv-geo-polys-fill`: data-driven `fill-color` & `fill-opacity` with GPU `feature-state` hover.
+ *    - `mv-geo-polys-fill`: data-driven `fill-color` & `fill-opacity` with `activeFeatureExpr` (`hover || highlight`).
  *    - `mv-geo-polys-procedural-hatch`: Technique #3 zero-aliasing screen-space `fwidth()` hatch shader
- *      ({@link ProceduralHatchLayer}).
+ *      ({@link ProceduralHatchLayer}) — primary hatch path on WebGL2 or WebGL1 + `OES_standard_derivatives`.
  *    - `mv-geo-polys-pattern`: automatic {@link SpriteAtlas} HiDPI `fill-pattern` fallback when
- *      WebGL2 / `OES_standard_derivatives` is unavailable.
- *    - `mv-geo-polys-outline` (+ 5 dash-preset sub-layers): polygon strokes with solid & dash presets.
+ *      procedural hatching is unsupported; keeps `_mvPatternOpacity = 1` because `SpriteAtlas`
+ *      bakes `style.pattern.opacity * opacityMultiplier` into the sprite pixels (preventing quadratic dimming).
+ *    - `mv-geo-polys-outline` + 5 dash-preset sub-layers (`dashed`, `dotted`, `dash-dot`, `long-dash`,
+ *      `rail-ticks`), all wired with `activeFeatureExpr` stroke-width boosts.
  * 2. **`mv-geo-fov`** (`promoteId: '_mvKey'`, `maxzoom: 16`, `tolerance: 0.5`):
  *    - `mv-geo-fov-fill`, `mv-geo-fov-outline`, `mv-geo-fov-rings`: geodesic camera FOV wedges,
- *      dashed centerline sightlines, and concentric range rings in pure `[lng, lat]` GeoJSON.
+ *      dashed centerline sightlines, and concentric range rings (capped at 8) in pure `[lng, lat]` GeoJSON.
  * 3. **`mv-geo-lines`** (`promoteId: '_mvKey'`, `maxzoom: 16`, `tolerance: 0.5`):
  *    - `mv-geo-lines-solid` + 5 dash-preset sub-layers (`dashed`, `dotted`, `dash-dot`, `long-dash`,
- *      `rail-ticks`) filtered by `['==', ['get', '_mvDashPreset'], preset]`.
+ *      `rail-ticks`), all wired with `activeFeatureExpr` (`hover || highlight`) width boosts.
  *    - `mv-geo-lines-arrows`: Technique #7 GPU `symbol-placement: 'line'` flow chevrons (`0 ms` JS/frame)
  *      with optional reduced-motion-aware animated flow pulse.
  * 4. **`mv-geo-edge-labels`** (`promoteId: '_mvKey'`, `maxzoom: 16`, `tolerance: 0.5`):
@@ -30,6 +35,14 @@
  *    - `mv-geo-points-circles`: GPU `circle` layer for lightweight `dot` and plain `circle` points.
  *    - `mv-geo-points-symbols`: GPU `symbol` layer for geometric shapes (`square`, `diamond`, `triangle`,
  *      `star`, `cross`, `hexagon`, `pin`, `ring`, `crosshair`) and letter-in-shape markers via {@link SpriteAtlas}.
+ *
+ * Key invariants:
+ * - **Technique #6 Overzoom Freeze (`maxzoom: 16`, `tolerance: 0.5`)**: stops MapLibre's geojson-vt
+ *   worker from exponentially re-tiling GeoJSON overlays at z17–z22 while keeping crisp GPU overzooming.
+ * - **Adversarial Finite-Geometry Sanitizer**: strips unknown geometry types, cyclic `GeometryCollection`
+ *   references (`WeakSet`), nesting depth `> 64`, DAG node explosions (`> 100,000`), and non-finite coords.
+ * - **`_mvOrigFeatureIndex` Preservation**: query-filtered GeoJSON slices stamped with `_mvOrigFeatureIndex`
+ *   preserve their original on-disk feature index in `_mvKey` and {@link GeoJsonFeatureRecord.featureIndex}.
  */
 
 import type {
@@ -564,10 +577,17 @@ function sanitizeGeometryInternal(
 /**
  * Strictly sanitize an untrusted GeoJSON geometry value without ever throwing.
  *
- * Rejects `null`/non-objects, unknown geometry types, cyclic `GeometryCollection`s
- * (`WeakSet` cycle detection), nesting depth `> 64`, `NaN`/`Infinity` coordinates,
- * out-of-range latitudes/longitudes, `< 2`-vertex lines, and degenerate `< 3`-vertex
- * polygon rings.
+ * @remarks
+ * Defends MapLibre's geojson-vt worker and {@link ProceduralHatchLayer} against
+ * malformed or adversarial vault files by:
+ * - Rejecting `null`, arrays, primitives, and unknown GeoJSON `type` discriminants.
+ * - Tracking active `GeometryCollection` ancestors in a `WeakSet` to break object cycles.
+ * - Enforcing a recursion depth ceiling (`MAX_GEOMETRY_DEPTH = 64`) and a shared
+ *   total-node traversal budget (`MAX_SANITIZE_NODES = 100_000`) against DAG bombs.
+ * - Rejecting `NaN`/`Infinity` coordinates and out-of-range positions (`lat` outside
+ *   `[-90, 90]`, `lng` outside `[-360, 360]`), `< 2`-vertex lines, and `< 3`-distinct-vertex
+ *   polygon rings (auto-closing valid rings per RFC 7946 §3.1.6 and silently dropping
+ *   invalid interior holes while preserving a valid outer ring).
  *
  * @param geometry Candidate GeoJSON geometry (may be malformed or adversarial).
  * @returns Sanitized finite `Geometry`, or `null` when unrenderable.
@@ -907,15 +927,27 @@ function isFovPolygonFeature(props: Record<string, unknown>): boolean {
 // GeoJsonGpuLayer
 // ============================================================================
 
+let nextGeoJsonGpuOwnerSeq = 0;
+
 /**
  * Unified 100% WebGL GPU rendering manager for all GeoJSON/GPX/KML vector layers,
  * procedural `fwidth()` hatches (+ `SpriteAtlas` `fill-pattern` fallback),
  * dashed/solid lines with GPU flow chevrons, Camera FOV wedges & range rings,
  * offline-safe cardinal edge-label pills, and geometric GeoJSON point markers.
+ *
+ * @remarks
+ * Registers all 5 `maxzoom: 16` GeoJSON sources and 22 layers on construction and
+ * subscribes to `engine.on('style.load')` so if WebGL hatch support flips after a
+ * style reload or context restore, the layer automatically rebuilds between
+ * {@link ProceduralHatchLayer} and `mv-geo-polys-pattern`. Every solid and dashed
+ * stroke sub-layer (all 10 dashed sub-layers across polygon outlines and lines)
+ * evaluates a shared `activeFeatureExpr` (`hover || highlight`) over GPU
+ * `feature-state` for zero-rebuild interactive feedback.
  */
 export class GeoJsonGpuLayer {
     private readonly engine: GeoJsonGpuEngineLike;
     private readonly spriteAtlas: SpriteAtlas;
+    private readonly spriteOwnerKey: string;
     private readonly proceduralHatchLayer: ProceduralHatchLayer;
     private readonly supportsHatchOverride?: boolean | (() => boolean);
     private labelTheme: SpriteTheme;
@@ -948,6 +980,7 @@ export class GeoJsonGpuLayer {
     ) {
         this.engine = engine;
         this.spriteAtlas = engine.getSpriteAtlas();
+        this.spriteOwnerKey = `mv-geojson-gpu:${++nextGeoJsonGpuOwnerSeq}`;
         this.proceduralHatchLayer =
             options.proceduralHatchLayer ??
             new ProceduralHatchLayer(
@@ -1006,7 +1039,16 @@ export class GeoJsonGpuLayer {
      * Synchronize the full set of simultaneous GeoJSON/GPX/KML layers onto the 5 batched
      * GPU sources and {@link ProceduralHatchLayer}, updating the `O(1)` feature lookup map.
      *
+     * @remarks
      * Respects each layer's `visible`, `zOrder`, `styleOverride`, `filePath`, and `layerId`.
+     * When features carry an integer `_mvOrigFeatureIndex` property (stamped by
+     * `MapContainer` when filtering a layer under an active query), that original index
+     * is preserved in both `_mvKey` (`${layerId}::${origIdx}::${subIdx}`) and
+     * {@link GeoJsonFeatureRecord.featureIndex} so popups, highlights, and vertex edits
+     * always address the true feature in the backing GeoJSON file. Active fallback pattern,
+     * label pill, and shape sprites are pinned in {@link SpriteAtlas.setActiveSprites} to
+     * prevent LRU eviction while visible; stale hover/highlight `feature-state` entries
+     * whose keys vanished are cleaned up automatically.
      *
      * @param layers Array of logical GeoJSON layer inputs to render.
      */
@@ -1158,6 +1200,12 @@ export class GeoJsonGpuLayer {
      * Technique #5 — Highlight or clear the hovered GeoJSON feature using GPU `feature-state`
      * (`{ hover: true }`) with zero GeoJSON rebuilds.
      *
+     * @remarks
+     * Mutates `feature-state` only on the specific GPU sources recorded in
+     * `featureLookup.get(key).sourceIds`, driving the shared `activeFeatureExpr`
+     * (`['any', ['feature-state', 'hover'], ['feature-state', 'highlight']]`) across
+     * fills, FOV wedges, points, solid lines/outlines, and all 10 dashed sub-layers.
+     *
      * @param key Promoted `_mvKey` of the hovered feature, or `null` to clear hover.
      */
     public setHoveredFeature(key: string | null): void {
@@ -1203,8 +1251,14 @@ export class GeoJsonGpuLayer {
      * MapLibre GPU `feature-state` (`{ highlight: true, hover: true }`),
      * clearing any previously highlighted features first.
      *
-     * Pass `layerId = null` to clear all active highlights. Omit `featureIndex`
-     * to highlight every feature in `layerId`.
+     * @remarks
+     * Matches `_mvKey` prefixes using the preserved original feature index
+     * (`${layerId}::${featureIndex}::`), so highlighting works accurately even when
+     * an active Map View query has filtered out earlier features in the same file.
+     * Drives `activeFeatureExpr` across solid and all 10 dashed sub-layers (5 polygon
+     * outline presets + 5 line presets) as well as fills, FOV wedges, and points.
+     * Pass `layerId = null` to clear all active highlights; omit `featureIndex` to
+     * highlight every feature in `layerId`.
      *
      * @param layerId Target logical GeoJSON layer ID, or `null` to clear highlights.
      * @param featureIndex Optional zero-based source feature index within `layerId`.
@@ -1273,6 +1327,12 @@ export class GeoJsonGpuLayer {
      * midpoint pill sprites, immediately re-rendering active pills and
      * refreshing `mv-geo-edge-labels`.
      *
+     * @remarks
+     * No-ops if disposed or if `theme` matches the active theme. When layers are
+     * mounted (`layerInputs.size > 0`), triggers `rebuildGpuState()` so all label
+     * pill sprites are regenerated under the new dark/light palette, uploaded to
+     * the live MapLibre style, and re-pinned via `SpriteAtlas.setActiveSprites`.
+     *
      * @param theme Target label pill theme (`'light'`, `'dark'`, or `'auto'`).
      */
     public setLabelTheme(theme: SpriteTheme): void {
@@ -1337,6 +1397,7 @@ export class GeoJsonGpuLayer {
 
         this.engine.off('style.load', this.onStyleLoadBound);
         this.proceduralHatchLayer.clear();
+        this.spriteAtlas.clearActiveSprites(this.spriteOwnerKey);
 
         // Remove all layers BEFORE removing sources (MapLibre GL requirement)
         for (const layerId of this.getAllRegisteredLayerIds()) {
@@ -2218,6 +2279,31 @@ export class GeoJsonGpuLayer {
         }
 
         // Push batched FeatureCollections to all 5 GPU sources
+        const activeSpriteIds = new Set<string>();
+        for (const f of polyFeatures) {
+            const patId: unknown = f.properties?._mvPatternId;
+            if (
+                f.properties?._mvUsePatternFallback === true &&
+                typeof patId === 'string' &&
+                patId.length > 0
+            ) {
+                activeSpriteIds.add(patId);
+            }
+        }
+        for (const f of edgeLabelFeatures) {
+            const lblId: unknown = f.properties?._mvLabelSpriteId;
+            if (typeof lblId === 'string' && lblId.length > 0) {
+                activeSpriteIds.add(lblId);
+            }
+        }
+        for (const f of pointFeatures) {
+            const shpId: unknown = f.properties?._mvShapeSpriteId;
+            if (typeof shpId === 'string' && shpId.length > 0) {
+                activeSpriteIds.add(shpId);
+            }
+        }
+        this.spriteAtlas.setActiveSprites(this.spriteOwnerKey, activeSpriteIds);
+
         this.engine.setGeoJsonData(GEOJSON_GPU_SOURCE_IDS.POLYS, {
             type: 'FeatureCollection',
             features: polyFeatures,

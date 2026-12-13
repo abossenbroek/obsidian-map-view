@@ -3,12 +3,29 @@
  *
  * Manages a bounded LRU pool of live MapLibre GL WebGL contexts across full-page
  * and embedded maps so notes with 10+ embedded `mapview` blocks never exhaust
- * browser or WKWebView WebGL context limits (typically 8-16 contexts/page).
+ * browser or WKWebView WebGL context limits (typically 8–16 contexts/page).
  *
- * Uses `IntersectionObserver` to lazily mount embedded maps as they approach
- * the viewport and evicts least-recently-used contexts (preferring off-screen
- * or hidden-tab maps first) by instructing each client to snapshot its canvas
- * to a lightweight `<img>` placeholder before releasing its WebGL context.
+ * @remarks
+ * Key behavioral invariants:
+ * - **Ref-Counted Per-Window `IntersectionObserver` Teardown**: creates at most one
+ *   `IntersectionObserver` per owning `Window` realm (`observersByWindow` `WeakMap`),
+ *   tracking observed elements via `observerRefCounts`. When the last client in a
+ *   popout window releases or detaches (`refCount === 0`), the observer is immediately
+ *   `disconnect()`ed and removed from `activeObservers`, `observerRefCounts`, and
+ *   `observersByWindow`, preventing detached Obsidian popout `Window` memory leaks.
+ * - **Priority-Ordered LRU Eviction**: when at capacity (`6` desktop / `4` mobile by
+ *   default), evicts the oldest off-screen or hidden-tab client first, then the oldest
+ *   embedded client, and only lastly a visible full-page map—snapshotting the canvas
+ *   to a static `<img>` placeholder (`captureSnapshot: true`) before releasing WebGL.
+ * - **WebGL Context Loss/Restore Slot Accounting**: {@link WebGLContextPool.notifyContextLost}
+ *   frees the active pool slot without invoking `evictWebGL()` (avoiding GPU readback
+ *   on a dead context) while keeping registration intact, and
+ *   {@link WebGLContextPool.notifyContextRestored} reclaims an active slot (evicting
+ *   LRU victims if full) without calling `mountWebGL()` because the canvas context
+ *   was restored in place.
+ * - **Failed-Mount Slot Guard**: if `client.mountWebGL()` fails to leave
+ *   `client.isWebGLActive() === true`, `acquire()` and `touch()` immediately evict
+ *   the failed ID from `activeOrder` so pool capacity is never stranded.
  */
 
 import { Platform } from 'obsidian';
@@ -212,10 +229,17 @@ export class WebGLContextPool {
     }
 
     /**
-     * Registers an embedded client with `IntersectionObserver` so it mounts
-     * lazily once it scrolls near the viewport. Falls back to immediate
-     * {@link acquire} when `IntersectionObserver` is unavailable, no element
-     * exists, or observing a popout-window element throws.
+     * Registers an embedded client with a ref-counted, per-window `IntersectionObserver`
+     * so it mounts lazily once it scrolls near the viewport.
+     *
+     * @remarks
+     * Resolves the container's owning `Window` (`el.ownerDocument?.defaultView`) so
+     * Obsidian popout windows get their own realm-local observer whose ref-count is
+     * incremented on `observe(el)` and torn down via `disconnect()` as soon as the
+     * last client in that window unregisters (preventing popout `Window` leaks).
+     * Proactively evicts off-screen embeds when pool utilization exceeds 50%. Falls
+     * back to immediate {@link acquire} when `IntersectionObserver` is unavailable,
+     * no container exists, or observing a detached realm throws.
      *
      * @param client Pool client representing an embedded map basemap or engine.
      */
@@ -391,8 +415,53 @@ export class WebGLContextPool {
     }
 
     /**
-     * Releases `clientId` completely from the pool and stops observing its DOM
-     * container (invoked from `VectorBasemapLayer.onRemove()` or `MapEngine.destroy()`).
+     * Notifies the pool that the browser fired `webglcontextlost` on `clientId`.
+     *
+     * @remarks
+     * Removes `clientId` from `activeOrder` to free its pool slot cleanly WITHOUT
+     * calling `client.evictWebGL()` (which would attempt a canvas readback on a lost
+     * context) and WITHOUT removing its `entries` registration or `IntersectionObserver`
+     * tracking, so a subsequent {@link notifyContextRestored} can reclaim a slot cleanly.
+     *
+     * @param clientId Identifier of the client whose WebGL context was lost.
+     */
+    notifyContextLost(clientId: string): void {
+        if (!this.entries.has(clientId)) return;
+        this.activeOrder = this.activeOrder.filter((id) => id !== clientId);
+    }
+
+    /**
+     * Notifies the pool that the browser fired `webglcontextrestored` on `clientId`.
+     *
+     * @remarks
+     * Re-adds `clientId` as most-recently-used in `activeOrder` (evicting LRU victims
+     * via `pickEvictionCandidate` if the pool reached capacity while the context was
+     * lost) WITHOUT invoking `client.mountWebGL()`, because the browser restored the
+     * existing canvas WebGL context in place.
+     *
+     * @param clientId Identifier of the client whose WebGL context was restored.
+     */
+    notifyContextRestored(clientId: string): void {
+        if (!this.entries.has(clientId)) return;
+        if (this.activeOrder.includes(clientId)) {
+            this.promote(clientId);
+            return;
+        }
+        while (this.activeOrder.length >= this.maxActiveContexts) {
+            const victimId = this.pickEvictionCandidate(clientId);
+            if (!victimId) {
+                break;
+            }
+            this.evictById(victimId, true);
+        }
+        this.activeOrder.push(clientId);
+    }
+
+    /**
+     * Releases `clientId` completely from the pool, removes its active slot, and
+     * decrements the owning window's `IntersectionObserver` ref-count (disconnecting
+     * and deleting the observer immediately when the last client in that `Window`
+     * unregisters so closed popout realms are garbage-collected).
      *
      * @param clientId Client identifier being torn down.
      */

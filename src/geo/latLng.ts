@@ -1,18 +1,24 @@
 /**
  * @module geo/latLng
+ *
  * Zero-dependency WGS84 geographic coordinate, bounding-box, and Web Mercator
  * zoom-bridge primitives used across Map View's Pure-WebGL architecture.
  *
- * Key invariants:
- * - {@link GeoLatLng.distanceTo} uses the exact Haversine formula on WGS84 mean
- *   radius (`6,371,000` m), matching Leaflet's `CRS.Earth.distance` and clamping
- *   the radicand to `[0, 1]` so antipodal pairs never produce `NaN`.
- * - {@link canonicalZoomToMapLibre} / {@link mapLibreZoomToCanonical} preserve
- *   the 1-zoom-level offset between canonical 256 px tile zoom (persisted in
- *   saved `mapview` code blocks and URLs) and MapLibre GL's 512 px tile zoom.
- * - {@link GeoLatLng} and {@link GeoLatLngBounds} guard against non-finite
- *   coordinates (`NaN`, `±Infinity`) so malformed inputs never poison bounds or
- *   comparisons.
+ * @remarks
+ * Key behavioral invariants:
+ * - **Canonical 256 px ↔ MapLibre 512 px Zoom Bridge**: {@link canonicalZoomToMapLibre}
+ *   (`Math.max(0, canonicalZoom - 1)`) and {@link mapLibreZoomToCanonical} (`glZoom + 1`)
+ *   translate between Map View's persisted 256 px tile zoom (used in saved `mapview` code
+ *   blocks, presets, settings, and deep links) and MapLibre GL's 512 px tile zoom, where
+ *   every zoom level shows twice the linear extent of a 256 px tile. Clamping at `0`
+ *   prevents invalid negative MapLibre zoom values.
+ * - **Antipode-Safe Haversine Distance**: {@link GeoLatLng.distanceTo} computes great-circle
+ *   surface distance on the WGS84 mean spherical radius (`EARTH_MEAN_RADIUS_METERS = 6_371_000` m,
+ *   matching Leaflet's `CRS.Earth.R`) and clamps the Haversine radicand `a` to `[0, 1]` before
+ *   `Math.sqrt(1 - a)` so floating-point overshoot on antipodal points never yields `NaN`.
+ * - **Non-Finite Poisoning Guards**: {@link GeoLatLng}, {@link GeoLatLngBounds},
+ *   {@link clampLat}, and {@link normalizeLng} reject or isolate `NaN` and `±Infinity` so
+ *   malformed frontmatter or GeoJSON coordinates never poison bounds or equality checks.
  */
 
 /** WGS84 mean Earth radius in meters (matches Leaflet `CRS.Earth.R`). */
@@ -221,7 +227,13 @@ export function normalizeLng(lng: number): number {
 /**
  * Convert a canonical 256 px tile zoom level (used in saved `mapview` blocks,
  * settings, and URLs) into the equivalent MapLibre GL 512 px zoom level.
- * Clamped at `0` because MapLibre zoom levels cannot be negative.
+ *
+ * @remarks
+ * Because MapLibre GL's tile grid uses 512 px tiles while persisted Map View
+ * zoom values follow the 256 px slippy-map convention, MapLibre zoom is always
+ * `canonicalZoom - 1` for identical ground scale. Clamped at `0` because
+ * MapLibre GL zoom levels cannot be negative.
+ *
  * @param canonicalZoom Canonical 256 px tile zoom level.
  * @returns Equivalent MapLibre GL 512 px zoom level (`Math.max(0, canonicalZoom - 1)`).
  */
@@ -305,6 +317,12 @@ export class GeoLatLng implements LatLngLike {
     /**
      * Compute the great-circle surface distance in meters between this coordinate
      * and `other` using the Haversine formula on WGS84 mean radius (`6,371,000` m).
+     *
+     * @remarks
+     * Matches Leaflet's `CRS.Earth.distance` constant (`EARTH_MEAN_RADIUS_METERS = 6_371_000`)
+     * and clamps the intermediate Haversine term `a` to `[0, 1]` before `Math.sqrt(1 - a)`
+     * so IEEE-754 rounding overshoot on exact antipodal pairs never produces `NaN`.
+     *
      * @param other Target coordinate.
      * @returns Distance in meters, or `NaN` if either coordinate is non-finite.
      */

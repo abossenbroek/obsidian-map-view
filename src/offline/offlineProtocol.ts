@@ -5,6 +5,25 @@
  * raster tile serving, write-through caching via `Obsidian.requestUrl` (with
  * `fetch()` fallback in non-Obsidian browser contexts), strict zero-leak
  * `offlineOnly` firewalling, and abortable concurrent region downloading.
+ *
+ * @remarks
+ * Key behavioral invariants:
+ * - **Strict Zero-Leak `offlineOnly` Firewall**: when `config.offlineOnly === true`,
+ *   {@link OfflineProtocolManager.handleRequest} serves cached tiles from
+ *   {@link OfflineTileStore} and returns a fresh 70-byte 1×1 transparent PNG
+ *   ({@link getTransparent1x1PngBuffer}) on cache miss with ZERO outbound network
+ *   requests; {@link downloadRegion} hard-throws immediately if `offlineOnly` is set.
+ * - **CORS-Free `Obsidian.requestUrl` Tile Hydration**: online fetches default to
+ *   Obsidian's native `requestUrl({ url, headers, throw: false })` so cross-origin
+ *   tile servers never fail browser CORS checks, falling back to `fetch()` outside
+ *   Obsidian. When `cacheAllTiles` is enabled on HTTP `200`, the buffer is cloned
+ *   before fire-and-forget persistence because MapLibre transfers the returned
+ *   `ArrayBuffer` to its Web Worker.
+ * - **API-Key Redaction (`redactUrlQuery`)**: all upstream HTTP error messages
+ *   strip query strings (`?[REDACTED]`) so tile-provider API keys never leak to logs.
+ * - **Ref-Counted Protocol Lifecycle**: {@link OfflineProtocolManager.acquire} /
+ *   {@link OfflineProtocolManager.release} register `maplibregl.addProtocol('mv-offline', ...)`
+ *   on `0 -> 1` and remove it on `1 -> 0` so multiple open map panes share one handler cleanly.
  */
 
 import maplibregl from 'maplibre-gl';
@@ -566,12 +585,23 @@ export class OfflineProtocolManager {
     }
 
     /**
-     * Handles an incoming MapLibre `mv-offline://<sourceKey>/<z>/<x>/<y>` request:
-     * 1. Returns cached `ArrayBuffer` immediately from {@link OfflineTileStore} (zero network).
-     * 2. If `offlineOnly` is `true`, returns a 1x1 transparent PNG with zero network traffic.
-     * 3. Otherwise fetches via `Obsidian.requestUrl` (or `fetch()` fallback) and,
-     *    when `cacheAllTiles` is `true` and HTTP status is `200`, asynchronously
-     *    persists a cloned copy into {@link OfflineTileStore} without blocking return.
+     * Handles an incoming MapLibre `mv-offline://<sourceKey>/<z>/<x>/<y>` request.
+     *
+     * @remarks
+     * Resolution pipeline (checking `abortController.signal` at every async boundary):
+     * 1. Parses and strictly validates `<sourceKey>/<z>/<x>/<y>` (rejecting path traversal
+     *    or non-integer coordinates) and looks up the registered source config.
+     * 2. Computes the subdomain-invariant canonical key ({@link getCanonicalTileKey}) and
+     *    serves cached bytes directly from {@link OfflineTileStore} (including legacy
+     *    `leaflet.offline` read-through migration) with zero network traffic.
+     * 3. **Zero-Leak `offlineOnly` Firewall**: if `config.offlineOnly === true` and the
+     *    tile is uncached, immediately returns a fresh 70-byte 1×1 transparent PNG
+     *    (`getTransparent1x1PngBuffer()`, cloned so worker transfer never detaches the
+     *    module template) without touching the network.
+     * 4. Otherwise fetches via CORS-free `Obsidian.requestUrl` (or `fetch()` fallback).
+     *    Non-2xx responses throw with query strings stripped via `redactUrlQuery()`.
+     *    On HTTP `200` with `cacheAllTiles === true`, clones the `ArrayBuffer` before
+     *    asynchronously persisting it (MapLibre transfers the returned buffer to its worker).
      *
      * @param params MapLibre `RequestParameters` carrying the `mv-offline://` URL.
      * @param abortController Abort controller cancelled by MapLibre if the tile is evicted.

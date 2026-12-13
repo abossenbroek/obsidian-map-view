@@ -463,7 +463,7 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
         resolveOpenCreateMap();
         await expect(inFlightOpen).resolves.toBeUndefined();
         expect(registerToLocationUpdatesMock).not.toHaveBeenCalled();
-        expect(container.display.popupDiv).toBeUndefined();
+        expect(container.display.popupDiv).toBeNull();
     });
 
     it('handles WebGL context eviction & restore safely before onClose()', async () => {
@@ -560,7 +560,7 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
                 'highLevelSetViewStateAsync',
             ).mockImplementation(
                 () =>
-                    new Promise<any>((resolve) => {
+                    new Promise<null>((resolve) => {
                         resolveSetState = () => resolve(null);
                     }),
             );
@@ -592,7 +592,7 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
                 'highLevelSetViewStateAsync',
             ).mockImplementation(
                 () =>
-                    new Promise<any>((resolve) => {
+                    new Promise<null>((resolve) => {
                         resolveExternalSetState = () => resolve(null);
                     }),
             );

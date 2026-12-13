@@ -22,7 +22,24 @@ import vm from 'node:vm';
 import ts from 'typescript';
 
 interface ManifestJson {
-    isDesktopOnly?: unknown;
+    isDesktopOnly?: boolean;
+}
+
+/**
+ * Runtime type guard verifying that a parsed JSON value matches {@link ManifestJson}.
+ * @param value Unknown value returned by `JSON.parse`.
+ * @returns `true` if `value` is a plain JSON object with an optional boolean `isDesktopOnly` field.
+ */
+function isManifestJson(value: unknown): value is ManifestJson {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+        return false;
+    }
+    const record = value as Record<string, unknown>;
+    return (
+        !('isDesktopOnly' in record) ||
+        record.isDesktopOnly === undefined ||
+        typeof record.isDesktopOnly === 'boolean'
+    );
 }
 
 interface AstScanResult {
@@ -66,12 +83,24 @@ const NODE_BUILTINS = new Set<string>([
  */
 function checkManifest(): string[] {
     const errors: string[] = [];
-    const manifest = JSON.parse(
-        fs.readFileSync(MANIFEST_PATH, 'utf8'),
-    ) as ManifestJson;
-    if (manifest?.isDesktopOnly !== false) {
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8')) as unknown;
+    } catch (err) {
         errors.push(
-            `manifest.json must have isDesktopOnly === false (got ${JSON.stringify(manifest?.isDesktopOnly)})`,
+            `manifest.json could not be parsed as JSON: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return errors;
+    }
+    if (!isManifestJson(parsed)) {
+        errors.push(
+            'manifest.json must be a JSON object with a boolean isDesktopOnly field',
+        );
+        return errors;
+    }
+    if (parsed.isDesktopOnly !== false) {
+        errors.push(
+            `manifest.json must have isDesktopOnly === false (got ${JSON.stringify(parsed.isDesktopOnly)})`,
         );
     }
     return errors;
