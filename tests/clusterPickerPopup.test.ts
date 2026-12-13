@@ -1,4 +1,3 @@
-import * as leaflet from 'leaflet';
 import { flushSync, mount, unmount } from 'svelte';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -9,15 +8,17 @@ function makePickerItem(
     id: string,
     title: string,
     iconHtml?: string,
+    iconDataUrl?: string | null,
 ): ClusterPickerItem {
     return {
         id,
+        markerId: id,
         title,
         subtitle: `Sub ${id}`,
         tags: [`#tag-${id}`],
         iconHtml,
+        iconDataUrl,
         color: '#2563eb',
-        marker: leaflet.marker([0, 0]),
         geoLayer: {} as ClusterPickerItem['geoLayer'],
     };
 }
@@ -243,6 +244,55 @@ describe('ClusterPickerPopup security (mXSS allowlist) and accessibility', () =>
             );
             expect(onSelect).toHaveBeenCalledTimes(1);
             expect(onSelect.mock.calls[0][0].id).toBe('pin-1');
+        } finally {
+            void unmount(comp);
+            host.remove();
+        }
+    });
+
+    it('renders valid PNG iconDataUrl via <img> and rejects non-PNG/hostile iconDataUrl prefixes', () => {
+        const validPng =
+            'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+        const items = [
+            makePickerItem('png-ok', 'Valid PNG', undefined, validPng),
+            makePickerItem(
+                'svg-bad',
+                'Blocked SVG Data URL',
+                undefined,
+                'data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+',
+            ),
+            makePickerItem(
+                'js-bad',
+                'Blocked JS URI',
+                undefined,
+                'javascript:alert(1)',
+            ),
+            makePickerItem(
+                'https-bad',
+                'Blocked Remote URL',
+                undefined,
+                'https://evil.example/pin.png',
+            ),
+        ];
+
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const comp = mount(ClusterPickerPopup, {
+            target: host,
+            props: { items, onSelect: vi.fn(), onClose: vi.fn() },
+        });
+        flushSync();
+
+        try {
+            const imgs = host.querySelectorAll('.mv-cluster-picker-icon-img');
+            expect(imgs).toHaveLength(1);
+            expect(imgs[0].getAttribute('src')).toBe(validPng);
+            expect(imgs[0].getAttribute('alt')).toBe('');
+
+            // All 3 hostile URLs fell back safely to color swatches (zero extra <img> elements)
+            expect(host.querySelectorAll('img')).toHaveLength(1);
+            const swatches = host.querySelectorAll('.mv-cluster-picker-swatch');
+            expect(swatches).toHaveLength(3);
         } finally {
             void unmount(comp);
             host.remove();

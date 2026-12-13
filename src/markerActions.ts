@@ -4,10 +4,10 @@
  * inline markers inside vault notes.
  */
 
-import * as leaflet from 'leaflet';
 import { App, TFile } from 'obsidian';
 
 import { type FileMarker } from 'src/fileMarker';
+import type { LatLngLike } from 'src/geo/latLng';
 import type MapViewPlugin from 'src/main';
 import { type PluginSettings } from 'src/settings';
 import { SvelteModal } from 'src/svelte';
@@ -77,7 +77,7 @@ export async function renameMarker(
  * @returns A promise that resolves once the creation dialog has been opened (the note write runs asynchronously on confirmation).
  */
 export async function createMarkerInFile(
-    location: leaflet.LatLng,
+    location: LatLngLike,
     file: TFile,
     heading: string | null,
     tags: string[],

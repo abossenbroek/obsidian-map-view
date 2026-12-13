@@ -11,11 +11,23 @@ import {
     type ProtomapsFlavor,
 } from '../src/settings';
 import {
+    BASEMAP_BACKGROUND_LAYER_ID,
+    BASEMAP_HYBRID_LAYER_PREFIX,
+    BASEMAP_HYBRID_PMTILES_SOURCE_ID,
+    BASEMAP_LAYER_PREFIX,
+    BASEMAP_PMTILES_SOURCE_ID,
+    BASEMAP_RASTER_LAYER_ID,
+    BASEMAP_RASTER_SOURCE_ID,
     buildHybridRasterVectorStyle,
+    buildPersistentBasemapBundle,
     buildProtomapsOfflineStyle,
     clearRemoteStyleCache,
     createOfflineTransformRequest,
+    createPersistentRootStyle,
     loadRemoteVectorStyle,
+    OVERLAY_ANCHOR_LAYER_ID,
+    redactUrlQuery,
+    resolvePersistentBasemapBundle,
     resolveProtomapsFlavor,
     resolveTileSourceAttribution,
 } from '../src/vector/vectorStyleBuilder';
@@ -335,5 +347,518 @@ describe('5-Style Basemap Presets & Idempotent Migration', () => {
         expect(second.changed).toBe(false);
         expect(second.addedPresets).toBe(0);
         expect(settings.mapSources).toHaveLength(countAfterDelete);
+    });
+});
+
+describe('createPersistentRootStyle & buildPersistentBasemapBundle (Unified v7 Basemaps)', () => {
+    beforeEach(() => {
+        clearRemoteStyleCache();
+    });
+
+    it('creates a minimal persistent root style with mv-base-bg and invisible mv-overlay-anchor', () => {
+        const lightRoot = createPersistentRootStyle(false);
+        const darkRoot = createPersistentRootStyle(true);
+
+        expect(lightRoot.version).toBe(8);
+        expect(lightRoot.sources).toEqual({});
+        expect(lightRoot.layers.map((l) => l.id)).toEqual([
+            BASEMAP_BACKGROUND_LAYER_ID,
+            OVERLAY_ANCHOR_LAYER_ID,
+        ]);
+        expect(lightRoot.layers[0].type).toBe('background');
+        expect(lightRoot.layers[1].type).toBe('background');
+        expect(
+            (lightRoot.layers[1].paint as Record<string, unknown>)[
+                'background-opacity'
+            ],
+        ).toBe(0);
+        expect(
+            (lightRoot.layers[0].paint as Record<string, unknown>)[
+                'background-color'
+            ],
+        ).not.toBe(
+            (darkRoot.layers[0].paint as Record<string, unknown>)[
+                'background-color'
+            ],
+        );
+    });
+
+    it('permits mv-offline:// through createOfflineTransformRequest(true)', () => {
+        const transform = createOfflineTransformRequest(true);
+        const url = 'mv-offline://tile.openstreetmap.org-deadbeef/12/2103/1346';
+        expect(transform(url, 'Tile' as ResourceType)).toEqual({ url });
+    });
+
+    it('builds persistent-swap bundles for Satellite (CD:NGI / ESRI) and OSM/OpenTopoMap rasters with tileSize=256 and WebGL dark dimming', () => {
+        const cdngiSat = {
+            name: 'CD:NGI 50cm Aerial',
+            type: 'raster' as const,
+            styleCategory: 'satellite' as const,
+            urlLight:
+                'https://aerial.openstreetmap.org.za/ngi-aerial/{z}/{x}/{y}.jpg',
+            maxZoom: 18,
+        };
+
+        const satDay = buildPersistentBasemapBundle(cdngiSat, false, {
+            useOfflineProtocol: true,
+            offlineSourceKey: 'cdngi-za',
+        });
+        expect(satDay.mode).toBe('persistent-swap');
+        expect(satDay.isHybrid).toBe(false);
+        expect(satDay.attribution).toContain('CD:NGI');
+        expect(satDay.maxZoom).toBe(18);
+        const satSrc = satDay.sources[BASEMAP_RASTER_SOURCE_ID] as {
+            type: string;
+            tileSize: number;
+            tiles: string[];
+        };
+        expect(satSrc.type).toBe('raster');
+        expect(satSrc.tileSize).toBe(256);
+        expect(satSrc.tiles).toEqual(['mv-offline://cdngi-za/{z}/{x}/{y}']);
+        expect(satDay.layers).toHaveLength(1);
+        expect(satDay.layers[0].id).toBe(BASEMAP_RASTER_LAYER_ID);
+        expect(
+            (satDay.layers[0].paint as Record<string, unknown>)[
+                'raster-brightness-max'
+            ],
+        ).toBeUndefined();
+
+        // Dark mode uses subtle WebGL raster-brightness-max dimming without CSS inversion
+        const satDark = buildPersistentBasemapBundle(cdngiSat, true, {
+            rasterOpacity: 0.95,
+        });
+        expect(
+            (satDark.layers[0].paint as Record<string, unknown>)[
+                'raster-opacity'
+            ],
+        ).toBe(0.95);
+        expect(
+            (satDark.layers[0].paint as Record<string, unknown>)[
+                'raster-brightness-max'
+            ],
+        ).toBe(0.9);
+
+        // OSM raster expands {s} subdomains and applies stronger dark dimming when no urlDark
+        const osmSource = {
+            name: 'OpenStreetMap',
+            type: 'raster' as const,
+            styleCategory: 'light' as const,
+            urlLight: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+            maxZoom: 19,
+        };
+        const osmDark = buildPersistentBasemapBundle(osmSource, true);
+        expect(osmDark.mode).toBe('persistent-swap');
+        const osmSrc = osmDark.sources[BASEMAP_RASTER_SOURCE_ID] as {
+            tileSize: number;
+            tiles: string[];
+        };
+        expect(osmSrc.tileSize).toBe(256);
+        expect(osmSrc.tiles).toHaveLength(3);
+        expect(
+            (osmDark.layers[0].paint as Record<string, unknown>)[
+                'raster-brightness-max'
+            ],
+        ).toBe(0.78);
+    });
+
+    it('builds persistent-swap PMTiles vector bundle with all layers prefixed mv-base- and remapped source', () => {
+        const pmSource = {
+            name: 'Highveld Offline PMTiles',
+            type: 'pmtiles' as const,
+            urlLight: 'opfs://highveld.pmtiles',
+            vectorFlavor: 'light' as const,
+            offlineOnly: true,
+            maxZoom: 15,
+        };
+
+        const bundle = buildPersistentBasemapBundle(pmSource, true, {
+            pmtilesUrl: 'pmtiles://opfs://highveld.pmtiles',
+            glyphsProtocolTemplate:
+                'mv-asset://fonts/r7/{fontstack}/{range}.pbf',
+        });
+
+        expect(bundle.mode).toBe('persistent-swap');
+        expect(bundle.isHybrid).toBe(false);
+        expect(bundle.offlineOnly).toBe(true);
+        expect(bundle.glyphs).toBe(
+            'mv-asset://fonts/r7/{fontstack}/{range}.pbf',
+        );
+        expect(bundle.sources[BASEMAP_PMTILES_SOURCE_ID]).toBeDefined();
+        expect(bundle.layers.length).toBeGreaterThan(20);
+        for (const layer of bundle.layers) {
+            expect(layer.id.startsWith(BASEMAP_LAYER_PREFIX)).toBe(true);
+            if ('source' in layer && layer.source) {
+                expect(layer.source).toBe(BASEMAP_PMTILES_SOURCE_ID);
+            }
+        }
+    });
+
+    it('builds Hybrid Satellite + Vector overlay bundle (both PMTiles offline hybrid and remote FOSS hybrid) with controllable opacity', async () => {
+        // 1. Offline Hybrid Satellite (mv-offline://) + PMTiles roads/boundaries/labels
+        const hybridSource = {
+            name: 'Satellite + Offline PMTiles Labels',
+            type: 'hybrid' as const,
+            styleCategory: 'satellite' as const,
+            urlLight:
+                'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+            offlineOnly: true,
+            maxZoom: 19,
+        };
+
+        const pmHybrid = buildPersistentBasemapBundle(hybridSource, false, {
+            useOfflineProtocol: true,
+            offlineSourceKey: 'esri-sat',
+            pmtilesUrl: 'pmtiles://opfs://highveld.pmtiles',
+            hybridOverlayOpacity: 0.65,
+        });
+
+        expect(pmHybrid.mode).toBe('persistent-swap');
+        expect(pmHybrid.isHybrid).toBe(true);
+        expect(pmHybrid.sources[BASEMAP_RASTER_SOURCE_ID]).toBeDefined();
+        expect(
+            pmHybrid.sources[BASEMAP_HYBRID_PMTILES_SOURCE_ID],
+        ).toBeDefined();
+        expect(pmHybrid.layers[0].id).toBe(BASEMAP_RASTER_LAYER_ID);
+
+        const overlayLayers = pmHybrid.layers.slice(1);
+        expect(overlayLayers.length).toBeGreaterThan(5);
+        const overlayIds = overlayLayers.map((l) => l.id);
+        expect(overlayIds.some((id) => id.includes('boundaries'))).toBe(true);
+        expect(overlayIds.some((id) => id.includes('roads'))).toBe(true);
+        expect(overlayIds.some((id) => id.includes('places'))).toBe(true);
+        for (const layer of overlayLayers) {
+            expect(layer.id.startsWith(BASEMAP_HYBRID_LAYER_PREFIX)).toBe(true);
+            expect(layer.type === 'line' || layer.type === 'symbol').toBe(true);
+            const paint = (layer.paint ?? {}) as Record<string, unknown>;
+            if (layer.type === 'line') {
+                expect(paint['line-opacity']).toBeDefined();
+            } else if (layer.type === 'symbol') {
+                expect(paint['text-opacity']).toBeDefined();
+            }
+        }
+
+        // 2. Async remote FOSS hybrid hydration via resolvePersistentBasemapBundle
+        const requester = vi.fn().mockResolvedValue({
+            status: 200,
+            text: '',
+            json: {
+                version: 8,
+                glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
+                sources: {
+                    openmaptiles: {
+                        type: 'vector',
+                        url: 'https://tiles.openfreemap.org/planet',
+                    },
+                },
+                layers: [
+                    { id: 'background', type: 'background' },
+                    { id: 'landuse', type: 'fill', source: 'openmaptiles' },
+                    {
+                        id: 'contour_major',
+                        type: 'line',
+                        source: 'openmaptiles',
+                        paint: { 'line-opacity': 0.5 },
+                    },
+                    {
+                        id: 'place_village',
+                        type: 'symbol',
+                        source: 'openmaptiles',
+                    },
+                ],
+            },
+        });
+
+        const esriPreset = {
+            name: 'Satellite Imagery (Esri + FOSS Labels)',
+            type: 'raster' as const,
+            styleCategory: 'satellite' as const,
+            urlLight:
+                'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+            hybridLabelStyleUrl: 'https://tiles.openfreemap.org/styles/bright',
+            maxZoom: 19,
+        };
+
+        const hydrated = await resolvePersistentBasemapBundle(
+            esriPreset,
+            false,
+            {
+                hybridOverlayOpacity: 0.5,
+                requester,
+            },
+        );
+        expect(hydrated.mode).toBe('persistent-swap');
+        expect(hydrated.isHybrid).toBe(true);
+        expect(hydrated.glyphs).toBe(
+            'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
+        );
+        expect(hydrated.layers.map((l) => l.id)).toEqual([
+            BASEMAP_RASTER_LAYER_ID,
+            `${BASEMAP_HYBRID_LAYER_PREFIX}contour_major`,
+            `${BASEMAP_HYBRID_LAYER_PREFIX}place_village`,
+        ]);
+        // Existing numeric opacity 0.5 * hybridOverlayOpacity 0.5 = 0.25
+        expect(
+            (hydrated.layers[1].paint as Record<string, unknown>)[
+                'line-opacity'
+            ],
+        ).toBeCloseTo(0.25, 5);
+        expect(
+            (hydrated.layers[2].paint as Record<string, unknown>)[
+                'text-opacity'
+            ],
+        ).toBe(0.5);
+    });
+
+    it('returns full-style mode for remote vector-style sources and enforces strict offlineOnly blocking', () => {
+        const openFreeMap = {
+            name: 'OpenFreeMap Bright',
+            type: 'vector-style' as const,
+            styleCategory: 'light' as const,
+            urlLight: 'https://tiles.openfreemap.org/styles/bright',
+            urlDark: 'https://tiles.openfreemap.org/styles/dark',
+            maxZoom: 19,
+        };
+
+        const onlineDark = buildPersistentBasemapBundle(openFreeMap, true);
+        expect(onlineDark.mode).toBe('full-style');
+        expect(onlineDark.remoteStyleUrl).toBe(
+            'https://tiles.openfreemap.org/styles/dark',
+        );
+        expect(onlineDark.layers).toEqual([]);
+        expect(onlineDark.sources).toEqual({});
+
+        // Remote vector-style MUST hard-throw under offlineOnly
+        expect(() =>
+            buildPersistentBasemapBundle(openFreeMap, false, {
+                offlineOnly: true,
+            }),
+        ).toThrow(/Offline Guard.*Blocked remote vector style/i);
+
+        // Remote PMTiles MUST hard-throw under offlineOnly
+        expect(() =>
+            buildPersistentBasemapBundle(
+                {
+                    name: 'Remote PMTiles',
+                    type: 'pmtiles',
+                    urlLight: 'https://build.protomaps.com/planet.pmtiles',
+                    offlineOnly: true,
+                },
+                false,
+            ),
+        ).toThrow(/Offline Guard.*Blocked remote PMTiles/i);
+
+        // Unproxied remote raster MUST hard-throw under offlineOnly
+        expect(() =>
+            buildPersistentBasemapBundle(
+                {
+                    name: 'Remote OSM',
+                    type: 'raster',
+                    urlLight: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                    offlineOnly: true,
+                },
+                false,
+            ),
+        ).toThrow(/Offline Guard.*Blocked remote raster/i);
+
+        // Cached mv-offline:// raster with remote hybridLabelStyleUrl strips remote labels cleanly when offlineOnly=true
+        const offlineCachedHybrid = buildPersistentBasemapBundle(
+            {
+                name: 'Cached Satellite',
+                type: 'raster',
+                styleCategory: 'satellite',
+                urlLight:
+                    'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+                hybridLabelStyleUrl:
+                    'https://tiles.openfreemap.org/styles/bright',
+                offlineOnly: true,
+            },
+            false,
+            { useOfflineProtocol: true, offlineSourceKey: 'cached-sat' },
+        );
+        expect(offlineCachedHybrid.mode).toBe('persistent-swap');
+        expect(offlineCachedHybrid.isHybrid).toBe(false);
+        expect(offlineCachedHybrid.remoteStyleUrl).toBeUndefined();
+    });
+
+    it('redacts query params and fragments from all error messages so API keys never leak (P2-3)', async () => {
+        expect(
+            redactUrlQuery(
+                'https://api.maptiler.com/maps/outdoor/style.json?key=SUPER_SECRET_KEY#top',
+            ),
+        ).toBe('https://api.maptiler.com/maps/outdoor/style.json?[redacted]');
+        expect(
+            redactUrlQuery('https://example.test/style.json#access_token=TOK'),
+        ).toBe('https://example.test/style.json');
+        expect(redactUrlQuery('https://example.test/plain.json')).toBe(
+            'https://example.test/plain.json',
+        );
+
+        const secretUrl =
+            'https://api.maptiler.com/maps/outdoor/style.json?key=SECRET_API_KEY_123';
+
+        // 1. Offline transformRequest redacts query
+        const transform = createOfflineTransformRequest(true);
+        try {
+            transform(secretUrl, 'Style' as ResourceType);
+            expect.unreachable('should have thrown');
+        } catch (err) {
+            const msg = (err as Error).message;
+            expect(msg).not.toContain('SECRET_API_KEY_123');
+            expect(msg).toContain('?[redacted]');
+        }
+
+        // 2. loadRemoteVectorStyle HTTP error, invalid JSON, and malformed v8 style all redact query
+        const errRequester = vi
+            .fn()
+            .mockResolvedValueOnce({ status: 403, text: 'Forbidden' })
+            .mockResolvedValueOnce({ status: 200, text: '<html>nope</html>' })
+            .mockResolvedValueOnce({
+                status: 200,
+                text: '{}',
+                json: { version: 7 },
+            });
+
+        for (let i = 0; i < 3; i++) {
+            await expect(
+                loadRemoteVectorStyle(secretUrl, errRequester, false),
+            ).rejects.toSatisfy((err: Error) => {
+                return (
+                    !err.message.includes('SECRET_API_KEY_123') &&
+                    err.message.includes('?[redacted]')
+                );
+            });
+        }
+
+        // 3. Offline bundle builders redact query in blocked URL errors (raster, vector-style, pmtiles, hybrid)
+        for (const fn of [
+            () =>
+                buildPersistentBasemapBundle(
+                    {
+                        name: 'Raster',
+                        type: 'raster',
+                        urlLight:
+                            'https://tiles.example.test/{z}/{x}/{y}.png?access_token=TOK_RASTER',
+                        offlineOnly: true,
+                    },
+                    false,
+                ),
+            () =>
+                buildPersistentBasemapBundle(
+                    {
+                        name: 'Vector',
+                        type: 'vector-style',
+                        urlLight:
+                            'https://tiles.example.test/style.json?key=TOK_VEC',
+                        offlineOnly: true,
+                    },
+                    false,
+                ),
+            () =>
+                buildPersistentBasemapBundle(
+                    {
+                        name: 'PMTiles',
+                        type: 'pmtiles',
+                        urlLight:
+                            'https://cdn.example.test/planet.pmtiles?key=TOK_PM',
+                        offlineOnly: true,
+                    },
+                    false,
+                ),
+            () =>
+                buildPersistentBasemapBundle(
+                    {
+                        name: 'Hybrid',
+                        type: 'hybrid',
+                        urlLight: 'mv-offline://cached/{z}/{x}/{y}',
+                        offlineOnly: true,
+                    },
+                    false,
+                    {
+                        pmtilesUrl:
+                            'https://cdn.example.test/hybrid.pmtiles?key=TOK_HYB',
+                    },
+                ),
+        ]) {
+            expect(fn).toThrow(/\?\[redacted\]/);
+            try {
+                fn();
+            } catch (err) {
+                expect((err as Error).message).not.toMatch(/TOK_/);
+            }
+        }
+    });
+
+    it('hydrates remote vector-style bundles via CORS-free loadRemoteVectorStyle into bundle.resolvedStyle with LRU caching and captive-portal rejection (P2-4)', async () => {
+        const requester = vi.fn().mockResolvedValue({
+            status: 200,
+            text: '',
+            json: {
+                version: 8,
+                glyphs: '../fonts/{fontstack}/{range}.pbf',
+                sprite: './sprite',
+                sources: {
+                    openmaptiles: {
+                        type: 'vector',
+                        url: '/planet',
+                    },
+                },
+                layers: [
+                    {
+                        id: 'background',
+                        type: 'background',
+                        paint: { 'background-color': '#102030' },
+                    },
+                ],
+            },
+        });
+
+        const src = {
+            name: 'OpenFreeMap Bright',
+            type: 'vector-style' as const,
+            styleCategory: 'light' as const,
+            urlLight: 'https://tiles.openfreemap.org/styles/bright/style.json',
+            maxZoom: 19,
+        };
+
+        const resolved1 = await resolvePersistentBasemapBundle(src, false, {
+            requester,
+        });
+        expect(resolved1.mode).toBe('full-style');
+        expect(resolved1.resolvedStyle).toBeDefined();
+        expect(resolved1.resolvedStyle?.version).toBe(8);
+        expect(resolved1.glyphs).toBe(
+            'https://tiles.openfreemap.org/styles/fonts/{fontstack}/{range}.pbf',
+        );
+        expect(resolved1.sprite).toBe(
+            'https://tiles.openfreemap.org/styles/bright/sprite',
+        );
+        expect(resolved1.backgroundColor).toBe('#102030');
+
+        // Second call reuses the LRU cache without refetching
+        const resolved2 = await resolvePersistentBasemapBundle(src, false, {
+            requester,
+        });
+        expect(requester).toHaveBeenCalledTimes(1);
+        expect(resolved2.resolvedStyle?.version).toBe(8);
+
+        // Captive-portal HTML HTTP 200 rejects cleanly instead of passing broken URL to MapLibre
+        const portalRequester = vi.fn().mockResolvedValue({
+            status: 200,
+            text: '<html><body>WiFi Login</body></html>',
+            get json(): unknown {
+                throw new SyntaxError('Unexpected token <');
+            },
+        });
+        await expect(
+            resolvePersistentBasemapBundle(
+                {
+                    ...src,
+                    urlLight:
+                        'https://tiles.openfreemap.org/styles/captive?key=HIDDEN',
+                },
+                false,
+                { requester: portalRequester },
+            ),
+        ).rejects.toThrow(/Invalid JSON in vector map style/i);
     });
 });

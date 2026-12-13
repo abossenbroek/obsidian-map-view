@@ -1,14 +1,11 @@
 /**
  * @module fileMarker
- * Core point-marker layer model (`FileMarker`) and inter-note link graph (`Edge`) for Map View.
- * Handles parsing frontmatter and inline geolocations from vault Markdown notes, distinguishing
- * strictly inline tags (`inlineTags`) from inherited file-level tags (`tags`), resolving note-to-note
- * link edges, and writing moved marker coordinates back to disk.
+ * Core point-marker layer model (`FileMarker`) and inter-note link graph (`Edge` / `LinkEdge`)
+ * for Map View. Handles parsing frontmatter and inline geolocations from vault Markdown notes,
+ * distinguishing strictly inline tags (`inlineTags`) from inherited file-level tags (`tags`),
+ * resolving note-to-note link edges, and writing moved marker coordinates back to disk.
  */
 
-import * as leaflet from 'leaflet';
-import 'leaflet-extra-markers';
-import 'leaflet-extra-markers/dist/css/leaflet.extra-markers.min.css';
 import {
     App,
     type FrontmatterLinkCache,
@@ -22,14 +19,38 @@ import {
 
 import { addTagsToLayer, BaseGeoLayer, verifyLocation } from 'src/baseGeoLayer';
 import * as consts from 'src/consts';
-import { getIconFromRules, type IconOptions } from 'src/markerIcons';
+import { GeoLatLng, GeoLatLngBounds, type LatLngInput } from 'src/geo/latLng';
+import {
+    type IconOptions,
+    type PinSpriteSpec,
+    sanitizeBadgeOptions,
+    sanitizeIconOptions,
+    toPinSpriteSpec,
+} from 'src/markerIcons';
 import { parseInlinePinTail } from 'src/pinListUtils';
 import * as regex from 'src/regex';
-import { type PluginSettings } from 'src/settings';
+import { type IconBadgeOptions, type PluginSettings } from 'src/settings';
 import * as utils from 'src/utils';
 import { djb2Hash, getHeadingAndBlockForFilePosition } from 'src/utils';
 import { GeoJsonLayer } from './geojsonLayer';
 import type MapViewPlugin from './main';
+
+/**
+ * Engine-agnostic logical link edge descriptor connecting two {@link FileMarker} instances
+ * whose source notes link to each other. Consumed directly by `MarkerClusterGpuLayer`.
+ */
+export interface LinkEdge {
+    /** Stable deterministic edge identifier (`${fromId}->${toId}`). */
+    readonly id: string;
+    /** Identifier of the first endpoint marker. */
+    readonly fromId: string;
+    /** Identifier of the second endpoint marker. */
+    readonly toId: string;
+    /** First endpoint marker. */
+    readonly marker1: FileMarker;
+    /** Second endpoint marker. */
+    readonly marker2: FileMarker;
+}
 
 /**
  * Geographic point marker backed by an Obsidian Markdown note—either a note-level
@@ -37,13 +58,13 @@ import type MapViewPlugin from './main';
  * at a specific character offset and line within the note body.
  */
 export class FileMarker extends BaseGeoLayer {
-    /** Per-`MapContainer` Leaflet markers keyed by container numeric ID. */
-    public geoLayers: Map<number, leaflet.Marker> = new Map();
     /** WGS84 coordinate of this marker. */
-    public location: leaflet.LatLng;
-    /** Computed Leaflet icon produced by {@link runDisplayRules}, if evaluated. */
-    public icon?: leaflet.Icon<IconOptions>;
-    /** Marker opacity (`0`–`1`) produced by display rules; applied on Leaflet marker creation. */
+    public location: GeoLatLng;
+    /** Pure resolved icon options produced by {@link runDisplayRules}, consumed by `MarkerClusterGpuLayer`. */
+    public icon?: IconOptions;
+    /** Pure resolved corner badge options produced by {@link runDisplayRules}. */
+    public badgeOptions?: IconBadgeOptions[];
+    /** Marker opacity (`0`–`1`) produced by display rules; consumed by `MarkerClusterGpuLayer`. */
     public opacity: number = 1.0;
     private _edges: Edge[] = [];
 
@@ -52,10 +73,14 @@ export class FileMarker extends BaseGeoLayer {
      * @param file The vault file containing this marker.
      * @param location WGS84 geographic coordinate of the marker.
      */
-    constructor(file: TFile, location: leaflet.LatLng) {
+    constructor(file: TFile, location: GeoLatLng | LatLngInput) {
         super(file);
         this.layerType = 'fileMarker';
-        this.location = location;
+        this.location =
+            location instanceof GeoLatLng ? location : GeoLatLng.from(location);
+        this.bounds = GeoLatLng.isFinite(this.location)
+            ? new GeoLatLngBounds(this.location, this.location)
+            : undefined;
         this.generateId();
     }
 
@@ -86,30 +111,13 @@ export class FileMarker extends BaseGeoLayer {
     }
 
     /**
-     * Detach and clear the rendered Leaflet polylines for all incident edges while keeping
-     * the logical {@link Edge} graph intact.
-     */
-    removePolylines() {
-        for (const edge of this._edges) {
-            edge.polyline?.remove();
-            edge.polyline = null;
-        }
-    }
-
-    /**
-     * Remove all logical edges incident to this marker symmetrically from both endpoints,
-     * detach their Leaflet polylines from the map, and remove them from `listToRemoveFrom`.
-     *
-     * Uses standard JS array removal (no Obsidian `Array.prototype.remove` dependency) and
-     * single-pass polyline filtering when multiple edges are removed at once.
+     * Remove all logical edges incident to this marker symmetrically from both endpoints.
      *
      * Because `FileMarker` instances are plugin-global while open map views may apply different
-     * filters, edges and polylines are rebuilt per filtered view.
-     * @param listToRemoveFrom Container polyline tracking array from which detached polylines are removed in place.
+     * filters, edges are rebuilt per filtered view before uploading to `MarkerClusterGpuLayer`.
      */
-    removeEdges(listToRemoveFrom: leaflet.Polyline[]) {
+    removeEdges() {
         if (this._edges.length === 0) return;
-        let removedPolylines: Set<leaflet.Polyline> | null = null;
         for (let i = 0; i < this._edges.length; i++) {
             const edge = this._edges[i];
             // Make sure the 2nd marker of the edge doesn't keep holding the edge
@@ -121,24 +129,8 @@ export class FileMarker extends BaseGeoLayer {
                 const idx = edge.marker2._edges.indexOf(edge);
                 if (idx !== -1) edge.marker2._edges.splice(idx, 1);
             }
-            if (edge.polyline) {
-                if (!removedPolylines) removedPolylines = new Set();
-                removedPolylines.add(edge.polyline);
-                edge.polyline.remove();
-                edge.polyline = null;
-            }
         }
         this._edges.length = 0;
-        if (removedPolylines && listToRemoveFrom.length > 0) {
-            let writeIdx = 0;
-            for (let i = 0; i < listToRemoveFrom.length; i++) {
-                const poly = listToRemoveFrom[i];
-                if (!removedPolylines.has(poly)) {
-                    listToRemoveFrom[writeIdx++] = poly;
-                }
-            }
-            listToRemoveFrom.length = writeIdx;
-        }
     }
 
     /**
@@ -155,21 +147,24 @@ export class FileMarker extends BaseGeoLayer {
     }
 
     /**
+     * Build a normalized GPU {@link PinSpriteSpec} from this marker's resolved {@link icon}
+     * and {@link badgeOptions} for direct ingestion by `MarkerClusterGpuLayer`.
+     * @returns Normalized {@link PinSpriteSpec}.
+     */
+    toPinSpriteSpec(): PinSpriteSpec {
+        return toPinSpriteSpec(this.icon, this.badgeOptions);
+    }
+
+    /**
      * Compare this marker against another layer across identity, inline metadata (`extraName`,
-     * `inlineNote`, `inlineTags`, `tags`), edge count, and resolved icon/opacity styling.
+     * `inlineNote`, `inlineTags`, `tags`), edge count, and resolved icon/badge/opacity styling.
      * @param other Candidate geographic layer to compare against.
      * @returns `true` if both represent the same marker with identical metadata and visual options; otherwise `false`.
      */
     isSame(other: BaseGeoLayer): boolean {
         if (!(other instanceof FileMarker)) return false;
-        const thisIconOptions = this.icon?.options as
-            | (leaflet.BaseIconOptions &
-                  Partial<leaflet.ExtraMarkers.IconOptions>)
-            | undefined;
-        const otherIconOptions = other.icon?.options as
-            | (leaflet.BaseIconOptions &
-                  Partial<leaflet.ExtraMarkers.IconOptions>)
-            | undefined;
+        const thisIconOptions = this.icon;
+        const otherIconOptions = other.icon;
         return (
             this.file.name === other.file.name &&
             this.location.toString() === other.location.toString() &&
@@ -179,12 +174,15 @@ export class FileMarker extends BaseGeoLayer {
             this.inlineNote === other.inlineNote &&
             this.inlineTags.join('\0') === other.inlineTags.join('\0') &&
             this.tags.join('\0') === other.tags.join('\0') &&
-            // TODO: need to compare the edges themselves
-            this.edges.length == other.edges.length &&
+            this.edges.length === other.edges.length &&
             thisIconOptions?.iconUrl === otherIconOptions?.iconUrl &&
             thisIconOptions?.icon === otherIconOptions?.icon &&
+            thisIconOptions?.prefix === otherIconOptions?.prefix &&
+            thisIconOptions?.shape === otherIconOptions?.shape &&
+            thisIconOptions?.number === otherIconOptions?.number &&
             thisIconOptions?.iconColor === otherIconOptions?.iconColor &&
             thisIconOptions?.markerColor === otherIconOptions?.markerColor &&
+            areBadgeListsEqual(this.badgeOptions, other.badgeOptions) &&
             this.opacity === other.opacity
         );
     }
@@ -204,24 +202,63 @@ export class FileMarker extends BaseGeoLayer {
     }
 
     /**
-     * Return this marker's position as a single-point bounds array.
-     * @returns A one-element array containing {@link location}.
+     * Return a point {@link GeoLatLngBounds} enclosing this marker's position.
+     * @returns Valid single-point {@link GeoLatLngBounds}, or `null` if coordinates are non-finite.
      */
-    getBounds(): leaflet.LatLng[] {
-        return [this.location];
+    getBounds(): GeoLatLngBounds | null {
+        if (!this.location || !GeoLatLng.isFinite(this.location)) {
+            return null;
+        }
+        return new GeoLatLngBounds(this.location, this.location);
     }
 
     /**
-     * Evaluate plugin display rules to compute and store this marker's {@link icon} and {@link opacity}.
-     * @param plugin Active `MapViewPlugin` providing `displayRulesCache` and `iconFactory`.
+     * Evaluate plugin display rules to compute and store this marker's resolved {@link icon},
+     * {@link badgeOptions}, and {@link opacity}.
+     * @param plugin Active `MapViewPlugin` providing `displayRulesCache` and optional `iconFactory`.
      */
     runDisplayRules(plugin: MapViewPlugin) {
-        [this.icon, this.opacity] = getIconFromRules(
-            this,
-            plugin.displayRulesCache,
-            plugin.iconFactory,
-        );
+        const [rawIconOptions, _pathOptions, rawBadgeOptions] =
+            plugin.displayRulesCache.runOn(this);
+        const iconLookup = plugin.iconFactory?.getIconLookup();
+        this.icon = sanitizeIconOptions(rawIconOptions, iconLookup);
+        this.badgeOptions = sanitizeBadgeOptions(rawBadgeOptions);
+        this.opacity =
+            typeof rawIconOptions?.opacity === 'number' &&
+            Number.isFinite(rawIconOptions.opacity)
+                ? Math.min(1, Math.max(0, rawIconOptions.opacity))
+                : 1.0;
     }
+}
+
+/**
+ * Shallow-compare two optional badge arrays for {@link FileMarker.isSame}.
+ * @param a First badge array.
+ * @param b Second badge array.
+ * @returns `true` if both contain equivalent badge definitions in the same order.
+ */
+function areBadgeListsEqual(
+    a?: IconBadgeOptions[],
+    b?: IconBadgeOptions[],
+): boolean {
+    const lenA = a?.length ?? 0;
+    const lenB = b?.length ?? 0;
+    if (lenA !== lenB) return false;
+    if (lenA === 0 || !a || !b) return true;
+    for (let i = 0; i < lenA; i++) {
+        const ba = a[i];
+        const bb = b[i];
+        if (
+            ba.badge !== bb.badge ||
+            ba.backColor !== bb.backColor ||
+            ba.textColor !== bb.textColor ||
+            ba.border !== bb.border ||
+            ba.cssFilters !== bb.cssFilters
+        ) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /** Grouping of a vault file with the filtered `FileMarker` instances originating from it. */
@@ -233,31 +270,32 @@ export type FileWithMarkers = {
 };
 
 /**
- * Undirected link edge connecting two {@link FileMarker} instances whose source notes link to each other.
+ * Undirected logical link edge connecting two {@link FileMarker} instances whose source notes
+ * link to each other. Pure data descriptor with zero DOM polyline state.
  */
-export class Edge {
-    /** The first location of the edge */
+export class Edge implements LinkEdge {
+    /** Stable deterministic edge identifier (`${fromId}->${toId}`). */
+    public readonly id: string;
+    /** Identifier of the first endpoint marker. */
+    public readonly fromId: string;
+    /** Identifier of the second endpoint marker. */
+    public readonly toId: string;
+    /** The first endpoint marker of the edge. */
     public marker1: FileMarker;
-    /** The second location of the edge */
+    /** The second endpoint marker of the edge. */
     public marker2: FileMarker;
-    /** The leaflet polyline of the edge. An edge may exist only logically without a polyline (after being generated
-     * from the map markers) */
-    public polyline?: leaflet.Polyline;
 
     /**
-     * Create a logical edge between two markers with an optional rendered polyline.
+     * Create a logical edge between two markers.
      * @param marker1 First endpoint marker.
      * @param marker2 Second endpoint marker.
-     * @param polyline Optional Leaflet polyline currently representing this edge on a map.
      */
-    constructor(
-        marker1: FileMarker,
-        marker2: FileMarker,
-        polyline: leaflet.Polyline = null,
-    ) {
+    constructor(marker1: FileMarker, marker2: FileMarker) {
         this.marker1 = marker1;
         this.marker2 = marker2;
-        this.polyline = polyline;
+        this.fromId = marker1.id;
+        this.toId = marker2.id;
+        this.id = `${marker1.id}->${marker2.id}`;
     }
 }
 
@@ -319,7 +357,7 @@ export async function getMarkersFromFileContent(
     const matches = matchInlineLocation(content);
     for (const match of matches) {
         try {
-            const location = new leaflet.LatLng(
+            const location = new GeoLatLng(
                 parseFloat(match.groups.lat),
                 parseFloat(match.groups.lng),
             );
@@ -402,13 +440,13 @@ export function matchInlineLocation(content: string): RegExpMatchArray[] {
  * @param file The vault file whose cached frontmatter is inspected.
  * @param app Obsidian `App` instance providing `metadataCache`.
  * @param settings Plugin settings specifying `frontMatterKey`.
- * @returns Validated `leaflet.LatLng`, or `null` if no valid frontmatter location exists.
+ * @returns Validated {@link GeoLatLng}, or `null` if no valid frontmatter location exists.
  */
 export function getFrontMatterLocation(
     file: TFile,
     app: App,
     settings: PluginSettings,
-): leaflet.LatLng {
+): GeoLatLng | null {
     const fileCache = app.metadataCache.getFileCache(file);
     const frontMatter = fileCache?.frontmatter as
         | Record<string, unknown>
@@ -443,7 +481,7 @@ export function getFrontMatterLocation(
                     );
                     return null;
                 }
-                const location = new leaflet.LatLng(lat, lng);
+                const location = new GeoLatLng(lat, lng);
                 verifyLocation(location);
                 return location;
             } else {
@@ -467,7 +505,7 @@ export function getFrontMatterLocation(
                 if (locationToUse) {
                     const locationV2 = locationToUse.match(regex.COORDINATES);
                     if (locationV2?.groups?.lat && locationV2.groups.lng) {
-                        const location = new leaflet.LatLng(
+                        const location = new GeoLatLng(
                             parseFloat(locationV2.groups.lat),
                             parseFloat(locationV2.groups.lng),
                         );
@@ -492,23 +530,22 @@ export function getFrontMatterLocation(
  * Rebuild logical inter-marker {@link Edge} connections across a (possibly filtered) set of layers
  * based on Obsidian wikilinks and frontmatter links between their source notes.
  *
- * Clears any pre-existing edges and polylines on each `FileMarker` before reconstructing edges
- * restricted strictly to files represented in `markers`.
+ * Clears any pre-existing edges on each `FileMarker` in $O(V + E)$ time before reconstructing
+ * pure logical edges restricted strictly to files represented in `markers`.
  * @param markers Layers currently active in a map view (non-`FileMarker` layers are ignored).
  * @param app Obsidian `App` instance used to inspect cached links.
- * @param showLinks If `false`, exits immediately without modifying edges or polylines.
- * @param allPolylines Active polyline array for the map view, updated in place when old edges are cleared.
+ * @param showLinks If `false`, returns an empty array without modifying edges.
+ * @returns Array of all newly constructed {@link Edge} descriptors for GPU link rendering.
  */
 export function addEdgesToMarkers(
     markers: BaseGeoLayer[],
     app: App,
     showLinks: boolean,
-    allPolylines: leaflet.Polyline[],
-) {
-    if (!showLinks) return;
+): Edge[] {
+    if (!showLinks) return [];
 
     // Step 1: build a map of the markers we received with the files they belong to,
-    // and batch-clear all pre-existing edges/polylines in O(V + E) instead of O(E^2).
+    // and batch-clear all pre-existing edges in O(V + E) instead of O(E^2).
     const filesWithMarkersMap: Map<string, FileWithMarkers> = new Map();
     const clearingSet = new Set<FileMarker>();
     for (const marker of markers) {
@@ -523,16 +560,10 @@ export function addEdgesToMarkers(
             bucket.markers.push(marker);
         }
     }
-    const removedPolylines = new Set<leaflet.Polyline>();
     const externalPeersToPrune = new Set<FileMarker>();
     for (const marker of clearingSet) {
         for (let i = 0; i < marker.edges.length; i++) {
             const edge = marker.edges[i];
-            if (edge.polyline) {
-                removedPolylines.add(edge.polyline);
-                edge.polyline.remove();
-                edge.polyline = null;
-            }
             if (edge.marker1 !== marker && !clearingSet.has(edge.marker1)) {
                 externalPeersToPrune.add(edge.marker1);
             }
@@ -552,44 +583,37 @@ export function addEdgesToMarkers(
         }
         peer.edges.length = writeIdx;
     }
-    if (removedPolylines.size > 0 && allPolylines.length > 0) {
-        let writeIdx = 0;
-        for (let i = 0; i < allPolylines.length; i++) {
-            const poly = allPolylines[i];
-            if (!removedPolylines.has(poly)) {
-                allPolylines[writeIdx++] = poly;
-            }
-        }
-        allPolylines.length = writeIdx;
-    }
+
     // Step 2: add edges between markers of linked files, keeping a map of visited notes to avoid cycles.
     const nodesSeen: Set<string> = new Set();
+    const createdEdges: Edge[] = [];
     for (const fileWithMarkers of filesWithMarkersMap.values()) {
         addEdgesFromFile(
-            markers,
             fileWithMarkers,
             filesWithMarkersMap,
             app,
             nodesSeen,
+            createdEdges,
         );
     }
+    return createdEdges;
 }
 
 /**
  * Add outgoing logical {@link Edge} connections from every marker in `source` to every targeted
  * marker in linked destination files present in `filesWithMarkersMap`, avoiding revisiting files in `nodesSeen`.
- * @param _markers Full layer list passed through from the caller (unused directly; lookup uses `filesWithMarkersMap`).
  * @param source Source file and its markers whose outgoing links are scanned.
  * @param filesWithMarkersMap Map of vault file paths to their active markers in the current view.
  * @param app Obsidian `App` instance used for link resolution.
  * @param nodesSeen Set of already-processed file paths to prevent duplicate traversal/cycles.
+ * @param createdEdges Mutable collector array receiving newly constructed {@link Edge} instances.
  */
 function addEdgesFromFile(
-    _markers: BaseGeoLayer[],
     source: FileWithMarkers,
     filesWithMarkersMap: Map<string, FileWithMarkers>,
     app: App,
     nodesSeen: Set<string>,
+    createdEdges: Edge[],
 ) {
     const file = source.file;
     const path = file.path;
@@ -603,27 +627,20 @@ function addEdgesFromFile(
         ...(fileCache?.links ?? []),
         ...(fileCache?.frontmatterLinks ?? []),
     ];
-    // What's done here is as follows.
-    // - For every link in the source file to 'destinationFile'...
-    //   - For every marker X in 'destinationFile'...
-    //     - If the link points to marker X, link *all* of the source file markers to destination marker X.
+    // For every link in the source file to 'destinationFile':
+    //   For every marker X in 'destinationFile':
+    //     If the link points to marker X, link all source file markers to destination marker X.
     for (const link of allLinks) {
         const destination = app.metadataCache.getFirstLinkpathDest(
             link.link,
             path,
         );
         if (destination?.path && filesWithMarkersMap.has(destination.path)) {
-            // Both the source file and the destination file have markers;
-            // Let's transverse these markers and connect the ones that are actually linked.
-            // It can be all the pairs between the files, but in case of more specialized links (heading or block links),
-            // it can be just some of them.
             const destinationFileWithMarkers = filesWithMarkersMap.get(
                 destination.path,
             );
             for (const destinationMarker of destinationFileWithMarkers.markers) {
                 if (isLayerLinkedFrom(destinationMarker, link, app)) {
-                    // The link really points to destinationMarker, therefore all the markers in the source file
-                    // are to be linked to this destination marker.
                     for (const sourceMarker of source.markers) {
                         if (sourceMarker != destinationMarker) {
                             const edge = new Edge(
@@ -632,6 +649,7 @@ function addEdgesFromFile(
                             );
                             sourceMarker.addEdge(edge);
                             destinationMarker.addEdge(edge);
+                            createdEdges.push(edge);
                         }
                     }
                 }
@@ -766,16 +784,20 @@ export async function buildAndAppendFileMarkers(
  */
 export async function moveFileMarker(
     marker: FileMarker,
-    newLocation: leaflet.LatLng,
+    newLocation: GeoLatLng | LatLngInput,
     settings: PluginSettings,
     app: App,
 ) {
-    marker.location = newLocation;
+    const coerced =
+        newLocation instanceof GeoLatLng
+            ? newLocation
+            : GeoLatLng.from(newLocation);
+    marker.location = coerced;
+    marker.bounds = GeoLatLng.isFinite(coerced)
+        ? new GeoLatLngBounds(coerced, coerced)
+        : undefined;
     const newLat = marker.location.lat;
-    // If the user drags the marker too far, the longitude will exceed the threshold, an
-    // exception will be thrown, and the marker will disappear.
-    // If the threshold is exceeded, set the longitude back to the max (back in bounds).
-    // leaflet seems to protect against drags beyond the latitude threshold.
+    // Clamp longitude to valid WGS84 bounds so antimeridian drags never persist out-of-range coordinates.
     let newLng = marker.location.lng;
     if (newLng < consts.LNG_LIMITS[0]) {
         newLng = consts.LNG_LIMITS[0];
@@ -783,8 +805,7 @@ export async function moveFileMarker(
     if (newLng > consts.LNG_LIMITS[1]) {
         newLng = consts.LNG_LIMITS[1];
     }
-    // We will now change the content of the note containing the marker. This will trigger Map View to rebuild
-    // the marker, causing the actual marker object to be replaced.
+    // Modify the note containing the marker; Obsidian's vault listeners will rebuild the marker.
     if (marker.isFrontmatterMarker) {
         await utils.verifyOrAddFrontMatter(
             app,

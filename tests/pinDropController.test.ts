@@ -1,27 +1,25 @@
-import * as leaflet from 'leaflet';
 import { App, TFile } from 'obsidian';
+import { MapEngine } from 'src/engine/mapEngine';
+import type { GpuPinDropState } from 'src/engine/markerClusterGpuLayer';
 import { FileMarker } from 'src/fileMarker';
+import { GeoLatLng } from 'src/geo/latLng';
 import { normalizeLatLng } from 'src/pinListUtils';
 import type { RealTimeLocation } from 'src/realTimeLocation';
 import { DEFAULT_SETTINGS, type PluginSettings } from 'src/settings';
+import { WebGLContextPool } from 'src/vector/webglPool';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+    createMockMapLibreFactory,
+    type MockMapLibreHarness,
+} from './testHelpers';
 
 const {
-    mockGetIconFromOptions,
     mockMount,
     mockUnmount,
     mockUpdateState,
     mockStartLocationAcquisition,
     mockNoteDialogState,
 } = vi.hoisted(() => ({
-    mockGetIconFromOptions: vi.fn((_spec, badges, factory) => {
-        if (!Array.isArray(badges) || !factory) {
-            throw new TypeError(
-                'getIconFromOptions requires (iconSpec, badgeOptions[], iconFactory)',
-            );
-        }
-        return new leaflet.Icon.Default();
-    }),
     mockMount: vi.fn(),
     mockUnmount: vi.fn(),
     mockUpdateState: vi.fn(),
@@ -29,38 +27,6 @@ const {
     mockNoteDialogState: {
         autoSelectFile: null as TFile | null,
     },
-}));
-
-vi.mock('leaflet', async (importOriginal) => {
-    const actual = await importOriginal<typeof import('leaflet')>();
-    return {
-        ...actual,
-        marker: vi.fn((latlng: leaflet.LatLngExpression) => {
-            const pos = actual.latLng(latlng);
-            const m = {
-                on: vi.fn(),
-                addTo: vi.fn(() => m),
-                removeFrom: vi.fn(() => m),
-                setLatLng: vi.fn(),
-                getLatLng: vi.fn(() => pos),
-            };
-            return m;
-        }),
-        circle: vi.fn(() => {
-            const c = {
-                addTo: vi.fn(() => c),
-                removeFrom: vi.fn(() => c),
-                setLatLng: vi.fn(),
-                setRadius: vi.fn(),
-                setStyle: vi.fn(),
-            };
-            return c;
-        }),
-    };
-});
-
-vi.mock('src/markerIcons', () => ({
-    getIconFromOptions: mockGetIconFromOptions,
 }));
 
 vi.mock('src/realTimeLocation', async (importOriginal) => {
@@ -107,42 +73,23 @@ import type MapViewPlugin from 'src/main';
 import type { MapContainer } from 'src/mapContainer';
 import { PinDropController } from 'src/pinDropController';
 
-function makeMockMap() {
-    const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
-    const layers: unknown[] = [];
-    const mockMap = {
-        getZoom: vi.fn(() => 16),
-        getCenter: vi.fn(() => new leaflet.LatLng(-26.51, 29.18)),
-        setView: vi.fn(),
-        latLngToContainerPoint: vi.fn(() => leaflet.point(100, 100)),
-        containerPointToLatLng: vi.fn(() => new leaflet.LatLng(-26.51, 29.18)),
-        distance: vi.fn(() => 14),
-        on: vi.fn((ev: string, cb: (...args: unknown[]) => void) => {
-            const list = handlers.get(ev) ?? [];
-            list.push(cb);
-            handlers.set(ev, list);
-        }),
-        off: vi.fn(),
-        addLayer: vi.fn((layer: unknown) => {
-            layers.push(layer);
-        }),
-        removeLayer: vi.fn(),
-        hasLayer: vi.fn(() => true),
-    };
-    return mockMap as unknown as leaflet.Map;
-}
-
-describe('PinDropController', () => {
+describe('PinDropController (Pure-WebGL)', () => {
     let app: App;
     let settings: PluginSettings;
     let file: TFile;
     let mapDiv: HTMLDivElement;
+    let engine: MapEngine;
+    let harness: MockMapLibreHarness;
+    let pool: WebGLContextPool;
+    let setPinDropStateSpy: ReturnType<
+        typeof vi.fn<(state: GpuPinDropState | null) => void>
+    >;
     let mapContainer: MapContainer;
     let plugin: MapViewPlugin;
     let lastSheetProps: Record<string, unknown> | null = null;
+    let fileContent: string;
 
     beforeEach(() => {
-        mockGetIconFromOptions.mockClear();
         mockMount.mockReset();
         mockUnmount.mockReset();
         mockUpdateState.mockReset();
@@ -168,7 +115,7 @@ describe('PinDropController', () => {
         file.extension = 'md';
 
         // Stub vault.process and fileManager.processFrontMatter
-        let fileContent = '- [Stop 1](geo:-26.51,29.18) #vantage Great view';
+        fileContent = '- [Stop 1](geo:-26.51,29.18) #vantage Great view';
         app.vault.process = vi.fn(
             async (_f: TFile, fn: (data: string) => string) => {
                 fileContent = fn(fileContent);
@@ -185,27 +132,80 @@ describe('PinDropController', () => {
             supportRealTimeGeolocation: true,
         };
 
-        mapDiv = document.createElement('div');
-        // Provide Obsidian's createDiv helper on the DOM element
-        (
-            mapDiv as unknown as { createDiv: (cls: string) => HTMLDivElement }
-        ).createDiv = (cls: string) => {
-            const el = document.createElement('div');
-            el.className = cls;
-            mapDiv.appendChild(el);
-            return el;
+        const attachDomHelpers = (target: HTMLDivElement): HTMLDivElement => {
+            (
+                target as unknown as {
+                    createDiv: (cls: string) => HTMLDivElement;
+                    setCssProps: (props: Record<string, string>) => void;
+                }
+            ).createDiv = (cls: string) => {
+                const el = attachDomHelpers(document.createElement('div'));
+                el.className = cls;
+                target.appendChild(el);
+                return el;
+            };
+            (
+                target as unknown as {
+                    setCssProps: (props: Record<string, string>) => void;
+                }
+            ).setCssProps = (props: Record<string, string>) => {
+                for (const [k, v] of Object.entries(props)) {
+                    target.style.setProperty(k, v);
+                }
+            };
+            return target;
         };
+
+        mapDiv = attachDomHelpers(document.createElement('div'));
+        vi.spyOn(mapDiv, 'getBoundingClientRect').mockReturnValue({
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+            width: 800,
+            height: 600,
+            x: 0,
+            y: 0,
+            toJSON: () => ({}),
+        });
         document.body.appendChild(mapDiv);
 
-        const mockMap = makeMockMap();
+        pool = new WebGLContextPool({ maxActiveContexts: 6 });
+        const mockFactory = createMockMapLibreFactory();
+        engine = new MapEngine({
+            container: mapDiv,
+            id: 'pin-drop-test-engine',
+            center: new GeoLatLng(-26.51, 29.18),
+            zoom: 16,
+            pool,
+            mapFactory: mockFactory.mapFactory,
+        });
+        harness = mockFactory.getLatestHarness()!;
+        // Use a deterministic pixel projection around (-26.51, 29.18) -> (200, 200)
+        harness.instance.project = vi.fn((lnglat: [number, number]) => ({
+            x: 200 + (lnglat[0] - 29.18) * 10_000,
+            y: 200 - (lnglat[1] - -26.51) * 10_000,
+        }));
+        harness.instance.unproject = vi.fn((pt: any) => {
+            const x = Array.isArray(pt) ? pt[0] : pt.x;
+            const y = Array.isArray(pt) ? pt[1] : pt.y;
+            return {
+                lng: 29.18 + (x - 200) / 10_000,
+                lat: -26.51 - (y - 200) / 10_000,
+            };
+        });
+
+        setPinDropStateSpy = vi.fn<(state: GpuPinDropState | null) => void>();
 
         mapContainer = {
             sourceFile: file,
             sourceHeading: null,
             state: { lock: false },
             viewSettings: { showPinDropControls: true },
+            setPinDropState: setPinDropStateSpy,
             display: {
-                map: mockMap,
+                engine,
+                map: engine,
                 mapDiv,
                 thumbPinControl: { updateIcon: vi.fn() },
                 gpsPinControl: { setBusy: vi.fn() },
@@ -213,18 +213,18 @@ describe('PinDropController', () => {
         } as unknown as MapContainer;
 
         plugin = {
-            iconFactory: { getIcon: vi.fn() },
             layerCache: null,
             allTags: new Set<string>(['#vantage', '#road']),
         } as unknown as MapViewPlugin;
     });
 
     afterEach(() => {
+        engine.destroy();
         vi.restoreAllMocks();
         mapDiv.remove();
     });
 
-    it('calls getIconFromOptions with all 3 arguments and tolerates null layerCache on thumb drop', async () => {
+    it('pushes GPU pin-drop state via setPinDropState and tolerates null layerCache on thumb drop', async () => {
         const controller = new PinDropController(
             app,
             plugin,
@@ -232,16 +232,23 @@ describe('PinDropController', () => {
             mapContainer,
         );
         await controller.dropPinAtLatLng(
-            new leaflet.LatLng(-26.512, 389.187), // wrapped longitude > 180
+            new GeoLatLng(-26.512, 389.187), // wrapped longitude > 180
             'thumb',
         );
 
-        expect(mockGetIconFromOptions).toHaveBeenCalledTimes(1);
-        expect(mockGetIconFromOptions).toHaveBeenCalledWith(
-            expect.objectContaining({ icon: 'fa-map-pin' }),
-            [],
-            plugin.iconFactory,
-        );
+        expect(setPinDropStateSpy).toHaveBeenCalled();
+        const pushed = setPinDropStateSpy.mock.calls.at(-1)?.[0];
+        expect(pushed).not.toBeNull();
+        const pushedCoord = GeoLatLng.from(pushed!.location);
+        expect(pushedCoord.lat).toBeCloseTo(-26.512, 4);
+        expect(pushedCoord.lng).toBeCloseTo(29.187, 3);
+        expect(pushed?.icon).toMatchObject({
+            shape: 'circle',
+            markerColor: '#ef4444',
+            icon: 'lucide:map-pin',
+        });
+        expect(pushed?.accuracyMeters).toBeGreaterThanOrEqual(1);
+
         expect(controller.hasActiveSession()).toBe(true);
         expect(lastSheetProps).not.toBeNull();
         const initialState = lastSheetProps?.initialState as {
@@ -253,6 +260,7 @@ describe('PinDropController', () => {
 
         controller.destroy();
         expect(controller.hasActiveSession()).toBe(false);
+        expect(setPinDropStateSpy).toHaveBeenLastCalledWith(null);
     });
 
     it('openExistingMarker works at fileLine === 0 and isolates inlineTags from file-level tags', () => {
@@ -262,7 +270,7 @@ describe('PinDropController', () => {
             settings,
             mapContainer,
         );
-        const marker = new FileMarker(file, new leaflet.LatLng(-26.51, 29.18));
+        const marker = new FileMarker(file, new GeoLatLng(-26.51, 29.18));
         marker.fileLine = 0; // line 0 must NOT be treated as falsy
         marker.extraName = 'Stop 1';
         marker.inlineNote = 'Great view';
@@ -271,6 +279,11 @@ describe('PinDropController', () => {
 
         controller.openExistingMarker(marker);
         expect(controller.hasActiveSession()).toBe(true);
+        expect(setPinDropStateSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+                label: 'Stop 1',
+            }),
+        );
 
         const initialState = lastSheetProps?.initialState as {
             mode: string;
@@ -287,14 +300,14 @@ describe('PinDropController', () => {
     });
 
     it('normalizes out-of-range latitudes and wrapped longitudes safely', () => {
-        const norm = normalizeLatLng(new leaflet.LatLng(95, 390));
+        const norm = normalizeLatLng(new GeoLatLng(95, 390));
         expect(norm.lat).toBe(90);
         expect(norm.lng).toBeCloseTo(30, 5);
     });
 
     it('dropPinAtGps succeeds on synchronous warm-cache onProgress without TDZ ReferenceError', async () => {
         const cachedLoc: RealTimeLocation = {
-            center: new leaflet.LatLng(-26.5123, 29.1876),
+            center: new GeoLatLng(-26.5123, 29.1876),
             accuracy: 6,
             direction: null,
             timestamp: Date.now(),
@@ -338,6 +351,10 @@ describe('PinDropController', () => {
             mapContainer.display.gpsPinControl?.setBusy,
         ).toHaveBeenLastCalledWith(false);
         expect(app.vault.process).toHaveBeenCalled();
+        const pushed = setPinDropStateSpy.mock.calls.at(-1)?.[0];
+        expect(pushed).not.toBeNull();
+        expect(GeoLatLng.from(pushed!.location).lat).toBeCloseTo(-26.5123, 4);
+        expect(pushed?.accuracyMeters).toBe(6);
 
         controller.destroy();
     });
@@ -355,10 +372,7 @@ describe('PinDropController', () => {
             settings,
             mapContainer,
         );
-        await controller.dropPinAtLatLng(
-            new leaflet.LatLng(-26.51, 29.18),
-            'thumb',
-        );
+        await controller.dropPinAtLatLng(new GeoLatLng(-26.51, 29.18), 'thumb');
 
         expect(controller.hasActiveSession()).toBe(true);
         const initialState = lastSheetProps?.initialState as {
@@ -377,12 +391,166 @@ describe('PinDropController', () => {
             settings,
             mapContainer,
         );
-        await controller.dropPinAtLatLng(
-            new leaflet.LatLng(-26.51, 29.18),
-            'thumb',
-        );
+        await controller.dropPinAtLatLng(new GeoLatLng(-26.51, 29.18), 'thumb');
         expect(controller.hasActiveSession()).toBe(false);
         expect(app.vault.process).not.toHaveBeenCalled();
+        expect(setPinDropStateSpy).not.toHaveBeenCalled();
         controller.destroy();
+    });
+
+    it('updates GPU crosshair ring on map move and drags active GPU pin via pointer events', async () => {
+        const controller = new PinDropController(
+            app,
+            plugin,
+            settings,
+            mapContainer,
+        );
+        controller.attachToMap();
+
+        // Enter crosshair mode -> syncs GPU crosshair ring and refreshes on map move
+        await controller.toggleCrosshairMode();
+        expect(controller.hasActiveSession()).toBe(true);
+        expect(setPinDropStateSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+                icon: expect.objectContaining({ shape: 'simple-circle' }),
+                color: '#2563eb',
+            }),
+        );
+
+        const callsBeforeMove = setPinDropStateSpy.mock.calls.length;
+        harness.emit('move');
+        expect(setPinDropStateSpy.mock.calls.length).toBeGreaterThan(
+            callsBeforeMove,
+        );
+
+        // Exit crosshair mode and drop a pin at (-26.51, 29.18) -> projected at (200, 200)
+        await controller.toggleCrosshairMode();
+        await controller.dropPinAtLatLng(new GeoLatLng(-26.51, 29.18), 'thumb');
+
+        // Pointer drag on mapDiv hitting the active GPU pin at (200, 190) -> moves to (250, 160)
+        const downEv = new Event('pointerdown', {
+            bubbles: true,
+            cancelable: true,
+        }) as PointerEvent;
+        Object.defineProperties(downEv, {
+            pointerId: { value: 7 },
+            pointerType: { value: 'mouse' },
+            button: { value: 0 },
+            clientX: { value: 200 },
+            clientY: { value: 190 },
+        });
+        mapDiv.dispatchEvent(downEv);
+        expect(harness.handlers.dragPan.disable).toHaveBeenCalled();
+
+        const moveEv = new Event('pointermove', {
+            bubbles: true,
+            cancelable: true,
+        }) as PointerEvent;
+        Object.defineProperties(moveEv, {
+            pointerId: { value: 7 },
+            pointerType: { value: 'mouse' },
+            clientX: { value: 250 },
+            clientY: { value: 160 },
+        });
+        mapDiv.dispatchEvent(moveEv);
+
+        const afterDragState = setPinDropStateSpy.mock.calls.at(-1)?.[0];
+        expect(afterDragState).not.toBeNull();
+        const draggedCoord = GeoLatLng.from(afterDragState!.location);
+        expect(draggedCoord.lng).toBeCloseTo(29.185, 3);
+        expect(draggedCoord.lat).toBeCloseTo(-26.507, 3);
+
+        const upEv = new Event('pointerup', {
+            bubbles: true,
+            cancelable: true,
+        }) as PointerEvent;
+        Object.defineProperties(upEv, {
+            pointerId: { value: 7 },
+            pointerType: { value: 'mouse' },
+            clientX: { value: 250 },
+            clientY: { value: 160 },
+        });
+        mapDiv.dispatchEvent(upEv);
+        expect(harness.handlers.dragPan.enable).toHaveBeenCalled();
+
+        controller.destroy();
+    });
+
+    it('P0-4 & P2-5c: handles foreign-realm chrome targets and clears popout longPressTimer on owning window', async () => {
+        const popoutClearTimeout = vi.fn();
+        const popoutSetTimeout = vi.fn(() => 4242);
+        const popoutWin = {
+            setTimeout: popoutSetTimeout,
+            clearTimeout: popoutClearTimeout,
+        };
+        const popoutDoc = {
+            defaultView: popoutWin,
+        };
+        Object.defineProperty(mapDiv, 'ownerDocument', {
+            value: popoutDoc,
+            configurable: true,
+        });
+
+        mapContainer.state = { lock: false, listMode: true } as any;
+        const controller = new PinDropController(
+            app,
+            plugin,
+            settings,
+            mapContainer,
+        );
+        controller.attachToMap();
+
+        // 1. Foreign-realm element target inside interactive HUD chrome must NOT start long-press timer
+        const foreignChromeTarget = Object.assign(Object.create(null), {
+            closest: vi.fn((selector: string) =>
+                selector.includes('.mv-pin-drop-sheet') ? {} : null,
+            ),
+        });
+        expect(foreignChromeTarget instanceof Element).toBe(false);
+
+        const chromeTouch = new Event('touchstart', {
+            bubbles: true,
+            cancelable: true,
+        }) as unknown as TouchEvent;
+        Object.defineProperties(chromeTouch, {
+            touches: { value: [{ clientX: 100, clientY: 100 }] },
+            target: { value: foreignChromeTarget },
+        });
+        // Dispatch via handler lookup by invoking touchstart on mapDiv with custom target override
+        (
+            controller as unknown as {
+                boundTouchStart: (ev: TouchEvent) => void;
+            }
+        ).boundTouchStart(chromeTouch);
+        expect(popoutSetTimeout).not.toHaveBeenCalled();
+
+        // 2. Non-chrome touchstart starts timer on popoutWin, and destroy() clears it on popoutWin
+        // even after mapDiv's ownerDocument changes/detaches
+        const foreignMapTarget = Object.assign(Object.create(null), {
+            closest: vi.fn(() => null),
+        });
+        const mapTouch = new Event('touchstart', {
+            bubbles: true,
+            cancelable: true,
+        }) as unknown as TouchEvent;
+        Object.defineProperties(mapTouch, {
+            touches: { value: [{ clientX: 150, clientY: 160 }] },
+            target: { value: foreignMapTarget },
+        });
+        (
+            controller as unknown as {
+                boundTouchStart: (ev: TouchEvent) => void;
+            }
+        ).boundTouchStart(mapTouch);
+        expect(popoutSetTimeout).toHaveBeenCalledTimes(1);
+
+        // Detach mapDiv back to main document before destroy()
+        Object.defineProperty(mapDiv, 'ownerDocument', {
+            value: document,
+            configurable: true,
+        });
+
+        controller.destroy();
+        expect(popoutClearTimeout).toHaveBeenCalledWith(4242);
     });
 });

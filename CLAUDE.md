@@ -23,7 +23,19 @@ npm run stylecheck
 
 # Lint (Oxlint + Obsidian ESLint)
 npm run lint
+
+# Type-check, JSDoc lint, tests, and iOS bundle check
+npm run typecheck
+npm run doc-lint
+npm test
+npm run ios-check
 ```
+
+### Automation, CI & Workflow Scripts Rule
+
+- **All automation, CI, and GitHub workflow scripts live in `scripts/*.ts` in strict TypeScript — never `.mjs` — and execute via `oxnode` (`@oxc-node/cli` from Oxc).**
+- Every script in `scripts/*.ts` must type-check cleanly under `npm run typecheck` (`noImplicitAny`, `verbatimModuleSyntax`, zero `any`, zero `@ts-ignore`/`@ts-nocheck`), pass `oxlint --deny-warnings`, and pass `oxfmt --check`.
+- Invoke scripts via `npm run <script>` (or `oxnode scripts/<name>.ts`), never `node scripts/*.mjs`.
 
 ## Tech Stack
 

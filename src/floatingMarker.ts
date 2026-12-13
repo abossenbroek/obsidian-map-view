@@ -1,71 +1,97 @@
 /**
  * @module floatingMarker
- * Lightweight `BaseGeoLayer` wrapper for ephemeral or embedded point markers (such as
- * waypoints nested inside a GeoJSON/GPX layer) that are not backed by standard frontmatter
- * or inline note geolocations.
+ * Lightweight, pure-WebGL `BaseGeoLayer` descriptor for ephemeral or embedded point markers
+ * (such as search pins or waypoints nested inside a GeoJSON/GPX layer) rendered by
+ * `MarkerClusterGpuLayer` without being stored as regular note geolocations.
  */
 
-import * as leaflet from 'leaflet';
-import 'leaflet-extra-markers';
-import 'leaflet-extra-markers/dist/css/leaflet.extra-markers.min.css';
 import { TFile } from 'obsidian';
 
 import { BaseGeoLayer } from 'src/baseGeoLayer';
+import { GeoLatLng, GeoLatLngBounds, type LatLngInput } from 'src/geo/latLng';
+import { type IconOptions } from 'src/markerIcons';
+import { type IconBadgeOptions } from 'src/settings';
 
 /**
- * Represents a point marker that is not stored in a note in the regular Map View manner,
- * most notably an internal waypoint created from a GeoJSON or GPX feature.
- *
- * Unlike {@link FileMarker}, a floating marker is bound to a single Leaflet layer instance
- * via {@link geoLayer} rather than the per-container {@link geoLayers} map.
+ * Pure geographic descriptor for a point marker not backed by a standard note geolocation
+ * (for example, an ephemeral search pin or waypoint from a GPX/GeoJSON layer).
  */
 export class FloatingMarker extends BaseGeoLayer {
-    /** Unused per-container map (`null` because a floating marker owns a single {@link geoLayer}). */
-    public geoLayers: Map<number, leaflet.Layer> = null;
-    /** The underlying Leaflet marker or vector layer bound to this floating marker. */
-    public geoLayer: leaflet.Layer;
     /** Geographic coordinate of the floating marker. */
-    public location: leaflet.LatLng;
+    public location: GeoLatLng;
+    /** Optional icon styling descriptor rendered by `MarkerClusterGpuLayer`. */
+    public iconOptions?: IconOptions;
+    /** Optional corner badge descriptors rendered alongside the pin. */
+    public badgeOptions?: IconBadgeOptions[];
     /** Optional heading/title displayed in the marker's popup or preview. */
-    public header: string;
+    public header: string = '';
     /** Optional descriptive body text displayed in the marker's popup or preview. */
-    public description: string;
+    public description: string = '';
 
     /**
-     * Construct a new `FloatingMarker` associated with an optional source file.
-     * @param file The vault file from which the floating marker originated, if any.
-     * @param _existingMarker Reserved Leaflet marker parameter (unused by the constructor; callers assign {@link geoLayer} directly).
+     * Construct a new `FloatingMarker` associated with an optional source file and coordinate.
+     * @param file The vault file from which the floating marker originated, or `null` if ephemeral.
+     * @param location Optional WGS84 coordinate for this floating marker.
+     * @param iconOptions Optional marker icon options for GPU sprite rendering.
      */
-    constructor(file: TFile, _existingMarker: leaflet.Marker) {
+    constructor(
+        file: TFile | null,
+        location?: GeoLatLng | LatLngInput | null,
+        iconOptions?: IconOptions,
+    ) {
         super(file);
         this.layerType = 'floatingMarker';
+        if (location) {
+            this.location =
+                location instanceof GeoLatLng
+                    ? location
+                    : GeoLatLng.from(location);
+            this.bounds = GeoLatLng.isFinite(this.location)
+                ? new GeoLatLngBounds(this.location, this.location)
+                : undefined;
+        }
+        this.iconOptions = iconOptions;
         this.generateId();
     }
 
     /**
-     * Set an empty identifier string because floating markers are not indexed in `LayerCache`.
+     * Assign a deterministic floating identifier derived from coordinates when present,
+     * or an empty string for unpositioned ephemeral markers.
      */
     generateId() {
-        // Not really used
-        this.id = '';
+        if (this.location && GeoLatLng.isFinite(this.location)) {
+            this.id = `floating:${this.location.lat},${this.location.lng}`;
+        } else {
+            this.id = '';
+        }
     }
 
     /**
-     * Return this floating marker's coordinate as a single-element bounds array.
-     * @returns A one-element array containing {@link location}.
+     * Return a single-point {@link GeoLatLngBounds} enclosing this floating marker's coordinate.
+     * @returns Valid {@link GeoLatLngBounds}, or `null` when {@link location} is unset or non-finite.
      */
-    getBounds(): leaflet.LatLng[] {
-        return [this.location];
+    getBounds(): GeoLatLngBounds | null {
+        if (!this.location || !GeoLatLng.isFinite(this.location)) {
+            return null;
+        }
+        return new GeoLatLngBounds(this.location, this.location);
     }
 
     /**
-     * Compare two layers by floating-marker type and underlying Leaflet layer reference.
+     * Compare two layers by floating-marker type, coordinate equality, and popup metadata.
      * @param other Another geographic layer to compare against.
-     * @returns `true` if `other` is a `FloatingMarker` wrapping the same Leaflet layer instance; otherwise `false`.
+     * @returns `true` if `other` is a `FloatingMarker` at the same location with identical metadata; otherwise `false`.
      */
     isSame(other: BaseGeoLayer): boolean {
+        if (!(other instanceof FloatingMarker)) return false;
+        const sameLoc =
+            this.location && other.location
+                ? this.location.equals(other.location)
+                : this.location === other.location;
         return (
-            other instanceof FloatingMarker && other.geoLayer == this.geoLayer
+            sameLoc &&
+            this.header === other.header &&
+            this.description === other.description
         );
     }
 }

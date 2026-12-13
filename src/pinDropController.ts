@@ -1,8 +1,8 @@
 /**
  * @module pinDropController
  * Interactive controller orchestrating GPS pin drops, crosshair aiming, touch long-press placement,
- * draggable Leaflet pin and accuracy-circle overlays, Svelte `PinDropSheet` lifecycle, and
- * serialized vault-note persistence for a single `MapContainer`.
+ * GPU-rendered draggable pin and geodesic accuracy-ring overlays (`mv-pindrop`), Svelte `PinDropSheet`
+ * lifecycle, and serialized vault-note persistence for a single `MapContainer`.
  *
  * Concurrency & persistence invariants:
  * - **Monotonic `acquisitionSeq` & warm-cache safety**: GPS requests increment `acquisitionSeq`
@@ -17,12 +17,14 @@
  *   metadata was not edited updates only `(geo:lat,lng)` so legacy `tag:foo` syntax stays intact.
  */
 
-import * as leaflet from 'leaflet';
 import { App, MarkdownView, Notice, TFile } from 'obsidian';
+import type { MapEngine } from 'src/engine/mapEngine';
+import type { GpuPinDropState } from 'src/engine/markerClusterGpuLayer';
 import { FileMarker } from 'src/fileMarker';
+import { GeoLatLng, type LatLngInput } from 'src/geo/latLng';
 import type MapViewPlugin from 'src/main';
 import type { MapContainer } from 'src/mapContainer';
-import { getIconFromOptions } from 'src/markerIcons';
+import type { PinSpriteSpec } from 'src/markerIcons';
 import { NoteSelectDialog } from 'src/noteSelectDialog';
 import {
     appendPinToNote,
@@ -53,7 +55,7 @@ type ActivePinSession = {
     file: TFile;
     heading: string | null;
     lineIndex: number | undefined;
-    latlng: leaflet.LatLng;
+    latlng: GeoLatLng;
     accuracyMeters: number;
     isRefining: boolean;
     altitudeMeters: number | null;
@@ -175,10 +177,30 @@ const LONG_PRESS_DURATION_MS = 480;
 const LONG_PRESS_MOVE_TOLERANCE_PX = 12;
 const LONG_PRESS_CONTEXTMENU_SUPPRESS_MS = 450;
 const PIN_DROP_MIN_ZOOM = 15;
+const PIN_DRAG_HIT_HALF_WIDTH_PX = 24;
+const PIN_DRAG_HIT_BELOW_TIP_PX = 14;
+const PIN_DRAG_HIT_ABOVE_TIP_PX = 52;
+const PIN_DRAG_THRESHOLD_PX = 3;
+
+const INTERACTIVE_UI_EXCLUDE_SELECTOR =
+    '.mv-pin-drop-sheet, .maplibregl-ctrl, .mv-hud-control, .mv-marker-popup-container, .mv-cluster-picker-popup';
+
+const PIN_DROP_ICON_SPEC: PinSpriteSpec = {
+    shape: 'circle',
+    markerColor: '#ef4444',
+    iconColor: '#ffffff',
+    icon: 'lucide:map-pin',
+};
+
+const CROSSHAIR_RING_ICON_SPEC: PinSpriteSpec = {
+    shape: 'simple-circle',
+    markerColor: '#2563eb',
+    iconColor: '#ffffff',
+};
 
 /**
  * Per-`MapContainer` controller managing interactive pin placement, GPS refinement, crosshair
- * aiming, long-press touch dropping, and bottom-sheet editing of inline Markdown pins.
+ * aiming, long-press touch dropping, GPU pin dragging, and bottom-sheet editing of inline Markdown pins.
  */
 export class PinDropController {
     private app: App;
@@ -186,8 +208,6 @@ export class PinDropController {
     private settings: PluginSettings;
     private mapContainer: MapContainer;
 
-    private activeMarker: leaflet.Marker | null = null;
-    private accuracyCircle: leaflet.Circle | null = null;
     private crosshairEl: HTMLDivElement | null = null;
     private sheetHostEl: HTMLDivElement | null = null;
     private sheetInstance: PinDropSheetInstance | null = null;
@@ -201,8 +221,22 @@ export class PinDropController {
     private lastLongPressDropAt = 0;
     private destroyed = false;
 
+    // Interactive pointer drag state for the GPU-rendered active pin
+    private isDraggingPin = false;
+    private dragPointerId: number | null = null;
+    private dragMoved = false;
+    private dragStartScreen: { x: number; y: number } | null = null;
+    private dragPinOffset: { x: number; y: number } | null = null;
+    private dragStartLatLng: GeoLatLng | null = null;
+    private disabledDragPan = false;
+    private hoveringPin = false;
+    private boundPointerDown: ((ev: PointerEvent) => void) | null = null;
+    private boundPointerMove: ((ev: PointerEvent) => void) | null = null;
+    private boundPointerUp: ((ev: PointerEvent) => void) | null = null;
+
     // Long-press touch tracking for dropping a pin wherever the thumb presses
     private longPressTimer: number | null = null;
+    private longPressTimerWin: Window | null = null;
     private longPressOrigin: { x: number; y: number } | null = null;
     private boundTouchStart: ((ev: TouchEvent) => void) | null = null;
     private boundTouchMove: ((ev: TouchEvent) => void) | null = null;
@@ -212,7 +246,7 @@ export class PinDropController {
 
     /**
      * Create a `PinDropController` bound to a specific `MapContainer`.
-     * Call {@link attachToMap} once the Leaflet map and DOM container are initialized.
+     * Call {@link attachToMap} once the WebGL `MapEngine` and DOM container are initialized.
      * @param app Obsidian `App` instance.
      * @param plugin Active `MapViewPlugin` providing `iconFactory`, `layerCache`, and `allTags`.
      * @param settings Current plugin settings controlling label format, bullet style, and accuracy circle visibility.
@@ -231,6 +265,14 @@ export class PinDropController {
     }
 
     /**
+     * Return the active WebGL {@link MapEngine} attached to the owning `MapContainer`, if any.
+     * @returns Active {@link MapEngine} or `null`.
+     */
+    private getEngine(): MapEngine | null {
+        return this.mapContainer.display?.engine ?? null;
+    }
+
+    /**
      * Check whether either an active pin editing session or crosshair aiming mode is currently open.
      * @returns `true` if a pin session or crosshair overlay is active; otherwise `false`.
      */
@@ -239,7 +281,7 @@ export class PinDropController {
     }
 
     /**
-     * Check whether a native/Leaflet context menu event should be suppressed because a direct
+     * Check whether a native/map context menu event should be suppressed because a direct
      * long-press pin drop just occurred within `LONG_PRESS_CONTEXTMENU_SUPPRESS_MS`.
      * @returns `true` when within the post-long-press suppression window; otherwise `false`.
      */
@@ -259,17 +301,77 @@ export class PinDropController {
     }
 
     /**
-     * Register Leaflet `move`/`zoomend` listeners and passive touch long-press handlers on the
-     * owning `MapContainer`'s map and DOM root.
+     * Check whether a container-local pixel coordinate falls within the interactive
+     * drag hit-box of the currently active GPU pin.
+     * @param engine Active WebGL map engine used to project the pin coordinate.
+     * @param localX Horizontal pixel offset relative to `mapDiv`.
+     * @param localY Vertical pixel offset relative to `mapDiv`.
+     * @returns `true` if `(localX, localY)` hits the active pin; otherwise `false`.
+     */
+    private isPointNearActivePin(
+        engine: MapEngine,
+        localX: number,
+        localY: number,
+    ): boolean {
+        if (!this.session) return false;
+        const pinPx = engine.project(this.session.latlng);
+        const dx = Math.abs(localX - pinPx.x);
+        const dy = pinPx.y - localY;
+        return (
+            dx <= PIN_DRAG_HIT_HALF_WIDTH_PX &&
+            dy >= -PIN_DRAG_HIT_BELOW_TIP_PX &&
+            dy <= PIN_DRAG_HIT_ABOVE_TIP_PX
+        );
+    }
+
+    private setMapCursor(
+        mapDiv: HTMLElement | null | undefined,
+        cursor: string,
+    ) {
+        if (!mapDiv) return;
+        if (typeof mapDiv.setCssProps === 'function') {
+            mapDiv.setCssProps({ cursor });
+        }
+    }
+
+    private getOwnerWindow(): Window {
+        return (
+            this.mapContainer.display.mapDiv?.ownerDocument?.defaultView ??
+            window
+        );
+    }
+
+    /**
+     * Check whether a DOM event target lies inside a floating map UI overlay
+     * (bottom sheet, HUD controls, or marker/cluster popups) that must not
+     * initiate pin dragging or long-press drops.
+     * @param rawTarget Event target node.
+     * @returns `true` if the target is inside an interactive UI chrome element.
+     */
+    private isInsideInteractiveChrome(rawTarget: EventTarget | null): boolean {
+        const targetEl =
+            rawTarget && typeof (rawTarget as Element).closest === 'function'
+                ? (rawTarget as Element)
+                : ((rawTarget as Node | null)?.parentElement ?? null);
+        return Boolean(
+            targetEl &&
+            typeof targetEl.closest === 'function' &&
+            targetEl.closest(INTERACTIVE_UI_EXCLUDE_SELECTOR),
+        );
+    }
+
+    /**
+     * Register `MapEngine` `move`/`zoomend` listeners, pointer-drag handlers for the GPU pin,
+     * and passive touch long-press handlers on the owning `MapContainer`'s DOM root.
      *
      * Direct touch long-press pin dropping is enabled only when unlocked, pin-drop controls are
      * visible, and either `listMode` or crosshair mode is active—preserving the normal touch
      * context menu in full Map View.
      */
     public attachToMap() {
-        const map = this.mapContainer.display.map;
+        const engine = this.getEngine();
         const mapDiv = this.mapContainer.display.mapDiv;
-        if (!map || !mapDiv) return;
+        if (!engine || !mapDiv) return;
 
         this.boundMapMove = () => {
             if (this.isCrosshairActive) {
@@ -283,8 +385,128 @@ export class PinDropController {
                 this.updateThumbPrecisionAtZoom();
             }
         };
-        map.on('move', this.boundMapMove);
-        map.on('zoomend', this.boundMapZoomEnd);
+        engine.on('move', this.boundMapMove);
+        engine.on('zoomend', this.boundMapZoomEnd);
+
+        // Pointer drag handlers for repositioning the active GPU pin on desktop and mobile
+        this.boundPointerDown = (ev: PointerEvent) => {
+            if (this.destroyed || !this.session || this.isLocked()) return;
+            if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+            if (this.isInsideInteractiveChrome(ev.target)) return;
+
+            const activeEngine = this.getEngine();
+            if (!activeEngine) return;
+            const rect = mapDiv.getBoundingClientRect();
+            const localX = ev.clientX - rect.left;
+            const localY = ev.clientY - rect.top;
+            if (!this.isPointNearActivePin(activeEngine, localX, localY)) {
+                return;
+            }
+
+            this.cancelLongPress();
+            const pinPx = activeEngine.project(this.session.latlng);
+            this.isDraggingPin = true;
+            this.dragPointerId = ev.pointerId;
+            this.dragMoved = false;
+            this.dragStartScreen = { x: localX, y: localY };
+            this.dragPinOffset = {
+                x: localX - pinPx.x,
+                y: localY - pinPx.y,
+            };
+            this.dragStartLatLng = this.session.latlng.clone();
+
+            const rawMap = activeEngine.getRawMap();
+            if (rawMap?.dragPan) {
+                rawMap.dragPan.disable();
+                this.disabledDragPan = true;
+            }
+            try {
+                mapDiv.setPointerCapture?.(ev.pointerId);
+            } catch {
+                // Ignore synthetic or unsupported pointer capture errors.
+            }
+            this.setMapCursor(mapDiv, 'grabbing');
+            ev.preventDefault();
+            ev.stopPropagation();
+        };
+
+        this.boundPointerMove = (ev: PointerEvent) => {
+            const activeEngine = this.getEngine();
+            if (!activeEngine) return;
+
+            if (this.isDraggingPin) {
+                if (ev.pointerId !== this.dragPointerId || !this.session) {
+                    return;
+                }
+                const rect = mapDiv.getBoundingClientRect();
+                const localX = ev.clientX - rect.left;
+                const localY = ev.clientY - rect.top;
+                if (!this.dragMoved && this.dragStartScreen) {
+                    if (
+                        Math.hypot(
+                            localX - this.dragStartScreen.x,
+                            localY - this.dragStartScreen.y,
+                        ) < PIN_DRAG_THRESHOLD_PX
+                    ) {
+                        return;
+                    }
+                    this.dragMoved = true;
+                }
+                const offsetX = this.dragPinOffset?.x ?? 0;
+                const offsetY = this.dragPinOffset?.y ?? 0;
+                const next = normalizeLatLng(
+                    activeEngine.unproject({
+                        x: localX - offsetX,
+                        y: localY - offsetY,
+                    }),
+                );
+                this.handlePinDragMove(activeEngine, next);
+                return;
+            }
+
+            if (
+                ev.pointerType === 'mouse' &&
+                this.session &&
+                !this.isLocked() &&
+                !this.isInsideInteractiveChrome(ev.target)
+            ) {
+                const rect = mapDiv.getBoundingClientRect();
+                const near = this.isPointNearActivePin(
+                    activeEngine,
+                    ev.clientX - rect.left,
+                    ev.clientY - rect.top,
+                );
+                if (near !== this.hoveringPin) {
+                    this.hoveringPin = near;
+                    this.setMapCursor(mapDiv, near ? 'grab' : '');
+                }
+            } else if (this.hoveringPin) {
+                this.hoveringPin = false;
+                this.setMapCursor(mapDiv, '');
+            }
+        };
+
+        this.boundPointerUp = (ev: PointerEvent) => {
+            if (!this.isDraggingPin || ev.pointerId !== this.dragPointerId) {
+                return;
+            }
+            const wasMoved = this.dragMoved;
+            const prevLatLng = this.dragStartLatLng;
+            const currentLatLng = this.session?.latlng ?? null;
+            this.cancelPinDrag();
+
+            const activeEngine = this.getEngine();
+            if (wasMoved && activeEngine && prevLatLng && currentLatLng) {
+                this.handlePinDragEnd(activeEngine, prevLatLng, currentLatLng);
+            }
+        };
+
+        mapDiv.addEventListener('pointerdown', this.boundPointerDown, {
+            capture: true,
+        });
+        mapDiv.addEventListener('pointermove', this.boundPointerMove);
+        mapDiv.addEventListener('pointerup', this.boundPointerUp);
+        mapDiv.addEventListener('pointercancel', this.boundPointerUp);
 
         // Long-press drops a pin directly under the thumb in listMode embeds or while
         // crosshair pin-drop mode is active (preserving normal touch context menu in full Map View).
@@ -294,42 +516,53 @@ export class PinDropController {
                 Boolean(this.mapContainer.viewSettings.showPinDropControls) &&
                 (Boolean(this.mapContainer.state?.listMode) ||
                     this.isCrosshairActive);
-            if (!allowDirectLongPress) {
+            if (!allowDirectLongPress || this.isDraggingPin) {
                 return;
             }
             if (ev.touches.length !== 1) {
                 this.cancelLongPress();
                 return;
             }
-            const rawTarget = ev.target;
-            const targetEl =
-                rawTarget instanceof Element
-                    ? rawTarget
-                    : ((rawTarget as Node | null)?.parentElement ?? null);
-            if (
-                targetEl?.closest(
-                    '.mv-pin-drop-sheet, .leaflet-control, .leaflet-marker-icon, .marker-cluster, .leaflet-popup, .mv-marker-popup-container, .leaflet-interactive',
-                )
-            ) {
+            if (this.isInsideInteractiveChrome(ev.target)) {
                 return;
             }
             const touch = ev.touches[0];
+            const activeEngine = this.getEngine();
+            if (activeEngine && this.session) {
+                const rect = mapDiv.getBoundingClientRect();
+                if (
+                    this.isPointNearActivePin(
+                        activeEngine,
+                        touch.clientX - rect.left,
+                        touch.clientY - rect.top,
+                    )
+                ) {
+                    return;
+                }
+            }
             this.longPressOrigin = { x: touch.clientX, y: touch.clientY };
             this.clearLongPressTimer();
-            this.longPressTimer = window.setTimeout(() => {
+            const ownerWin = this.getOwnerWindow();
+            this.longPressTimerWin = ownerWin;
+            this.longPressTimer = ownerWin.setTimeout(() => {
                 this.longPressTimer = null;
+                this.longPressTimerWin = null;
                 if (!this.longPressOrigin || this.destroyed) return;
                 if (this.isLocked()) {
                     this.longPressOrigin = null;
                     return;
                 }
+                const currentEngine = this.getEngine();
+                if (!currentEngine) {
+                    this.longPressOrigin = null;
+                    return;
+                }
                 const rect = mapDiv.getBoundingClientRect();
-                const containerPt = leaflet.point(
-                    this.longPressOrigin.x - rect.left,
-                    this.longPressOrigin.y - rect.top,
-                );
                 const latlng = normalizeLatLng(
-                    map.containerPointToLatLng(containerPt),
+                    currentEngine.unproject({
+                        x: this.longPressOrigin.x - rect.left,
+                        y: this.longPressOrigin.y - rect.top,
+                    }),
                 );
                 this.longPressOrigin = null;
                 this.lastLongPressDropAt = Date.now();
@@ -371,10 +604,12 @@ export class PinDropController {
     /**
      * Permanently tear down this controller when its `MapContainer` unloads.
      * Flushes any pending sheet draft, persists an unpersisted pin session if present, cancels
-     * in-flight GPS acquisition, removes overlays/Svelte sheet, and detaches all map/DOM listeners.
+     * in-flight GPS acquisition and pin drags, removes overlays/Svelte sheet, and detaches all
+     * engine/DOM listeners.
      */
     public destroy() {
         this.destroyed = true;
+        this.cancelPinDrag();
         this.cancelLongPress();
         this.flushPendingDraft();
         if (this.session && !this.session.persisted) {
@@ -387,13 +622,32 @@ export class PinDropController {
         this.isCrosshairActive = false;
         this.crosshairTarget = null;
 
-        const map = this.mapContainer.display?.map;
+        const engine = this.getEngine();
         const mapDiv = this.mapContainer.display?.mapDiv;
-        if (map) {
-            if (this.boundMapMove) map.off('move', this.boundMapMove);
-            if (this.boundMapZoomEnd) map.off('zoomend', this.boundMapZoomEnd);
+        if (engine) {
+            if (this.boundMapMove) engine.off('move', this.boundMapMove);
+            if (this.boundMapZoomEnd)
+                engine.off('zoomend', this.boundMapZoomEnd);
         }
         if (mapDiv) {
+            if (this.boundPointerDown)
+                mapDiv.removeEventListener(
+                    'pointerdown',
+                    this.boundPointerDown,
+                    { capture: true },
+                );
+            if (this.boundPointerMove)
+                mapDiv.removeEventListener(
+                    'pointermove',
+                    this.boundPointerMove,
+                );
+            if (this.boundPointerUp) {
+                mapDiv.removeEventListener('pointerup', this.boundPointerUp);
+                mapDiv.removeEventListener(
+                    'pointercancel',
+                    this.boundPointerUp,
+                );
+            }
             if (this.boundTouchStart)
                 mapDiv.removeEventListener('touchstart', this.boundTouchStart);
             if (this.boundTouchMove)
@@ -405,6 +659,9 @@ export class PinDropController {
         }
         this.boundMapMove = null;
         this.boundMapZoomEnd = null;
+        this.boundPointerDown = null;
+        this.boundPointerMove = null;
+        this.boundPointerUp = null;
         this.boundTouchStart = null;
         this.boundTouchMove = null;
         this.boundTouchEnd = null;
@@ -450,6 +707,7 @@ export class PinDropController {
         this.mapContainer.display.thumbPinControl?.updateIcon(true);
 
         const mapDiv = this.mapContainer.display.mapDiv;
+        if (!mapDiv) return;
         this.crosshairEl = mapDiv.createDiv('mv-pin-crosshair-overlay');
         this.crosshairEl.createDiv('mv-pin-crosshair-stem');
         this.crosshairEl.createDiv('mv-pin-crosshair-dot');
@@ -462,17 +720,17 @@ export class PinDropController {
      * and zoom level during pan/zoom events.
      */
     private refreshCrosshairOverlay() {
-        const map = this.mapContainer.display.map;
-        if (!map || !this.isCrosshairActive) return;
+        const engine = this.getEngine();
+        if (!engine || !this.isCrosshairActive) return;
 
-        const center = normalizeLatLng(map.getCenter());
-        const zoom = map.getZoom();
+        const center = normalizeLatLng(engine.getCenter());
+        const zoom = engine.getZoom();
         const precisionMeters = computeZoomTouchPrecisionMeters(
-            map,
+            engine,
             center,
             18,
         );
-        this.drawAccuracyCircle(center, precisionMeters, false);
+        this.syncCrosshairOverlay(center, precisionMeters);
 
         const resolvedName =
             this.crosshairTarget?.file.basename ??
@@ -507,8 +765,8 @@ export class PinDropController {
         if (!target || this.destroyed || this.isLocked()) return;
 
         this.closeAll();
-        const map = this.mapContainer.display.map;
-        if (!map) return;
+        const engine = this.getEngine();
+        if (!engine) return;
 
         this.mapContainer.display.gpsPinControl?.setBusy(true);
         const existingCount = this.countPinsInFile(target.file);
@@ -594,13 +852,13 @@ export class PinDropController {
         label: string,
         isRefining: boolean,
     ) {
-        const map = this.mapContainer.display.map;
-        if (!map) return;
+        const engine = this.getEngine();
+        if (!engine) return;
 
         const normalizedCenter = normalizeLatLng(loc.center);
         // Zoom in enough so the accuracy circle at zoom level is clearly visible
-        const targetZoom = Math.max(map.getZoom(), PIN_DROP_MIN_ZOOM);
-        map.setView(normalizedCenter, targetZoom, { animate: true });
+        const targetZoom = Math.max(engine.getZoom(), PIN_DROP_MIN_ZOOM);
+        engine.setView(normalizedCenter, targetZoom, { animate: true });
 
         const quality = classifyAccuracy(loc.accuracy);
         // Avoid writing a ~km iOS Approximate Location tick prematurely while still refining
@@ -623,8 +881,7 @@ export class PinDropController {
             metadataEdited: false,
         };
 
-        this.drawDraggablePin(normalizedCenter);
-        this.drawAccuracyCircle(normalizedCenter, loc.accuracy, true);
+        this.syncPinDropOverlay(normalizedCenter, loc.accuracy, true, label);
         this.renderActivePinSheet(true);
 
         if (!deferWriteUntilSharper) {
@@ -681,8 +938,12 @@ export class PinDropController {
         activeSession.altitudeMeters = loc.altitude ?? null;
         activeSession.isRefining = isRefining;
 
-        this.activeMarker?.setLatLng(nextCenter);
-        this.drawAccuracyCircle(nextCenter, loc.accuracy, true);
+        this.syncPinDropOverlay(
+            nextCenter,
+            loc.accuracy,
+            true,
+            activeSession.label,
+        );
         this.renderActivePinSheet();
 
         const quality = classifyAccuracy(loc.accuracy);
@@ -718,7 +979,7 @@ export class PinDropController {
      * @returns Promise resolving once the session is opened and its note append is enqueued (or aborted if locked/cancelled).
      */
     public async dropPinAtLatLng(
-        latlng: leaflet.LatLng,
+        latlng: GeoLatLng | LatLngInput,
         source: 'thumb' | 'crosshair',
         explicitTarget?: TargetNoteRef,
     ) {
@@ -733,17 +994,19 @@ export class PinDropController {
         if (!target || this.destroyed || this.isLocked()) return;
 
         this.closeAll();
-        const map = this.mapContainer.display.map;
-        if (!map) return;
+        const engine = this.getEngine();
+        if (!engine) return;
 
-        const normalizedCenter = normalizeLatLng(latlng);
+        const normalizedCenter = normalizeLatLng(
+            latlng instanceof GeoLatLng ? latlng : GeoLatLng.from(latlng),
+        );
         const existingCount = this.countPinsInFile(target.file);
         const label = formatDefaultPinLabel(
             this.settings.quickPinLabelFormat ?? 'time',
             existingCount,
         );
         const precisionMeters = computeZoomTouchPrecisionMeters(
-            map,
+            engine,
             normalizedCenter,
             18,
         );
@@ -765,8 +1028,12 @@ export class PinDropController {
             metadataEdited: false,
         };
 
-        this.drawDraggablePin(normalizedCenter);
-        this.drawAccuracyCircle(normalizedCenter, precisionMeters, false);
+        this.syncPinDropOverlay(
+            normalizedCenter,
+            precisionMeters,
+            false,
+            label,
+        );
         this.renderActivePinSheet(true);
         this.persistNewSession(this.session);
     }
@@ -785,11 +1052,11 @@ export class PinDropController {
         if (!marker.file || marker.fileLine === undefined) return;
         this.closeAll();
 
-        const map = this.mapContainer.display.map;
-        if (!map) return;
+        const engine = this.getEngine();
+        if (!engine) return;
         const normalizedCenter = normalizeLatLng(marker.location);
         const precisionMeters = computeZoomTouchPrecisionMeters(
-            map,
+            engine,
             normalizedCenter,
             18,
         );
@@ -814,189 +1081,209 @@ export class PinDropController {
             metadataEdited: false,
         };
 
-        this.drawDraggablePin(normalizedCenter);
-        this.drawAccuracyCircle(normalizedCenter, precisionMeters, false);
+        this.syncPinDropOverlay(
+            normalizedCenter,
+            precisionMeters,
+            false,
+            this.session.label,
+        );
         this.renderActivePinSheet(true);
     }
 
     /**
-     * Create and mount the draggable red edit marker on the Leaflet map.
-     *
-     * Dragging cancels any active GPS refinement; on `dragend`, flushes pending sheet edits and
-     * persists either coordinates-only (`updatePinCoordsInNote` when `!metadataEdited`, preserving
-     * legacy `tag:foo` syntax) or the full pin line (`updatePinInNote`).
-     * @param latlng Initial marker coordinate.
+     * Update live pin position and touch precision radius during an interactive pointer drag.
+     * Cancels any active GPS refinement so subsequent fixes do not snap the pin back.
+     * @param engine Active WebGL map engine.
+     * @param next Normalized coordinate under the dragged pointer.
      */
-    private drawDraggablePin(latlng: leaflet.LatLng) {
-        const map = this.mapContainer.display.map;
-        if (!map) return;
-        if (this.activeMarker) {
-            this.activeMarker.removeFrom(map);
-            this.activeMarker = null;
+    private handlePinDragMove(engine: MapEngine, next: GeoLatLng) {
+        if (!this.session) return;
+        this.session.latlng = next;
+        this.session.userMovedPin = true;
+        if (this.session.isRefining) {
+            this.stopAcquisition();
+            this.session.isRefining = false;
         }
-        const icon = getIconFromOptions(
-            {
-                prefix: 'fas',
-                icon: 'fa-map-pin',
-                markerColor: 'red',
-            },
-            [],
-            this.plugin.iconFactory,
-        );
-        const marker = leaflet.marker(latlng, {
-            icon,
-            draggable: true,
-            zIndexOffset: 1000,
-        });
+        const touchMeters = computeZoomTouchPrecisionMeters(engine, next, 18);
+        this.session.accuracyMeters = touchMeters;
+        this.syncPinDropOverlay(next, touchMeters, false, this.session.label);
+    }
 
-        marker.on('drag', () => {
-            const next = normalizeLatLng(marker.getLatLng());
-            if (!this.session) return;
-            this.session.userMovedPin = true;
-            if (this.session.isRefining) {
-                this.stopAcquisition();
-                this.session.isRefining = false;
-            }
-            const touchMeters = computeZoomTouchPrecisionMeters(map, next, 18);
-            this.session.accuracyMeters = touchMeters;
-            this.drawAccuracyCircle(next, touchMeters, false);
-        });
+    /**
+     * Finalize an interactive pointer drag of the active pin: flushes pending sheet edits,
+     * refreshes the overlay and bottom sheet, and persists either coordinates-only
+     * (`updatePinCoordsInNote` when `!metadataEdited`, preserving legacy `tag:foo` syntax)
+     * or the full pin line (`updatePinInNote`).
+     * @param engine Active WebGL map engine.
+     * @param prevLatLng Previously persisted coordinate prior to drag start.
+     * @param next Final normalized pin coordinate.
+     */
+    private handlePinDragEnd(
+        engine: MapEngine,
+        prevLatLng: GeoLatLng,
+        next: GeoLatLng,
+    ) {
+        this.flushPendingDraft();
+        if (!this.session) return;
+        const activeSession = this.session;
+        const prevLabel = activeSession.label;
 
-        marker.on('dragend', () => {
-            this.flushPendingDraft();
-            const next = normalizeLatLng(marker.getLatLng());
-            if (!this.session) return;
-            const activeSession = this.session;
-            const prevLatLng = activeSession.latlng;
-            const prevLabel = activeSession.label;
+        activeSession.latlng = next;
+        activeSession.userMovedPin = true;
+        activeSession.source =
+            activeSession.source === 'gps' ? 'thumb' : activeSession.source;
+        const touchMeters = computeZoomTouchPrecisionMeters(engine, next, 18);
+        activeSession.accuracyMeters = touchMeters;
+        this.syncPinDropOverlay(next, touchMeters, false, activeSession.label);
+        this.renderActivePinSheet();
 
-            activeSession.latlng = next;
-            activeSession.userMovedPin = true;
-            activeSession.source =
-                activeSession.source === 'gps' ? 'thumb' : activeSession.source;
-            const touchMeters = computeZoomTouchPrecisionMeters(map, next, 18);
-            activeSession.accuracyMeters = touchMeters;
-            this.drawAccuracyCircle(next, touchMeters, false);
-            this.renderActivePinSheet();
+        if (!activeSession.persisted) {
+            this.persistNewSession(activeSession);
+            return;
+        }
 
-            if (!activeSession.persisted) {
-                this.persistNewSession(activeSession);
-                return;
-            }
-
-            const file = activeSession.file;
-            // Pure drag without metadata edits updates only `(geo:lat,lng)` so existing `tag:foo` syntax stays untouched
-            if (!activeSession.metadataEdited) {
-                this.enqueuePersist(async () => {
-                    const res = await updatePinCoordsInNote(
-                        this.app,
-                        file,
-                        activeSession.lineIndex,
-                        prevLatLng,
-                        next,
-                        prevLabel,
-                    );
-                    if (res && this.session === activeSession) {
-                        activeSession.lineIndex = res.lineIndex;
-                    }
-                });
-                return;
-            }
-
-            const pinData = this.sessionToPinData(activeSession);
+        const file = activeSession.file;
+        // Pure drag without metadata edits updates only `(geo:lat,lng)` so existing `tag:foo` syntax stays untouched
+        if (!activeSession.metadataEdited) {
             this.enqueuePersist(async () => {
-                const res = await updatePinInNote(
+                const res = await updatePinCoordsInNote(
                     this.app,
                     file,
                     activeSession.lineIndex,
                     prevLatLng,
-                    pinData,
+                    next,
                     prevLabel,
                 );
                 if (res && this.session === activeSession) {
                     activeSession.lineIndex = res.lineIndex;
                 }
             });
-        });
-
-        marker.addTo(map);
-        this.activeMarker = marker;
-    }
-
-    /**
-     * Render or update the non-interactive accuracy/precision circle around `latlng`.
-     * Removes any existing circle when `settings.showGpsAccuracyCircle === false`.
-     * @param latlng Circle center coordinate.
-     * @param radiusMeters Radius in meters (clamped to at least 1 m; non-finite values default to 10 m).
-     * @param isGps `true` to style by GPS accuracy quality tier; `false` for dashed blue touch/crosshair precision ring.
-     */
-    private drawAccuracyCircle(
-        latlng: leaflet.LatLng,
-        radiusMeters: number,
-        isGps: boolean,
-    ) {
-        const map = this.mapContainer.display.map;
-        if (!map) return;
-        if (this.settings.showGpsAccuracyCircle === false) {
-            if (this.accuracyCircle) {
-                this.accuracyCircle.removeFrom(map);
-                this.accuracyCircle = null;
-            }
             return;
         }
 
+        const pinData = this.sessionToPinData(activeSession);
+        this.enqueuePersist(async () => {
+            const res = await updatePinInNote(
+                this.app,
+                file,
+                activeSession.lineIndex,
+                prevLatLng,
+                pinData,
+                prevLabel,
+            );
+            if (res && this.session === activeSession) {
+                activeSession.lineIndex = res.lineIndex;
+            }
+        });
+    }
+
+    /**
+     * Cancel any in-progress pin pointer drag, re-enable map pan if disabled, release
+     * pointer capture, and restore the container cursor.
+     */
+    private cancelPinDrag() {
+        const mapDiv = this.mapContainer.display?.mapDiv;
+        if (this.dragPointerId !== null && mapDiv) {
+            try {
+                mapDiv.releasePointerCapture?.(this.dragPointerId);
+            } catch {
+                // Ignore if pointer capture was already released.
+            }
+        }
+        if (this.disabledDragPan) {
+            const engine = this.getEngine();
+            const rawMap = engine?.getRawMap();
+            if (rawMap?.dragPan && !this.isLocked() && !engine?.isLocked()) {
+                rawMap.dragPan.enable();
+            }
+            this.disabledDragPan = false;
+        }
+        if (mapDiv && (this.isDraggingPin || this.hoveringPin)) {
+            this.setMapCursor(mapDiv, '');
+        }
+        this.isDraggingPin = false;
+        this.dragPointerId = null;
+        this.dragMoved = false;
+        this.dragStartScreen = null;
+        this.dragPinOffset = null;
+        this.dragStartLatLng = null;
+        this.hoveringPin = false;
+    }
+
+    /**
+     * Render or update the GPU-backed draggable pin and geodesic accuracy ring
+     * via `mapContainer.setPinDropState` (`mv-pindrop`).
+     * Omits the accuracy ring when `settings.showGpsAccuracyCircle === false`.
+     * @param latlng Pin coordinate.
+     * @param radiusMeters Accuracy/precision radius in meters (clamped to >= 1 m).
+     * @param isGps `true` to color the ring by GPS accuracy tier; `false` for blue touch precision ring.
+     * @param label Optional pin label forwarded to the GPU overlay metadata.
+     */
+    private syncPinDropOverlay(
+        latlng: GeoLatLng,
+        radiusMeters: number,
+        isGps: boolean,
+        label?: string,
+    ) {
+        const showRing = this.settings.showGpsAccuracyCircle !== false;
         const safeRadius = Math.max(
             1,
             Number.isFinite(radiusMeters) ? radiusMeters : 10,
         );
-        const style = isGps
-            ? getAccuracyVisualStyle(safeRadius)
-            : {
-                  color: '#2563eb',
-                  fillColor: '#3b82f6',
-                  fillOpacity: 0.14,
-                  dashArray: '4 4',
-              };
+        const ringColor = isGps
+            ? getAccuracyVisualStyle(safeRadius).color
+            : '#2563eb';
+        const state: GpuPinDropState = {
+            location: latlng,
+            ...(showRing ? { accuracyMeters: safeRadius } : {}),
+            color: ringColor,
+            label: label ?? this.session?.label ?? '',
+            icon: PIN_DROP_ICON_SPEC,
+        };
+        this.mapContainer.setPinDropState?.(state);
+    }
 
-        if (this.accuracyCircle) {
-            this.accuracyCircle.setLatLng(latlng);
-            this.accuracyCircle.setRadius(safeRadius);
-            this.accuracyCircle.setStyle({
-                color: style.color,
-                fillColor: style.fillColor,
-                fillOpacity: style.fillOpacity,
-                dashArray: style.dashArray ?? undefined,
-                weight: 2,
-            });
+    /**
+     * Render or clear the GPU-backed geodesic precision ring beneath the DOM crosshair
+     * during crosshair aiming mode.
+     * @param latlng Current map center coordinate.
+     * @param radiusMeters Zoom-derived touch precision radius in meters.
+     */
+    private syncCrosshairOverlay(latlng: GeoLatLng, radiusMeters: number) {
+        if (this.settings.showGpsAccuracyCircle === false) {
+            this.mapContainer.setPinDropState?.(null);
             return;
         }
-
-        this.accuracyCircle = leaflet
-            .circle(latlng, {
-                radius: safeRadius,
-                color: style.color,
-                fillColor: style.fillColor,
-                fillOpacity: style.fillOpacity,
-                dashArray: style.dashArray ?? undefined,
-                weight: 2,
-                interactive: false,
-            })
-            .addTo(map);
+        const safeRadius = Math.max(
+            1,
+            Number.isFinite(radiusMeters) ? radiusMeters : 10,
+        );
+        this.mapContainer.setPinDropState?.({
+            location: latlng,
+            accuracyMeters: safeRadius,
+            color: '#2563eb',
+            icon: CROSSHAIR_RING_ICON_SPEC,
+        });
     }
 
     /**
      * Recompute zoom-derived touch precision radius for non-GPS active sessions after map zoom changes.
      */
     private updateThumbPrecisionAtZoom() {
-        const map = this.mapContainer.display.map;
-        if (!map || !this.session) return;
+        const engine = this.getEngine();
+        if (!engine || !this.session) return;
         const precision = computeZoomTouchPrecisionMeters(
-            map,
+            engine,
             this.session.latlng,
             18,
         );
         this.session.accuracyMeters = precision;
-        this.drawAccuracyCircle(this.session.latlng, precision, false);
+        this.syncPinDropOverlay(
+            this.session.latlng,
+            precision,
+            false,
+            this.session.label,
+        );
         this.renderActivePinSheet();
     }
 
@@ -1006,8 +1293,8 @@ export class PinDropController {
      */
     private renderActivePinSheet(resetDraft = false) {
         if (!this.session) return;
-        const map = this.mapContainer.display.map;
-        const zoom = map ? map.getZoom() : 15;
+        const engine = this.getEngine();
+        const zoom = engine ? engine.getZoom() : 15;
         this.renderSheet(
             {
                 mode: 'pin',
@@ -1057,7 +1344,7 @@ export class PinDropController {
             props: {
                 initialState: sheetState,
                 onDropCrosshair: () => {
-                    const center = this.mapContainer.display.map?.getCenter();
+                    const center = this.getEngine()?.getCenter();
                     const savedTarget = this.crosshairTarget ?? undefined;
                     if (center) {
                         void this.dropPinAtLatLng(
@@ -1267,18 +1554,11 @@ export class PinDropController {
     }
 
     /**
-     * Remove the draggable pin marker, accuracy circle, and DOM crosshair overlay from the map.
+     * Clear the GPU-rendered pin/accuracy-ring overlay (`mv-pindrop`) and DOM crosshair overlay.
      */
     private clearOverlays() {
-        const map = this.mapContainer.display?.map;
-        if (this.activeMarker && map) {
-            this.activeMarker.removeFrom(map);
-        }
-        this.activeMarker = null;
-        if (this.accuracyCircle && map) {
-            this.accuracyCircle.removeFrom(map);
-        }
-        this.accuracyCircle = null;
+        this.cancelPinDrag();
+        this.mapContainer.setPinDropState?.(null);
         if (this.crosshairEl) {
             this.crosshairEl.remove();
             this.crosshairEl = null;
@@ -1311,8 +1591,10 @@ export class PinDropController {
      */
     private clearLongPressTimer() {
         if (this.longPressTimer !== null) {
-            window.clearTimeout(this.longPressTimer);
+            const ownerWin = this.longPressTimerWin ?? this.getOwnerWindow();
+            ownerWin.clearTimeout(this.longPressTimer);
             this.longPressTimer = null;
+            this.longPressTimerWin = null;
         }
     }
 
@@ -1405,10 +1687,11 @@ export class PinDropController {
         // onClose() synchronously BEFORE onChooseSuggestion().
         return new Promise((resolve) => {
             let resolved = false;
+            const ownerWin = this.getOwnerWindow();
             class PinTargetNoteDialog extends NoteSelectDialog {
                 onClose() {
                     super.onClose();
-                    window.setTimeout(() => {
+                    ownerWin.setTimeout(() => {
                         if (!resolved) {
                             resolved = true;
                             resolve(null);

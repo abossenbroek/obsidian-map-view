@@ -1,4 +1,4 @@
-import * as leaflet from 'leaflet';
+import { GeoLatLng } from 'src/geo/latLng';
 import { App } from 'obsidian';
 import {
     type AccuracyQuality,
@@ -255,22 +255,21 @@ describe('iOS high-accuracy geolocation acquisition', () => {
     });
 
     it('computes zoom-dependent thumb precision radius in meters', () => {
-        const center = new leaflet.LatLng(-26.5123, 29.1876);
-        const makeMockMap = (zoom: number) =>
-            ({
-                getZoom: () => zoom,
-                latLngToContainerPoint: () => {
-                    throw new Error('no DOM container in unit test');
-                },
-            }) as unknown as leaflet.Map;
+        const center = new GeoLatLng(-26.5123, 29.1876);
+        const makeMockViewport = (zoom: number) => ({
+            getZoom: () => zoom,
+            project: () => {
+                throw new Error('no DOM container in unit test');
+            },
+        });
 
         const rZoom12 = computeZoomTouchPrecisionMeters(
-            makeMockMap(12),
+            makeMockViewport(12),
             center,
             18,
         );
         const rZoom18 = computeZoomTouchPrecisionMeters(
-            makeMockMap(18),
+            makeMockViewport(18),
             center,
             18,
         );

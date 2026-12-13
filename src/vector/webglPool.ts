@@ -3,12 +3,31 @@
  *
  * Manages a bounded LRU pool of live MapLibre GL WebGL contexts across full-page
  * and embedded maps so notes with 10+ embedded `mapview` blocks never exhaust
- * browser or WKWebView WebGL context limits (typically 8-16 contexts/page).
+ * browser or WKWebView WebGL context limits (typically 8–16 contexts/page).
  *
- * Uses `IntersectionObserver` to lazily mount embedded maps as they approach
- * the viewport and evicts least-recently-used contexts (preferring off-screen
- * or hidden-tab maps first) by instructing each client to snapshot its canvas
- * to a lightweight `<img>` placeholder before releasing its WebGL context.
+ * @remarks
+ * Key behavioral invariants:
+ * - **Ref-Counted Per-Window `IntersectionObserver` Teardown**: creates at most one
+ *   `IntersectionObserver` per owning `Window` realm (`observersByWindow` `WeakMap`),
+ *   tracking observed elements via `observerRefCounts`. When the last client in a
+ *   popout window releases or detaches (`refCount === 0`), the observer is immediately
+ *   `disconnect()`ed and removed from `activeObservers`, `observerRefCounts`, and
+ *   `observersByWindow`, preventing detached Obsidian popout `Window` memory leaks.
+ * - **Priority-Ordered LRU Eviction**: when at capacity (`6` desktop / `4` mobile by
+ *   default), evicts the oldest off-screen or hidden-tab client first, then the oldest
+ *   embedded client, and only lastly a visible full-page map—snapshotting the canvas
+ *   to a static `<img>` placeholder (`captureSnapshot: true`) before releasing WebGL.
+ * - **WebGL Context Loss/Restore Slot Accounting**: {@link WebGLContextPool.notifyContextLost}
+ *   frees the active pool slot and marks the client context-lost without invoking
+ *   `evictWebGL()` (avoiding GPU readback on a dead context) while keeping registration
+ *   intact; {@link WebGLContextPool.touch} ignores context-lost clients so interactions
+ *   or viewport visibility callbacks never evict healthy active maps while the browser
+ *   owns restoring the lost context; and {@link WebGLContextPool.notifyContextRestored}
+ *   clears the context-lost flag and reclaims an active slot (evicting LRU victims if
+ *   full) without calling `mountWebGL()` because the canvas context was restored in place.
+ * - **Failed-Mount Slot Guard**: if `client.mountWebGL()` fails to leave
+ *   `client.isWebGLActive() === true`, `acquire()` and `touch()` immediately evict
+ *   the failed ID from `activeOrder` so pool capacity is never stranded.
  */
 
 import { Platform } from 'obsidian';
@@ -60,6 +79,22 @@ interface PoolEntry {
     client: WebGLPoolClient;
     visible: boolean;
     observedEl: HTMLElement | null;
+    observer: IntersectionObserver | null;
+    ownerWin: Window | null;
+}
+
+/**
+ * Resolve the owning `Window` for a DOM element (popout-window safe).
+ *
+ * @param el Target DOM element.
+ * @returns Owning `Window`, or `null` when unavailable.
+ */
+function resolveElementWindow(el: HTMLElement): Window | null {
+    const ownerWin = el.ownerDocument?.defaultView;
+    if (ownerWin) {
+        return ownerWin;
+    }
+    return typeof window !== 'undefined' ? window : null;
 }
 
 /**
@@ -101,9 +136,15 @@ export class WebGLContextPool {
     private readonly maxActiveContexts: number;
     private readonly rootMargin: string;
     private readonly entries = new Map<string, PoolEntry>();
+    private readonly contextLostClients = new Set<string>();
     private readonly elementToId = new WeakMap<Element, string>();
     private activeOrder: string[] = [];
-    private observer: IntersectionObserver | null = null;
+    private observersByWindow = new WeakMap<Window, IntersectionObserver>();
+    private readonly activeObservers = new Set<IntersectionObserver>();
+    private readonly observerRefCounts = new Map<
+        IntersectionObserver,
+        number
+    >();
 
     /**
      * Creates a new `WebGLContextPool`.
@@ -171,29 +212,112 @@ export class WebGLContextPool {
     }
 
     /**
-     * Registers an embedded client with `IntersectionObserver` so it mounts
-     * lazily once it scrolls near the viewport. Falls back to immediate
-     * {@link acquire} when `IntersectionObserver` is unavailable or no element exists.
+     * Checks whether `clientId` is currently registered with this pool (active or evicted).
      *
-     * @param client Pool client representing an embedded map basemap.
+     * @param clientId Client identifier to check.
+     * @returns `true` if registered; `false` otherwise.
+     */
+    has(clientId: string): boolean {
+        return this.entries.has(clientId);
+    }
+
+    /**
+     * Returns the total number of clients currently registered with the pool
+     * (including both active and evicted/observing clients).
+     *
+     * @returns Count of registered clients.
+     */
+    getRegisteredCount(): number {
+        return this.entries.size;
+    }
+
+    /**
+     * Registers an embedded client with a ref-counted, per-window `IntersectionObserver`
+     * so it mounts lazily once it scrolls near the viewport.
+     *
+     * @remarks
+     * Resolves the container's owning `Window` (`el.ownerDocument?.defaultView`) so
+     * Obsidian popout windows get their own realm-local observer whose ref-count is
+     * incremented on `observe(el)` and torn down via `disconnect()` as soon as the
+     * last client in that window unregisters (preventing popout `Window` leaks).
+     * Proactively evicts off-screen embeds when pool utilization exceeds 50%. Falls
+     * back to immediate {@link acquire} when `IntersectionObserver` is unavailable,
+     * no container exists, or observing a detached realm throws.
+     *
+     * @param client Pool client representing an embedded map basemap or engine.
      */
     registerAndObserve(client: WebGLPoolClient): void {
+        const existing = this.entries.get(client.id);
         const el = client.getContainerElement();
-        if (!el || typeof IntersectionObserver === 'undefined') {
+        if (!el) {
+            if (existing) {
+                this.detachObservation(existing);
+            }
             this.acquire(client);
             return;
         }
-        const existing = this.entries.get(client.id);
-        if (existing?.observedEl && existing.observedEl !== el) {
-            this.observer?.unobserve(existing.observedEl);
+        const ownerWin = resolveElementWindow(el);
+        if (!ownerWin) {
+            if (existing) {
+                this.detachObservation(existing);
+            }
+            this.acquire(client);
+            return;
         }
-        this.entries.set(client.id, {
+        if (
+            existing &&
+            existing.observedEl === el &&
+            existing.ownerWin === ownerWin &&
+            existing.observer
+        ) {
+            existing.client = client;
+            this.elementToId.set(el, client.id);
+            return;
+        }
+        if (existing) {
+            this.detachObservation(existing);
+        }
+        const observer = this.ensureObserverForWindow(ownerWin);
+        if (!observer) {
+            this.acquire(client);
+            return;
+        }
+        const entry: PoolEntry = {
             client,
             visible: false,
             observedEl: el,
-        });
+            observer,
+            ownerWin,
+        };
+        this.entries.set(client.id, entry);
         this.elementToId.set(el, client.id);
-        this.ensureObserver().observe(el);
+        try {
+            observer.observe(el);
+            this.observerRefCounts.set(
+                observer,
+                (this.observerRefCounts.get(observer) ?? 0) + 1,
+            );
+        } catch {
+            entry.observedEl = null;
+            entry.observer = null;
+            entry.ownerWin = null;
+            if (this.elementToId.get(el) === client.id) {
+                this.elementToId.delete(el);
+            }
+            if ((this.observerRefCounts.get(observer) ?? 0) === 0) {
+                try {
+                    observer.disconnect();
+                } catch {
+                    // Ignore observer disconnect errors from detached realms.
+                }
+                this.activeObservers.delete(observer);
+                this.observerRefCounts.delete(observer);
+                if (this.observersByWindow.get(ownerWin) === observer) {
+                    this.observersByWindow.delete(ownerWin);
+                }
+            }
+            this.acquire(client);
+        }
     }
 
     /**
@@ -209,6 +333,8 @@ export class WebGLContextPool {
                 client,
                 visible: true,
                 observedEl: null,
+                observer: null,
+                ownerWin: null,
             };
             this.entries.set(client.id, entry);
         } else {
@@ -244,6 +370,8 @@ export class WebGLContextPool {
             this.activeOrder = this.activeOrder.filter(
                 (id) => id !== client.id,
             );
+        } else {
+            this.contextLostClients.delete(client.id);
         }
     }
 
@@ -251,9 +379,16 @@ export class WebGLContextPool {
      * Marks `clientId` as most-recently-used and transparently re-hydrates its
      * WebGL context if it had previously been evicted to a snapshot placeholder.
      *
+     * Returns immediately without evicting any healthy active map while `clientId`
+     * is marked context-lost (awaiting browser `webglcontextrestored`), because
+     * `mountWebGL()` is a no-op during context loss.
+     *
      * @param clientId Identifier of the interacted or newly visible client.
      */
     touch(clientId: string): void {
+        if (this.contextLostClients.has(clientId)) {
+            return;
+        }
         const entry = this.entries.get(clientId);
         if (!entry) {
             return;
@@ -263,6 +398,11 @@ export class WebGLContextPool {
             this.promote(clientId);
             if (!entry.client.isWebGLActive()) {
                 entry.client.mountWebGL();
+                if (!entry.client.isWebGLActive()) {
+                    this.activeOrder = this.activeOrder.filter(
+                        (id) => id !== clientId,
+                    );
+                }
             }
             return;
         }
@@ -287,18 +427,75 @@ export class WebGLContextPool {
     }
 
     /**
-     * Releases `clientId` completely from the pool and stops observing its DOM
-     * container (invoked from `VectorBasemapLayer.onRemove()`).
+     * Notifies the pool that the browser fired `webglcontextlost` on `clientId`.
+     *
+     * @remarks
+     * Removes `clientId` from `activeOrder` to free its pool slot cleanly WITHOUT
+     * calling `client.evictWebGL()` (which would attempt a canvas readback on a lost
+     * context) and WITHOUT removing its `entries` registration or `IntersectionObserver`
+     * tracking, so a subsequent {@link notifyContextRestored} can reclaim a slot cleanly.
+     *
+     * @param clientId Identifier of the client whose WebGL context was lost.
+     */
+    notifyContextLost(clientId: string): void {
+        if (!this.entries.has(clientId)) return;
+        this.contextLostClients.add(clientId);
+        this.activeOrder = this.activeOrder.filter((id) => id !== clientId);
+    }
+
+    /**
+     * Notifies the pool that the browser fired `webglcontextrestored` on `clientId`.
+     *
+     * @remarks
+     * Clears `clientId`'s context-lost marker and re-adds it as most-recently-used
+     * in `activeOrder` (evicting LRU victims via `pickEvictionCandidate` if the pool
+     * reached capacity while the context was lost) WITHOUT invoking `client.mountWebGL()`,
+     * because the browser restored the existing canvas WebGL context in place.
+     *
+     * @param clientId Identifier of the client whose WebGL context was restored.
+     */
+    notifyContextRestored(clientId: string): void {
+        this.contextLostClients.delete(clientId);
+        if (!this.entries.has(clientId)) return;
+        if (this.activeOrder.includes(clientId)) {
+            this.promote(clientId);
+            return;
+        }
+        while (this.activeOrder.length >= this.maxActiveContexts) {
+            const victimId = this.pickEvictionCandidate(clientId);
+            if (!victimId) {
+                break;
+            }
+            this.evictById(victimId, true);
+        }
+        this.activeOrder.push(clientId);
+    }
+
+    /**
+     * Releases `clientId` completely from the pool, removes its active slot, and
+     * decrements the owning window's `IntersectionObserver` ref-count (disconnecting
+     * and deleting the observer immediately when the last client in that `Window`
+     * unregisters so closed popout realms are garbage-collected).
      *
      * @param clientId Client identifier being torn down.
      */
     release(clientId: string): void {
         const entry = this.entries.get(clientId);
-        if (entry?.observedEl) {
-            this.observer?.unobserve(entry.observedEl);
+        if (entry) {
+            this.detachObservation(entry);
         }
         this.entries.delete(clientId);
+        this.contextLostClients.delete(clientId);
         this.activeOrder = this.activeOrder.filter((id) => id !== clientId);
+    }
+
+    /**
+     * Alias for {@link release} used by {@link MapEngine} during teardown.
+     *
+     * @param clientId Client identifier being unregistered.
+     */
+    unregister(clientId: string): void {
+        this.release(clientId);
     }
 
     /**
@@ -311,37 +508,95 @@ export class WebGLContextPool {
         for (const id of activeIds) {
             this.evictById(id, false);
         }
-        this.observer?.disconnect();
-        this.observer = null;
+        for (const observer of this.activeObservers) {
+            try {
+                observer.disconnect();
+            } catch {
+                // Ignore observer disconnect errors during teardown.
+            }
+        }
+        this.activeObservers.clear();
+        this.observerRefCounts.clear();
+        this.observersByWindow = new WeakMap<Window, IntersectionObserver>();
         this.entries.clear();
+        this.contextLostClients.clear();
         this.activeOrder = [];
     }
 
-    private ensureObserver(): IntersectionObserver {
-        if (!this.observer) {
-            this.observer = new IntersectionObserver(
-                (records) => {
-                    for (const record of records) {
-                        const id = this.elementToId.get(record.target);
-                        if (!id) continue;
-                        if (record.isIntersecting) {
-                            this.touch(id);
-                        } else {
-                            // Evict off-screen embedded maps proactively once the pool is >50% utilized.
-                            const shouldEvict =
-                                this.activeOrder.length >
-                                Math.max(
-                                    1,
-                                    Math.floor(this.maxActiveContexts / 2),
-                                );
-                            this.markOffscreen(id, shouldEvict);
-                        }
-                    }
-                },
-                { rootMargin: this.rootMargin },
-            );
+    private detachObservation(entry: PoolEntry): void {
+        const { observedEl, observer, ownerWin } = entry;
+        entry.observedEl = null;
+        entry.observer = null;
+        entry.ownerWin = null;
+        if (!observer) {
+            return;
         }
-        return this.observer;
+        if (observedEl) {
+            try {
+                observer.unobserve(observedEl);
+            } catch {
+                // Ignore errors from closed or detached popout Window realms.
+            }
+            if (this.elementToId.get(observedEl) === entry.client.id) {
+                this.elementToId.delete(observedEl);
+            }
+        }
+        const prevCount = this.observerRefCounts.get(observer) ?? 0;
+        const nextCount = Math.max(0, prevCount - 1);
+        if (nextCount === 0) {
+            try {
+                observer.disconnect();
+            } catch {
+                // Ignore errors from closed or detached popout Window realms.
+            }
+            this.activeObservers.delete(observer);
+            this.observerRefCounts.delete(observer);
+            if (ownerWin && this.observersByWindow.get(ownerWin) === observer) {
+                this.observersByWindow.delete(ownerWin);
+            }
+        } else {
+            this.observerRefCounts.set(observer, nextCount);
+        }
+    }
+
+    private ensureObserverForWindow(win: Window): IntersectionObserver | null {
+        const existing = this.observersByWindow.get(win);
+        if (existing) {
+            return existing;
+        }
+        const winWithIo = win as Window & {
+            IntersectionObserver?: typeof IntersectionObserver;
+        };
+        const ObserverCtor =
+            typeof winWithIo.IntersectionObserver === 'function'
+                ? winWithIo.IntersectionObserver
+                : typeof IntersectionObserver === 'function'
+                  ? IntersectionObserver
+                  : null;
+        if (!ObserverCtor) {
+            return null;
+        }
+        const observer = new ObserverCtor(
+            (records) => {
+                for (const record of records) {
+                    const id = this.elementToId.get(record.target);
+                    if (!id) continue;
+                    if (record.isIntersecting) {
+                        this.touch(id);
+                    } else {
+                        // Evict off-screen embedded maps proactively once the pool is >50% utilized.
+                        const shouldEvict =
+                            this.activeOrder.length >
+                            Math.max(1, Math.floor(this.maxActiveContexts / 2));
+                        this.markOffscreen(id, shouldEvict);
+                    }
+                }
+            },
+            { rootMargin: this.rootMargin },
+        );
+        this.observersByWindow.set(win, observer);
+        this.activeObservers.add(observer);
+        return observer;
     }
 
     private promote(clientId: string): void {

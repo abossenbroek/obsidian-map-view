@@ -16,38 +16,38 @@
     import { FloatingMarker } from '../floatingMarker';
     import { FloatingPath } from '../floatingPath';
     import {
-        extractElevationProfile,
+        extractLinePositions,
         sanitizeGoogleMapsUrl,
-        type ElevationProfilePoint,
     } from '../cartography/geojsonStyleResolver';
+    import ElevationProfile, {
+        extractElevationSamplesFromPositions,
+        type ElevationSample,
+        type ElevationScrubCoord,
+    } from './ElevationProfile.svelte';
     import * as utils from '../utils';
     import * as consts from '../consts';
-    import * as leaflet from 'leaflet';
-    import {
-        LineController,
-        LineElement,
-        PointElement,
-        LinearScale,
-        Chart,
-        CategoryScale,
-        type ChartConfiguration,
-    } from 'chart.js';
-    Chart.register([
-        LineController,
-        LineElement,
-        LinearScale,
-        PointElement,
-        CategoryScale,
-    ]);
+    import { type GeoLatLng } from '../geo/latLng';
 
-    let { plugin, app, settings, view, layer, leafletLayer, doClose } = $props<{
+    let {
+        plugin,
+        app,
+        settings,
+        view,
+        layer,
+        onOpenMenu,
+        anchorElement,
+        doClose,
+        onScrubCoord,
+    } = $props<{
         plugin: MapViewPlugin;
         app: App;
         settings: PluginSettings;
         view: MapContainer;
         layer: BaseGeoLayer;
-        leafletLayer: leaflet.Layer;
+        onOpenMenu?: (ev: MouseEvent) => void;
+        anchorElement?: HTMLElement | null;
         doClose: () => void;
+        onScrubCoord?: (coord: ElevationScrubCoord | null) => void;
     }>();
 
     type MetadataChip = { label: string; value: string };
@@ -59,13 +59,13 @@
     let evidenceTier = $state('');
     let unmodeledResidue = $state('');
     let metadataChips = $state<MetadataChip[]>([]);
-    let coords = $state<leaflet.LatLng | null>(null);
+    let coords = $state<GeoLatLng | null>(null);
     let googleMapsUrl = $state('');
 
     let showSubHeader: boolean = $state(false);
     let showPreview: boolean = $state(false);
     let showElevation: boolean = $state(false);
-    let elevationPoints: ElevationProfilePoint[] = $state([]);
+    let elevationSamples: ElevationSample[] = $state([]);
 
     const FIELDWORK_PROPERTY_LABELS: Array<[string, string]> = [
         ['corridor_class', 'Class'],
@@ -160,9 +160,7 @@
     init();
 
     let previewDiv: HTMLDivElement = $state();
-    let elevationCanvas: HTMLCanvasElement = $state();
     let previewComponent: Component | null = null;
-    let elevationChart: Chart | null = null;
     let isMounted = true;
 
     function init() {
@@ -177,11 +175,6 @@
             Boolean(layer.extraName && layer.extraName.length > 0);
         if (showSubHeader) subHeader = layer.extraName;
         inlineNote = layer.inlineNote ?? '';
-
-        const distanceFn = (a: leaflet.LatLng, b: leaflet.LatLng) =>
-            view.display?.map
-                ? view.display.map.distance(a, b)
-                : a.distanceTo(b);
 
         if (layer instanceof FileMarker) {
             const fileName = layer.file.name;
@@ -218,11 +211,10 @@
                 unknown
             >;
             metadataChips = extractMetadataChips(props);
-            elevationPoints = extractElevationProfile(
-                layer.feature,
-                distanceFn,
+            elevationSamples = extractElevationSamplesFromPositions(
+                extractLinePositions(layer.feature),
             );
-            showElevation = elevationPoints.length >= 2;
+            showElevation = elevationSamples.length >= 2;
             showPreview = Boolean(layer.description) && showPreview;
         } else if (layer instanceof GeoJsonLayer) {
             const fileName = layer.file.name;
@@ -230,19 +222,19 @@
                 ? fileName.substring(0, fileName.lastIndexOf('.md'))
                 : fileName;
             coords = layer.location ?? null;
-            elevationPoints = extractElevationProfile(
-                layer.geojson,
-                distanceFn,
+            elevationSamples = extractElevationSamplesFromPositions(
+                extractLinePositions(layer.geojson),
             );
-            showElevation = elevationPoints.length >= 2;
+            showElevation = elevationSamples.length >= 2;
         } else if (layer instanceof FloatingMarker) {
             header = layer.header;
             coords = layer.location ?? null;
         } else if (layer instanceof FloatingPath) {
-            header = `Routing with ${layer.routingResult.profileUsed}`;
-            elevationPoints = extractElevationProfile(
-                layer.geojson,
-                distanceFn,
+            header = layer.routingResult
+                ? `Routing with ${layer.routingResult.profileUsed}`
+                : layer.header || 'Route';
+            elevationSamples = extractElevationSamplesFromPositions(
+                extractLinePositions(layer.geojson),
             );
             showElevation = true;
             showPreview = false;
@@ -288,47 +280,6 @@
                 element.setText(targetLayer.text);
             }
         }
-    }
-
-    async function createElevationGraph(element: HTMLCanvasElement) {
-        if (!element || elevationPoints.length < 2) {
-            return;
-        }
-        const chartConfig: ChartConfiguration<'line'> = {
-            type: 'line' as const,
-            data: {
-                datasets: [
-                    {
-                        data: elevationPoints,
-                        pointRadius: 0,
-                        borderColor: swatchColor || 'black',
-                        borderJoinStyle: 'round',
-                    },
-                ],
-            },
-            options: {
-                animation: false,
-                scales: {
-                    x: {
-                        type: 'linear',
-                        title: {
-                            display: true,
-                            text: 'Distance (km)',
-                        },
-                    },
-                    y: {
-                        title: {
-                            display: true,
-                            text: 'Elevation (m)',
-                        },
-                    },
-                },
-            },
-        };
-        if (elevationChart) {
-            elevationChart.destroy();
-        }
-        elevationChart = new Chart(element, chartConfig);
     }
 
     /**
@@ -381,9 +332,6 @@
                     scrollPopupToHighlight(previewDiv);
                 }
             }
-            if (isMounted && showElevation && elevationCanvas) {
-                await createElevationGraph(elevationCanvas);
-            }
         })();
 
         return () => {
@@ -392,25 +340,31 @@
                 previewComponent.unload();
                 previewComponent = null;
             }
-            if (elevationChart) {
-                elevationChart.destroy();
-                elevationChart = null;
-            }
         };
     });
 
     function openMenu(ev: MouseEvent) {
-        const markerElement = (
-            leafletLayer as leaflet.Layer & {
-                getElement?: () => HTMLElement | undefined;
-            }
-        ).getElement?.();
-        if (markerElement) {
-            markerElement.dispatchEvent(
-                new MouseEvent('contextmenu', {
+        if (onOpenMenu) {
+            onOpenMenu(ev);
+            return;
+        }
+        if (anchorElement) {
+            const targetWin =
+                ev.view ??
+                anchorElement.ownerDocument?.defaultView ??
+                (typeof activeWindow !== 'undefined' ? activeWindow : window);
+            const realmCtor = (
+                targetWin as
+                    | (Window & { MouseEvent?: typeof MouseEvent })
+                    | null
+            )?.MouseEvent;
+            const EventCtor = realmCtor ?? MouseEvent;
+            const eventView = realmCtor ? targetWin : window;
+            anchorElement.dispatchEvent(
+                new EventCtor('contextmenu', {
                     bubbles: true,
                     cancelable: true,
-                    view: ev.view ?? activeWindow,
+                    view: eventView,
                     button: 2,
                     buttons: 2,
                     clientX: ev.clientX,
@@ -576,10 +530,12 @@
                     {/if}
                 {/if}
             {/if}
-            {#if elevationPoints.length >= 2}
+            {#if elevationSamples.length >= 2}
                 <div class="elevation-graph-container">
-                    <canvas class="elevationGraph" bind:this={elevationCanvas}>
-                    </canvas>
+                    <ElevationProfile
+                        samples={elevationSamples}
+                        {onScrubCoord}
+                    />
                 </div>
             {/if}
         </div>
@@ -591,8 +547,9 @@
         display: flex;
         flex-direction: column;
         position: relative;
-        margin: 5px;
+        padding: 8px 10px;
         gap: 8px;
+        box-sizing: border-box;
     }
 
     .with-content {
@@ -621,23 +578,22 @@
 
     .elevation-graph-container {
         width: 100%;
-        height: 200px;
-        padding-top: 10px;
+        padding-top: 6px;
         display: flex;
         justify-content: center;
-        align-items: center;
+        align-items: stretch;
     }
 
     .elevation {
         width: 100%;
-        padding: 5px;
+        padding: 4px 2px 2px;
     }
 
     .map-view-marker-name {
         color: var(--text-normal);
         font-size: var(--font-text-size);
         font-family: var(--font-text);
-        font-weight: bold;
+        font-weight: 600;
         margin: 0;
         line-height: 1.3;
         max-height: calc(1.3em * 3);
@@ -649,10 +605,10 @@
     }
 
     .map-view-marker-sub-name {
-        color: var(--text-normal);
-        font-size: var(--font-text-size);
-        font-family: var(--font-text);
-        margin: 4px 0 0 0;
+        color: var(--text-muted);
+        font-size: var(--font-ui-small);
+        font-family: var(--font-interface);
+        margin: 3px 0 0 0;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
@@ -661,12 +617,21 @@
     .top-right-controls {
         flex-shrink: 0;
         display: flex;
-        gap: 4px;
+        align-items: center;
+        gap: 2px;
     }
 
     .button {
-        opacity: 0.8;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 24px;
+        height: 24px;
+        border-radius: var(--radius-s);
         color: var(--text-muted);
+        transition:
+            background-color 100ms ease,
+            color 100ms ease;
     }
 
     .clickable {
@@ -674,6 +639,7 @@
     }
 
     .button:hover {
-        opacity: 1;
+        background: var(--background-modifier-hover);
+        color: var(--text-normal);
     }
 </style>

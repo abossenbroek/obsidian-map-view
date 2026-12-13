@@ -4,9 +4,9 @@
  * distance, GraphHopper routing, marker querying, and note-focus workflows to command-line
  * automation while scrubbing configured API keys from all returned error strings.
  */
-import * as leaflet from 'leaflet';
 import { App, type CliData, Plugin, TFile } from 'obsidian';
 import { FileMarker } from 'src/fileMarker';
+import { GeoLatLng, geoLatLng } from 'src/geo/latLng';
 import { GeoSearcher } from 'src/geosearch';
 import type { LayerCache } from 'src/layerCache';
 import { Query } from 'src/query';
@@ -300,11 +300,11 @@ export function registerCliHandlers(
         return JSON.stringify(rest, null, 2);
     }
 
-    function parseLatLng(str: string): leaflet.LatLng | null {
+    function parseLatLng(str: string): GeoLatLng | null {
         const cleaned = str.replace(/[[\]\s]/g, '');
         const m = cleaned.match(/^(-?\d+\.?\d*),(-?\d+\.?\d*)$/);
         if (!m) return null;
-        return leaflet.latLng(parseFloat(m[1]), parseFloat(m[2]));
+        return geoLatLng(parseFloat(m[1]), parseFloat(m[2]));
     }
 
     plugin.registerCliHandler(

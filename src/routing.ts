@@ -9,9 +9,9 @@
  * - Redacts the GraphHopper API key (raw, URL-encoded, and `key=`/`api_key=` query parameters)
  *   from thrown `Error` messages, stack traces, and console logs before surfacing any failure.
  */
-import { type GeoJSON } from 'geojson';
-import * as leaflet from 'leaflet';
+import type { GeoJSON } from 'geojson';
 import { Notice, request } from 'obsidian';
+import { type LatLngLike } from 'src/geo/latLng';
 import { MapContainer } from 'src/mapContainer';
 import { type PluginSettings } from 'src/settings';
 import { scrubApiKeys } from 'src/utils';
@@ -110,8 +110,8 @@ function redactApiKey(value: unknown, apiKey?: string): string {
  * @throws When no GraphHopper API key is configured, when the HTTP request fails (with API key redacted), when JSON parsing fails, or when the provider returns an empty/invalid `paths` array.
  */
 export async function calcRoute(
-    from: leaflet.LatLng,
-    to: leaflet.LatLng,
+    from: LatLngLike,
+    to: LatLngLike,
     _provider: RoutingProvider,
     params: RoutingParams,
     settings: PluginSettings,
@@ -202,8 +202,8 @@ export async function calcRoute(
  * @returns Promise resolving once the route is added to the map or the error has been reported.
  */
 export async function doRouting(
-    from: leaflet.LatLng,
-    to: leaflet.LatLng,
+    from: LatLngLike,
+    to: LatLngLike,
     provider: RoutingProvider,
     params: RoutingParams,
     map: MapContainer,

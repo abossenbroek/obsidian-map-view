@@ -1,9 +1,10 @@
-import * as leaflet from 'leaflet';
 import {
     aggregateClusterColors,
+    buildSemanticClusterSpec,
     buildSemanticClusterSvg,
-    createSemanticClusterIcon,
+    extractClusterColorSlices,
     extractMarkerSemanticColor,
+    formatClusterCount,
 } from 'src/cartography/semanticClusters';
 import { describe, expect, it } from 'vitest';
 
@@ -53,23 +54,34 @@ describe('semanticClusters (proportional SVG donut cluster icons)', () => {
         expect(svg).toContain('>10</text>');
     });
 
-    it('extracts _mvColor from child markers and produces a valid DivIcon in createSemanticClusterIcon', () => {
-        const m1 = leaflet.marker([0, 0]);
-        (m1 as leaflet.Marker & { _mvColor?: string })._mvColor = '#0284c7';
-        const m2 = leaflet.marker([0, 0]);
-        (m2 as leaflet.Marker & { _mvColor?: string })._mvColor = '#dc2626';
+    it('formats compact cluster counts cleanly across magnitude thresholds', () => {
+        expect(formatClusterCount(0)).toBe('0');
+        expect(formatClusterCount(42)).toBe('42');
+        expect(formatClusterCount(1_000)).toBe('1k');
+        expect(formatClusterCount(1_250)).toBe('1.3k');
+        expect(formatClusterCount(12_400)).toBe('12k');
+    });
 
-        expect(extractMarkerSemanticColor(m1)).toBe('#0284c7');
+    it('extracts colors from plain marker descriptors and builds a complete SemanticClusterSpec', () => {
+        const markers = [
+            { color: '#0284c7' },
+            { color: '#dc2626' },
+            { iconColor: '#10b981' },
+        ];
 
-        const fakeCluster = {
-            getAllChildMarkers: () => [m1, m2],
-            getChildCount: () => 2,
-        } as unknown as leaflet.MarkerCluster;
+        expect(extractMarkerSemanticColor(markers[0])).toBe('#0284c7');
+        expect(extractMarkerSemanticColor(markers[2])).toBe('#10b981');
 
-        const icon = createSemanticClusterIcon(fakeCluster);
-        expect(icon.options.className).toBe('mv-semantic-cluster-icon');
-        expect(String(icon.options.html)).toContain('#0284c7');
-        expect(String(icon.options.html)).toContain('#dc2626');
-        expect(String(icon.options.html)).toContain('>2</text>');
+        const slices = extractClusterColorSlices(markers);
+        expect(slices).toHaveLength(3);
+
+        const spec = buildSemanticClusterSpec(markers);
+        expect(spec.totalCount).toBe(3);
+        expect(spec.formattedCount).toBe('3');
+        expect(spec.sizePx).toBe(36);
+        expect(spec.svg).toContain('#0284c7');
+        expect(spec.svg).toContain('#dc2626');
+        expect(spec.svg).toContain('#10b981');
+        expect(spec.svg).toContain('>3</text>');
     });
 });

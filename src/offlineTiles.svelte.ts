@@ -1,59 +1,853 @@
 /**
  * @module offlineTiles
- * Svelte 5 reactive download-job store (`$state`) and IndexedDB tile-caching utilities
- * built on `leaflet.offline`. Handles rate-limited batch tile downloads, live-rendered
- * tile capture via offscreen canvas, viewport tile enumeration, and age/size cache purging.
+ *
+ * Svelte 5 reactive offline tile management (`OfflineTilesManager`) built on
+ * native IndexedDB storage (`src/offline/tileStore.ts`) and the `mv-offline://`
+ * custom protocol downloader (`src/offline/offlineProtocol.ts`). Handles
+ * reactive download-job tracking, viewport tile estimation, per-source and
+ * age/size cache purging, and the Offline Tile Manager modal entry point.
  */
-import * as leaflet from 'leaflet';
+import { Notice } from 'obsidian';
+import { GeoLatLngBounds, type LatLngBoundsLike } from 'src/geo/latLng';
+import type MapViewPlugin from 'src/main';
+import type { MapContainer } from 'src/mapContainer';
 import {
-    getStorageInfo,
-    hasTile,
-    removeTile,
-    type StoredTile,
-    saveTile,
-    type TileInfo,
-    type TileLayerOffline,
-} from 'leaflet.offline';
-import { Notice, requestUrl } from 'obsidian';
-import MapViewPlugin from 'src/main';
-import { MapContainer } from 'src/mapContainer';
-import { isVectorTileSource, type PluginSettings } from 'src/settings';
+    downloadRegion,
+    type OfflineTileSourceConfig,
+    type RegionDownloadProgress,
+    type RegionDownloadResult,
+} from 'src/offline/offlineProtocol';
+import {
+    DEFAULT_MAX_TILES,
+    getCanonicalTileKey,
+    getSharedOfflineTileStore,
+    getTilesInBounds,
+    OFFLINE_TILE_DB_NAME,
+    OFFLINE_TILE_STORE_NAME,
+    type OfflineStorageStats,
+    type OfflineTileRecord,
+    type OfflineTileStore,
+    resolveDefaultTileSubdomains,
+    type TileGeoBounds,
+} from 'src/offline/tileStore';
+import {
+    isVectorTileSource,
+    type PluginSettings,
+    type TileSource,
+} from 'src/settings';
 import { SvelteModal } from 'src/svelte';
-import { VectorBasemapLayer } from 'src/vector/vectorBasemapLayer';
 import OfflineManagerDialog from './components/OfflineManagerDialog.svelte';
 
-interface Job {
-    id: number;
-    name: string;
-    tiles: TileInfo[];
-    requestsPerSecond: number;
-    progress: number;
-    abortController: AbortController;
-    onFinish: () => void;
-}
-
-let jobs: Job[] = $state<Job[]>([]);
+const MS_PER_MONTH = 1000 * 60 * 60 * 24 * 30;
+const BYTES_PER_GIB = 1024 * 1024 * 1024;
+const DEFAULT_MANAGER_MAX_TILES = 100_000;
+const YIELD_INTERVAL_TILES = 250;
 
 /**
- * Opens the Svelte-backed Offline Tile Manager modal bound to the active map container
- * and its current offline-capable tile layer.
+ * Reactive state entry representing an active offline raster tile download job.
+ */
+export interface OfflineDownloadJob {
+    /** Unique monotonic job identifier. */
+    id: number;
+    /** Human-readable job label shown in the Offline Manager dialog. */
+    name: string;
+    /** Upstream raster tile URL template being downloaded. */
+    urlTemplate: string;
+    /** Total number of tiles enumerated for this job. */
+    total: number;
+    /** Number of tiles processed so far (`downloaded + skipped + failed`). */
+    completed: number;
+    /** Number of tiles freshly fetched and persisted. */
+    downloaded: number;
+    /** Number of tiles skipped because they were already present in cache. */
+    skipped: number;
+    /** Number of tiles that failed to download. */
+    failed: number;
+    /** Completion percentage in `[0, 100]`. */
+    progress: number;
+}
+
+/**
+ * Per-source storage metrics tracked reactively by {@link OfflineTilesManager}.
+ */
+export interface OfflineSourceStorageSummary {
+    /** Number of cached tiles belonging to this source. */
+    count: number;
+    /** Total bytes stored for this source. */
+    bytes: number;
+    /** Earliest `cachedAt` timestamp (ms) found for this source, if known. */
+    oldestCachedAt?: number;
+}
+
+/**
+ * Minimal viewport provider interface satisfied by `MapEngine` and any
+ * map viewport adapter exposing `getBounds()` and `getZoom()`.
+ */
+export interface OfflineViewportSource {
+    /** Returns the current geographic viewport bounds. */
+    getBounds(): GeoLatLngBounds | LatLngBoundsLike | null;
+    /** Returns the current canonical 256 px zoom level. */
+    getZoom(): number;
+}
+
+/**
+ * Parameters for starting an offline region download job via
+ * {@link OfflineTilesManager.startDownloadJob}.
+ */
+export interface StartDownloadJobOptions {
+    /** Upstream raster tile URL template. */
+    urlTemplate: string;
+    /** Optional display name for the source (defaults to hostname). */
+    sourceName?: string;
+    /** Optional explicit `{s}` subdomain list. */
+    subdomains?: string[];
+    /** Geographic bounds covering the download region. */
+    bounds: GeoLatLngBounds | LatLngBoundsLike | TileGeoBounds;
+    /** Inclusive lower zoom level. */
+    minZoom: number;
+    /** Inclusive upper zoom level. */
+    maxZoom: number;
+    /** When `true`, skips tiles already present in cache (default `true`). */
+    skipExisting?: boolean;
+    /** Approximate target request rate used to bound download concurrency. */
+    requestsPerSecond?: number;
+    /** Hard upper bound on enumerated tiles (defaults to `100_000`). */
+    maxTiles?: number;
+    /** When `true`, blocks outbound network download with an offline guard error. */
+    offlineOnly?: boolean;
+    /** Optional callback invoked when the job finishes, cancels, or errors. */
+    onFinish?: (result: RegionDownloadResult | null) => void | Promise<void>;
+}
+
+/**
+ * Parameters for purging cached offline tiles via {@link OfflineTilesManager.purgeTiles}.
+ */
+export interface PurgeTilesOptions {
+    /** Optional raster source URL template (`sourceId`) to scope the purge. */
+    sourceId?: string;
+    /** Optional maximum age in 30-day months; tiles older than this are removed. */
+    maxAgeMonths?: number;
+    /** When `true`, removes all cached tiles from the store. */
+    purgeAll?: boolean;
+    /** Optional reference epoch timestamp in ms (defaults to `Date.now()`). */
+    now?: number;
+}
+
+/**
+ * Options for estimating downloadable tile counts via
+ * {@link OfflineTilesManager.getTileCountForBounds}.
+ */
+export interface TileCountBoundsOptions {
+    /** When `true`, excludes tiles already stored in cache. */
+    skipExisting?: boolean;
+    /** Raster URL template required when `skipExisting` is `true`. */
+    urlTemplate?: string;
+    /** Optional `{s}` subdomain list used with `urlTemplate`. */
+    subdomains?: string[];
+    /** Hard cap on enumerated tiles (defaults to `100_000`). */
+    maxTiles?: number;
+    /** Optional `AbortSignal` allowing cancellation during cache lookups. */
+    signal?: AbortSignal;
+}
+
+/**
+ * Safely extracts a clean hostname label from a raster tile URL template
+ * containing `{s}`, `{z}`, `{x}`, `{y}` placeholders without throwing on
+ * template braces.
+ *
+ * @param urlTemplate Upstream raster tile URL template.
+ * @returns Parsed hostname or the trimmed template string as fallback.
+ */
+export function formatSourceHostname(urlTemplate: string): string {
+    const trimmed = (urlTemplate ?? '').trim();
+    if (!trimmed) return 'unknown';
+    try {
+        const sanitized = trimmed
+            .replace(/\{s\}/gi, 'a')
+            .replace(/\{[^}]+\}/g, '0');
+        return new URL(sanitized).hostname || trimmed;
+    } catch {
+        return trimmed;
+    }
+}
+
+/**
+ * Normalizes a {@link GeoLatLngBounds}, structural {@link LatLngBoundsLike}, or
+ * plain {@link TileGeoBounds} into a plain {@link TileGeoBounds} record.
+ *
+ * @param bounds Geographic bounds in any supported representation.
+ * @returns Plain `{ north, south, east, west }` bounding box.
+ */
+export function toTileGeoBounds(
+    bounds: GeoLatLngBounds | LatLngBoundsLike | TileGeoBounds,
+): TileGeoBounds {
+    if (
+        'north' in bounds &&
+        'south' in bounds &&
+        'east' in bounds &&
+        'west' in bounds
+    ) {
+        return {
+            north: bounds.north,
+            south: bounds.south,
+            east: bounds.east,
+            west: bounds.west,
+        };
+    }
+    const sw = bounds.getSouthWest();
+    const ne = bounds.getNorthEast();
+    return {
+        north: ne.lat,
+        south: sw.lat,
+        east: ne.lng,
+        west: sw.lng,
+    };
+}
+
+/**
+ * Extracts the current geographic viewport bounds and canonical zoom level
+ * from a {@link MapContainer}, supporting both the Pure-WebGL `MapEngine`
+ * (`engine` or `display.map`) and fallback logical state.
+ *
+ * @param mapContainer Active map container instance.
+ * @returns Viewport `{ bounds, zoom }` snapshot, or `null` when unavailable.
+ */
+export function getViewportFromMapContainer(
+    mapContainer: MapContainer,
+): { bounds: GeoLatLngBounds; zoom: number } | null {
+    const host = mapContainer as MapContainer & {
+        engine?: OfflineViewportSource;
+        display?: { map?: OfflineViewportSource };
+    };
+    const viewport = host.engine ?? host.display?.map;
+    if (!viewport || typeof viewport.getBounds !== 'function') {
+        return null;
+    }
+    const rawBounds = viewport.getBounds();
+    if (!rawBounds || !rawBounds.isValid()) {
+        return null;
+    }
+    const sw = rawBounds.getSouthWest();
+    const ne = rawBounds.getNorthEast();
+    const bounds =
+        rawBounds instanceof GeoLatLngBounds
+            ? rawBounds
+            : new GeoLatLngBounds(sw, ne);
+    const rawZoom =
+        typeof viewport.getZoom === 'function'
+            ? viewport.getZoom()
+            : mapContainer.getState()?.mapZoom;
+    const zoom = Number.isFinite(rawZoom) ? Math.round(rawZoom) : 10;
+    return { bounds, zoom };
+}
+
+/**
+ * Opens an existing `mv-offline-tiles` IndexedDB handle without creating a new
+ * empty store if absent, used for metadata queries (`oldestCachedAt`, per-source
+ * age purges, and oldest-first storage-cap eviction).
+ *
+ * @returns Open `IDBDatabase` handle, or `null` when IndexedDB or the store is unavailable.
+ */
+async function openExistingPrimaryIdb(): Promise<IDBDatabase | null> {
+    if (
+        typeof window === 'undefined' ||
+        typeof window.indexedDB === 'undefined' ||
+        window.indexedDB === null
+    ) {
+        return null;
+    }
+    const idb = window.indexedDB;
+    try {
+        if (typeof idb.databases === 'function') {
+            const dbs = await idb.databases();
+            if (!dbs.some((d) => d.name === OFFLINE_TILE_DB_NAME)) {
+                return null;
+            }
+        }
+    } catch {
+        // Continue to direct open when databases() enumeration is restricted.
+    }
+
+    return new Promise<IDBDatabase | null>((resolve) => {
+        try {
+            const req = idb.open(OFFLINE_TILE_DB_NAME, 1);
+            req.onupgradeneeded = () => {
+                const db = req.result;
+                if (!db.objectStoreNames.contains(OFFLINE_TILE_STORE_NAME)) {
+                    const store = db.createObjectStore(
+                        OFFLINE_TILE_STORE_NAME,
+                        { keyPath: 'key' },
+                    );
+                    store.createIndex('sourceId', 'sourceId', {
+                        unique: false,
+                    });
+                    store.createIndex('cachedAt', 'cachedAt', {
+                        unique: false,
+                    });
+                }
+            };
+            req.onsuccess = () => {
+                const db = req.result;
+                if (!db.objectStoreNames.contains(OFFLINE_TILE_STORE_NAME)) {
+                    try {
+                        db.close();
+                    } catch {
+                        // Ignore close errors.
+                    }
+                    resolve(null);
+                    return;
+                }
+                resolve(db);
+            };
+            req.onerror = () => resolve(null);
+            req.onblocked = () => resolve(null);
+        } catch {
+            resolve(null);
+        }
+    });
+}
+
+/**
+ * Collects the earliest `cachedAt` timestamp per `sourceId` from IndexedDB when available.
+ *
+ * @returns Map of `sourceId -> oldest cachedAt (ms)`.
+ */
+async function collectOldestTimestampsBySource(): Promise<Map<string, number>> {
+    const oldest = new Map<string, number>();
+    const db = await openExistingPrimaryIdb();
+    if (!db) return oldest;
+
+    try {
+        const tx = db.transaction(OFFLINE_TILE_STORE_NAME, 'readonly');
+        const store = tx.objectStore(OFFLINE_TILE_STORE_NAME);
+        await new Promise<void>((resolve, reject) => {
+            const cursorReq = store.openCursor();
+            cursorReq.onsuccess = () => {
+                const cursor = cursorReq.result;
+                if (!cursor) {
+                    resolve();
+                    return;
+                }
+                const rec = cursor.value as OfflineTileRecord | undefined;
+                if (
+                    rec?.sourceId &&
+                    typeof rec.cachedAt === 'number' &&
+                    Number.isFinite(rec.cachedAt)
+                ) {
+                    const prev = oldest.get(rec.sourceId);
+                    if (prev === undefined || rec.cachedAt < prev) {
+                        oldest.set(rec.sourceId, rec.cachedAt);
+                    }
+                }
+                cursor.continue();
+            };
+            cursorReq.onerror = () =>
+                reject(cursorReq.error ?? new Error('Oldest-tile scan failed'));
+        });
+    } catch {
+        // Non-fatal; storage stats still work without oldestCachedAt.
+    } finally {
+        try {
+            db.close();
+        } catch {
+            // Ignore close errors.
+        }
+    }
+    return oldest;
+}
+
+/**
+ * Purges tiles belonging to `sourceId` whose `cachedAt` is strictly earlier than `cutoffMs`.
+ *
+ * @param sourceId Raster URL template matching `record.sourceId`.
+ * @param cutoffMs Epoch millisecond threshold.
+ * @returns Number of removed tile records, or `null` if IndexedDB is unavailable.
+ */
+async function purgeOldTilesForSourceInIdb(
+    sourceId: string,
+    cutoffMs: number,
+): Promise<number | null> {
+    const db = await openExistingPrimaryIdb();
+    if (!db) return null;
+
+    let deleted = 0;
+    try {
+        const tx = db.transaction(OFFLINE_TILE_STORE_NAME, 'readwrite');
+        const store = tx.objectStore(OFFLINE_TILE_STORE_NAME);
+        await new Promise<void>((resolve, reject) => {
+            const useIndex = store.indexNames.contains('sourceId');
+            const cursorReq = useIndex
+                ? store.index('sourceId').openCursor(IDBKeyRange.only(sourceId))
+                : store.openCursor();
+            cursorReq.onsuccess = () => {
+                const cursor = cursorReq.result;
+                if (!cursor) {
+                    resolve();
+                    return;
+                }
+                const rec = cursor.value as OfflineTileRecord | undefined;
+                if (
+                    rec &&
+                    (useIndex || rec.sourceId === sourceId) &&
+                    rec.cachedAt < cutoffMs
+                ) {
+                    cursor.delete();
+                    deleted++;
+                }
+                cursor.continue();
+            };
+            cursorReq.onerror = () =>
+                reject(
+                    cursorReq.error ??
+                        new Error('Per-source age purge cursor failed'),
+                );
+        });
+        await new Promise<void>((resolve, reject) => {
+            tx.oncomplete = () => resolve();
+            tx.onerror = () =>
+                reject(tx.error ?? new Error('Per-source purge tx failed'));
+            tx.onabort = () =>
+                reject(tx.error ?? new Error('Per-source purge tx aborted'));
+        });
+    } finally {
+        try {
+            db.close();
+        } catch {
+            // Ignore close errors.
+        }
+    }
+    return deleted;
+}
+
+/**
+ * Evicts the oldest tiles (ascending `cachedAt`) from IndexedDB until total
+ * stored bytes drop to or below `maxBytes`.
+ *
+ * @param currentTotalBytes Current total byte usage in the tile store.
+ * @param maxBytes Maximum allowed byte budget.
+ * @returns Number of evicted tile records.
+ */
+async function evictOldestTilesToByteBudget(
+    currentTotalBytes: number,
+    maxBytes: number,
+): Promise<number> {
+    if (currentTotalBytes <= maxBytes) return 0;
+    const db = await openExistingPrimaryIdb();
+    if (!db) return 0;
+
+    let remainingBytes = currentTotalBytes;
+    let evicted = 0;
+    try {
+        const tx = db.transaction(OFFLINE_TILE_STORE_NAME, 'readwrite');
+        const store = tx.objectStore(OFFLINE_TILE_STORE_NAME);
+        await new Promise<void>((resolve, reject) => {
+            const cursorReq = store.indexNames.contains('cachedAt')
+                ? store.index('cachedAt').openCursor(null, 'next')
+                : store.openCursor();
+            cursorReq.onsuccess = () => {
+                const cursor = cursorReq.result;
+                if (!cursor || remainingBytes <= maxBytes) {
+                    resolve();
+                    return;
+                }
+                const rec = cursor.value as OfflineTileRecord | undefined;
+                const size =
+                    typeof rec?.sizeBytes === 'number' && rec.sizeBytes >= 0
+                        ? rec.sizeBytes
+                        : rec?.blob instanceof ArrayBuffer
+                          ? rec.blob.byteLength
+                          : 0;
+                cursor.delete();
+                remainingBytes -= size;
+                evicted++;
+                cursor.continue();
+            };
+            cursorReq.onerror = () =>
+                reject(cursorReq.error ?? new Error('Storage eviction failed'));
+        });
+        await new Promise<void>((resolve, reject) => {
+            tx.oncomplete = () => resolve();
+            tx.onerror = () =>
+                reject(tx.error ?? new Error('Storage eviction tx failed'));
+            tx.onabort = () =>
+                reject(tx.error ?? new Error('Storage eviction tx aborted'));
+        });
+    } finally {
+        try {
+            db.close();
+        } catch {
+            // Ignore close errors.
+        }
+    }
+    return evicted;
+}
+
+/**
+ * Reactive Svelte 5 manager coordinating offline raster tile downloads,
+ * storage telemetry, viewport tile estimation, and retention purging on top of
+ * {@link OfflineTileStore} and {@link downloadRegion}.
+ */
+export class OfflineTilesManager {
+    /** Active in-flight download jobs tracked reactively in Svelte `$state`. */
+    public jobs: OfflineDownloadJob[] = $state<OfflineDownloadJob[]>([]);
+    /** Total number of raster tiles persisted in the offline store. */
+    public totalStoredTiles: number = $state(0);
+    /** Total bytes occupied by raster tiles in the offline store. */
+    public totalStoredBytes: number = $state(0);
+    /** Per-source tile count, byte usage, and oldest timestamp keyed by `sourceId`. */
+    public storedBySource: Record<string, OfflineSourceStorageSummary> = $state(
+        {},
+    );
+
+    private readonly storeOverride?: OfflineTileStore;
+    private readonly jobControllers = new Map<number, AbortController>();
+    private nextJobId = 1;
+
+    /**
+     * Creates a new `OfflineTilesManager`.
+     *
+     * @param store Optional {@link OfflineTileStore} override (defaults to {@link getSharedOfflineTileStore}).
+     */
+    constructor(store?: OfflineTileStore) {
+        this.storeOverride = store;
+    }
+
+    private getStore(): OfflineTileStore {
+        return this.storeOverride ?? getSharedOfflineTileStore();
+    }
+
+    /**
+     * Refreshes reactive storage counters (`totalStoredTiles`, `totalStoredBytes`,
+     * and `storedBySource`) from the underlying {@link OfflineTileStore}.
+     *
+     * @returns Latest {@link OfflineStorageStats} snapshot.
+     */
+    public async refreshStats(): Promise<OfflineStorageStats> {
+        const store = this.getStore();
+        const stats = await store.getStorageStats();
+        const oldestMap = store.isUsingMemoryFallback()
+            ? new Map<string, number>()
+            : await collectOldestTimestampsBySource();
+
+        const nextBySource: Record<string, OfflineSourceStorageSummary> = {};
+        for (const [sourceId, entry] of Object.entries(stats.bySource)) {
+            const oldestCachedAt = oldestMap.get(sourceId);
+            nextBySource[sourceId] =
+                oldestCachedAt !== undefined
+                    ? {
+                          count: entry.count,
+                          bytes: entry.bytes,
+                          oldestCachedAt,
+                      }
+                    : {
+                          count: entry.count,
+                          bytes: entry.bytes,
+                      };
+        }
+
+        this.totalStoredTiles = stats.count;
+        this.totalStoredBytes = stats.totalBytes;
+        this.storedBySource = nextBySource;
+        return stats;
+    }
+
+    /**
+     * Estimates how many tiles intersect `bounds` across `[minZoom, maxZoom]`.
+     * When `options.skipExisting` is `true`, excludes tiles already stored in
+     * {@link OfflineTileStore}, yielding periodically to keep the UI responsive
+     * and stopping cleanly if `options.signal` aborts.
+     *
+     * @param bounds Geographic bounding box covering the candidate region.
+     * @param minZoom Inclusive lower zoom level.
+     * @param maxZoom Inclusive upper zoom level.
+     * @param options Optional cache-skipping, template, cap, and cancellation settings.
+     * @returns Estimated number of tiles to download (`0` when aborted or empty).
+     */
+    public async getTileCountForBounds(
+        bounds: GeoLatLngBounds | LatLngBoundsLike | TileGeoBounds,
+        minZoom: number,
+        maxZoom: number,
+        options: TileCountBoundsOptions = {},
+    ): Promise<number> {
+        const tileBounds = toTileGeoBounds(bounds);
+        const maxTiles = options.maxTiles ?? DEFAULT_MANAGER_MAX_TILES;
+        const tiles = getTilesInBounds(tileBounds, minZoom, maxZoom, maxTiles);
+        if (!options.skipExisting || !options.urlTemplate) {
+            return tiles.length;
+        }
+
+        const store = this.getStore();
+        const subdomains =
+            options.subdomains && options.subdomains.length > 0
+                ? options.subdomains
+                : resolveDefaultTileSubdomains(options.urlTemplate);
+
+        let uncachedCount = 0;
+        for (let i = 0; i < tiles.length; i++) {
+            if (options.signal?.aborted) {
+                return 0;
+            }
+            if (i > 0 && i % YIELD_INTERVAL_TILES === 0) {
+                await new Promise((resolve) => window.setTimeout(resolve, 0));
+                if (options.signal?.aborted) {
+                    return 0;
+                }
+            }
+            const tile = tiles[i];
+            const key = getCanonicalTileKey(
+                options.urlTemplate,
+                tile.z,
+                tile.x,
+                tile.y,
+                subdomains,
+            );
+            if (!(await store.hasTile(key))) {
+                uncachedCount++;
+            }
+        }
+        return uncachedCount;
+    }
+
+    /**
+     * Enqueues and immediately starts a background offline tile download job
+     * powered by {@link downloadRegion}, tracking progress reactively in {@link jobs}
+     * and refreshing storage statistics upon completion.
+     *
+     * @param options Region bounds, zoom range, raster source template, and callbacks.
+     * @returns Newly created {@link OfflineDownloadJob} entry.
+     */
+    public startDownloadJob(
+        options: StartDownloadJobOptions,
+    ): OfflineDownloadJob {
+        const jobId = this.nextJobId++;
+        const tileBounds = toTileGeoBounds(options.bounds);
+        const maxTiles = options.maxTiles ?? DEFAULT_MANAGER_MAX_TILES;
+        const estimatedTotal = getTilesInBounds(
+            tileBounds,
+            options.minZoom,
+            options.maxZoom,
+            maxTiles,
+        ).length;
+        const hostLabel =
+            options.sourceName?.trim() ||
+            formatSourceHostname(options.urlTemplate);
+        const jobName = `${estimatedTotal} tiles / ${hostLabel} / started ${new Date().toLocaleTimeString()}`;
+
+        const abortController = new AbortController();
+        this.jobControllers.set(jobId, abortController);
+
+        const job: OfflineDownloadJob = {
+            id: jobId,
+            name: jobName,
+            urlTemplate: options.urlTemplate,
+            total: estimatedTotal,
+            completed: 0,
+            downloaded: 0,
+            skipped: 0,
+            failed: 0,
+            progress: 0,
+        };
+        this.jobs = [...this.jobs, job];
+
+        const sourceConfig: OfflineTileSourceConfig = {
+            urlTemplate: options.urlTemplate,
+            subdomains:
+                options.subdomains && options.subdomains.length > 0
+                    ? options.subdomains
+                    : resolveDefaultTileSubdomains(options.urlTemplate),
+            offlineOnly: options.offlineOnly,
+        };
+        const rps = options.requestsPerSecond ?? 8;
+        const concurrency = Math.max(1, Math.min(8, Math.round(rps / 2)));
+
+        void this.runDownloadJob(
+            jobId,
+            sourceConfig,
+            tileBounds,
+            options.minZoom,
+            options.maxZoom,
+            {
+                concurrency,
+                maxTiles,
+                skipExisting: options.skipExisting ?? true,
+                store: this.getStore(),
+            },
+            abortController,
+            options.onFinish,
+        );
+
+        return job;
+    }
+
+    /**
+     * Signals cancellation for an in-flight download job via its `AbortController`.
+     * Does nothing if no active job matches `jobId`.
+     *
+     * @param jobId Numeric identifier of the job to cancel.
+     */
+    public cancelJob(jobId: number): void {
+        const controller = this.jobControllers.get(jobId);
+        if (controller) {
+            controller.abort();
+        }
+    }
+
+    /**
+     * Removes cached tiles from the store according to `options`:
+     * - `purgeAll: true` clears the entire store.
+     * - `sourceId` + `maxAgeMonths` removes tiles for that source older than `maxAgeMonths`.
+     * - `sourceId` alone removes all cached tiles belonging to that source.
+     * - `maxAgeMonths` alone removes tiles older than `maxAgeMonths` across all sources.
+     *
+     * Refreshes reactive storage counters after deletion.
+     *
+     * @param options Purge scope and age filter.
+     * @returns Number of tiles removed from storage.
+     */
+    public async purgeTiles(options: PurgeTilesOptions = {}): Promise<number> {
+        const store = this.getStore();
+        const now = options.now ?? Date.now();
+        let purged = 0;
+
+        if (options.purgeAll) {
+            const before = await store.getStorageStats();
+            await store.purgeAll();
+            purged = before.count;
+        } else if (
+            options.sourceId &&
+            typeof options.maxAgeMonths === 'number' &&
+            options.maxAgeMonths > 0
+        ) {
+            const stats = await store.getStorageStats();
+            if ((stats.bySource[options.sourceId]?.count ?? 0) > 0) {
+                const maxAgeMs = options.maxAgeMonths * MS_PER_MONTH;
+                const cutoffMs = now - maxAgeMs;
+                const idbDeleted = store.isUsingMemoryFallback()
+                    ? null
+                    : await purgeOldTilesForSourceInIdb(
+                          options.sourceId,
+                          cutoffMs,
+                      );
+                purged =
+                    idbDeleted !== null
+                        ? idbDeleted
+                        : await store.purgeOlderThan(maxAgeMs, now);
+            }
+        } else if (options.sourceId) {
+            purged = await store.deleteTilesBySource(options.sourceId);
+        } else if (
+            typeof options.maxAgeMonths === 'number' &&
+            options.maxAgeMonths > 0
+        ) {
+            purged = await store.purgeOlderThan(
+                options.maxAgeMonths * MS_PER_MONTH,
+                now,
+            );
+        }
+
+        await this.refreshStats();
+        return purged;
+    }
+
+    private async runDownloadJob(
+        jobId: number,
+        source: OfflineTileSourceConfig,
+        bounds: TileGeoBounds,
+        minZoom: number,
+        maxZoom: number,
+        downloadOptions: {
+            concurrency: number;
+            maxTiles: number;
+            skipExisting: boolean;
+            store: OfflineTileStore;
+        },
+        abortController: AbortController,
+        onFinish?: (
+            result: RegionDownloadResult | null,
+        ) => void | Promise<void>,
+    ): Promise<void> {
+        let result: RegionDownloadResult | null = null;
+        try {
+            result = await downloadRegion(
+                source,
+                bounds,
+                minZoom,
+                maxZoom,
+                (progress: RegionDownloadProgress) => {
+                    const active = this.jobs.find((j) => j.id === jobId);
+                    if (active) {
+                        active.total = progress.total;
+                        active.completed = progress.completed;
+                        active.downloaded = progress.downloaded;
+                        active.skipped = progress.skipped;
+                        active.failed = progress.failed;
+                        active.progress = progress.percent;
+                    }
+                },
+                abortController.signal,
+                downloadOptions,
+            );
+            if (result.failed > 0 && !result.aborted) {
+                new Notice(
+                    `Offline tiles download finished with ${result.failed} failed tiles.`,
+                );
+            }
+        } catch (error: unknown) {
+            const rawDetails =
+                error instanceof Error
+                    ? error.message
+                    : typeof error === 'string'
+                      ? error
+                      : 'Unknown error';
+            const redactedDetails = rawDetails.replace(
+                /(https?:\/\/[^\s?]+)\?[^\s'"]*/gi,
+                '$1?[REDACTED]',
+            );
+            console.error(
+                `Failed to download offline tiles for ${formatSourceHostname(source.urlTemplate)}:`,
+                redactedDetails,
+            );
+            new Notice(
+                'Offline tiles download failed, see the console for more details.',
+            );
+        } finally {
+            this.jobControllers.delete(jobId);
+            this.jobs = this.jobs.filter((j) => j.id !== jobId);
+            await this.refreshStats();
+            await onFinish?.(result);
+        }
+    }
+}
+
+const sharedOfflineTilesManager = new OfflineTilesManager();
+
+/**
+ * Returns the shared singleton {@link OfflineTilesManager} instance.
+ *
+ * @returns Shared {@link OfflineTilesManager}.
+ */
+export function getOfflineTilesManager(): OfflineTilesManager {
+    return sharedOfflineTilesManager;
+}
+
+/**
+ * Opens the Svelte-backed Offline Tile Manager modal bound to the active map
+ * container and its current raster tile source. Displays an informative notice
+ * when the active source is a vector or PMTiles basemap.
  *
  * @param plugin Active Map View plugin instance.
  * @param settings Current plugin settings.
- * @param mapContainer Map container providing viewport bounds and the active `tileLayer`.
+ * @param mapContainer Map container providing viewport bounds and active source.
  */
 export function openManagerDialog(
     plugin: MapViewPlugin,
     settings: PluginSettings,
     mapContainer: MapContainer,
-) {
-    const activeSource = mapContainer.getMapSource();
-    if (
-        mapContainer.display.tileLayer instanceof VectorBasemapLayer ||
-        isVectorTileSource(activeSource)
-    ) {
+): void {
+    const activeSource: TileSource | undefined = mapContainer.getMapSource();
+    if (isVectorTileSource(activeSource)) {
         new Notice(
-            'Offline Tile Manager applies to raster tile sources. For 100% offline vector maps, configure a local .pmtiles archive in Settings -> Offline Vector Basemaps (PMTiles / OPFS).',
+            'Offline tile manager applies to raster tile sources. For offline vector maps, configure a local .pmtiles archive in settings.',
             7000,
         );
         return;
@@ -64,8 +858,8 @@ export function openManagerDialog(
         plugin,
         settings,
         {
-            mapContainer: mapContainer,
-            tileLayer: mapContainer.display.tileLayer,
+            mapContainer,
+            tileSource: activeSource,
         },
     );
     dialog.open();
@@ -74,341 +868,159 @@ export function openManagerDialog(
 /**
  * Returns the reactive list of currently running offline tile download jobs.
  *
- * @returns Array of active download jobs tracked in Svelte `$state`.
+ * @returns Array of active {@link OfflineDownloadJob} entries tracked in Svelte `$state`.
  */
-export function getJobs() {
-    return jobs;
+export function getJobs(): OfflineDownloadJob[] {
+    return sharedOfflineTilesManager.jobs;
 }
 
 /**
  * Signals cancellation for an in-flight download job via its `AbortController`.
- * Does nothing if no active job matches `jobId`.
  *
  * @param jobId Numeric identifier of the job to cancel.
  */
-export function cancelJob(jobId: number) {
-    const job = jobs.find((job) => job.id === jobId);
-    if (job) {
-        job.abortController.abort();
-    }
+export function cancelJob(jobId: number): void {
+    sharedOfflineTilesManager.cancelJob(jobId);
 }
 
 /**
- * Enqueues and immediately starts a rate-limited background download job for `tiles`,
- * updating reactive progress percentages in {@link getJobs} and invoking `onFinish` upon
- * completion, cancellation, or error. Query strings are redacted from error logs to avoid
- * leaking tile-provider API keys.
+ * Starts a background offline raster tile download job on the shared
+ * {@link OfflineTilesManager}.
  *
- * @param tiles Ordered list of `leaflet.offline` tile descriptors to fetch and persist.
- * @param requestsPerSecond Maximum download throughput used to pace consecutive tile requests.
- * @param onFinish Callback invoked once the job finishes or stops and is removed from the job list.
+ * @param options Download bounds, zoom range, source template, and callbacks.
+ * @returns Newly created {@link OfflineDownloadJob} descriptor.
  */
-export function startJob(
-    tiles: TileInfo[],
-    requestsPerSecond: number,
-    onFinish: () => void,
-) {
-    const maxId = Math.max(
-        0,
-        ...jobs.map((job) => (typeof job.id === 'number' ? job.id : 0)),
+export function startDownloadJob(
+    options: StartDownloadJobOptions,
+): OfflineDownloadJob {
+    return sharedOfflineTilesManager.startDownloadJob(options);
+}
+
+/**
+ * Purges cached tiles on the shared {@link OfflineTilesManager}.
+ *
+ * @param options Purge scope and age filter.
+ * @returns Number of tiles removed.
+ */
+export async function purgeTiles(
+    options: PurgeTilesOptions = {},
+): Promise<number> {
+    return sharedOfflineTilesManager.purgeTiles(options);
+}
+
+/**
+ * Refreshes reactive storage counters on the shared {@link OfflineTilesManager}.
+ *
+ * @returns Latest {@link OfflineStorageStats} snapshot.
+ */
+export async function refreshStats(): Promise<OfflineStorageStats> {
+    return sharedOfflineTilesManager.refreshStats();
+}
+
+/**
+ * Estimates downloadable tiles for `bounds` across `[minZoom, maxZoom]` on the
+ * shared {@link OfflineTilesManager}.
+ *
+ * @param bounds Geographic bounding box covering the candidate region.
+ * @param minZoom Inclusive lower zoom level.
+ * @param maxZoom Inclusive upper zoom level.
+ * @param options Optional cache-skipping, template, cap, and cancellation settings.
+ * @returns Estimated number of tiles to download (`0` when aborted or empty).
+ */
+export async function getTileCountForBounds(
+    bounds: GeoLatLngBounds | LatLngBoundsLike | TileGeoBounds,
+    minZoom: number,
+    maxZoom: number,
+    options: TileCountBoundsOptions = {},
+): Promise<number> {
+    return sharedOfflineTilesManager.getTileCountForBounds(
+        bounds,
+        minZoom,
+        maxZoom,
+        options,
     );
-    const jobUrl = new URL(tiles[0]?.url).hostname;
-    const jobName = `${tiles.length} tiles / ${jobUrl} / started ${new Date().toLocaleTimeString()}`;
-    const newJob: Job = {
-        id: maxId + 1,
-        name: jobName,
-        tiles,
-        requestsPerSecond,
-        progress: 0,
-        abortController: new AbortController(),
-        onFinish,
-    };
-    jobs = [...jobs, newJob];
-    void doDownloadJob(newJob);
-}
-
-async function downloadSingleTile(tileInfo: TileInfo) {
-    const response = await requestUrl({
-        url: tileInfo.url,
-        contentType: 'image/png',
-    });
-    const buffer = response.arrayBuffer;
-    const blob = new Blob([buffer], {
-        type: 'image/png',
-    });
-    await saveTile(tileInfo, blob);
 }
 
 /**
- * This is a ugly hack that's required to cache an image after the browser (using an img element)
- * has already downloaded it.
- * We want to store the tile in the DB but it's not available to us at a binary form.
- * The straight-forward solution is to download it again programatically with 'fetch', but that's very wasteful.
- * So instead, we take the hard path, of drawing it on a canvas then converting to a blob.
- * It seems annoying and inefficient, but it's considerably better than re-downloading.
- * @param image Loaded tile `<img>` element to rasterize.
- * @param helperCanvas Off-screen canvas reused for drawing and PNG encoding.
- * @returns Promise resolving to the PNG-encoded tile `Blob`.
- */
-async function getBlobFromImageElement(
-    image: HTMLImageElement,
-    helperCanvas: HTMLCanvasElement,
-): Promise<Blob> {
-    // We can't use the image in a buffer as we intend to do below unless we assure the CORS mechanism we're allowed
-    // to do.
-    image.crossOrigin = 'Anonymous';
-    // Wait for the image to be fully loaded
-    await image.decode();
-    const bitmap = await createImageBitmap(image);
-    const ctx = helperCanvas.getContext('2d');
-    helperCanvas.width = bitmap.width;
-    helperCanvas.height = bitmap.height;
-    ctx.drawImage(bitmap, 0, 0, bitmap.width, bitmap.height);
-    return new Promise<Blob>((resolve) => {
-        helperCanvas.toBlob((blob) => {
-            resolve(blob);
-        }, 'image/png');
-    });
-}
-
-/**
- * Captures an already-loaded tile `<img>` element into a PNG `Blob` via `helperCanvas`
- * and stores it in `leaflet.offline`'s IndexedDB cache without issuing a duplicate network request.
+ * Removes all cached tiles for `urlTemplate` whose age exceeds `maxMonths`
+ * (approximated as 30-day months from `Date.now()`).
  *
- * @param element Loaded tile image element from Leaflet's tile layer.
- * @param layer Offline-capable tile layer used to derive the matching `TileInfo` key.
- * @param point Tile grid coordinates `(x, y)` at `zoom`.
- * @param zoom Tile zoom level.
- * @param helperCanvas Reusable offscreen 2D canvas used to rasterize the tile into a PNG blob.
- * @returns Promise resolving to `true` if the tile was persisted, or `false` if tile metadata was unavailable or rasterization failed (e.g. CORS restrictions).
- */
-export async function saveDownloadedTile(
-    element: HTMLImageElement,
-    layer: TileLayerOffline,
-    point: leaflet.Point,
-    zoom: number,
-    helperCanvas: HTMLCanvasElement,
-) {
-    // This function saved an existing image element into a blob that the leaflet.offline library knows how to use.
-    // Beware, it gets ugly, as the library wasn't really designed to do this.
-    // First we need to craft a TileInfo object that can identify the tile in the DB, we do this by reversing what the
-    // getTileUrls expects from the layer object that we have.
-    const projectedPoint = point.multiplyBy(layer.getTileSize().x);
-    const tiles = layer.getTileUrls(
-        leaflet.bounds(projectedPoint, projectedPoint),
-        zoom,
-    );
-    if (tiles?.length > 0) {
-        const tile = tiles[0];
-        try {
-            const blob = await getBlobFromImageElement(element, helperCanvas);
-            await saveTile(tile, blob);
-            // Success
-            return true;
-        } catch {
-            // Ignore tile caching failures (e.g., CORS-restricted tiles)
-        }
-    }
-    return false;
-}
-
-async function doDownloadJob(job: Job) {
-    let downloaded = 0;
-    for (const tile of job.tiles) {
-        try {
-            const startTime = Date.now();
-            await downloadSingleTile(tile);
-            const endTime = Date.now();
-            const elapsedMs = endTime - startTime;
-            const minTimePerRequest = 1000 / job.requestsPerSecond;
-            if (elapsedMs < minTimePerRequest) {
-                await new Promise((resolve) =>
-                    window.setTimeout(resolve, minTimePerRequest - elapsedMs),
-                );
-            }
-            downloaded++;
-            jobs = jobs.map((j) => {
-                if (j.id === job.id) {
-                    return {
-                        ...j,
-                        progress: (downloaded / job.tiles.length) * 100,
-                    };
-                }
-                return j;
-            });
-            if (job.abortController.signal.aborted) break;
-        } catch (error) {
-            const redactedUrl = tile.url.split('?')[0];
-            const rawDetails =
-                error instanceof Error ? error.message : String(error);
-            const redactedDetails = rawDetails.replace(
-                /(https?:\/\/[^\s?]+)\?[^\s'"]*/gi,
-                '$1?[REDACTED]',
-            );
-            console.error(
-                `Failed to download tile: ${redactedUrl}`,
-                redactedDetails,
-            );
-            new Notice(
-                'Offline tiles downloaded failed, see the console for more details.',
-            );
-            break;
-        }
-    }
-    jobs = jobs.filter((j) => j.id !== job.id);
-    job.onFinish();
-}
-
-/**
- * Enumerates tile descriptors covering the map's current viewport across `[fromZoom, toZoom]`.
- * Clamps `fromZoom` to a minimum of `5`, periodically yields to the event loop every 1000
- * tiles to keep the UI responsive, stops early at `maxTiles`, and returns `[]` if `signal` aborts.
- *
- * @param map Active Leaflet map whose current geographic bounds define the download area.
- * @param tileLayer Offline tile layer used to compute tile URLs and storage keys.
- * @param fromZoom Lower inclusive zoom bound (clamped to at least `5`).
- * @param toZoom Upper inclusive zoom bound.
- * @param skipExisting When `true`, skips tiles already present in IndexedDB (`hasTile`).
- * @param maxTiles Hard upper bound on the number of returned tiles.
- * @param signal Optional `AbortSignal` allowing cancellation during long scans.
- * @returns Promise resolving to the list of `TileInfo` entries to download, or `[]` if aborted.
- */
-export async function calculateTilesToDownload(
-    map: leaflet.Map,
-    tileLayer: TileLayerOffline,
-    fromZoom: number,
-    toZoom: number,
-    skipExisting: boolean,
-    maxTiles: number,
-    signal?: AbortSignal,
-) {
-    const newTiles: TileInfo[] = [];
-    const MIN_ZOOM = 5;
-    fromZoom = Math.max(fromZoom, MIN_ZOOM);
-
-    const saveArea = map.getBounds();
-
-    for (let zoom = fromZoom; zoom <= toZoom; zoom++) {
-        const area = leaflet.bounds(
-            map.project(saveArea.getNorthWest(), zoom),
-            map.project(saveArea.getSouthEast(), zoom),
-        );
-        const tilesInZoomLevel = tileLayer.getTileUrls(area, zoom);
-        for (let i = 0; i < tilesInZoomLevel.length; i++) {
-            const tile = tilesInZoomLevel[i];
-
-            if (signal?.aborted) {
-                return [];
-            }
-
-            // Yield to UI every 1000 tiles
-            if (i % 1000 === 0) {
-                await new Promise((resolve) => window.setTimeout(resolve, 0));
-            }
-
-            if (!(skipExisting && (await hasTile(tile.key)))) {
-                newTiles.push(tile);
-            }
-
-            if (newTiles.length >= maxTiles) {
-                console.error('Too many tiles');
-                return newTiles;
-            }
-        }
-    }
-    return newTiles;
-}
-
-/**
- * Removes all cached tiles for `urlTemplate` whose age exceeds `maxMonths` (approximated
- * as 30-day months from `Date.now()`).
- *
- * @param urlTemplate Tile source URL template identifying the `leaflet.offline` storage bucket.
+ * @param urlTemplate Tile source URL template identifying the storage bucket.
  * @param maxMonths Maximum permitted tile age in 30-day months.
  * @returns Promise resolving to the number of purged tiles.
  */
-export async function purgeOldTiles(urlTemplate: string, maxMonths: number) {
-    const now = Date.now();
-    const storageInfo = await getStorageInfo(urlTemplate);
+export async function purgeOldTiles(
+    urlTemplate: string,
+    maxMonths: number,
+): Promise<number> {
+    return sharedOfflineTilesManager.purgeTiles({
+        sourceId: urlTemplate,
+        maxAgeMonths: maxMonths,
+    });
+}
+
+/**
+ * Enforces configured offline tile retention limits across the offline store:
+ * 1. Deletes tiles older than `settings.offlineMaxTileAgeMonths` (anchored to
+ *    local midnight so age-based purging stabilizes to once per day).
+ * 2. If `settings.offlineMaxStorageGb` is positive, evicts remaining tiles
+ *    oldest-first until total stored bytes fall within the configured cap.
+ *
+ * Displays an Obsidian `Notice` if at least one tile is removed.
+ *
+ * @param settings Current plugin settings containing `offlineMaxTileAgeMonths` and `offlineMaxStorageGb`.
+ * @returns Promise resolving to the total number of purged tiles.
+ */
+export async function purgeTilesBySettings(
+    settings: PluginSettings,
+): Promise<number> {
+    if (
+        settings.offlineMaxTileAgeMonths === 0 &&
+        settings.offlineMaxStorageGb === 0
+    ) {
+        return 0;
+    }
+
+    const store = getSharedOfflineTileStore();
     let numPurged = 0;
-    for (const tile of storageInfo) {
-        const tileTime = tile.createdAt;
-        const monthsAgo = (now - tileTime) / (1000 * 60 * 60 * 24 * 30);
-        if (monthsAgo > maxMonths) {
-            await removeTile(tile.key);
-            numPurged++;
+
+    // Anchor age checks to local midnight so startup pruning runs once per day.
+    const midnight = new Date();
+    midnight.setHours(0, 0, 0, 0);
+    const todayMidnight = midnight.getTime();
+
+    if (settings.offlineMaxTileAgeMonths > 0) {
+        numPurged += await store.purgeOlderThan(
+            settings.offlineMaxTileAgeMonths * MS_PER_MONTH,
+            todayMidnight,
+        );
+    }
+
+    if (settings.offlineMaxStorageGb > 0) {
+        const maxBytes = settings.offlineMaxStorageGb * BYTES_PER_GIB;
+        const stats = await store.getStorageStats();
+        if (stats.totalBytes > maxBytes) {
+            if (!store.isUsingMemoryFallback()) {
+                numPurged += await evictOldestTilesToByteBudget(
+                    stats.totalBytes,
+                    maxBytes,
+                );
+            } else {
+                const beforeCount = stats.count;
+                await store.purgeAll();
+                numPurged += beforeCount;
+            }
         }
+    }
+
+    await sharedOfflineTilesManager.refreshStats();
+
+    if (numPurged > 0) {
+        new Notice(
+            `Map View removed ${numPurged} old offline tiles according to the settings.`,
+        );
     }
     return numPurged;
 }
 
-/**
- * Enforces configured offline tile retention limits across all `settings.mapSources` (`urlLight`):
- * 1. Deletes tiles older than `settings.offlineMaxTileAgeMonths` (anchored to local midnight so
- *    age-based purging stabilizes to once per day).
- * 2. If `settings.offlineMaxStorageGb` is positive, evicts remaining tiles oldest-first until
- *    total stored blob size is within the configured gigabyte cap.
- *
- * Displays an Obsidian `Notice` if at least one tile is removed.
- *
- * @param settings Current plugin settings containing `mapSources`, `offlineMaxTileAgeMonths`, and `offlineMaxStorageGb`.
- * @returns Promise resolving to `0` immediately when both retention limits are disabled, or `undefined` after completing the purge pass.
- */
-export async function purgeTilesBySettings(settings: PluginSettings) {
-    if (
-        settings.offlineMaxTileAgeMonths === 0 &&
-        settings.offlineMaxStorageGb === 0
-    )
-        return 0;
-    const allTiles: StoredTile[] = [];
-    let numPurged = 0;
-    let totalSize = 0;
-    const sources = settings.mapSources;
-    // Use today's midnight as the reference time, rather than the actual time right now, in order to do this purging
-    // just once per day rather than multiple times a day.
-    const now = new Date();
-    now.setHours(0, 0, 0, 0);
-    const todayMidnight = now.getTime();
-    for (const mapSource of sources) {
-        if (
-            isVectorTileSource(mapSource) ||
-            !/^https?:\/\//i.test(mapSource.urlLight ?? '')
-        ) {
-            continue;
-        }
-        const url = mapSource.urlLight;
-        const storageInfo = await getStorageInfo(url);
-        for (const tile of storageInfo) {
-            const tileTime = tile.createdAt;
-            const monthsAgo =
-                (todayMidnight - tileTime) / (1000 * 60 * 60 * 24 * 30);
-            if (
-                settings.offlineMaxTileAgeMonths > 0 &&
-                monthsAgo > settings.offlineMaxTileAgeMonths
-            ) {
-                await removeTile(tile.key);
-                numPurged++;
-            } else {
-                allTiles.push(tile);
-                totalSize += tile.blob.size;
-            }
-        }
-    }
-    if (settings.offlineMaxStorageGb > 0) {
-        allTiles.sort((a, b) => a.createdAt - b.createdAt);
-        // Remove oldest tiles until we're under the storage limit
-        while (
-            totalSize > settings.offlineMaxStorageGb * 1024 * 1024 * 1024 &&
-            allTiles.length > 0
-        ) {
-            const oldestTile = allTiles.shift();
-            totalSize -= oldestTile.blob.size;
-            await removeTile(oldestTile.key);
-            numPurged++;
-        }
-    }
-    if (numPurged > 0)
-        new Notice(
-            `Map View removed ${numPurged} old offline tiles according to the settings.`,
-        );
-}
+export { DEFAULT_MAX_TILES };

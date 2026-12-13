@@ -5,8 +5,6 @@
  * editing, workspace leaf lookup, tag/query helpers, and API-key log scrubbing.
  */
 import dayjs from 'dayjs';
-
-import * as leaflet from 'leaflet';
 import {
     App,
     type BlockCache,
@@ -23,6 +21,7 @@ import {
     TFile,
     WorkspaceLeaf,
 } from 'obsidian';
+import type { LatLngLike } from 'src/geo/latLng';
 import wildcard from 'wildcard';
 import * as regex from './regex';
 import * as settings from './settings';
@@ -434,7 +433,7 @@ export async function updateInlineGeolocation(
     file: TFile,
     fileLocation: number,
     geolocationMatch: RegExpMatchArray,
-    newLocation: leaflet.LatLng,
+    newLocation: LatLngLike,
     newName: string | null,
 ): Promise<void> {
     const content = await app.vault.read(file);
@@ -535,7 +534,7 @@ export function getFile(app: App, leafToUse?: WorkspaceLeaf): TFile {
  */
 export async function insertLocationToEditor(
     app: App,
-    location: leaflet.LatLng,
+    location: LatLngLike,
     editor: Editor,
     file: TFile,
     settings: settings.PluginSettings,
@@ -785,7 +784,7 @@ export async function appendGeolocationToNote(
     file: TFile,
     heading: string | null,
     label: string,
-    location: leaflet.LatLng,
+    location: LatLngLike,
     tags: string[],
     app: App,
     settings: settings.PluginSettings,

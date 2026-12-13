@@ -1,9 +1,10 @@
 import type { Feature, FeatureCollection, Geometry } from 'geojson';
-import * as leaflet from 'leaflet';
 import {
     appendFeatureToGeoJson,
     appendFeatureToGeoJsonFile,
     editGeoJson,
+    type GeoJsonConvertibleGroup,
+    type GeoJsonConvertibleLayer,
     GeoJsonLayer,
     reconstructEditedFeature,
     spliceEditedFeature,
@@ -11,6 +12,43 @@ import {
 import type { PluginSettings } from 'src/settings';
 import { describe, expect, it, vi } from 'vitest';
 import { makeApp, makeFile } from './testHelpers';
+
+function makePointLayer(lat: number, lng: number): GeoJsonConvertibleLayer {
+    return {
+        toGeoJSON: () => ({
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [lng, lat] },
+            properties: {},
+        }),
+    };
+}
+
+function makeLineLayer(
+    latLngs: Array<[number, number]>,
+): GeoJsonConvertibleLayer {
+    return {
+        toGeoJSON: () => ({
+            type: 'Feature',
+            geometry: {
+                type: 'LineString',
+                coordinates: latLngs.map(([lat, lng]) => [lng, lat]),
+            },
+            properties: {},
+        }),
+    };
+}
+
+function makeLayerGroup(
+    children: Array<GeoJsonConvertibleLayer | GeoJsonConvertibleGroup>,
+): GeoJsonConvertibleGroup {
+    return {
+        eachLayer: (fn) => {
+            for (const child of children) {
+                fn(child);
+            }
+        },
+    };
+}
 
 const MULTI_FEATURE_COLLECTION: FeatureCollection = {
     type: 'FeatureCollection',
@@ -259,9 +297,9 @@ describe('spliceEditedFeature (multi-feature pm:edit data-loss fix)', () => {
             },
             properties: { name: 'Monitoring Pair' },
         };
-        const m1 = leaflet.marker([-26.51, 29.11]);
-        const m2 = leaflet.marker([-26.6, 29.2]);
-        const mpGroup = leaflet.layerGroup([m1, m2]);
+        const m1 = makePointLayer(-26.51, 29.11);
+        const m2 = makePointLayer(-26.6, 29.2);
+        const mpGroup = makeLayerGroup([m1, m2]);
 
         const reconstructedMp = reconstructEditedFeature(
             m1,
@@ -295,11 +333,11 @@ describe('spliceEditedFeature (multi-feature pm:edit data-loss fix)', () => {
             },
             properties: { name: 'Composite Site' },
         };
-        const line = leaflet.polyline([
+        const line = makeLineLayer([
             [-26.5, 29.1],
             [-26.65, 29.25],
         ]);
-        const gcGroup = leaflet.layerGroup([m1, line]);
+        const gcGroup = makeLayerGroup([m1, line]);
         const reconstructedGc = reconstructEditedFeature(
             line,
             origGeomCol,
@@ -371,18 +409,18 @@ describe('spliceEditedFeature (multi-feature pm:edit data-loss fix)', () => {
         };
 
         // Parent group missing the Point child (e.g. moved to clusterGroup via marker-cluster: always)
-        const onlyLine = leaflet.polyline([
+        const onlyLine = makeLineLayer([
             [-26.5, 29.1],
             [-26.6, 29.2],
         ]);
-        const partialParent = leaflet.featureGroup([onlyLine]);
+        const partialParent = makeLayerGroup([onlyLine]);
         expect(
             reconstructEditedFeature(onlyLine, originalFeature, partialParent),
         ).toBeNull();
 
         // When all original child geometries are present, reconstruction succeeds cleanly
-        const pointLayer = leaflet.marker([-26.55, 29.15]);
-        const completeParent = leaflet.featureGroup([onlyLine, pointLayer]);
+        const pointLayer = makePointLayer(-26.55, 29.15);
+        const completeParent = makeLayerGroup([onlyLine, pointLayer]);
         const validResult = reconstructEditedFeature(
             onlyLine,
             originalFeature,

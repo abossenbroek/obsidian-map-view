@@ -13,18 +13,23 @@
  * - Automatically expires cached fixes after {@link REAL_TIME_LOCATION_STALE_MS} and routes
  *   timers through `activeWindow` when available for Obsidian pop-out window safety.
  */
-import * as leaflet from 'leaflet';
 import { App, Notice } from 'obsidian';
 import { REAL_TIME_LOCATION_STALE_MS } from 'src/consts';
+import {
+    GeoLatLng,
+    type GeoPoint2D,
+    type LatLngInput,
+    type LatLngLike,
+} from 'src/geo/latLng';
 import type { MapContainer } from 'src/mapContainer';
 import { type PluginSettings } from 'src/settings';
 
 /**
- * Snapshot of a device geolocation fix normalized for Leaflet rendering and telemetry.
+ * Snapshot of a device geolocation fix normalized for WebGL GPU rendering and telemetry.
  */
 export type RealTimeLocation = {
-    /** Geographic coordinate (with optional altitude stored on `LatLng.alt`). */
-    center: leaflet.LatLng;
+    /** Geographic coordinate (with optional altitude stored on {@link GeoLatLng.alt}). */
+    center: GeoLatLng;
     /** Horizontal accuracy radius in meters (68% confidence interval per W3C Geolocation). */
     accuracy: number;
     /** Compass heading in degrees clockwise from true north, or `null` when unavailable. */
@@ -49,7 +54,7 @@ export type RealTimeLocation = {
 export type AccuracyQuality = 'high' | 'medium' | 'low' | 'approximate';
 
 /**
- * Leaflet circle styling and human-readable label corresponding to an {@link AccuracyQuality} tier.
+ * Accuracy ring styling and human-readable label corresponding to an {@link AccuracyQuality} tier.
  */
 export type AccuracyVisualStyle = {
     /** Classified accuracy tier. */
@@ -146,7 +151,7 @@ export function classifyAccuracy(accuracyMeters: number): AccuracyQuality {
 }
 
 /**
- * Maps a horizontal accuracy radius in meters to Leaflet circle styling and a UI label.
+ * Maps a horizontal accuracy radius in meters to accuracy ring styling and a UI label.
  *
  * @param accuracyMeters Horizontal accuracy radius in meters.
  * @returns Visual style descriptor matching the classified {@link AccuracyQuality} tier.
@@ -210,35 +215,56 @@ export function formatAccuracyMeters(accuracyMeters: number): string {
 }
 
 /**
+ * Minimal map projection surface accepted by {@link computeZoomTouchPrecisionMeters}
+ * (satisfied directly by `MapEngine` or lightweight test doubles exposing `getZoom`).
+ */
+export interface ZoomPrecisionMapLike {
+    /** Project a WGS84 coordinate to container CSS pixels. */
+    project?: (latLng: LatLngInput) => GeoPoint2D;
+    /** Unproject container CSS pixels to a WGS84 coordinate. */
+    unproject?: (pt: GeoPoint2D | [number, number]) => LatLngLike;
+    /** Return the current canonical 256 px zoom level. */
+    getZoom?: () => number;
+}
+
+/**
  * Computes the ground radius (in meters) of a thumb/pointer press at the map's
  * current zoom level so thumb-dropped pins show an honest zoom-scale precision ring.
  * Falls back to Web Mercator ground resolution if the map projection is not yet initialized.
  *
- * @param map Active Leaflet map instance used for projection and geodesic distance.
+ * @param map Active map engine (or projection-compatible object) used for projection and zoom.
  * @param center Geographic coordinate where the touch/press occurred.
  * @param touchRadiusPx Screen-space touch radius in CSS pixels. Defaults to `18`.
  * @returns Estimated ground precision radius in meters (at least `1`).
  */
 export function computeZoomTouchPrecisionMeters(
-    map: leaflet.Map,
-    center: leaflet.LatLng,
+    map: ZoomPrecisionMapLike,
+    center: GeoLatLng | LatLngLike,
     touchRadiusPx = 18,
 ): number {
-    try {
-        const pt = map.latLngToContainerPoint(center);
-        const offsetLatLng = map.containerPointToLatLng(
-            leaflet.point(pt.x + touchRadiusPx, pt.y),
-        );
-        const meters = map.distance(center, offsetLatLng);
-        if (Number.isFinite(meters) && meters > 0) {
-            return Math.max(1, Math.round(meters));
+    const origin =
+        center instanceof GeoLatLng ? center : GeoLatLng.from(center);
+    if (
+        typeof map.project === 'function' &&
+        typeof map.unproject === 'function'
+    ) {
+        try {
+            const pt = map.project(origin);
+            const offsetLatLng = map.unproject({
+                x: pt.x + touchRadiusPx,
+                y: pt.y,
+            });
+            const meters = origin.distanceTo(offsetLatLng);
+            if (Number.isFinite(meters) && meters > 0) {
+                return Math.max(1, Math.round(meters));
+            }
+        } catch {
+            // Fallback below if map projection is not ready
         }
-    } catch {
-        // Fallback below if map projection is not ready
     }
     const zoom = typeof map.getZoom === 'function' ? map.getZoom() : 15;
     const metersPerPixel =
-        (156543.03392 * Math.cos((center.lat * Math.PI) / 180)) / 2 ** zoom;
+        (156543.03392 * Math.cos((origin.lat * Math.PI) / 180)) / 2 ** zoom;
     return Math.max(1, Math.round(metersPerPixel * touchRadiusPx));
 }
 
@@ -282,7 +308,7 @@ export function isSame(
 
 function makeRealTimeLocation(position: GeolocationPosition): RealTimeLocation {
     const altitude = position.coords.altitude;
-    const center = new leaflet.LatLng(
+    const center = new GeoLatLng(
         position.coords.latitude,
         position.coords.longitude,
         altitude != null ? altitude : undefined,

@@ -21,6 +21,7 @@
 <script lang="ts">
     import type { ClusterPickerItem } from '../cartography/clusterPickerTypes';
     import {
+        isSafePngDataUrl,
         sanitizeCssColor,
         sanitizeIconHtmlToDocumentFragment,
     } from '../markerIcons';
@@ -325,7 +326,15 @@
                     onfocus={() => handleItemHover(item, idx)}
                     oncontextmenu={(ev) => handleItemContextMenu(item, idx, ev)}
                 >
-                    {#if item.iconHtml && item.iconHtml.trim()}
+                    {#if isSafePngDataUrl(item.iconDataUrl)}
+                        <span class="mv-cluster-picker-icon" aria-hidden="true">
+                            <img
+                                class="mv-cluster-picker-icon-img"
+                                src={item.iconDataUrl}
+                                alt=""
+                            />
+                        </span>
+                    {:else if item.iconHtml && item.iconHtml.trim()}
                         <span
                             class="mv-cluster-picker-icon"
                             aria-hidden="true"

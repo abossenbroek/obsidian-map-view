@@ -11,12 +11,11 @@
  */
 
 import type { Feature, Polygon } from 'geojson';
-import * as leaflet from 'leaflet';
 import {
-    CARTOGRAPHY_PANES,
     clampNumber,
     escapeSvgText,
 } from 'src/cartography/geojsonStyleResolver';
+import { GeoLatLng, geoLatLng, type LatLngLike } from 'src/geo/latLng';
 import { sanitizeCssColor } from 'src/markerIcons';
 
 /** IUGG mean spherical Earth radius in kilometers (`6371.0088 km`). */
@@ -481,123 +480,91 @@ export function extractFovSpecFromProperties(
 }
 
 /**
- * Create a Leaflet `LayerGroup` rendering a complete camera FOV overlay:
- * - Translucent geodesic FOV sector polygon (`mv-fov` pane),
- * - Dashed centerline sightline ray (`mv-lines` pane),
- * - Optional concentric geodesic range rings (`mv-fov` pane),
- * - Midpoint distance + azimuth (+ focal length & frame width) badge.
+ * Pure geodesic geometry and badge descriptor for a complete camera FOV overlay:
+ * - Translucent geodesic FOV sector polygon vertices,
+ * - Dashed centerline sightline ray endpoints,
+ * - Up to 8 concentric geodesic range-ring polylines,
+ * - Optional midpoint distance + azimuth (+ focal length & frame width) badge.
+ */
+export interface FovOverlayGeometry {
+    /** Sanitized CSS color applied to the FOV wedge, sightline, rings, and badge border. */
+    color: string;
+    /** Closed WGS84 polygon vertices tracing the geodesic FOV wedge. */
+    wedgePoints: GeoLatLng[];
+    /** Two-point `[origin, tip]` geodesic centerline sightline ray. */
+    centerline: [GeoLatLng, GeoLatLng];
+    /** Up to 8 closed geodesic range-ring polylines around the camera origin. */
+    rangeRings: GeoLatLng[][];
+    /** Optional midpoint distance/azimuth/lens badge coordinate and escaped markup. */
+    midpointBadge: {
+        /** WGS84 midpoint coordinate along the sightline ray. */
+        location: GeoLatLng;
+        /** Plain-text label summarizing range, azimuth, lens, and frame width. */
+        text: string;
+        /** Escaped HTML pill markup for DOM or canvas badge rendering. */
+        html: string;
+    } | null;
+}
+
+/**
+ * Build pure WGS84 geometry and badge descriptors for a complete camera FOV overlay
+ * without coupling to any DOM or rendering engine.
  * @param origin Camera tripod coordinate.
  * @param spec Resolved {@link CameraFovSpec}.
- * @param showMidpointBadge Whether to render a midpoint distance/azimuth pill (defaults to `true`).
- * @param renderers Optional per-pane Leaflet Canvas/SVG renderers for FOV and line layers.
- * @returns `leaflet.LayerGroup` ready to attach to the map's FOV overlay group.
+ * @param showMidpointBadge Whether to compute the midpoint distance/azimuth pill (defaults to `true`).
+ * @returns {@link FovOverlayGeometry} ready for WebGL or SVG rendering.
  */
-export function createFovOverlayGroup(
-    origin: leaflet.LatLng,
+export function buildFovOverlayGeometry(
+    origin: GeoLatLng | LatLngLike,
     spec: CameraFovSpec,
     showMidpointBadge = true,
-    renderers?: {
-        fov?: leaflet.Renderer;
-        lines?: leaflet.Renderer;
-    },
-): leaflet.LayerGroup {
-    const group = leaflet.layerGroup();
+): FovOverlayGeometry {
     const color = sanitizeCssColor(spec.color) || '#d97706';
-
-    const markPmIgnore = <T extends leaflet.Layer>(
-        l: T,
-        drawOrder?: number,
-    ): T => {
-        const opts = l.options as leaflet.LayerOptions & {
-            pmIgnore?: boolean;
-            _mvDrawOrder?: number;
-        };
-        opts.pmIgnore = true;
-        if (drawOrder !== undefined) {
-            opts._mvDrawOrder = drawOrder;
-        }
-        return l;
-    };
+    const originCoord = geoLatLng(origin.lat, origin.lng);
 
     // 1. FOV cone sector polygon
     const wedgePts = buildFovWedgePoints(
-        origin.lat,
-        origin.lng,
+        originCoord.lat,
+        originCoord.lng,
         spec.bearingDeg,
         spec.fovAngleDeg,
         spec.rangeKm,
         24,
     );
-    const wedgeLatLngs = wedgePts.map((pt) => leaflet.latLng(pt.lat, pt.lng));
-    const cone = markPmIgnore(
-        leaflet.polygon(wedgeLatLngs, {
-            color,
-            weight: 1.4,
-            opacity: 0.7,
-            fillColor: color,
-            fillOpacity: 0.14,
-            interactive: false,
-            pane: CARTOGRAPHY_PANES.FOV,
-            ...(renderers?.fov ? { renderer: renderers.fov } : {}),
-        }),
-        1,
-    );
-    group.addLayer(cone);
+    const wedgePoints = wedgePts.map((pt) => geoLatLng(pt.lat, pt.lng));
 
     // 2. Centerline sightline ray
     const tip = destinationPoint(
-        origin.lat,
-        origin.lng,
+        originCoord.lat,
+        originCoord.lng,
         spec.bearingDeg,
         spec.rangeKm,
     );
-    const centerline = markPmIgnore(
-        leaflet.polyline([origin, leaflet.latLng(tip.lat, tip.lng)], {
-            color,
-            weight: 1.4,
-            opacity: 0.85,
-            dashArray: '6 4',
-            interactive: false,
-            pane: CARTOGRAPHY_PANES.LINES,
-            ...(renderers?.lines ? { renderer: renderers.lines } : {}),
-        }),
-        2,
-    );
-    group.addLayer(centerline);
+    const centerline: [GeoLatLng, GeoLatLng] = [
+        originCoord,
+        geoLatLng(tip.lat, tip.lng),
+    ];
 
     // 3. Optional range rings (capped at 8)
+    const rangeRings: GeoLatLng[][] = [];
     if (spec.rangeRadiiKm && spec.rangeRadiiKm.length > 0) {
         for (const radius of spec.rangeRadiiKm.slice(0, 8)) {
             const ringPts = buildRangeRingPoints(
-                origin.lat,
-                origin.lng,
+                originCoord.lat,
+                originCoord.lng,
                 radius,
                 64,
             );
-            const ring = markPmIgnore(
-                leaflet.polyline(
-                    ringPts.map((pt) => leaflet.latLng(pt.lat, pt.lng)),
-                    {
-                        color,
-                        weight: 1,
-                        opacity: 0.45,
-                        dashArray: '3 5',
-                        interactive: false,
-                        pane: CARTOGRAPHY_PANES.FOV,
-                        ...(renderers?.fov ? { renderer: renderers.fov } : {}),
-                    },
-                ),
-                1,
-            );
-            group.addLayer(ring);
+            rangeRings.push(ringPts.map((pt) => geoLatLng(pt.lat, pt.lng)));
         }
     }
 
     // 4. Midpoint distance / azimuth / optical frame-width badge
+    let midpointBadge: FovOverlayGeometry['midpointBadge'] = null;
     if (showMidpointBadge) {
         const mid = destinationPoint(
-            origin.lat,
-            origin.lng,
+            originCoord.lat,
+            originCoord.lng,
             spec.bearingDeg,
             spec.rangeKm * 0.55,
         );
@@ -613,20 +580,18 @@ export function createFovOverlayGroup(
         const widthPart =
             frameWidth >= 0.1 ? ` (${frameWidth.toFixed(1)} km)` : '';
         const text = `${spec.rangeKm.toFixed(1)} km · ${bearingText}${lensPart}${widthPart}`;
-        const badgeIcon = leaflet.divIcon({
+        midpointBadge = {
+            location: geoLatLng(mid.lat, mid.lng),
+            text,
             html: `<span class="mv-fov-badge" style="border-color:${color}">${escapeSvgText(text)}</span>`,
-            className: 'mv-edge-label-icon',
-            iconSize: undefined,
-        });
-        const badge = markPmIgnore(
-            leaflet.marker(leaflet.latLng(mid.lat, mid.lng), {
-                icon: badgeIcon,
-                interactive: false,
-                pane: CARTOGRAPHY_PANES.LINES,
-            }),
-        );
-        group.addLayer(badge);
+        };
     }
 
-    return group;
+    return {
+        color,
+        wedgePoints,
+        centerline,
+        rangeRings,
+        midpointBadge,
+    };
 }

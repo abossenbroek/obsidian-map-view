@@ -8,9 +8,10 @@
  * display rules, URL parsing rules, offline caching, routing, and quick GPS/thumb
  * pin-drop preferences.
  */
-import { LatLng, type PathOptions } from 'leaflet';
 import { Notice, type SplitDirection } from 'obsidian';
 import * as consts from 'src/consts';
+import { GeoLatLng } from 'src/geo/latLng';
+import type { VectorPathStyle } from 'src/geo/pathStyle';
 import type MapViewPlugin from 'src/main';
 import { type LegacyMapState, type MapState, mergeStates } from 'src/mapState';
 
@@ -59,7 +60,7 @@ export type PluginSettings = {
     autoZoom: boolean;
     /** Whether expanding one control panel section collapses the others. */
     onlyOneExpanded: boolean;
-    /** Whether Leaflet may interpolate tiles beyond the active source's `maxZoom`. */
+    /** Whether the map renderer may interpolate tiles beyond the active source's `maxZoom`. */
     letZoomBeyondMax: boolean;
     markerClickBehavior: OpenBehavior;
     markerCtrlClickBehavior: OpenBehavior;
@@ -148,7 +149,7 @@ export type PluginSettings = {
 };
 
 /**
- * Marker icon styling properties forwarded to Leaflet ExtraMarkers / Font Awesome.
+ * Marker icon styling properties forwarded to the pin/sprite renderer and Font Awesome icon lookup.
  */
 export type IconDetails = {
     prefix?: string;
@@ -173,7 +174,7 @@ export type DepracatedFields = {
     markerIconRules?: MarkerIconRule[];
     tilesUrl?: string;
     chosenMapSource?: number;
-    defaultMapCenter?: LatLng;
+    defaultMapCenter?: GeoLatLng;
     defaultZoom?: number;
     defaultTags?: string[];
     snippetLines?: number;
@@ -213,7 +214,7 @@ export type ProtomapsFlavor =
     | 'black';
 
 /**
- * Configuration entry for a Leaflet raster tile layer, MapLibre FOSS vector style URL,
+ * Configuration entry for a raster tile layer, MapLibre FOSS vector style URL,
  * hybrid raster + vector labels basemap, or 100% offline PMTiles vector archive.
  */
 export type TileSource = {
@@ -405,7 +406,7 @@ export type DisplayRule = {
     /** When `true`, denotes the base default rule applied before all custom rules. */
     preset: boolean;
     iconDetails?: IconDetails;
-    pathOptions?: PathOptions;
+    pathOptions?: VectorPathStyle;
     badgeOptions?: IconBadgeOptions;
 };
 
@@ -431,7 +432,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
     defaultState: {
         name: 'Default',
         mapZoom: 1.0,
-        mapCenter: new LatLng(40.44694705960048, -180.70312500000003),
+        mapCenter: new GeoLatLng(40.44694705960048, -180.70312500000003),
         query: '',
         queryError: false,
         chosenMapSource: 0,
@@ -734,8 +735,8 @@ export function getMapSourceType(source?: TileSource | null): MapSourceType {
 }
 
 /**
- * Checks whether `source` should be rendered by the MapLibre GL vector basemap
- * layer rather than Leaflet's raster `TileLayerOffline`.
+ * Checks whether `source` should be rendered as a MapLibre GL vector basemap
+ * rather than a pure raster XYZ tile source.
  *
  * Returns `true` for `'vector-style'` sources, `'pmtiles'` offline archives, and
  * hybrid raster sources configured with a transparent `hybridLabelStyleUrl` overlay.
@@ -918,7 +919,7 @@ export interface CartoMigrationReport {
 /**
  * Checks whether `url` points to a CartoDB tile server using exact hostname
  * label matching rather than naive substring checks.
- * Sanitizes Leaflet template placeholders (`{s}` -> `a`, `{...}` -> `0`),
+ * Sanitizes XYZ tile template placeholders (`{s}` -> `a`, `{...}` -> `0`),
  * normalizes protocol-relative `//` URLs, strips trailing DNS dots, and returns
  * `true` only when the hostname's second-level and top-level labels are
  * `<carto|cartocdn|cartodb>.com`.
@@ -957,13 +958,13 @@ export function isCartoTileUrl(url?: string): boolean {
 }
 
 /**
- * Derives the Leaflet `{s}` subdomain list appropriate for `mapSourceUrl`:
+ * Derives the `{s}` subdomain list appropriate for `mapSourceUrl`:
  * - Returns `['0', '1', '2', '3']` when the hostname contains `mt{s}` (e.g. `mt{s}.google.com`).
  * - Returns `['mt0', 'mt1', 'mt2', 'mt3']` for `google.com` or `googleapis.com` hosts without the `mt` prefix baked into the template.
  * - Falls back to `['a', 'b', 'c']` for standard tile servers and invalid/non-standard URLs.
  *
  * @param mapSourceUrl Tile URL template whose `{s}` placeholder subdomains are being determined.
- * @returns Array of subdomain strings passed to Leaflet's `subdomains` tile-layer option.
+ * @returns Array of subdomain strings expanded into the tile source URL template.
  */
 export function getTileSubdomains(mapSourceUrl: string): string[] {
     try {

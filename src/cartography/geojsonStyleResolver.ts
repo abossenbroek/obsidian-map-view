@@ -2,22 +2,19 @@
  * @module geojsonStyleResolver
  *
  * Simplestyle v1.1.0 + Extended Cartographic property resolver for GeoJSON features.
- * Converts untrusted `Feature.properties` into strictly sanitized Leaflet `PathOptions`,
+ * Converts untrusted `Feature.properties` into strictly sanitized `VectorPathStyle` objects,
  * custom SVG point icons, hatch pattern configurations, flow-arrow parameters, layer-group
  * assignments, and elevation profiles (converting GeoJSON `[lng, lat, z]` into `[lat, lng]`).
  */
 
 import type { Feature, GeoJSON, Geometry, Position } from 'geojson';
-import * as leaflet from 'leaflet';
 import * as consts from 'src/consts';
-import {
-    getIconFromOptions,
-    type IconFactory,
-    type IconOptions,
-    sanitizeCssColor,
-} from 'src/markerIcons';
+import type { MarkerIconOptions } from 'src/consts';
+import { GeoLatLng, geoLatLng, type LatLngLike } from 'src/geo/latLng';
+import type { VectorPathStyle } from 'src/geo/pathStyle';
+import { sanitizeCssColor } from 'src/markerIcons';
 
-/** Named Leaflet overlay panes created by `MapContainer` for z-ordered vector cartography. */
+/** Named cartographic overlay layer buckets for z-ordered vector rendering. */
 export const CARTOGRAPHY_PANES = {
     POLYGONS: 'mv-polygons',
     FOV: 'mv-fov',
@@ -26,7 +23,7 @@ export const CARTOGRAPHY_PANES = {
     GEOJSON_POINTS: 'mv-geojson-points',
 } as const;
 
-/** Z-index configuration for each custom cartography Leaflet pane. */
+/** Z-index configuration for each custom cartography overlay bucket. */
 export const CARTOGRAPHY_PANE_ZINDEX: Record<string, number> = {
     [CARTOGRAPHY_PANES.POLYGONS]: 410,
     [CARTOGRAPHY_PANES.FOV]: 420,
@@ -186,8 +183,8 @@ export interface ResolvedFlowConfig {
  * Complete resolved cartographic styling output for a single GeoJSON feature.
  */
 export interface ResolvedFeatureStyle {
-    /** Sanitized Leaflet `PathOptions` suitable for `L.geoJSON` `style()`. */
-    pathOptions: leaflet.PathOptions;
+    /** Sanitized vector stroke/fill style suitable for GPU or SVG rendering. */
+    pathOptions: VectorPathStyle;
     /** Resolved stroke color hex/CSS value. */
     strokeColor: string;
     /** Resolved fill color hex/CSS value. */
@@ -224,7 +221,7 @@ export interface ResolvedFeatureStyle {
     layerGroup: string;
     /** Legend display label for Cartographic Legend. */
     legendLabel: string;
-    /** Target Leaflet overlay pane name. */
+    /** Target cartographic overlay pane/bucket name. */
     pane: string;
     /** Optional z-index offset hint. */
     zIndex: number;
@@ -234,8 +231,8 @@ export interface ResolvedFeatureStyle {
 
 /** Optional resolution context for overriding base colors, opacity multiplier, or pattern URL resolution. */
 export interface FeatureStyleResolveContext {
-    /** Layer-level fallback Leaflet `PathOptions` (e.g. from Display Rules). */
-    fallbackPathOptions?: leaflet.PathOptions;
+    /** Layer-level fallback `VectorPathStyle` (e.g. from Display Rules). */
+    fallbackPathOptions?: VectorPathStyle;
     /** Opacity multiplier `[0, 1]` applied from Layer Manager sliders. */
     opacityMultiplier?: number;
     /** Optional callback that registers an SVG pattern and returns `'url(#id)'`. */
@@ -825,7 +822,7 @@ export function resolveFeatureStyle(
         }
     }
 
-    const pathOptions: leaflet.PathOptions = {
+    const pathOptions: VectorPathStyle = {
         color: strokeColor,
         weight: strokeWeight,
         opacity: strokeOpacity,
@@ -836,7 +833,6 @@ export function resolveFeatureStyle(
         dashArray: dashArray || undefined,
         interactive,
         pane,
-        bubblingMouseEvents: false,
     };
 
     return {
@@ -866,15 +862,15 @@ export function resolveFeatureStyle(
 }
 
 /**
- * Convenience wrapper returning solely Leaflet `PathOptions` for `leaflet.geoJSON(..., { style })`.
+ * Convenience wrapper returning solely `VectorPathStyle` for a GeoJSON feature.
  * @param feature GeoJSON feature to style.
  * @param context Optional fallback path options, opacity multiplier, and pattern registrar.
- * @returns Sanitized Leaflet `PathOptions`.
+ * @returns Sanitized {@link VectorPathStyle}.
  */
 export function resolveFeaturePathOptions(
     feature: Feature<Geometry> | null | undefined,
     context: FeatureStyleResolveContext = {},
-): leaflet.PathOptions {
+): VectorPathStyle {
     return resolveFeatureStyle(feature, context).pathOptions;
 }
 
@@ -937,68 +933,89 @@ export function buildGeometricShapeSvg(
 }
 
 /**
- * Create a Leaflet marker or `CircleMarker` for a GeoJSON `Point` feature using its
- * {@link ResolvedFeatureStyle}.
- *
- * - `'dot'` renders a lightweight `L.circleMarker` (ideal for dense hourly trajectory nodes).
- * - `'none'` renders an invisible non-interactive `L.circleMarker` (`radius: 0`, `opacity: 0`).
- * - `'pin'` preserves Leaflet ExtraMarkers teardrop pins with resolved color & optional FA symbol.
- * - `'circle' | 'diamond' | 'triangle' | 'square' | 'ring' | 'crosshair'` render crisp inline SVG `DivIcon`s.
- * @param latlng Leaflet point coordinate.
- * @param resolved Resolved feature style.
- * @param iconFactory Plugin Font Awesome icon factory used for `'pin'` shapes.
- * @param renderer Optional Leaflet Canvas/SVG renderer bound to the target pane for circle markers.
- * @returns Configured Leaflet point layer (`L.Marker` or `L.CircleMarker`).
+ * Engine-agnostic render specification for a GeoJSON `Point` feature produced by
+ * {@link resolveGeoJsonPointRenderSpec}.
  */
-export function createGeoJsonPointLayer(
-    latlng: leaflet.LatLng,
+export interface GeoJsonPointRenderSpec {
+    /** Visual point mode (`'none'`, `'dot'`, `'pin'`, or geometric SVG `'shape'`). */
+    kind: 'none' | 'dot' | 'pin' | 'shape';
+    /** Normalized WGS84 coordinate of the point. */
+    location: GeoLatLng;
+    /** Circle radius (`'dot'`) or icon pixel size (`'shape'`). */
+    sizePx: number;
+    /** Resolved primary fill/accent CSS color. */
+    color: string;
+    /** Resolved inner glyph CSS color. */
+    iconColor: string;
+    /** Stroke/marker opacity in `[0, 1]`. */
+    opacity: number;
+    /** Interior fill opacity in `[0, 1]` (`0` when `kind === 'none'`). */
+    fillOpacity: number;
+    /** Whether pointer events should hit-test this point. */
+    interactive: boolean;
+    /** Target cartographic overlay pane/bucket name. */
+    pane: string;
+    /** Relative z-order hint. */
+    zIndex: number;
+    /** Resolved {@link MarkerIconOptions} when `kind === 'pin'`. */
+    pinSpec?: MarkerIconOptions;
+    /** Self-contained inline SVG markup when `kind === 'shape'`. */
+    svg?: string;
+    /** CSS class hint when `kind === 'shape'`. */
+    className?: string;
+}
+
+/**
+ * Resolve an engine-agnostic {@link GeoJsonPointRenderSpec} for a GeoJSON `Point` feature
+ * from its {@link ResolvedFeatureStyle}.
+ *
+ * - `'dot'` produces a lightweight circle spec (`radius = markerSizePx`, `fillOpacity > 0`).
+ * - `'none'` produces an invisible non-interactive spec (`sizePx: 0`, `opacity: 0`, `fillOpacity: 0`).
+ * - `'pin'` builds a {@link MarkerIconOptions} spec preserving FA icons and UTF-16-safe short text/emoji glyphs.
+ * - `'circle' | 'diamond' | 'triangle' | 'square' | 'ring' | 'crosshair'` build crisp inline SVG shape markup.
+ * @param latlng Point coordinate.
+ * @param resolved Resolved feature style.
+ * @returns Pure {@link GeoJsonPointRenderSpec} ready for GPU or DOM rendering.
+ */
+export function resolveGeoJsonPointRenderSpec(
+    latlng: LatLngLike,
     resolved: ResolvedFeatureStyle,
-    iconFactory: IconFactory,
-    renderer?: leaflet.Renderer,
-): leaflet.Marker | leaflet.CircleMarker {
+): GeoJsonPointRenderSpec {
+    const location = geoLatLng(latlng.lat, latlng.lng);
+
     if (resolved.markerShape === 'none') {
-        const cm = leaflet.circleMarker(latlng, {
-            radius: 0,
+        return {
+            kind: 'none',
+            location,
+            sizePx: 0,
+            color: resolved.markerColor,
+            iconColor: resolved.markerIconColor,
             opacity: 0,
             fillOpacity: 0,
             interactive: false,
             pane: resolved.pane,
-            ...(renderer ? { renderer } : {}),
-        });
-        (
-            cm.options as leaflet.CircleMarkerOptions & {
-                _mvDrawOrder?: number;
-            }
-        )._mvDrawOrder = 3;
-        return cm;
+            zIndex: resolved.zIndex,
+        };
     }
 
     if (resolved.markerShape === 'dot') {
-        const cm = leaflet.circleMarker(latlng, {
-            radius: resolved.markerSizePx,
-            color: '#ffffff',
-            weight: 1.2,
-            opacity: resolved.pathOptions.opacity ?? 0.9,
-            fillColor: resolved.markerColor,
-            fillOpacity: resolved.pathOptions.opacity ?? 0.9,
+        const op = resolved.pathOptions.opacity ?? 0.9;
+        return {
+            kind: 'dot',
+            location,
+            sizePx: resolved.markerSizePx,
+            color: resolved.markerColor,
+            iconColor: resolved.markerIconColor,
+            opacity: op,
+            fillOpacity: op,
             interactive: resolved.interactive,
             pane: resolved.pane,
-            bubblingMouseEvents: false,
-            ...(renderer ? { renderer } : {}),
-        });
-        (
-            cm.options as leaflet.CircleMarkerOptions & {
-                _mvDrawOrder?: number;
-            }
-        )._mvDrawOrder = 3;
-        (cm as leaflet.Layer & { _mvColor?: string })._mvColor =
-            resolved.markerColor;
-        return cm;
+            zIndex: resolved.zIndex,
+        };
     }
 
-    let icon: leaflet.Icon | leaflet.DivIcon;
     if (resolved.markerShape === 'pin') {
-        const pinSpec: IconOptions = {
+        const pinSpec: MarkerIconOptions = {
             ...consts.GEOJSON_MARKER,
             markerColor: resolved.markerColor,
             iconColor: resolved.markerIconColor,
@@ -1009,41 +1026,52 @@ export function createGeoJsonPointLayer(
             resolved.markerSymbol.length > 0 &&
             !resolved.markerSymbol.startsWith('lucide:')
         ) {
-            // Render short text/numbers/emoji directly via markerIcons.isText()
-            // using Array.from() so UTF-16 surrogate pairs (e.g. '🏭') are never split.
+            // Render short text/numbers/emoji directly without splitting UTF-16 surrogate pairs (e.g. '🏭').
             pinSpec.icon = Array.from(resolved.markerSymbol)
                 .slice(0, 2)
                 .join('');
         }
-        icon = getIconFromOptions(pinSpec, [], iconFactory);
-    } else {
-        const size = Math.round(resolved.markerSizePx);
-        const svg = buildGeometricShapeSvg(
-            resolved.markerShape,
-            resolved.markerColor,
-            resolved.markerIconColor,
-            size,
-            resolved.markerSymbol,
-        );
-        icon = leaflet.divIcon({
-            html: svg,
-            className: `mv-geojson-shape-icon mv-shape-${resolved.markerShape}`,
-            iconSize: [size, size],
-            iconAnchor: [size / 2, size / 2],
-        });
+        return {
+            kind: 'pin',
+            location,
+            sizePx: Math.round(resolved.markerSizePx),
+            color: resolved.markerColor,
+            iconColor: resolved.markerIconColor,
+            opacity: resolved.pathOptions.opacity ?? 1,
+            fillOpacity: resolved.pathOptions.opacity ?? 1,
+            interactive: resolved.interactive,
+            pane:
+                resolved.markerCluster === 'always'
+                    ? 'markerPane'
+                    : resolved.pane,
+            zIndex: resolved.zIndex,
+            pinSpec,
+        };
     }
 
-    const marker = leaflet.marker(latlng, {
-        icon,
-        interactive: resolved.interactive,
+    const size = Math.round(resolved.markerSizePx);
+    const svg = buildGeometricShapeSvg(
+        resolved.markerShape,
+        resolved.markerColor,
+        resolved.markerIconColor,
+        size,
+        resolved.markerSymbol,
+    );
+    return {
+        kind: 'shape',
+        location,
+        sizePx: size,
+        color: resolved.markerColor,
+        iconColor: resolved.markerIconColor,
         opacity: resolved.pathOptions.opacity ?? 1,
+        fillOpacity: resolved.pathOptions.opacity ?? 1,
+        interactive: resolved.interactive,
         pane:
             resolved.markerCluster === 'always' ? 'markerPane' : resolved.pane,
-        zIndexOffset: resolved.zIndex,
-    });
-    (marker as leaflet.Layer & { _mvColor?: string })._mvColor =
-        resolved.markerColor;
-    return marker;
+        zIndex: resolved.zIndex,
+        svg,
+        className: `mv-geojson-shape-icon mv-shape-${resolved.markerShape}`,
+    };
 }
 
 /**
@@ -1092,19 +1120,17 @@ export function extractLinePositions(
 /**
  * Compute cumulative distance (km) vs. elevation (m) chart points from GeoJSON line coordinates.
  *
- * Crucially converts RFC 7946 GeoJSON `[lng, lat, z]` coordinate tuples into Leaflet
- * `leaflet.latLng(lat, lng)` instances before invoking `distanceMetersFn`, preventing the
+ * Crucially converts RFC 7946 GeoJSON `[lng, lat, z]` coordinate tuples into WGS84
+ * `geoLatLng(lat, lng)` instances before invoking `distanceMetersFn`, preventing the
  * classic axis-inversion distance distortion bug.
  * @param geojson Hovered GeoJSON `Feature`, `Geometry`, or fallback `FeatureCollection`.
- * @param distanceMetersFn Distance function in meters between two `leaflet.LatLng` points (e.g. `(a, b) => map.distance(a, b)`).
+ * @param distanceMetersFn Distance function in meters between two `GeoLatLng` points.
  * @returns Ordered `(distanceKm, elevationM)` profile points, or `[]` if fewer than 2 valid 3D points exist.
  */
 export function extractElevationProfile(
     geojson: GeoJSON | Feature<Geometry> | Geometry | null | undefined,
-    distanceMetersFn: (a: leaflet.LatLng, b: leaflet.LatLng) => number = (
-        a,
-        b,
-    ) => a.distanceTo(b),
+    distanceMetersFn: (a: GeoLatLng, b: GeoLatLng) => number = (a, b) =>
+        a.distanceTo(b),
 ): ElevationProfilePoint[] {
     const positions = extractLinePositions(geojson);
     if (positions.length < 2) return [];
@@ -1126,10 +1152,10 @@ export function extractElevationProfile(
 
     let totalDistanceKm = 0;
     const points: ElevationProfilePoint[] = [];
-    let prevLatLng: leaflet.LatLng | null = null;
+    let prevLatLng: GeoLatLng | null = null;
     for (const coord of positions) {
         // RFC 7946 GeoJSON order is [longitude, latitude, elevation]
-        const currentLatLng = leaflet.latLng(coord[1], coord[0]);
+        const currentLatLng = geoLatLng(coord[1], coord[0]);
         if (prevLatLng !== null) {
             totalDistanceKm +=
                 distanceMetersFn(prevLatLng, currentLatLng) / 1000;

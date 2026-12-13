@@ -1,84 +1,139 @@
 /**
  * @module markerIcons
- * Marker icon construction, Font Awesome SVG factory, corner badge decoration, wildcard tag
- * matching, and XSS defense-in-depth sanitization for user-supplied icon specs and HTML payloads.
+ * Pure-WebGL marker icon specification, GPU sprite atlas integration (`SpriteAtlas`),
+ * Lucide/emoji glyph resolution (`resolveIconGlyph`), corner badge decoration, wildcard tag
+ * matching, and XSS/mXSS defense-in-depth sanitization for user-supplied icon specs and HTML payloads.
  *
  * Security invariants:
- * - Untrusted `innerHTML` is stripped from `IconOptions` before passing specs to Leaflet ExtraMarkers.
- * - All CSS colors, inline styles, borders, and CSS filters are validated against strict allowlists.
- * - Rendering `DivIcon` HTML into UI previews (`createIconElement`) parses strings via `DOMParser`
- *   and clones DOM elements into an inert `createHTMLDocument` before running {@link sanitizeImportedNode}
+ * - Untrusted `innerHTML`, unsafe icon strings, arbitrary fields, and invalid colors are
+ *   stripped from `IconOptions` before building `PinSpriteSpec` or UI previews.
+ * - All CSS colors, inline styles, borders, CSS filters, and PNG data URLs are validated
+ *   against strict allowlists.
+ * - Rendering legacy HTML payloads into UI previews (`createIconElement` /
+ *   `sanitizeIconHtmlToDocumentFragment`) parses strings via `DOMParser` and clones DOM
+ *   elements into an inert `createHTMLDocument` before running {@link sanitizeImportedNode}
  *   and importing into the live document.
  */
 
-import {
-    config as faConfig,
-    icon as faIcon,
-    findIconDefinition,
-    type IconName,
-    type IconPrefix,
-    library,
-} from '@fortawesome/fontawesome-svg-core';
-import { fab } from '@fortawesome/free-brands-svg-icons';
-import { far } from '@fortawesome/free-regular-svg-icons';
-// import '@fortawesome/fontawesome-free/js/all.min';
-import { fas } from '@fortawesome/free-solid-svg-icons';
-import * as leaflet from 'leaflet';
-
-import 'leaflet-extra-markers';
-import 'leaflet-extra-markers/dist/css/leaflet.extra-markers.min.css';
-
-// Ugly hack for obsidian-leaflet compatability, see https://github.com/esm7/obsidian-map-view/issues/6
-const localL = window.L;
-
 import type { FileMarker } from 'src/fileMarker';
-
+import {
+    lookupObsidianLucideIcon,
+    type LucideIconLookup,
+    type ResolvedIconGlyph,
+    resolveIconGlyph,
+} from 'src/icons/faToLucide';
+import {
+    EXTRA_MARKER_COLOR_PALETTE,
+    type PinSpriteSpec,
+    resolveMarkerColor,
+    SpriteAtlas,
+    type SynthesizedSprite,
+} from 'src/icons/spriteAtlas';
 import { type IconBadgeOptions } from 'src/settings';
 import type { DisplayRulesCache } from './displayRulesCache';
 
+export { EXTRA_MARKER_COLOR_PALETTE, type PinSpriteSpec };
+
 /**
- * Extended Map View marker icon specification built on Leaflet ExtraMarkers options.
- * Adds the `'simple-circle'` div-icon shape, arbitrary CSS color strings for `markerColor`,
- * and marker `opacity`.
+ * Standalone, engine-agnostic Map View marker icon specification.
+ * Supports teardrop/geometric pin shapes (`'circle'`, `'square'`, `'star'`, `'penta'`),
+ * Map View's `'simple-circle'` badge shape, ExtraMarkers named colors or CSS colors,
+ * Font Awesome (`fa-*`) / Lucide (`lucide:*`) / emoji / short-text glyphs, and opacity.
  */
-export interface IconOptions extends Omit<
-    leaflet.ExtraMarkers.IconOptions,
-    'shape' | 'markerColor'
-> {
-    /** ExtraMarkers pin shape (`'circle'`, `'square'`, `'star'`, `'penta'`) or Map View's `'simple-circle'` div icon. */
-    shape?: leaflet.ExtraMarkers.IconOptions['shape'] | 'simple-circle';
+export interface IconOptions {
+    /** Optional icon pack prefix (`'fas'`, `'far'`, `'fab'`, `'fa'`, or `'lucide'`). */
+    prefix?: string;
+    /** Icon identifier (`fa-*`, Lucide slug, `lucide:*`, emoji, or short 1–3 char text). */
+    icon?: string;
     /** ExtraMarkers named color or any CSS color accepted by {@link sanitizeCssColor}. */
-    markerColor?:
-        | leaflet.ExtraMarkers.IconOptions['markerColor']
+    markerColor?: string;
+    /** Inner glyph CSS color accepted by {@link sanitizeCssColor} (defaults to `'white'`). */
+    iconColor?: string;
+    /** Pin silhouette shape (`'circle'`, `'square'`, `'star'`, `'penta'`, `'simple-circle'`). */
+    shape?:
+        | 'circle'
+        | 'square'
+        | 'star'
+        | 'penta'
+        | 'simple-circle'
         | (string & {});
-    /** Marker opacity (`0`–`1`) forwarded separately to Leaflet marker options. */
+    /** Optional sanitized CSS class list appended to DOM preview elements. */
+    extraClasses?: string;
+    /** Optional short numeric/alphanumeric label rendered when `icon` is omitted. */
+    number?: string;
+    /** Legacy ExtraMarkers SVG flag retained for JSON display-rule compatibility. */
+    svg?: boolean;
+    /** Marker opacity (`0`–`1`) consumed by `MarkerClusterGpuLayer` and UI previews. */
     opacity?: number;
+    /** Optional CSS class identifier preserved for legacy rule compatibility. */
+    className?: string;
+    /** Optional `[width, height]` pixel size tuple preserved for legacy rule compatibility. */
+    iconSize?: [number, number];
+    /** Optional `[x, y]` anchor tuple preserved for legacy rule compatibility. */
+    iconAnchor?: [number, number];
+    /** Optional `[x, y]` popup anchor tuple preserved for legacy rule compatibility. */
+    popupAnchor?: [number, number];
+    /** Optional `[x, y]` shadow anchor tuple preserved for legacy rule compatibility. */
+    shadowAnchor?: [number, number];
+    /** Optional `[width, height]` shadow size tuple preserved for legacy rule compatibility. */
+    shadowSize?: [number, number];
+    /** Optional legacy icon URL field retained for equality/migration checks. */
+    iconUrl?: string;
 }
 
 /**
- * Evaluate display rules for a `FileMarker` and construct its Leaflet icon plus marker opacity.
- * @param marker The marker to style.
- * @param displayRulesCache Pre-compiled display rules cache evaluated in rule order.
- * @param iconFactory Lazy Font Awesome SVG factory.
- * @returns Tuple `[icon, opacity]` where `opacity` is applied as a Leaflet `Marker` option rather than on the `Icon`.
+ * Engine-agnostic compiled marker pin descriptor produced by {@link getIconFromOptions}.
+ * Carries sanitized options, corner badges, resolved color, GPU `PinSpriteSpec`,
+ * optional Canvas2D PNG preview data URL, fallback sanitized HTML, and a DOM preview factory.
  */
-export function getIconFromRules(
-    marker: FileMarker,
-    displayRulesCache: DisplayRulesCache,
-    iconFactory: IconFactory,
-): [leaflet.Icon | leaflet.DivIcon, number] {
-    // We iterate over the rules and apply them one by one, so later rules override earlier ones
-    const [iconOptions, _, badgeOptions] = displayRulesCache.runOn(marker);
-    return [
-        getIconFromOptions(iconOptions, badgeOptions, iconFactory),
-        iconOptions.opacity,
-    ];
+export interface RenderedPinIcon {
+    /** Sanitized marker icon options with untrusted fields stripped. */
+    options: IconOptions;
+    /** Ordered list of sanitized corner badge options. */
+    badges: IconBadgeOptions[];
+    /** Resolved Canvas2D/CSS color string for the pin silhouette. */
+    color: string;
+    /** Sanitized fallback HTML representation of the pin preview. */
+    html: string;
+    /** Optional HiDPI PNG `data:image/png;base64,...` preview rendered via {@link SpriteAtlas}. */
+    dataUrl?: string;
+    /** Normalized {@link PinSpriteSpec} consumed directly by {@link SpriteAtlas} and `MarkerClusterGpuLayer`. */
+    spriteSpec: PinSpriteSpec;
+    /** Build a standalone DOM element preview of this pin (Canvas2D PNG or safe DOM fallback). */
+    createIcon: (targetDoc?: Document) => HTMLElement;
+}
+
+/** Alias for {@link RenderedPinIcon}. */
+export type PinIconDescriptor = RenderedPinIcon;
+
+/** Structural shape for legacy DivIcon-like objects carrying raw HTML payloads. */
+export interface LegacyIconLike {
+    /** Legacy options bag optionally carrying an `html` string or `Element`. */
+    options?: {
+        html?: string | Element;
+    };
+    /** Optional legacy DOM factory. */
+    createIcon?: () => HTMLElement | null;
 }
 
 const SAFE_CSS_COLOR_RE =
     /^(#[0-9a-fA-F]{3,8}|[a-zA-Z]{1,30}(?:-[a-zA-Z]{1,15})?|rgba?\(\s*\d{1,3}(?:\s*,\s*\d{1,3}){2}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)|hsla?\(\s*\d{1,3}\s*,\s*\d{1,3}%\s*,\s*\d{1,3}%(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$/;
 
 const DANGEROUS_VALUE_RE = /url\s*\(|expression\s*\(|@import|javascript:|\\/i;
+
+const SAFE_PNG_DATA_URL_RE = /^data:image\/png;base64,[A-Za-z0-9+/]+=*$/;
+
+const ALLOWED_PIN_SHAPES = new Set([
+    'circle',
+    'square',
+    'star',
+    'penta',
+    'simple-circle',
+]);
+
+const ALLOWED_ICON_PREFIXES = new Set(['fas', 'far', 'fab', 'fa', 'lucide']);
+
+const SAFE_NUMBER_LABEL_RE = /^[a-zA-Z0-9._+-]{1,4}$/;
 
 const ALLOWED_ICON_TAGS = new Set([
     'div',
@@ -178,6 +233,26 @@ const SVG_NUMERIC_ATTRS = new Set([
     'stroke-width',
 ]);
 
+const BADGE_POSITION_CLASSES = [
+    'mv-badge-tl',
+    'mv-badge-tr',
+    'mv-badge-bl',
+    'mv-badge-br',
+] as const;
+
+let sharedDefaultIconFactory: IconFactory | null = null;
+
+/**
+ * Lazily obtain a process-shared {@link IconFactory} when callers omit an explicit factory.
+ * @returns Shared {@link IconFactory} instance.
+ */
+function getDefaultIconFactory(): IconFactory {
+    if (!sharedDefaultIconFactory) {
+        sharedDefaultIconFactory = new IconFactory();
+    }
+    return sharedDefaultIconFactory;
+}
+
 /**
  * Check whether a string contains ASCII control characters (`0x00`–`0x1F` or `0x7F`).
  * @param value Candidate string to inspect.
@@ -189,6 +264,21 @@ function hasControlChars(value: string): boolean {
         if (code <= 0x1f || code === 0x7f) return true;
     }
     return false;
+}
+
+/**
+ * Validate that a candidate value is a strict base64-encoded PNG data URL
+ * (`data:image/png;base64,...`), rejecting SVG data URLs, `javascript:` URIs,
+ * remote URLs, or malformed payloads before binding to `<img src>`.
+ * @param value Candidate data URL string.
+ * @returns `true` if `value` is a strict PNG base64 data URL; otherwise `false`.
+ */
+export function isSafePngDataUrl(value: unknown): value is string {
+    return (
+        typeof value === 'string' &&
+        value.length > 'data:image/png;base64,'.length &&
+        SAFE_PNG_DATA_URL_RE.test(value)
+    );
 }
 
 /**
@@ -211,6 +301,26 @@ export function sanitizeCssColor(value: string | undefined): string {
         return '';
     }
     return SAFE_CSS_COLOR_RE.test(trimmed) ? trimmed : '';
+}
+
+/**
+ * Sanitize a raw user-supplied CSS border or filter string against control chars and CSS injection.
+ * @param value Candidate CSS value.
+ * @returns Trimmed safe string, or `''` when rejected.
+ */
+function sanitizeSafeCssTextValue(value: string | undefined): string {
+    if (typeof value !== 'string') return '';
+    const trimmed = value.trim();
+    if (
+        !trimmed ||
+        trimmed.length > 128 ||
+        hasControlChars(trimmed) ||
+        /[;{}\\]/.test(trimmed) ||
+        DANGEROUS_VALUE_RE.test(trimmed)
+    ) {
+        return '';
+    }
+    return trimmed;
 }
 
 /**
@@ -420,7 +530,7 @@ export function sanitizeImportedNode(node: Node): Node | null {
  * allowlist sanitizer {@link sanitizeImportedNode}, and import the resulting safe DOM nodes
  * directly into a `DocumentFragment` owned by `targetDoc` (zero HTML re-serialization / zero mXSS).
  *
- * @param html Raw icon HTML markup (e.g. from a Leaflet `DivIcon`).
+ * @param html Raw icon HTML markup.
  * @param targetDoc Target `Document` that will own the returned `DocumentFragment`.
  * @returns Sanitized `DocumentFragment` ready to append or clone into `targetDoc`.
  */
@@ -449,214 +559,163 @@ export function sanitizeIconHtmlToDocumentFragment(
 }
 
 /**
- * Construct a Leaflet `Icon` or `DivIcon` from sanitized display-rule icon and badge options.
- *
- * Strips any untrusted `innerHTML` property, validates `iconColor`/`markerColor` via
- * {@link sanitizeCssColor}, temporarily restores `window.L` for `obsidian-leaflet` compatibility
- * in a `try`/`finally` guard, builds either a simple-circle or ExtraMarkers icon, and wraps
- * `createIcon` to render corner badges.
- * @param iconSpec Raw icon specification (typically merged from display rules).
- * @param badgeOptions Ordered list of corner badge definitions to render onto the icon.
- * @param iconFactory Lazy Font Awesome SVG factory.
- * @returns Configured Leaflet `Icon` or `DivIcon` ready to attach to a `leaflet.Marker`.
+ * Sanitize a raw {@link IconOptions} object by stripping untrusted HTML/fields,
+ * validating colors, shapes, prefixes, icon identifiers, numeric labels, class lists,
+ * and numeric opacity.
+ * @param iconSpec Raw icon specification from display rules or user JSON.
+ * @param iconLookup Optional Lucide icon probe for glyph classification.
+ * @returns Sanitized {@link IconOptions} safe for sprite synthesis and DOM preview rendering.
  */
-export function getIconFromOptions(
-    iconSpec: IconOptions,
-    badgeOptions: IconBadgeOptions[],
-    iconFactory: IconFactory,
-): leaflet.Icon | leaflet.DivIcon {
-    // Strip untrusted innerHTML and sanitize color fields before constructing icons
-    const {
-        innerHTML: _ignoredInnerHtml,
-        iconColor,
-        markerColor,
-        ...restSpec
-    } = (iconSpec ?? {}) as IconOptions & { innerHTML?: unknown };
-    const safeIconColor = sanitizeCssColor(iconColor);
-    const safeMarkerColor = sanitizeCssColor(markerColor);
-    const safeSpec: IconOptions = {
-        ...restSpec,
-        ...(safeIconColor ? { iconColor: safeIconColor } : {}),
-        ...(safeMarkerColor ? { markerColor: safeMarkerColor } : {}),
-    };
-
-    // Ugly hack for obsidian-leaflet compatability, see https://github.com/esm7/obsidian-map-view/issues/6
-    const backupL = window.L;
-    let icon: leaflet.Icon | leaflet.DivIcon;
-    try {
-        window.L = localL;
-        if (safeSpec.shape == 'simple-circle') {
-            icon = createSimpleCircleMarker(safeSpec, iconFactory);
-        } else {
-            const extraMarkerOptions: leaflet.ExtraMarkers.IconOptions & {
-                opacity?: number;
-            } = {
-                icon: '',
-                ...(safeSpec.shape ? { shape: safeSpec.shape } : {}),
-                ...(safeSpec.markerColor
-                    ? {
-                          markerColor:
-                              safeSpec.markerColor as leaflet.ExtraMarkers.IconOptions['markerColor'],
-                      }
-                    : {}),
-                ...(safeSpec.iconColor
-                    ? { iconColor: safeSpec.iconColor }
-                    : {}),
-                ...(safeSpec.className
-                    ? { className: safeSpec.className }
-                    : {}),
-                ...(safeSpec.iconSize ? { iconSize: safeSpec.iconSize } : {}),
-                ...(safeSpec.iconAnchor
-                    ? { iconAnchor: safeSpec.iconAnchor }
-                    : {}),
-                ...(safeSpec.popupAnchor
-                    ? { popupAnchor: safeSpec.popupAnchor }
-                    : {}),
-                ...(safeSpec.shadowAnchor
-                    ? { shadowAnchor: safeSpec.shadowAnchor }
-                    : {}),
-                ...(safeSpec.shadowSize
-                    ? { shadowSize: safeSpec.shadowSize }
-                    : {}),
-                ...(safeSpec.opacity !== undefined
-                    ? { opacity: safeSpec.opacity }
-                    : {}),
-                ...(safeSpec.icon
-                    ? {
-                          innerHTML: getInternalIconFromOptions(
-                              safeSpec,
-                              iconFactory,
-                          ),
-                      }
-                    : {}),
-            };
-            icon = leaflet.ExtraMarkers.icon(extraMarkerOptions);
+export function sanitizeIconOptions(
+    iconSpec: IconOptions | null | undefined,
+    iconLookup: LucideIconLookup = (name) => {
+        try {
+            return lookupObsidianLucideIcon(name);
+        } catch {
+            return null;
         }
-    } finally {
-        window.L = backupL;
-    }
-    return addBadges(icon, badgeOptions);
-}
+    },
+): IconOptions {
+    const raw = (iconSpec ?? {}) as Record<string, unknown>;
+    const safe: IconOptions = {};
 
-/**
- * Monkey-patch `leafletIcon.createIcon` so up to four corner badges (`tl`, `tr`, `bl`, `br`)
- * are appended to the generated marker element. Badges beyond four wrap around modulo 4.
- * @param leafletIcon Icon instance to decorate in place.
- * @param badgeOptions Corner badge configurations; no-op when empty.
- * @returns The same `leafletIcon` instance with wrapped `createIcon`.
- */
-function addBadges(
-    leafletIcon: leaflet.Icon | leaflet.DivIcon,
-    badgeOptions: IconBadgeOptions[],
-) {
-    if (!badgeOptions || badgeOptions.length === 0) return leafletIcon;
-    const oldCreator = leafletIcon.createIcon.bind(leafletIcon) as (
-        oldIcon?: HTMLElement,
-    ) => HTMLElement;
-    // The following wraps the createIcon function with one that adds a badge div if such exists.
-    leafletIcon.createIcon = (oldIcon?: HTMLElement): HTMLElement => {
-        const iconDiv = oldCreator(oldIcon);
-        if (iconDiv) {
-            // We support up to 4 badges, at the 4 corners of the icon, starting from the top left.
-            // So we iterate over the badges required for this marker and cycle between the badge locations.
-            // If there are more than 4 badges, the 5th will overwrite the 1st in the top-left corner.
-            const CLASS_NAMES = [
-                'mv-badge-tl',
-                'mv-badge-tr',
-                'mv-badge-bl',
-                'mv-badge-br',
-            ];
-            let index = 0;
-            for (const badge of badgeOptions) {
-                if (badge.badge) {
-                    createBadge(
-                        iconDiv,
-                        badge,
-                        CLASS_NAMES[index % CLASS_NAMES.length],
-                    );
-                    index++;
-                }
-            }
+    if (typeof raw.prefix === 'string') {
+        const prefixLower = raw.prefix.trim().toLowerCase();
+        if (ALLOWED_ICON_PREFIXES.has(prefixLower)) {
+            safe.prefix = prefixLower;
         }
-        return iconDiv;
-    };
-    return leafletIcon;
-}
-
-/**
- * Create and append a single sanitized corner badge element inside a marker's icon container.
- * @param iconDiv Root marker DOM element returned by Leaflet's `createIcon`.
- * @param badgeOptions Badge label, colors, border, and optional CSS filter settings.
- * @param badgePositionClass Corner positioning CSS class (`mv-badge-tl`, `tr`, `bl`, or `br`).
- */
-function createBadge(
-    iconDiv: HTMLElement,
-    badgeOptions: IconBadgeOptions,
-    badgePositionClass: string,
-) {
-    const badgeDiv = iconDiv.createDiv();
-    badgeDiv.classList.add('mv-badge', badgePositionClass);
-    const backColor = sanitizeCssColor(badgeOptions.backColor);
-    if (backColor) badgeDiv.style.backgroundColor = backColor;
-    const textColor = sanitizeCssColor(badgeOptions.textColor);
-    if (textColor) badgeDiv.style.color = textColor;
-    if (
-        badgeOptions.border &&
-        !hasControlChars(badgeOptions.border) &&
-        !/[;{}\\]/.test(badgeOptions.border) &&
-        !DANGEROUS_VALUE_RE.test(badgeOptions.border)
-    ) {
-        badgeDiv.style.border = badgeOptions.border;
     }
-    const textSpan = badgeDiv.createSpan('mv-badge-text');
-    textSpan.setText(badgeOptions.badge);
-    if (
-        badgeOptions.cssFilters &&
-        !hasControlChars(badgeOptions.cssFilters) &&
-        !/[;{}\\]/.test(badgeOptions.cssFilters) &&
-        !DANGEROUS_VALUE_RE.test(badgeOptions.cssFilters)
-    ) {
-        textSpan.style.filter = badgeOptions.cssFilters;
-    }
-}
 
-/**
- * Render a Leaflet `Icon` or `DivIcon` into a standalone DOM element (for example in display-rule
- * previews or settings UI) with XSS-safe inert-DOM sanitization.
- *
- * When `icon.options` carries an `html` payload, HTML strings are parsed via `DOMParser` and
- * `Element` payloads are cloned into an inert `document.implementation.createHTMLDocument('')`
- * so event handlers and scripts never execute before {@link sanitizeImportedNode} strips unsafe
- * tags/attributes and `doc.importNode` inserts the sanitized tree into `containerEl`.
- * @param containerEl Host container element used to create the wrapper `div` for `DivIcon`s.
- * @param icon Leaflet `Icon` or `DivIcon` to render.
- * @returns The rendered `HTMLElement` (appended into `containerEl` for `DivIcon`s, or returned from `icon.createIcon()` for standard icons).
- */
-export function createIconElement(
-    containerEl: HTMLElement,
-    icon: leaflet.Icon | leaflet.DivIcon,
-): HTMLElement {
-    if ('html' in icon.options) {
-        const element = containerEl.createDiv();
-        const html = icon.options.html;
-        const doc = containerEl.ownerDocument;
-        if (typeof html === 'string') {
-            element.appendChild(sanitizeIconHtmlToDocumentFragment(html, doc));
-        } else if (
-            typeof html === 'object' &&
-            html !== null &&
-            'nodeType' in html &&
-            html.nodeType === Node.ELEMENT_NODE
+    const safeMarkerColor = sanitizeCssColor(
+        typeof raw.markerColor === 'string' ? raw.markerColor : undefined,
+    );
+    if (safeMarkerColor) {
+        safe.markerColor = safeMarkerColor;
+    }
+
+    const safeIconColor = sanitizeCssColor(
+        typeof raw.iconColor === 'string' ? raw.iconColor : undefined,
+    );
+    if (safeIconColor) {
+        safe.iconColor = safeIconColor;
+    }
+
+    if (typeof raw.shape === 'string') {
+        const shapeLower = raw.shape.trim().toLowerCase();
+        if (ALLOWED_PIN_SHAPES.has(shapeLower)) {
+            safe.shape = shapeLower;
+        }
+    }
+
+    if (typeof raw.icon === 'string') {
+        const trimmedIcon = raw.icon.trim();
+        if (
+            trimmedIcon &&
+            !hasControlChars(trimmedIcon) &&
+            !/[<>"'`\\]/.test(trimmedIcon) &&
+            !DANGEROUS_VALUE_RE.test(trimmedIcon)
         ) {
-            const inertDoc = doc.implementation.createHTMLDocument('');
-            const cloned = inertDoc.importNode(html, true);
-            const sanitized = sanitizeImportedNode(cloned);
-            if (sanitized) {
-                element.appendChild(doc.importNode(sanitized, true));
+            const glyph = resolveIconGlyph(
+                trimmedIcon,
+                safe.prefix,
+                iconLookup,
+            );
+            if (glyph.kind !== 'none') {
+                safe.icon = trimmedIcon;
             }
         }
-        return element;
-    } else return icon.createIcon();
+    }
+
+    if (typeof raw.number === 'string') {
+        const trimmedNum = raw.number.trim();
+        if (SAFE_NUMBER_LABEL_RE.test(trimmedNum)) {
+            safe.number = trimmedNum;
+        }
+    }
+
+    if (typeof raw.extraClasses === 'string') {
+        const trimmedClasses = raw.extraClasses.trim();
+        if (trimmedClasses && SAFE_CLASS_LIST_RE.test(trimmedClasses)) {
+            safe.extraClasses = trimmedClasses;
+        }
+    }
+
+    if (typeof raw.className === 'string') {
+        const trimmedClassName = raw.className.trim();
+        if (trimmedClassName && SAFE_CLASS_LIST_RE.test(trimmedClassName)) {
+            safe.className = trimmedClassName;
+        }
+    }
+
+    if (typeof raw.svg === 'boolean') {
+        safe.svg = raw.svg;
+    }
+
+    if (typeof raw.opacity === 'number' && Number.isFinite(raw.opacity)) {
+        safe.opacity = Math.min(1, Math.max(0, raw.opacity));
+    } else if (typeof raw.opacity === 'string') {
+        const parsedOpacity = Number.parseFloat(raw.opacity);
+        if (Number.isFinite(parsedOpacity)) {
+            safe.opacity = Math.min(1, Math.max(0, parsedOpacity));
+        }
+    }
+
+    return safe;
+}
+
+/**
+ * Sanitize an ordered array of corner badge specifications, dropping empty badges
+ * and validating CSS colors, borders, and filters.
+ * @param badgeOptions Raw corner badge options list.
+ * @returns Sanitized array of active {@link IconBadgeOptions}.
+ */
+export function sanitizeBadgeOptions(
+    badgeOptions: IconBadgeOptions[] | null | undefined,
+): IconBadgeOptions[] {
+    if (!Array.isArray(badgeOptions) || badgeOptions.length === 0) {
+        return [];
+    }
+    const result: IconBadgeOptions[] = [];
+    for (const raw of badgeOptions) {
+        if (!raw || typeof raw.badge !== 'string') continue;
+        const badgeText = raw.badge.trim();
+        if (!badgeText || hasControlChars(badgeText)) continue;
+        const safeBadge: IconBadgeOptions = { badge: badgeText };
+        const backColor = sanitizeCssColor(raw.backColor);
+        if (backColor) safeBadge.backColor = backColor;
+        const textColor = sanitizeCssColor(raw.textColor);
+        if (textColor) safeBadge.textColor = textColor;
+        const border = sanitizeSafeCssTextValue(raw.border);
+        if (border) safeBadge.border = border;
+        const cssFilters = sanitizeSafeCssTextValue(raw.cssFilters);
+        if (cssFilters) safeBadge.cssFilters = cssFilters;
+        result.push(safeBadge);
+    }
+    return result;
+}
+
+/**
+ * Convert sanitized {@link IconOptions} and {@link IconBadgeOptions} into a normalized
+ * {@link PinSpriteSpec} ready for {@link SpriteAtlas} and `MarkerClusterGpuLayer`.
+ * @param iconSpec Raw or sanitized icon specification.
+ * @param badgeOptions Optional corner badge specifications.
+ * @returns Normalized {@link PinSpriteSpec}.
+ */
+export function toPinSpriteSpec(
+    iconSpec: IconOptions | null | undefined,
+    badgeOptions?: IconBadgeOptions[] | null,
+): PinSpriteSpec {
+    const safeSpec = sanitizeIconOptions(iconSpec);
+    const safeBadges = sanitizeBadgeOptions(badgeOptions);
+    const spriteSpec: PinSpriteSpec = {};
+    if (safeSpec.shape) spriteSpec.shape = safeSpec.shape;
+    if (safeSpec.markerColor) spriteSpec.markerColor = safeSpec.markerColor;
+    if (safeSpec.iconColor) spriteSpec.iconColor = safeSpec.iconColor;
+    if (safeSpec.icon) spriteSpec.icon = safeSpec.icon;
+    if (safeSpec.prefix) spriteSpec.prefix = safeSpec.prefix;
+    if (safeSpec.number) spriteSpec.number = safeSpec.number;
+    if (safeBadges.length > 0) spriteSpec.badges = safeBadges;
+    return spriteSpec;
 }
 
 /**
@@ -674,108 +733,546 @@ function escapeHtml(value: string): string {
 }
 
 /**
- * Build the inner HTML markup for a marker icon—either a serialized Font Awesome SVG symbol,
- * an HTML-escaped short text/emoji `<p>` tag, or a fallback `'❓'` error icon.
- * @param iconSpec Sanitized icon specification.
- * @param iconFactory Lazy Font Awesome SVG factory.
- * @returns Markup string inserted inside the marker body.
+ * Build sanitized inner HTML markup for a pin preview from resolved Lucide/emoji/text glyphs.
+ * @param safeSpec Sanitized icon specification.
+ * @param iconFactory {@link IconFactory} used for glyph classification and SVG lookup.
+ * @returns Sanitized inner HTML fragment string.
  */
-function getInternalIconFromOptions(
-    iconSpec: IconOptions,
+function buildFallbackInnerHtml(
+    safeSpec: IconOptions,
     iconFactory: IconFactory,
 ): string {
-    const errorIcon = '<p class="mv-emoji-icon" style="color:white">❓</p>';
-    if (!iconSpec.icon) return errorIcon;
-    if (isFontAwesome(iconSpec.icon)) {
-        // The behavior of Leaflet Extra Markers is to render Font Awesome with Web Fonts & CSS, which has
-        // proven too slow for displaying hundreds of markers.
-        // This overrides the HTML generated by Extra Markers to use the SVG Symbols alternative, which
-        // seems much faster.
-        // See here for more details: https://fontawesome.com/v5/docs/web/advanced/svg-symbols
-        const icon = iconFactory.getIcon(iconSpec);
-        return icon ? new XMLSerializer().serializeToString(icon) : errorIcon;
-    } else if (isText(iconSpec.icon)) {
-        // Emoji or other short textual icon
-        const color = sanitizeCssColor(iconSpec.iconColor) || 'white';
-        const safeIcon = escapeHtml(iconSpec.icon);
-        return `<p class="mv-emoji-icon" style="color:${color}">${safeIcon}</p>`;
-    } else return errorIcon;
+    const color = safeSpec.iconColor || 'white';
+    const glyph = iconFactory.resolveGlyph(safeSpec);
+    if (glyph.kind === 'lucide') {
+        const svgEl = iconFactory.getIcon(safeSpec);
+        if (svgEl) {
+            return new XMLSerializer().serializeToString(svgEl);
+        }
+        return `<span class="mv-lucide-icon" aria-hidden="true" style="color:${color}"></span>`;
+    }
+    if (glyph.kind === 'text') {
+        return `<p class="mv-emoji-icon" style="color:${color}">${escapeHtml(glyph.text)}</p>`;
+    }
+    if (safeSpec.number) {
+        return `<p class="mv-emoji-icon" style="color:${color}">${escapeHtml(safeSpec.number)}</p>`;
+    }
+    return '';
 }
 
 /**
- * Check whether an icon identifier uses the Font Awesome `fa-` prefix.
- * @param iconName Icon name string from `IconOptions.icon`.
- * @returns `true` if `iconName` starts with `'fa-'`; otherwise `undefined`.
+ * Build sanitized fallback HTML representing a marker pin and its inner glyph.
+ * @param safeSpec Sanitized icon specification.
+ * @param resolvedColor Resolved hex/CSS color for the pin background.
+ * @param iconFactory {@link IconFactory} used for glyph rendering.
+ * @returns Sanitized HTML string for fallback UI previews.
  */
-function isFontAwesome(iconName: string) {
-    if (iconName.startsWith('fa-')) return true;
+function buildPinFallbackHtml(
+    safeSpec: IconOptions,
+    resolvedColor: string,
+    iconFactory: IconFactory,
+): string {
+    const inner = buildFallbackInnerHtml(safeSpec, iconFactory);
+    const shape = safeSpec.shape || 'circle';
+    if (shape === 'simple-circle') {
+        return `<div class="mv-simple-circle-marker" style="background-color: ${resolvedColor}">${inner}</div>`;
+    }
+    const extraCls = safeSpec.extraClasses ? ` ${safeSpec.extraClasses}` : '';
+    return `<div class="mv-pin-preview mv-pin-shape-${shape}${extraCls}" style="background-color: ${resolvedColor}">${inner}</div>`;
 }
 
 /**
- * Check whether an icon string should be rendered as a textual glyph or emoji
- * (up to 2 UTF-16 code units, or containing Unicode pictographic / regional indicator characters).
- * @param iconName Candidate icon string.
- * @returns `true` if `iconName` is a short text or emoji glyph; otherwise `false`.
+ * Resolve the active DOM `Document` safely across Obsidian popout windows and JSDOM tests.
+ * @returns Active `Document` instance, or `undefined` in non-DOM runtimes.
  */
-function isText(iconName: string) {
-    // Some emojis have a longer length so just checking for the string length isn't enough
+function getDefaultDocument(): Document | undefined {
+    if (typeof activeDocument !== 'undefined') return activeDocument;
+    return typeof window !== 'undefined' ? window.document : undefined;
+}
+
+/**
+ * Create a typed HTML element in `doc`, preferring Obsidian's popout-safe `doc.win.createEl()`
+ * helper when available and falling back to standard DOM `doc.createElement()` in headless tests.
+ * @param doc Owning `Document`.
+ * @param tag HTML tag name.
+ * @returns Newly created element owned by `doc`.
+ */
+function createDocElement<K extends keyof HTMLElementTagNameMap>(
+    doc: Document,
+    tag: K,
+): HTMLElementTagNameMap[K] {
+    const obsidianDoc = doc as Document & {
+        win?: { createEl?: (tagName: K) => HTMLElementTagNameMap[K] };
+    };
+    if (typeof obsidianDoc.win?.createEl === 'function') {
+        return obsidianDoc.win.createEl(tag);
+    }
+    return doc.createElement(tag);
+}
+
+/**
+ * Append up to four sanitized corner badge DOM elements (`tl`, `tr`, `bl`, `br`) inside a
+ * fallback pin preview container.
+ * @param rootEl Pin preview container element.
+ * @param badges Sanitized corner badge list.
+ * @param doc Owning `Document` for DOM node creation.
+ */
+function appendFallbackBadges(
+    rootEl: HTMLElement,
+    badges: IconBadgeOptions[],
+    doc: Document,
+): void {
+    let index = 0;
+    for (const badge of badges) {
+        if (!badge.badge) continue;
+        const badgeDiv = createDocElement(doc, 'div');
+        badgeDiv.classList.add(
+            'mv-badge',
+            BADGE_POSITION_CLASSES[index % BADGE_POSITION_CLASSES.length],
+        );
+        if (badge.backColor) {
+            badgeDiv.style.backgroundColor = badge.backColor;
+        }
+        if (badge.textColor) {
+            badgeDiv.style.color = badge.textColor;
+        }
+        if (badge.border) {
+            badgeDiv.style.border = badge.border;
+        }
+        const textSpan = createDocElement(doc, 'span');
+        textSpan.className = 'mv-badge-text';
+        textSpan.textContent = badge.badge;
+        if (badge.cssFilters) {
+            textSpan.style.filter = badge.cssFilters;
+        }
+        badgeDiv.appendChild(textSpan);
+        rootEl.appendChild(badgeDiv);
+        index++;
+    }
+}
+
+/**
+ * Render a compiled {@link RenderedPinIcon} into a DOM element using the Canvas2D PNG data URL
+ * when available (Electron/Chromium/WebKit) or a clean, XSS-safe DOM fallback (JSDOM/headless).
+ * @param descriptor Compiled pin icon descriptor.
+ * @param doc Target `Document` that will own the created DOM tree.
+ * @param iconFactory {@link IconFactory} providing optional SVG glyph lookup for DOM fallback.
+ * @returns Newly constructed `HTMLElement` representing the pin preview.
+ */
+function renderDescriptorElement(
+    descriptor: RenderedPinIcon,
+    doc: Document,
+    iconFactory: IconFactory,
+): HTMLElement {
+    const wrapper = createDocElement(doc, 'div');
+    wrapper.classList.add('mv-pin-preview');
+    const shape = descriptor.options.shape || 'circle';
+    wrapper.classList.add(`mv-pin-shape-${shape}`);
+    if (descriptor.options.extraClasses) {
+        for (const cls of descriptor.options.extraClasses.split(/\s+/)) {
+            if (cls) wrapper.classList.add(cls);
+        }
+    }
+    if (
+        typeof descriptor.options.opacity === 'number' &&
+        Number.isFinite(descriptor.options.opacity) &&
+        descriptor.options.opacity < 1
+    ) {
+        wrapper.style.opacity = String(descriptor.options.opacity);
+    }
+
+    if (isSafePngDataUrl(descriptor.dataUrl)) {
+        const img = createDocElement(doc, 'img');
+        img.className = 'mv-pin-preview-img';
+        img.src = descriptor.dataUrl;
+        img.alt = '';
+        img.setAttribute('aria-hidden', 'true');
+        if (shape === 'simple-circle') {
+            img.width = 30;
+            img.height = 30;
+        } else {
+            img.width = 34;
+            img.height = 44;
+        }
+        wrapper.appendChild(img);
+        return wrapper;
+    }
+
+    // Safe DOM fallback (e.g. JSDOM where Canvas2D returns null)
+    wrapper.classList.add('mv-pin-preview-fallback');
+    if (shape === 'simple-circle') {
+        wrapper.classList.add('mv-simple-circle-marker');
+    }
+    wrapper.style.backgroundColor = descriptor.color;
+
+    const glyph = iconFactory.resolveGlyph(descriptor.options);
+    const glyphColor = descriptor.options.iconColor || 'white';
+    if (glyph.kind === 'lucide') {
+        const svgEl = iconFactory.getIcon(descriptor.options);
+        if (svgEl) {
+            const inertDoc = doc.implementation.createHTMLDocument('');
+            const cloned = inertDoc.importNode(svgEl, true);
+            const sanitized = sanitizeImportedNode(cloned);
+            if (sanitized) {
+                wrapper.appendChild(doc.importNode(sanitized, true));
+            }
+        } else {
+            const glyphSpan = createDocElement(doc, 'span');
+            glyphSpan.className = 'mv-lucide-icon';
+            glyphSpan.dataset.lucide = glyph.name;
+            glyphSpan.style.color = glyphColor;
+            wrapper.appendChild(glyphSpan);
+        }
+    } else if (glyph.kind === 'text') {
+        const textEl = createDocElement(doc, 'p');
+        textEl.className = 'mv-emoji-icon';
+        textEl.style.color = glyphColor;
+        textEl.textContent = glyph.text;
+        wrapper.appendChild(textEl);
+    } else if (descriptor.options.number) {
+        const numEl = createDocElement(doc, 'p');
+        numEl.className = 'mv-emoji-icon';
+        numEl.style.color = glyphColor;
+        numEl.textContent = descriptor.options.number;
+        wrapper.appendChild(numEl);
+    }
+
+    if (descriptor.badges.length > 0) {
+        appendFallbackBadges(wrapper, descriptor.badges, doc);
+    }
+    return wrapper;
+}
+
+/**
+ * Evaluate display rules for a `FileMarker` and construct its pure-WebGL
+ * {@link RenderedPinIcon} descriptor plus clamped marker opacity.
+ * @param marker The marker to style.
+ * @param displayRulesCache Pre-compiled display rules cache evaluated in rule order.
+ * @param iconFactory Optional {@link IconFactory} wrapping `SpriteAtlas` and Lucide lookup.
+ * @returns Tuple `[icon, opacity]` where `opacity` is clamped to `[0, 1]`.
+ */
+export function getIconFromRules(
+    marker: FileMarker,
+    displayRulesCache: DisplayRulesCache,
+    iconFactory?: IconFactory,
+): [RenderedPinIcon, number] {
+    const [iconOptions, _pathOptions, badgeOptions] =
+        displayRulesCache.runOn(marker);
+    const opacity =
+        typeof iconOptions?.opacity === 'number' &&
+        Number.isFinite(iconOptions.opacity)
+            ? Math.min(1, Math.max(0, iconOptions.opacity))
+            : 1.0;
+    return [
+        getIconFromOptions(iconOptions, badgeOptions, iconFactory),
+        opacity,
+    ];
+}
+
+/**
+ * Construct a pure-WebGL {@link RenderedPinIcon} descriptor from sanitized display-rule
+ * icon and badge options using {@link SpriteAtlas} for HiDPI PNG synthesis.
+ *
+ * Strips any untrusted `innerHTML` or arbitrary fields, validates colors via
+ * {@link sanitizeCssColor}, resolves named ExtraMarkers palette aliases via
+ * {@link resolveMarkerColor}, and builds a {@link PinSpriteSpec} ready for GPU rendering.
+ * @param iconSpec Raw icon specification (typically merged from display rules).
+ * @param badgeOptions Ordered list of corner badge definitions to render onto the icon.
+ * @param iconFactory Optional {@link IconFactory} (defaults to a lazy shared instance).
+ * @returns Compiled {@link RenderedPinIcon} descriptor with `spriteSpec`, `dataUrl`, `html`, and `createIcon()`.
+ */
+export function getIconFromOptions(
+    iconSpec: IconOptions,
+    badgeOptions: IconBadgeOptions[] = [],
+    iconFactory?: IconFactory,
+): RenderedPinIcon {
+    const factory = iconFactory ?? getDefaultIconFactory();
+    const safeSpec = sanitizeIconOptions(iconSpec, factory.getIconLookup());
+    const safeBadges = sanitizeBadgeOptions(badgeOptions);
+    const spriteSpec: PinSpriteSpec = {};
+    if (safeSpec.shape) spriteSpec.shape = safeSpec.shape;
+    if (safeSpec.markerColor) spriteSpec.markerColor = safeSpec.markerColor;
+    if (safeSpec.iconColor) spriteSpec.iconColor = safeSpec.iconColor;
+    if (safeSpec.icon) spriteSpec.icon = safeSpec.icon;
+    if (safeSpec.prefix) spriteSpec.prefix = safeSpec.prefix;
+    if (safeSpec.number) spriteSpec.number = safeSpec.number;
+    if (safeBadges.length > 0) spriteSpec.badges = safeBadges;
+
+    const color = resolveMarkerColor(safeSpec.markerColor);
+    const rawDataUrl = factory.renderPinDataUrl(spriteSpec);
+    const dataUrl = isSafePngDataUrl(rawDataUrl) ? rawDataUrl : undefined;
+    const html = buildPinFallbackHtml(safeSpec, color, factory);
+
+    const descriptor: RenderedPinIcon = {
+        options: safeSpec,
+        badges: safeBadges,
+        color,
+        html,
+        ...(dataUrl ? { dataUrl } : {}),
+        spriteSpec,
+        createIcon: (targetDoc?: Document): HTMLElement => {
+            const doc = targetDoc ?? getDefaultDocument();
+            if (!doc) {
+                throw new Error(
+                    'Cannot create pin icon element without an active Document.',
+                );
+            }
+            return renderDescriptorElement(descriptor, doc, factory);
+        },
+    };
+    return descriptor;
+}
+
+/**
+ * Type guard identifying a compiled {@link RenderedPinIcon} descriptor.
+ * @param value Candidate value to inspect.
+ * @returns `true` if `value` is a {@link RenderedPinIcon}.
+ */
+function isRenderedPinIcon(value: unknown): value is RenderedPinIcon {
+    if (!value || typeof value !== 'object') return false;
+    const rec = value as Record<string, unknown>;
     return (
-        iconName.length <= 2 ||
-        /\p{Extended_Pictographic}/u.test(iconName) ||
-        /\p{Regional_Indicator}/u.test(iconName)
+        typeof rec.spriteSpec === 'object' &&
+        rec.spriteSpec !== null &&
+        typeof rec.options === 'object' &&
+        rec.options !== null &&
+        Array.isArray(rec.badges)
     );
 }
 
 /**
- * Lazy Font Awesome SVG icon generator.
- *
- * Uses `@fortawesome/fontawesome-svg-core` to build SVG elements directly rather than Font Awesome
- * Web Fonts, and disables Font Awesome's global `MutationObserver` and `autoReplaceSvg` so
- * displaying hundreds of map markers does not stall Obsidian's DOM.
+ * Type guard identifying a legacy DivIcon-like object carrying `options.html`.
+ * @param value Candidate value to inspect.
+ * @returns `true` if `value` carries an `options.html` payload.
  */
-export class IconFactory {
-    /** Whether the solid, regular, and brand Font Awesome packs have been registered in `library`. */
-    initialized: boolean = false;
+function isLegacyHtmlIcon(value: unknown): value is LegacyIconLike {
+    if (!value || typeof value !== 'object') return false;
+    const rec = value as Record<string, unknown>;
+    return (
+        typeof rec.options === 'object' &&
+        rec.options !== null &&
+        'html' in (rec.options as Record<string, unknown>)
+    );
+}
 
-    /**
-     * Configure Font Awesome SVG core for manual, mutation-observer-free rendering.
-     * @param _containerEl Reserved host container element (unused by the constructor).
-     */
-    constructor(_containerEl: HTMLElement) {
-        faConfig.observeMutations = false;
-        faConfig.autoReplaceSvg = false;
+/**
+ * Render a compiled {@link RenderedPinIcon} or legacy HTML icon object into `containerEl`
+ * with strict inert-DOM XSS sanitization.
+ * @param containerEl Host container element receiving the rendered preview element.
+ * @param icon Compiled {@link RenderedPinIcon} descriptor or legacy `{ options: { html } }` object.
+ * @returns The rendered `HTMLElement` appended into `containerEl`.
+ */
+export function createIconElement(
+    containerEl: HTMLElement,
+    icon: RenderedPinIcon | LegacyIconLike,
+): HTMLElement;
+/**
+ * Compile and render marker {@link IconOptions} and optional corner badges directly into
+ * `containerEl` using {@link SpriteAtlas} (or safe DOM fallback when Canvas2D is unavailable).
+ * @param containerEl Host container element receiving the rendered preview element.
+ * @param iconOptions Raw or sanitized marker icon options.
+ * @param badgeOptions Optional corner badge definitions.
+ * @param iconFactory Optional {@link IconFactory} instance.
+ * @returns The rendered `HTMLElement` appended into `containerEl`.
+ */
+export function createIconElement(
+    containerEl: HTMLElement,
+    iconOptions: IconOptions,
+    badgeOptions?: IconBadgeOptions[],
+    iconFactory?: IconFactory,
+): HTMLElement;
+export function createIconElement(
+    containerEl: HTMLElement,
+    iconOrOptions: RenderedPinIcon | LegacyIconLike | IconOptions,
+    badgeOptions?: IconBadgeOptions[],
+    iconFactory?: IconFactory,
+): HTMLElement {
+    const doc = containerEl.ownerDocument ?? getDefaultDocument();
+    if (!doc) {
+        throw new Error(
+            'Cannot create pin icon element without an active Document.',
+        );
     }
 
-    /**
-     * Lazily register the `fas`, `far`, and `fab` Font Awesome icon packs on first icon request
-     * so plugin startup time is unaffected when no map is open.
-     */
-    init() {
-        // Lazy initialization to not hurt Obsidian's startup time
-        if (!this.initialized) {
-            this.initialized = true;
-            library.add(fas, far, fab);
+    if (isRenderedPinIcon(iconOrOptions)) {
+        const el = iconOrOptions.createIcon(doc);
+        containerEl.appendChild(el);
+        return el;
+    }
+
+    if (isLegacyHtmlIcon(iconOrOptions)) {
+        const obsidianEl = containerEl as HTMLElement & {
+            createDiv?: () => HTMLDivElement;
+        };
+        const element =
+            typeof obsidianEl.createDiv === 'function'
+                ? obsidianEl.createDiv()
+                : (() => {
+                      const d = createDocElement(doc, 'div');
+                      containerEl.appendChild(d);
+                      return d;
+                  })();
+        const html = iconOrOptions.options?.html;
+        if (typeof html === 'string') {
+            element.appendChild(sanitizeIconHtmlToDocumentFragment(html, doc));
+        } else if (
+            typeof html === 'object' &&
+            html !== null &&
+            'nodeType' in html &&
+            html.nodeType === Node.ELEMENT_NODE
+        ) {
+            const inertDoc = doc.implementation.createHTMLDocument('');
+            const cloned = inertDoc.importNode(html, true);
+            const sanitized = sanitizeImportedNode(cloned);
+            if (sanitized) {
+                element.appendChild(doc.importNode(sanitized, true));
+            }
+        }
+        return element;
+    }
+
+    if (
+        iconOrOptions &&
+        typeof iconOrOptions === 'object' &&
+        'createIcon' in iconOrOptions &&
+        typeof iconOrOptions.createIcon === 'function'
+    ) {
+        const legacyCreator =
+            iconOrOptions.createIcon as () => HTMLElement | null;
+        const created = legacyCreator();
+        if (created) {
+            containerEl.appendChild(created);
+            return created;
         }
     }
 
+    const compiled = getIconFromOptions(
+        iconOrOptions ?? {},
+        badgeOptions ?? [],
+        iconFactory,
+    );
+    const el = compiled.createIcon(doc);
+    containerEl.appendChild(el);
+    return el;
+}
+
+/** Optional configuration for {@link IconFactory}. */
+export interface IconFactoryOptions {
+    /** Optional pre-existing {@link SpriteAtlas} instance to share. */
+    atlas?: SpriteAtlas;
+    /** Optional Lucide SVG resolver override (defaults to Obsidian's `getIcon`). */
+    iconResolver?: LucideIconLookup;
+}
+
+/**
+ * Lightweight, pure-WebGL icon factory wrapping {@link SpriteAtlas} and
+ * {@link resolveIconGlyph} (Obsidian Lucide icons + emoji/text glyphs) with zero
+ * Font Awesome runtime bundle and zero `window.L` mutations.
+ */
+export class IconFactory {
+    /** Whether {@link init} has been invoked (maintained for lazy-init compatibility). */
+    public initialized: boolean = false;
+    /** Underlying GPU sprite & PNG preview atlas. */
+    public readonly atlas: SpriteAtlas;
+    private readonly iconLookup: LucideIconLookup;
+
     /**
-     * Look up a Font Awesome icon definition and render it as a styled `<svg>` element.
-     * @param iconSpec Icon specification providing `prefix` (`'fas'`/`'far'`/`'fab'`), `icon` (`fa-...`), and optional `iconColor`.
-     * @returns Rendered `SVGElement` colored with a sanitized CSS color (defaulting to `'white'`), or `null` if the icon is not found.
+     * Create a new {@link IconFactory} optionally bound to an owning DOM container's `Document`.
+     * @param containerEl Optional host element used to obtain an owning `Document` for offscreen canvases.
+     * @param options Optional shared {@link SpriteAtlas} or custom Lucide icon lookup.
      */
-    getIcon(iconSpec: IconOptions): SVGElement {
+    constructor(
+        containerEl?: HTMLElement | null,
+        options?: IconFactoryOptions,
+    ) {
+        const rawLookup = options?.iconResolver ?? lookupObsidianLucideIcon;
+        this.iconLookup = (lucideName: string): SVGElement | null => {
+            try {
+                return rawLookup(lucideName);
+            } catch {
+                return null;
+            }
+        };
+        this.atlas =
+            options?.atlas ??
+            new SpriteAtlas({
+                doc: containerEl?.ownerDocument ?? undefined,
+                iconResolver: this.iconLookup,
+            });
+    }
+
+    /**
+     * Mark the factory as initialized (idempotent no-op because Lucide + SpriteAtlas require no eager pack registration).
+     */
+    public init(): void {
+        this.initialized = true;
+    }
+
+    /**
+     * Return the Lucide SVG lookup function configured on this factory.
+     * @returns Configured {@link LucideIconLookup} callback.
+     */
+    public getIconLookup(): LucideIconLookup {
+        return this.iconLookup;
+    }
+
+    /**
+     * Classify an {@link IconOptions} glyph into a Lucide slug, short text/emoji, or `'none'`.
+     * @param iconSpec Icon specification providing `icon` and optional `prefix`.
+     * @returns Classified {@link ResolvedIconGlyph}.
+     */
+    public resolveGlyph(iconSpec: IconOptions): ResolvedIconGlyph {
         if (!this.initialized) this.init();
-        const iconName = iconSpec.icon.replace('fa-', '') as IconName;
-        const newIconDef = findIconDefinition({
-            prefix: iconSpec.prefix as IconPrefix,
-            iconName: iconName,
-        });
-        if (!newIconDef) return null;
-        const newIcon = faIcon(newIconDef);
-        if (!newIcon) return null;
-        const iconNode = newIcon.node[0] as SVGElement;
-        iconNode.style.color = sanitizeCssColor(iconSpec.iconColor) || 'white';
-        return iconNode;
+        return resolveIconGlyph(
+            iconSpec.icon,
+            iconSpec.prefix,
+            this.iconLookup,
+        );
+    }
+
+    /**
+     * Resolve a Font Awesome (`fa-*`) or Lucide icon specification to a styled `<svg>` element
+     * via Obsidian's bundled Lucide icon registry.
+     * @param iconSpec Icon specification providing `icon`, optional `prefix`, and optional `iconColor`.
+     * @returns Cloned, colored `SVGElement`, or `null` if the icon is not a known Lucide glyph or cannot be resolved.
+     */
+    public getIcon(iconSpec: IconOptions): SVGElement | null {
+        if (!this.initialized) this.init();
+        const glyph = resolveIconGlyph(
+            iconSpec.icon,
+            iconSpec.prefix,
+            this.iconLookup,
+        );
+        if (glyph.kind !== 'lucide') {
+            return null;
+        }
+        const rawSvg = this.iconLookup(glyph.name);
+        if (!rawSvg) {
+            return null;
+        }
+        const cloned = rawSvg.cloneNode(true) as SVGElement;
+        cloned.style.color = sanitizeCssColor(iconSpec.iconColor) || 'white';
+        return cloned;
+    }
+
+    /**
+     * Render a composite marker pin into a PNG `data:image/png;base64,...` data URL using {@link SpriteAtlas}.
+     * @param spec Pin specification (shape, colors, glyph, badges).
+     * @returns PNG data URL string, or `null` when Canvas2D encoding is unavailable.
+     */
+    public renderPinDataUrl(spec: PinSpriteSpec): string | null {
+        if (!this.initialized) this.init();
+        return this.atlas.renderPinToDataUrl(spec);
+    }
+
+    /**
+     * Synthesize or retrieve a cached MapLibre RGBA sprite from {@link SpriteAtlas}.
+     * @param spec Pin specification (shape, colors, glyph, badges).
+     * @returns Deterministic sprite ID and RGBA pixel payload.
+     */
+    public getOrCreatePinSprite(spec: PinSpriteSpec): SynthesizedSprite {
+        if (!this.initialized) this.init();
+        return this.atlas.getOrCreatePinSprite(spec);
     }
 }
 
@@ -886,31 +1383,4 @@ export function checkTagPatternMatch(
         if (matchesSingleTag(tagPattern, tags[i])) return true;
     }
     return false;
-}
-
-/**
- * Create a 30×30 centered circular `DivIcon` marker as a lightweight alternative to Leaflet ExtraMarkers.
- * The inner glyph/SVG is rendered with the same {@link getInternalIconFromOptions} pipeline.
- * @param iconSpec Sanitized icon specification (`markerColor`, `icon`, `iconColor`, `prefix`).
- * @param iconFactory Lazy Font Awesome SVG factory.
- * @returns Centered Leaflet `DivIcon` for the simple-circle marker.
- */
-function createSimpleCircleMarker(
-    iconSpec: IconOptions,
-    iconFactory: IconFactory,
-): leaflet.DivIcon {
-    const internalIcon = getInternalIconFromOptions(iconSpec, iconFactory);
-    const markerColor = sanitizeCssColor(iconSpec.markerColor);
-    const styleAttr = markerColor
-        ? ` style="background-color: ${markerColor}"`
-        : '';
-    const circleIcon = leaflet.divIcon({
-        className: '',
-        html: `<div class="mv-simple-circle-marker"${styleAttr}>
-		           ${internalIcon}
-		       </div>`,
-        iconSize: [30, 30],
-        iconAnchor: [15, 15],
-    });
-    return circleIcon;
 }

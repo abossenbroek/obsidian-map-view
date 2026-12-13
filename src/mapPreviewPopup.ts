@@ -6,9 +6,9 @@
  */
 
 import { createPopper, type Instance as PopperInstance } from '@popperjs/core';
-import * as leaflet from 'leaflet';
 import { App } from 'obsidian';
 import { EmbeddedMap } from 'src/embeddedMap';
+import { GeoLatLng } from 'src/geo/latLng';
 import { type MapState, mergeStates } from 'src/mapState';
 import { type PluginSettings } from 'src/settings';
 import MapViewPlugin from './main';
@@ -16,7 +16,7 @@ import MapViewPlugin from './main';
 /**
  * Single-use hover preview popover for a geolocation link.
  *
- * Each hover creates a fresh `MapPreviewPopup` and embedded Leaflet instance
+ * Each hover creates a fresh `MapPreviewPopup` and embedded WebGL map instance
  * (rather than recycling one) to avoid visual flashes of the previous location
  * when moving quickly between links.
  */
@@ -117,7 +117,7 @@ export class MapPreviewPopup {
         this.popupDiv.addClass('show');
 
         const state: Partial<MapState> = {
-            mapCenter: new leaflet.LatLng(parseFloat(lat), parseFloat(lng)),
+            mapCenter: new GeoLatLng(parseFloat(lat), parseFloat(lng)),
             mapZoom: this.settings.zoomOnGeolinkPreview,
             embeddedHeight: 0,
         };

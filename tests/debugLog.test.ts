@@ -1,27 +1,29 @@
-import * as leaflet from 'leaflet';
 import { App } from 'obsidian';
+import { GeoLatLng } from 'src/geo/latLng';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createMockMapLibreFactory } from './testHelpers';
 
-const { registerToLocationUpdatesMock } = vi.hoisted(() => ({
+const { registerToLocationUpdatesMock, mapLibreFactory } = vi.hoisted(() => ({
     registerToLocationUpdatesMock: vi.fn(),
+    mapLibreFactory: {
+        current: null as ReturnType<typeof createMockMapLibreFactory> | null,
+    },
 }));
 
-vi.mock('leaflet.offline', async (importOriginal) => {
-    const actual = await importOriginal<typeof import('leaflet.offline')>();
-    return {
-        ...actual,
-        hasTile: vi.fn(async () => false),
-        tileLayerOffline: () => ({
-            createTile: () => document.createElement('img'),
-            getTileSize: () => ({ x: 256, y: 256 }),
-            _getStorageKey: () => 'tile-key',
-            remove: vi.fn(),
-            addTo: vi.fn(),
-        }),
-    };
-});
-vi.mock('leaflet.markercluster', () => ({}));
-vi.mock('leaflet-fullscreen', () => ({}));
+vi.mock('maplibre-gl', () => ({
+    default: {
+        Map: function MockMap(options: any) {
+            if (!mapLibreFactory.current) {
+                mapLibreFactory.current = createMockMapLibreFactory();
+            }
+            return mapLibreFactory.current.mapFactory(options);
+        },
+        addProtocol: vi.fn(),
+        removeProtocol: vi.fn(),
+    },
+    addProtocol: vi.fn(),
+    removeProtocol: vi.fn(),
+}));
 vi.mock('src/offlineTiles.svelte', () => ({
     openManagerDialog: vi.fn(),
     saveDownloadedTile: vi.fn(),
@@ -41,10 +43,66 @@ vi.mock('src/settingsReactive.svelte', () => ({
 vi.mock('src/viewControls', () => ({
     ViewControls: class {
         createControls() {}
+        destroy() {}
+        updateControlsToState() {}
+        refreshLayerSummaries() {}
+        reload() {}
+    },
+    AddFileControl: class {
+        onAdd = () => document.createElement('div');
+        onRemove = () => {};
+    },
+    EditControl: class {
+        onAdd = () => document.createElement('div');
+        onRemove = () => {};
+        updateFromState = () => {};
+    },
+    GpsPinDropControl: class {
+        onAdd = () => document.createElement('div');
+        onRemove = () => {};
+        setBusy = () => {};
+    },
+    LegendControl: class {
+        onAdd = () => document.createElement('div');
+        onRemove = () => {};
+        updateEntries = () => {};
+        setVisible = () => {};
+    },
+    LockControl: class {
+        onAdd = () => document.createElement('div');
+        onRemove = () => {};
+        updateFromState = () => {};
+    },
+    RealTimeControl: class {
+        onAdd = () => document.createElement('div');
+        onRemove = () => {};
+    },
+    RoutingControl: class {
+        onAdd = () => document.createElement('div');
+        onRemove = () => {};
+    },
+    SearchControl: class {
+        onAdd = () => document.createElement('div');
+        onRemove = () => {};
+    },
+    ThumbPinDropControl: class {
+        onAdd = () => document.createElement('div');
+        onRemove = () => {};
+        updateIcon = () => {};
     },
 }));
-vi.mock('src/pinDropController', () => ({ PinDropController: class {} }));
-vi.mock('src/cartography/legendControl', () => ({ LegendControl: class {} }));
+vi.mock('src/pinDropController', () => ({
+    PinDropController: class {
+        attachToMap() {}
+        destroy() {}
+        hasActiveSession() {
+            return false;
+        }
+        shouldSuppressContextMenu() {
+            return false;
+        }
+    },
+}));
 vi.mock('src/realTimeLocation', () => ({
     askForLocation: vi.fn(),
     classifyAccuracy: vi.fn(),
@@ -816,7 +874,7 @@ describe('iOS embed hardening, safeDeepClone, loadSettings & collapsible IDs', (
                         mapCenter: new Proxy(
                             { lat: -26.5, lng: 29.2 },
                             {},
-                        ) as unknown as leaflet.LatLng,
+                        ) as unknown as GeoLatLng,
                         hiddenLayers: new Proxy(['layer-a'], {}),
                     },
                     {},
@@ -825,16 +883,9 @@ describe('iOS embed hardening, safeDeepClone, loadSettings & collapsible IDs', (
                 expect(() => originalStructuredClone(proxiedState)).toThrow();
                 container.defaultState = proxiedState;
             }
-            vi.spyOn(container, 'createMap').mockImplementation(async () => {
-                container.display.map = {
-                    off: vi.fn(),
-                    remove: vi.fn(),
-                } as any;
-            });
-            vi.spyOn(container, 'createErrorTile').mockReturnValue('');
             await container.onOpen();
             expect(container.state).not.toBe(container.defaultState);
-            expect(container.state.mapCenter).toBeInstanceOf(leaflet.LatLng);
+            expect(container.state.mapCenter).toBeInstanceOf(GeoLatLng);
             container.onClose();
         };
 
@@ -860,7 +911,7 @@ describe('iOS embed hardening, safeDeepClone, loadSettings & collapsible IDs', (
             mapCenter: {
                 lat: Number.NaN,
                 lng: 28.0,
-            } as unknown as leaflet.LatLng,
+            } as unknown as GeoLatLng,
         };
         const clonedMalformed = cloneMapState(malformed);
         expect(clonedMalformed.mapCenter).toBeNull();
@@ -868,12 +919,12 @@ describe('iOS embed hardening, safeDeepClone, loadSettings & collapsible IDs', (
         const proxyState = new Proxy(
             {
                 ...DEFAULT_SETTINGS.defaultState,
-                mapCenter: { lat: -26.2, lng: 28.0 } as leaflet.LatLng,
+                mapCenter: { lat: -26.2, lng: 28.0 } as unknown as GeoLatLng,
             },
             {},
         );
         const clonedProxy = cloneMapState(proxyState);
-        expect(clonedProxy.mapCenter).toBeInstanceOf(leaflet.LatLng);
+        expect(clonedProxy.mapCenter).toBeInstanceOf(GeoLatLng);
         expect(clonedProxy.mapCenter.lat).toBeCloseTo(-26.2);
     });
 
@@ -895,7 +946,7 @@ describe('iOS embed hardening, safeDeepClone, loadSettings & collapsible IDs', (
             await plugin.loadSettings();
             expect(plugin.settings.defaultState.mapZoom).toBe(9);
             expect(plugin.settings.defaultState.mapCenter).toBeInstanceOf(
-                leaflet.LatLng,
+                GeoLatLng,
             );
             expect(plugin.settings.defaultState.mapCenter.lat).toBeCloseTo(
                 -26.55,
@@ -912,7 +963,7 @@ describe('iOS embed hardening, safeDeepClone, loadSettings & collapsible IDs', (
             }));
             await plugin.loadSettings();
             expect(plugin.settings.defaultState.mapCenter).toBeInstanceOf(
-                leaflet.LatLng,
+                GeoLatLng,
             );
             expect(plugin.settings.defaultState.mapCenter.lat).toBeCloseTo(
                 DEFAULT_SETTINGS.defaultState.mapCenter.lat,

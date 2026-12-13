@@ -1,0 +1,17 @@
+{
+    "extends": "./tsconfig.json",
+    "compilerOptions": {
+        "strict": true,
+        "noEmit": true
+    },
+    "include": [
+        "src/engine/**/*.ts",
+        "src/vector/**/*.ts",
+        "src/icons/**/*.ts",
+        "src/geo/**/*.ts",
+        "src/offline/**/*.ts",
+        "src/edit/**/*.ts",
+        "src/mapContainer.ts",
+        "scripts/**/*.ts"
+    ]
+}

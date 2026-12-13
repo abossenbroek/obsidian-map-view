@@ -1,28 +1,28 @@
 import { describe, expect, it, vi } from 'vitest';
 
-vi.mock('leaflet', async (importOriginal) => {
-    const actual = await importOriginal<typeof import('leaflet')>();
-    return {
-        ...actual,
-        ExtraMarkers: {
-            icon: (options: any) => ({
-                createIcon: (): HTMLElement | null => null,
-                createShadow: (): HTMLElement | null => null,
-                options,
-            }),
-        },
-    };
-});
-
 import {
     checkTagPatternMatch,
     createIconElement,
+    EXTRA_MARKER_COLOR_PALETTE,
     getIconFromOptions,
     getIconFromRules,
     IconFactory,
+    isSafePngDataUrl,
+    sanitizeCssColor,
     sanitizeIconHtmlToDocumentFragment,
     sanitizeImportedNode,
 } from 'src/markerIcons';
+
+function makeMockLucideSvg(name: string): SVGElement | null {
+    if (name === 'this-icon-does-not-exist-xyz') return null;
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', 'M12 2 L12 22');
+    svg.appendChild(path);
+    return svg;
+}
 
 describe('checkTagPatternMatch', () => {
     it('returns true for exact match', () => {
@@ -87,115 +87,148 @@ describe('checkTagPatternMatch', () => {
 
 describe('IconFactory', () => {
     it('starts uninitialized', () => {
-        const factory = new IconFactory(document.createElement('div'));
+        const factory = new IconFactory(document.createElement('div'), {
+            iconResolver: makeMockLucideSvg,
+        });
         expect(factory.initialized).toBe(false);
     });
 
     it('becomes initialized after first getIcon call', () => {
-        const factory = new IconFactory(document.createElement('div'));
-        factory.getIcon({ prefix: 'fas', icon: 'fa-circle' } as any);
+        const factory = new IconFactory(document.createElement('div'), {
+            iconResolver: makeMockLucideSvg,
+        });
+        factory.getIcon({ prefix: 'fas', icon: 'fa-circle' });
         expect(factory.initialized).toBe(true);
     });
 
-    it('returns an SVGElement for a known FA solid icon', () => {
-        const factory = new IconFactory(document.createElement('div'));
+    it('returns an SVGElement for a known FA solid icon mapped to Lucide', () => {
+        const factory = new IconFactory(document.createElement('div'), {
+            iconResolver: makeMockLucideSvg,
+        });
         const svg = factory.getIcon({
             prefix: 'fas',
             icon: 'fa-circle',
-        } as any);
+        });
         expect(svg).not.toBeNull();
         expect(svg!.tagName.toLowerCase()).toBe('svg');
     });
 
-    it('returns an SVGElement for a known FA regular icon', () => {
-        const factory = new IconFactory(document.createElement('div'));
+    it('returns an SVGElement for a known FA regular icon mapped to Lucide', () => {
+        const factory = new IconFactory(document.createElement('div'), {
+            iconResolver: makeMockLucideSvg,
+        });
         const svg = factory.getIcon({
             prefix: 'far',
             icon: 'fa-circle',
-        } as any);
+        });
         expect(svg).not.toBeNull();
     });
 
-    it('returns null for an unknown icon name', () => {
-        const factory = new IconFactory(document.createElement('div'));
+    it('returns null for an unknown icon name when Lucide resolver returns null', () => {
+        const factory = new IconFactory(document.createElement('div'), {
+            iconResolver: makeMockLucideSvg,
+        });
         const svg = factory.getIcon({
             prefix: 'fas',
             icon: 'fa-this-icon-does-not-exist-xyz',
-        } as any);
+        });
         expect(svg).toBeNull();
     });
 
     it('applies iconColor to the SVG element', () => {
-        const factory = new IconFactory(document.createElement('div'));
+        const factory = new IconFactory(document.createElement('div'), {
+            iconResolver: makeMockLucideSvg,
+        });
         const svg = factory.getIcon({
             prefix: 'fas',
             icon: 'fa-circle',
             iconColor: 'red',
-        } as any);
+        });
         expect(svg!.style.color).toBe('red');
     });
 
     it('defaults iconColor to white when not specified', () => {
-        const factory = new IconFactory(document.createElement('div'));
+        const factory = new IconFactory(document.createElement('div'), {
+            iconResolver: makeMockLucideSvg,
+        });
         const svg = factory.getIcon({
             prefix: 'fas',
             icon: 'fa-circle',
-        } as any);
+        });
         expect(svg!.style.color).toBe('white');
     });
 
     it('init() is idempotent: calling twice does not throw', () => {
-        const factory = new IconFactory(document.createElement('div'));
+        const factory = new IconFactory(document.createElement('div'), {
+            iconResolver: makeMockLucideSvg,
+        });
         expect(() => {
             factory.init();
             factory.init();
         }).not.toThrow();
+    });
+
+    it('synthesizes a deterministic GPU sprite via SpriteAtlas', () => {
+        const factory = new IconFactory(document.createElement('div'), {
+            iconResolver: makeMockLucideSvg,
+        });
+        const sprite = factory.getOrCreatePinSprite({
+            shape: 'circle',
+            markerColor: 'blue',
+            icon: 'fa-circle',
+        });
+        expect(sprite.id).toMatch(/^mv-pin:/);
+        expect(sprite.image.width).toBeGreaterThan(0);
+        expect(sprite.image.height).toBeGreaterThan(0);
     });
 });
 
 // ─── getIconFromOptions ────────────────────────────────────────────────────────
 
 describe('getIconFromOptions', () => {
-    const factory = new IconFactory(document.createElement('div'));
+    const factory = new IconFactory(document.createElement('div'), {
+        iconResolver: makeMockLucideSvg,
+    });
 
-    // Baseline: returns an object for a standard FA icon
-    it('returns a non-null object for a standard FA icon', () => {
+    it('returns a compiled RenderedPinIcon for a standard FA icon', () => {
         const icon = getIconFromOptions(
             { prefix: 'fas', icon: 'fa-map-marker', markerColor: 'blue' },
             [],
             factory,
         );
         expect(icon).toBeTruthy();
+        expect(icon.color).toBe(EXTRA_MARKER_COLOR_PALETTE.blue);
+        expect(icon.spriteSpec.icon).toBe('fa-map-marker');
+        expect(icon.spriteSpec.markerColor).toBe('blue');
     });
 
-    it('passes options through to ExtraMarkers (markerColor preserved)', () => {
+    it('preserves sanitized markerColor in options and spriteSpec', () => {
         const icon = getIconFromOptions(
             { prefix: 'fas', icon: 'fa-circle', markerColor: 'red' },
             [],
             factory,
-        ) as any;
+        );
         expect(icon.options.markerColor).toBe('red');
+        expect(icon.color).toBe(EXTRA_MARKER_COLOR_PALETTE.red);
     });
 
-    it('sets innerHTML for a Font Awesome icon (SVG rendering path)', () => {
+    it('renders SVG markup in fallback html for a Font Awesome / Lucide icon', () => {
         const icon = getIconFromOptions(
             { prefix: 'fas', icon: 'fa-circle', markerColor: 'blue' },
             [],
             factory,
-        ) as any;
-        // innerHTML is set to the SVG outerHTML by getInternalIconFromOptions
-        expect(icon.options.innerHTML).toBeTruthy();
-        expect(icon.options.innerHTML).toContain('<svg');
+        );
+        expect(icon.html).toContain('<svg');
     });
 
-    it('sets emoji HTML for a short-text (emoji) icon', () => {
+    it('renders emoji HTML for a short-text (emoji) icon', () => {
         const icon = getIconFromOptions(
             { prefix: 'fas', icon: '🌍', markerColor: 'blue' },
             [],
             factory,
-        ) as any;
-        expect(icon.options.innerHTML).toContain('🌍');
-        expect(icon.options.innerHTML).toContain('mv-emoji-icon');
+        );
+        expect(icon.html).toContain('🌍');
+        expect(icon.html).toContain('mv-emoji-icon');
     });
 
     it('emoji icon respects custom iconColor', () => {
@@ -208,8 +241,8 @@ describe('getIconFromOptions', () => {
             },
             [],
             factory,
-        ) as any;
-        expect(icon.options.innerHTML).toContain('color:yellow');
+        );
+        expect(icon.html).toContain('color:yellow');
     });
 
     it('emoji icon defaults to white when iconColor is not specified', () => {
@@ -217,32 +250,32 @@ describe('getIconFromOptions', () => {
             { prefix: 'fas', icon: '🏕️', markerColor: 'blue' },
             [],
             factory,
-        ) as any;
-        expect(icon.options.innerHTML).toContain('color:white');
+        );
+        expect(icon.html).toContain('color:white');
     });
 
-    it('simple-circle shape returns a DivIcon (has html option)', () => {
+    it('simple-circle shape builds simple-circle preview HTML and spriteSpec', () => {
         const icon = getIconFromOptions(
             { shape: 'simple-circle', icon: 'fa-circle', markerColor: 'green' },
             [],
             factory,
-        ) as any;
-        // leaflet.divIcon produces an object with options.html
-        expect(icon.options.html).toBeTruthy();
-        expect(icon.options.html).toContain('mv-simple-circle-marker');
+        );
+        expect(icon.spriteSpec.shape).toBe('simple-circle');
+        expect(icon.html).toContain('mv-simple-circle-marker');
     });
 
-    it('simple-circle embeds the markerColor in the HTML', () => {
+    it('simple-circle embeds the resolved markerColor in the HTML', () => {
         const icon = getIconFromOptions(
             {
                 shape: 'simple-circle',
                 icon: 'fa-circle',
                 markerColor: 'magenta',
-            } as any,
+            },
             [],
             factory,
-        ) as any;
-        expect(icon.options.html).toContain('magenta');
+        );
+        expect(icon.color).toBe('magenta');
+        expect(icon.html).toContain('magenta');
     });
 
     it('simple-circle with emoji icon embeds the emoji in the HTML', () => {
@@ -250,78 +283,55 @@ describe('getIconFromOptions', () => {
             { shape: 'simple-circle', icon: '🏔️', markerColor: 'blue' },
             [],
             factory,
-        ) as any;
-        expect(icon.options.html).toContain('🏔️');
+        );
+        expect(icon.html).toContain('🏔️');
     });
 
-    // ── badge wrapping ──
+    // ── badges & DOM fallback preview ──
 
-    it('no badges: createIcon is the original stub function', () => {
+    it('attaches sanitized badges to descriptor and DOM fallback element', () => {
         const icon = getIconFromOptions(
             { prefix: 'fas', icon: 'fa-circle', markerColor: 'blue' },
-            [],
+            [
+                { badge: '★', backColor: 'gold', textColor: 'black' },
+                { badge: '2', backColor: 'javascript:alert(1)' },
+            ],
             factory,
         );
-        // The ExtraMarkers stub sets createIcon to () => null
-        expect(icon.createIcon()).toBeNull();
+        expect(icon.badges).toHaveLength(2);
+        expect(icon.badges[0].backColor).toBe('gold');
+        expect(icon.badges[1].backColor).toBeUndefined();
+
+        const el = icon.createIcon(document);
+        expect(el.classList.contains('mv-pin-preview')).toBe(true);
+        const badgeEls = el.querySelectorAll('.mv-badge');
+        expect(badgeEls).toHaveLength(2);
+        expect(badgeEls[0].classList.contains('mv-badge-tl')).toBe(true);
+        expect(badgeEls[1].classList.contains('mv-badge-tr')).toBe(true);
+        expect(badgeEls[0].textContent).toBe('★');
     });
 
-    it('with badge: createIcon is replaced by a wrapper function', () => {
-        const iconNoBadge = getIconFromOptions(
-            { prefix: 'fas', icon: 'fa-circle', markerColor: 'blue' },
-            [],
+    it('renders createIconElement from raw IconOptions and badgeOptions directly', () => {
+        const host = document.createElement('div');
+        const el = createIconElement(
+            host,
+            { shape: 'square', markerColor: '#2563eb', icon: '🏔️' },
+            [{ badge: 'A', backColor: '#ef4444', textColor: '#ffffff' }],
             factory,
         );
-        const iconWithBadge = getIconFromOptions(
-            { prefix: 'fas', icon: 'fa-circle', markerColor: 'blue' },
-            [{ badge: '★', backColor: 'gold', textColor: 'black' }],
-            factory,
-        );
-        // The wrapped function is a different reference
-        expect(iconWithBadge.createIcon).not.toBe(iconNoBadge.createIcon);
-    });
-
-    it('badges do not affect the icon when badgeOptions array is empty', () => {
-        const icon1 = getIconFromOptions(
-            { prefix: 'fas', icon: 'fa-circle', markerColor: 'blue' },
-            [],
-            factory,
-        );
-        const icon2 = getIconFromOptions(
-            { prefix: 'fas', icon: 'fa-circle', markerColor: 'blue' },
-            [],
-            factory,
-        );
-        // Both should behave identically — call createIcon and get null from stub
-        expect(icon1.createIcon()).toBeNull();
-        expect(icon2.createIcon()).toBeNull();
-    });
-
-    it('multiple badges each wrap createIcon once (single wrapper handles all)', () => {
-        // The wrapping happens once regardless of badge count
-        const iconOne = getIconFromOptions(
-            { prefix: 'fas', icon: 'fa-circle', markerColor: 'blue' },
-            [{ badge: 'A' }],
-            factory,
-        );
-        const iconThree = getIconFromOptions(
-            { prefix: 'fas', icon: 'fa-circle', markerColor: 'blue' },
-            [{ badge: 'A' }, { badge: 'B' }, { badge: 'C' }],
-            factory,
-        );
-        // Both have a wrapped createIcon (not the original null-returning stub)
-        expect(iconOne.createIcon).not.toBe(iconThree.createIcon); // different closures
-        // But both ARE wrappers (not the original stub reference)
-        const originalStub = (): null => null;
-        expect(iconOne.createIcon).not.toBe(originalStub);
-        expect(iconThree.createIcon).not.toBe(originalStub);
+        expect(host.contains(el)).toBe(true);
+        expect(el.classList.contains('mv-pin-shape-square')).toBe(true);
+        expect(el.textContent).toContain('🏔️');
+        expect(el.querySelector('.mv-badge')?.textContent).toBe('A');
     });
 });
 
-// ─── getIconFromRules ──────────────────────────────────────────────────────────
+// ─── getIconFromRules & Security ───────────────────────────────────────────────
 
-describe('getIconFromRules', () => {
-    const factory = new IconFactory(document.createElement('div'));
+describe('getIconFromRules and XSS/mXSS hardening', () => {
+    const factory = new IconFactory(document.createElement('div'), {
+        iconResolver: makeMockLucideSvg,
+    });
 
     function mockMarker(tags: string[] = []): any {
         return {
@@ -332,41 +342,7 @@ describe('getIconFromRules', () => {
         };
     }
 
-    it('returns [icon, opacity] tuple', () => {
-        const mockRulesCache = {
-            runOn: vi.fn().mockReturnValue([
-                {
-                    prefix: 'fas',
-                    icon: 'fa-circle',
-                    markerColor: 'blue',
-                    opacity: 1.0,
-                },
-                {},
-                [],
-            ]),
-        } as any;
-        const result = getIconFromRules(mockMarker(), mockRulesCache, factory);
-        expect(result).toHaveLength(2);
-    });
-
-    it('icon in the returned tuple is truthy', () => {
-        const mockRulesCache = {
-            runOn: vi.fn().mockReturnValue([
-                {
-                    prefix: 'fas',
-                    icon: 'fa-circle',
-                    markerColor: 'blue',
-                    opacity: 0.8,
-                },
-                {},
-                [],
-            ]),
-        } as any;
-        const [icon] = getIconFromRules(mockMarker(), mockRulesCache, factory);
-        expect(icon).toBeTruthy();
-    });
-
-    it('opacity in the returned tuple matches the iconOptions opacity', () => {
+    it('returns [icon, opacity] tuple with clamped opacity', () => {
         const mockRulesCache = {
             runOn: vi.fn().mockReturnValue([
                 {
@@ -379,12 +355,10 @@ describe('getIconFromRules', () => {
                 [],
             ]),
         } as any;
-        const [, opacity] = getIconFromRules(
-            mockMarker(),
-            mockRulesCache,
-            factory,
-        );
-        expect(opacity).toBe(0.42);
+        const result = getIconFromRules(mockMarker(), mockRulesCache, factory);
+        expect(result).toHaveLength(2);
+        expect(result[0]).toBeTruthy();
+        expect(result[1]).toBe(0.42);
     });
 
     it('calls displayRulesCache.runOn with the given marker', () => {
@@ -405,20 +379,7 @@ describe('getIconFromRules', () => {
         expect(mockRulesCache.runOn).toHaveBeenCalledWith(marker);
     });
 
-    it('badge options from runOn are passed to the icon factory', () => {
-        // When runOn returns badge options, the resulting icon should have a wrapped createIcon
-        const noBadgeCache = {
-            runOn: vi.fn().mockReturnValue([
-                {
-                    prefix: 'fas',
-                    icon: 'fa-circle',
-                    markerColor: 'blue',
-                    opacity: 1.0,
-                },
-                {},
-                [],
-            ]),
-        } as any;
+    it('forwards badge options from runOn into the compiled descriptor', () => {
         const withBadgeCache = {
             runOn: vi.fn().mockReturnValue([
                 {
@@ -431,39 +392,60 @@ describe('getIconFromRules', () => {
                 [{ badge: '★', backColor: 'red' }],
             ]),
         } as any;
-        const [iconNoBadge] = getIconFromRules(
-            mockMarker(),
-            noBadgeCache,
-            factory,
-        );
         const [iconWithBadge] = getIconFromRules(
             mockMarker(),
             withBadgeCache,
             factory,
         );
-        expect(iconWithBadge.createIcon).not.toBe(iconNoBadge.createIcon);
+        expect(iconWithBadge.badges).toHaveLength(1);
+        expect(iconWithBadge.spriteSpec.badges).toHaveLength(1);
+        expect(iconWithBadge.badges[0].badge).toBe('★');
     });
 
-    it('prevents leaflet-extra-markers _createInner XSS by clearing icon and stripping unsafe fields', () => {
+    it('strips hostile icon/name/number/extraClasses/innerHTML fields from IconOptions', () => {
         const hostileSpec = {
             prefix: 'fas',
             icon: '"><img src=x onerror=alert(1)>',
             markerColor: 'blue',
+            innerHTML: '<script>alert(0)</script>',
             name: '<img src=x onerror=alert(2)>',
             number: '<script>alert(3)</script>',
             extraClasses: '"><svg onload=alert(4)>',
         } as unknown as Parameters<typeof getIconFromOptions>[0];
-        const icon = getIconFromOptions(
-            hostileSpec,
-            [],
-            factory,
-        ) as unknown as {
-            options: Record<string, unknown>;
-        };
-        expect(icon.options.icon).toBe('');
-        expect(icon.options.name).toBeUndefined();
-        expect(icon.options.number).toBeUndefined();
-        expect(icon.options.extraClasses).toBeUndefined();
+        const icon = getIconFromOptions(hostileSpec, [], factory);
+        const opts = icon.options as Record<string, unknown>;
+        expect(opts.icon).toBeUndefined();
+        expect(opts.innerHTML).toBeUndefined();
+        expect(opts.name).toBeUndefined();
+        expect(opts.number).toBeUndefined();
+        expect(opts.extraClasses).toBeUndefined();
+        expect(icon.html).not.toContain('<script');
+        expect(icon.html).not.toContain('onerror');
+    });
+
+    it('validates PNG data URLs strictly via isSafePngDataUrl', () => {
+        expect(
+            isSafePngDataUrl(
+                'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+            ),
+        ).toBe(true);
+        expect(isSafePngDataUrl('data:image/png;base64,')).toBe(false);
+        expect(
+            isSafePngDataUrl(
+                'data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+',
+            ),
+        ).toBe(false);
+        expect(isSafePngDataUrl('javascript:alert(1)')).toBe(false);
+        expect(isSafePngDataUrl('https://evil.example/pin.png')).toBe(false);
+        expect(isSafePngDataUrl(null)).toBe(false);
+        expect(isSafePngDataUrl(undefined)).toBe(false);
+    });
+
+    it('sanitizes CSS colors strictly via sanitizeCssColor', () => {
+        expect(sanitizeCssColor('#2563eb')).toBe('#2563eb');
+        expect(sanitizeCssColor('rgb(37, 99, 235)')).toBe('rgb(37, 99, 235)');
+        expect(sanitizeCssColor('red; background: url(javascript:1)')).toBe('');
+        expect(sanitizeCssColor('expression(alert(1))')).toBe('');
     });
 
     it('sanitizes hostile HTML in inert document before importing into target document', () => {
@@ -479,7 +461,7 @@ describe('getIconFromRules', () => {
             options: {
                 html: '<span>ok</span><img src="x" onerror="alert(1)"><svg><script>alert(2)</script><path d="M0 0"></path></svg>',
             },
-        } as unknown as Parameters<typeof createIconElement>[1];
+        };
         const el = createIconElement(container, fakeDivIcon);
         expect(el.querySelector('img')).toBeNull();
         expect(el.querySelector('script')).toBeNull();

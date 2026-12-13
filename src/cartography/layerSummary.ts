@@ -5,11 +5,7 @@
  * into Layer Manager file/sub-group trees and deduplicated Cartographic Legend entries.
  */
 
-import type { Feature, Geometry } from 'geojson';
-import {
-    countGeoJsonVertices,
-    countGeometryVertices,
-} from 'src/cartography/canvasRenderer';
+import type { Feature, GeoJSON, Geometry } from 'geojson';
 import {
     type FlowDirection,
     humanizeGroupLabel,
@@ -20,7 +16,102 @@ import {
 } from 'src/cartography/geojsonStyleResolver';
 import type { GeoJsonLayer } from 'src/geojsonLayer';
 
-export { countGeometryVertices };
+/**
+ * Iteratively count coordinate vertices inside a single GeoJSON `Geometry` object
+ * (including arbitrarily deep `GeometryCollection` trees) without risking call-stack overflow.
+ * @param geometry GeoJSON geometry to traverse.
+ * @returns Total vertex count.
+ */
+export function countGeometryVertices(
+    geometry: Geometry | null | undefined,
+): number {
+    if (!geometry || typeof geometry !== 'object') return 0;
+    let total = 0;
+    const stack: Geometry[] = [geometry];
+    const visited = new Set<object>();
+
+    while (stack.length > 0) {
+        const current = stack.pop();
+        if (!current || typeof current !== 'object' || visited.has(current)) {
+            continue;
+        }
+        visited.add(current);
+
+        switch (current.type) {
+            case 'Point':
+                if (
+                    Array.isArray(current.coordinates) &&
+                    current.coordinates.length >= 2
+                ) {
+                    total += 1;
+                }
+                break;
+            case 'MultiPoint':
+            case 'LineString':
+                if (Array.isArray(current.coordinates)) {
+                    total += current.coordinates.length;
+                }
+                break;
+            case 'MultiLineString':
+            case 'Polygon':
+                if (Array.isArray(current.coordinates)) {
+                    for (const part of current.coordinates) {
+                        if (Array.isArray(part)) total += part.length;
+                    }
+                }
+                break;
+            case 'MultiPolygon':
+                if (Array.isArray(current.coordinates)) {
+                    for (const poly of current.coordinates) {
+                        if (!Array.isArray(poly)) continue;
+                        for (const ring of poly) {
+                            if (Array.isArray(ring)) total += ring.length;
+                        }
+                    }
+                }
+                break;
+            case 'GeometryCollection':
+                if (Array.isArray(current.geometries)) {
+                    for (let i = current.geometries.length - 1; i >= 0; i--) {
+                        const child = current.geometries[i];
+                        if (child && typeof child === 'object') {
+                            stack.push(child);
+                        }
+                    }
+                }
+                break;
+            default:
+                break;
+        }
+    }
+    return total;
+}
+
+/**
+ * Count the total number of coordinate vertices across any GeoJSON `FeatureCollection`,
+ * `Feature`, or bare `Geometry` object.
+ * @param geojson Source GeoJSON object.
+ * @returns Total vertex count (`0` for null/empty/malformed inputs).
+ */
+export function countGeoJsonVertices(
+    geojson: GeoJSON | null | undefined,
+): number {
+    if (!geojson || typeof geojson !== 'object') return 0;
+    if (geojson.type === 'FeatureCollection') {
+        if (!Array.isArray(geojson.features)) return 0;
+        let total = 0;
+        for (const feature of geojson.features) {
+            if (feature && feature.geometry) {
+                total += countGeometryVertices(feature.geometry);
+            }
+        }
+        return total;
+    }
+    if (geojson.type === 'Feature') {
+        return countGeometryVertices(geojson.geometry);
+    }
+    return countGeometryVertices(geojson);
+}
 
 const layerVertexCountCache = new WeakMap<
     GeoJsonLayer,
