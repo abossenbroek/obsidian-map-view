@@ -489,16 +489,18 @@
                 onclick={openNote}
                 use:lucideIcon={'external-link'}
             ></div>
-            <button
-                type="button"
-                class="button clickable mv-popup-pin-btn"
-                class:is-pinned={pinnedState}
-                aria-pressed={pinnedState}
-                aria-label={pinnedState ? 'Unpin popup' : 'Pin popup'}
-                title={pinnedState ? 'Unpin popup' : 'Pin popup'}
-                onclick={handleTogglePin}
-                use:lucideIcon={pinnedState ? 'pin-off' : 'pin'}
-            ></button>
+            {#if onTogglePin}
+                <button
+                    type="button"
+                    class="button clickable mv-popup-pin-btn"
+                    class:is-pinned={pinnedState}
+                    aria-pressed={pinnedState}
+                    aria-label={pinnedState ? 'Unpin popup' : 'Pin popup'}
+                    title={pinnedState ? 'Unpin popup' : 'Pin popup'}
+                    onclick={handleTogglePin}
+                    use:lucideIcon={pinnedState ? 'pin-off' : 'pin'}
+                ></button>
+            {/if}
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
             <div
                 class="button clickable"
@@ -695,5 +697,10 @@
             transparent
         );
         color: var(--interactive-accent, #7c3aed);
+    }
+
+    .mv-popup-pin-btn:focus-visible {
+        outline: 2px solid var(--background-modifier-border-focus);
+        outline-offset: 1px;
     }
 </style>

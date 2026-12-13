@@ -8,8 +8,8 @@
  * MapLibre GL v5 WebGL2 scene (overlapping procedural-hatch polygons, red
  * pipeline beneath the traverse corridor, `"Chris Hani Cemetery Ext 19"`
  * GeoJSON Point pin, nearby pin, and open empty map space) with real Popper.js
- * v2 popups and `SafeCorridorTracker`, and drives real CDP mouse events through
- * all 7 end-to-end user flows:
+ * v2 popups and the shared {@link HoverPopupController}, and drives real CDP
+ * mouse events through all 10 end-to-end user flows:
  *
  * 1. Normal diagonal traverse across lava-floor polygons + pipeline (320 ms, 18 steps) -> click `Copy` (`copyClicks === 1`).
  * 2. Slow trackpad traverse across lava-floor polygons + pipeline (580 ms, 30 steps) -> click `Copy` (`copyClicks === 2`).
@@ -18,6 +18,9 @@
  * 5. Fast sweep over 3 overlapping hatched polygons (< 80 ms) -> 0 polygon popups flashed.
  * 6. Intentional polygon dwell (220 ms) -> traverse into polygon popup -> click `Copy` button.
  * 7. On-card immunity & leave-card grace: dwell 1400 ms on card (> 1200 ms stall ceiling) -> click `Copy` -> wobble 8 px outside card for 120 ms & re-enter (rescued!) -> navigate fully out -> stays visible during grace (~150 ms) -> disappears cleanly after grace (~500 ms).
+ * 8. Close-button then immediate re-hover (without `resetCounters()`): hover pin -> enter card -> click `Close (×)` -> immediately move back to pin -> popup re-opens cleanly (`isPointerOverPopup === false`).
+ * 9. Dwell 1500 ms motionless on pin (> 1200 ms stall timeout) -> diagonal traverse across lava floor -> click `Copy` (`copyClicks === 1`, `hijackCount === 0`).
+ * 10. Unpin while on card -> dwell 600 ms on card (stays open) -> leave card -> stays visible at 150 ms grace -> cleanly closes after 450 ms.
  *
  * Usage:
  *   npx oxnode scripts/simulate-hover-flow-browser.ts
@@ -84,6 +87,7 @@ export interface HoverSimOptions {
 }
 
 interface BundlePaths {
+    outDir: string;
     jsPath: string;
     cssPath: string;
 }
@@ -171,8 +175,9 @@ const OSM_TILE_PNG = generateOsmTilePng256();
 // ---------------------------------------------------------------------------
 
 async function buildHoverSimBundle(): Promise<BundlePaths> {
-    const outDir = '/tmp/mv-hover-sim-bundle';
-    fs.mkdirSync(outDir, { recursive: true });
+    const outDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'mv-hover-sim-bundle-'),
+    );
 
     const entryPath = path.resolve(
         REPO_ROOT,
@@ -241,6 +246,7 @@ async function buildHoverSimBundle(): Promise<BundlePaths> {
     });
 
     return {
+        outDir,
         jsPath: path.join(outDir, 'mv-hover-sim-bundle.js'),
         cssPath: path.join(outDir, 'mv-hover-sim-bundle.css'),
     };
@@ -463,26 +469,26 @@ function assertCondition(condition: boolean, message: string): void {
 }
 
 // ---------------------------------------------------------------------------
-// Main 7-Flow Simulation Orchestrator
+// Main 10-Flow Simulation Orchestrator
 // ---------------------------------------------------------------------------
 
 /**
- * Execute all 7 real-Chrome WebGL2 hover-to-button user-flow simulations.
+ * Execute all 10 real-Chrome WebGL2 hover-to-button user-flow simulations.
  *
  * @param options Execution options for GPU backend and JSON-only output mode.
- * @returns Full structured telemetry report covering all 7 user flows.
+ * @returns Full structured telemetry report covering all 10 user flows.
  */
 export async function runHoverFlowSimulation({
     useNativeGpu = USE_NATIVE_GPU,
     jsonOnly = JSON_ONLY,
 }: HoverSimOptions = {}): Promise<HoverSimReport> {
     const chromePath = findChromeBinary();
-    const { jsPath, cssPath } = await buildHoverSimBundle();
-    const { server, baseUrl } = await startLocalServer(jsPath, cssPath);
+    const bundle = await buildHoverSimBundle();
     const userDataDir = fs.mkdtempSync(
         path.join(os.tmpdir(), 'mv-chrome-hover-sim-'),
     );
 
+    let server: Server | null = null;
     let chromeProc: ChildProcess | null = null;
     let cdp: CdpClient | null = null;
 
@@ -491,6 +497,9 @@ export async function runHoverFlowSimulation({
     const flows: HoverFlowReport[] = [];
 
     try {
+        const started = await startLocalServer(bundle.jsPath, bundle.cssPath);
+        server = started.server;
+        const { baseUrl } = started;
         const launched = await launchHeadlessChromeWebGL(
             chromePath,
             userDataDir,
@@ -1075,6 +1084,245 @@ export async function runHoverFlowSimulation({
             },
         );
 
+        // ── Flow 8: Close-button click then immediate re-hover (without resetCounters) ──
+        await runFlow(
+            'flow-8-close-button-then-immediate-rehover',
+            'Close (×) click while pointer is on card -> immediate re-hover pin without resetCounters() re-opens cleanly',
+            async () => {
+                if (!cdp) throw new Error('CDP disconnected');
+                await parkAndReset(true);
+
+                // Hover pin -> traverse onto card -> click Close (×)
+                await dispatchMouseMove(cdp, scene.chrisHaniPin);
+                const opened1 = await waitForCondition(
+                    () => getSimState(cdp!),
+                    (s) =>
+                        s.visible &&
+                        s.currentTitle === 'Chris Hani Cemetery Ext 19' &&
+                        s.buttons.close !== null,
+                    800,
+                );
+                assertCondition(
+                    opened1.matched,
+                    'Pin popup did not open initially for Flow 8',
+                );
+
+                const closeBtn = opened1.value.buttons.close!;
+                await moveMouseSmooth(
+                    cdp,
+                    scene.chrisHaniPin,
+                    closeBtn,
+                    240,
+                    12,
+                );
+                const onCard = await getSimState(cdp);
+                assertCondition(
+                    onCard.visible && onCard.isPointerOverPopup,
+                    `Pointer did not register over card before clicking Close (state=${JSON.stringify(onCard)})`,
+                );
+
+                await clickAt(cdp, closeBtn);
+                const afterClose = await getSimState(cdp);
+                assertCondition(
+                    !afterClose.visible &&
+                        !afterClose.isPointerOverPopup &&
+                        afterClose.closeClicks === 1,
+                    `Popup did not clear visibility & isPointerOverPopup after Close click (state=${JSON.stringify(afterClose)})`,
+                );
+
+                // Immediately move back onto the pin WITHOUT calling resetCounters()
+                await moveMouseSmooth(
+                    cdp,
+                    closeBtn,
+                    scene.chrisHaniPin,
+                    120,
+                    6,
+                );
+                const reopened = await waitForCondition(
+                    () => getSimState(cdp!),
+                    (s) =>
+                        s.visible &&
+                        s.currentTitle === 'Chris Hani Cemetery Ext 19',
+                    800,
+                );
+                assertCondition(
+                    reopened.matched,
+                    `Popup failed to reopen on immediate re-hover after Close click (state=${JSON.stringify(reopened.value)})`,
+                );
+
+                return {
+                    closeClicks: reopened.value.closeClicks,
+                    reopenedTitle: reopened.value.currentTitle,
+                    reopenedVisible: reopened.value.visible,
+                    isPointerOverPopupAfterClose: afterClose.isPointerOverPopup,
+                    reopenElapsedMs: reopened.elapsedMs,
+                };
+            },
+        );
+
+        // ── Flow 9: Dwell 1500 ms motionless on pin (> 1200 ms stall) -> diagonal traverse -> click Copy ──
+        await runFlow(
+            'flow-9-dwell-1500ms-on-pin-then-traverse',
+            'Dwell 1500 ms motionless on pin (> 1200 ms stall timeout) -> diagonal traverse across lava floor -> click Copy',
+            async () => {
+                if (!cdp) throw new Error('CDP disconnected');
+                await parkAndReset(true);
+
+                await dispatchMouseMove(cdp, scene.chrisHaniPin);
+                const opened = await waitForCondition(
+                    () => getSimState(cdp!),
+                    (s) =>
+                        s.visible &&
+                        s.currentTitle === 'Chris Hani Cemetery Ext 19' &&
+                        s.buttons.copy !== null,
+                    800,
+                );
+                assertCondition(
+                    opened.matched,
+                    'Pin popup did not open for Flow 9',
+                );
+                assertCondition(
+                    opened.value.corridorArmed,
+                    `Expected corridor to start armed while on pin (state=${JSON.stringify(opened.value)})`,
+                );
+
+                // Rest motionless on pin for 1500 ms (> CORRIDOR_STALL_TIMEOUT_MS = 1200 ms)
+                await sleep(1500);
+                const afterDwell = await getSimState(cdp);
+                assertCondition(
+                    afterDwell.visible &&
+                        afterDwell.currentTitle ===
+                            'Chris Hani Cemetery Ext 19' &&
+                        afterDwell.corridorArmed &&
+                        afterDwell.hijackCount === 0,
+                    `Corridor stalled or popup closed while resting 1500 ms on pin (state=${JSON.stringify(afterDwell)})`,
+                );
+
+                // Diagonal traverse across hatched lava-floor polygons + red pipeline to Copy
+                const copyBtn = afterDwell.buttons.copy!;
+                const tStart = performance.now();
+                await moveMouseSmooth(
+                    cdp,
+                    scene.chrisHaniPin,
+                    copyBtn,
+                    320,
+                    18,
+                );
+                const traverseMs = Math.round(performance.now() - tStart);
+
+                const beforeClick = await getSimState(cdp);
+                assertCondition(
+                    beforeClick.visible &&
+                        beforeClick.currentTitle ===
+                            'Chris Hani Cemetery Ext 19' &&
+                        beforeClick.hijackCount === 0,
+                    `Popup hijacked or closed during post-dwell traverse (state=${JSON.stringify(beforeClick)})`,
+                );
+
+                await clickAt(cdp, copyBtn);
+                const afterClick = await getSimState(cdp);
+                assertCondition(
+                    afterClick.copyClicks === 1 && afterClick.hijackCount === 0,
+                    `Expected copyClicks === 1 & hijackCount === 0, got copyClicks=${afterClick.copyClicks}, hijackCount=${afterClick.hijackCount}`,
+                );
+
+                return {
+                    pinDwellMs: 1500,
+                    traverseMs,
+                    copyClicks: afterClick.copyClicks,
+                    hijackCount: afterClick.hijackCount,
+                };
+            },
+        );
+
+        // ── Flow 10: Unpin while on card -> dwell 600 ms -> leave card -> grace & close ──
+        await runFlow(
+            'flow-10-unpin-on-card-then-leave-grace',
+            'Pin -> Unpin while still on card -> dwell 600 ms (stays open) -> leave card -> grace at 150 ms -> closes by 450 ms',
+            async () => {
+                if (!cdp) throw new Error('CDP disconnected');
+                await parkAndReset(true);
+
+                await dispatchMouseMove(cdp, scene.chrisHaniPin);
+                const opened = await waitForCondition(
+                    () => getSimState(cdp!),
+                    (s) =>
+                        s.visible &&
+                        s.currentTitle === 'Chris Hani Cemetery Ext 19' &&
+                        s.buttons.pin !== null,
+                    800,
+                );
+                assertCondition(
+                    opened.matched,
+                    'Pin popup did not open for Flow 10',
+                );
+
+                const pinBtn = opened.value.buttons.pin!;
+                await moveMouseSmooth(cdp, scene.chrisHaniPin, pinBtn, 240, 12);
+
+                // Click Pin, then click Unpin while cursor remains on the card
+                await clickAt(cdp, pinBtn);
+                const afterPin = await getSimState(cdp);
+                assertCondition(
+                    afterPin.visible &&
+                        afterPin.pinned &&
+                        afterPin.isPointerOverPopup,
+                    `Expected pinned card with pointer on card (state=${JSON.stringify(afterPin)})`,
+                );
+
+                await clickAt(cdp, pinBtn);
+                const afterUnpin = await getSimState(cdp);
+                assertCondition(
+                    afterUnpin.visible &&
+                        !afterUnpin.pinned &&
+                        afterUnpin.isPointerOverPopup,
+                    `Expected unpinned card still open with pointer on card (state=${JSON.stringify(afterUnpin)})`,
+                );
+
+                // Dwell 600 ms on card after unpinning: must remain open!
+                await sleep(600);
+                const afterOnCardDwell = await getSimState(cdp);
+                assertCondition(
+                    afterOnCardDwell.visible &&
+                        !afterOnCardDwell.pinned &&
+                        afterOnCardDwell.isPointerOverPopup,
+                    `Unpinned card closed while cursor dwelled 600 ms on card (state=${JSON.stringify(afterOnCardDwell)})`,
+                );
+
+                // Navigate fully out of card into empty east space
+                const leaveStart = performance.now();
+                await moveMouseSmooth(cdp, pinBtn, scene.emptyFarEast, 40, 4);
+
+                await sleep(150);
+                const midGrace = await getSimState(cdp);
+                assertCondition(
+                    midGrace.visible,
+                    'Unpinned card closed prematurely during 150 ms leave grace',
+                );
+
+                const dismissed = await waitForCondition(
+                    () => getSimState(cdp!),
+                    (s) => !s.visible,
+                    450,
+                    20,
+                );
+                const totalLeaveDismissMs = Math.round(
+                    performance.now() - leaveStart,
+                );
+                assertCondition(
+                    dismissed.matched,
+                    `Unpinned card failed to close after leave grace expired (elapsed=${totalLeaveDismissMs} ms)`,
+                );
+
+                return {
+                    pinToggles: afterOnCardDwell.pinToggles,
+                    stayedOpenDuring600MsDwell: afterOnCardDwell.visible,
+                    visibleAt150MsGrace: midGrace.visible,
+                    dismissedAfterLeaveMs: totalLeaveDismissMs,
+                };
+            },
+        );
+
         const runtimeErrors = await cdp.evaluate<string[]>(
             'window.__mvHoverSim.getErrors()',
         );
@@ -1138,16 +1386,18 @@ export async function runHoverFlowSimulation({
                 setTimeout(resolve, 1000);
             });
         }
-        server.close();
-        try {
-            fs.rmSync(userDataDir, {
-                recursive: true,
-                force: true,
-                maxRetries: 5,
-                retryDelay: 100,
-            });
-        } catch {
-            // ignore
+        server?.close();
+        for (const tempDir of [userDataDir, bundle.outDir]) {
+            try {
+                fs.rmSync(tempDir, {
+                    recursive: true,
+                    force: true,
+                    maxRetries: 5,
+                    retryDelay: 100,
+                });
+            } catch {
+                // ignore
+            }
         }
     }
 }

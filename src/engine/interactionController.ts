@@ -227,8 +227,8 @@ export interface InteractionControllerOptions {
     onDoubleClick?: (target: HitTarget, meta: InteractionEventMeta) => void;
     /** Invoked on map canvas right-click / contextmenu with the highest-priority {@link HitTarget}. */
     onContextMenu?: (target: HitTarget, meta: InteractionEventMeta) => void;
-    /** Invoked immediately when the pointer leaves the map canvas container. */
-    onCanvasLeave?: () => void;
+    /** Invoked immediately when the pointer leaves the map canvas container, with optional viewport leave coordinates. */
+    onCanvasLeave?: (leavePoint?: GeoPoint2D | null) => void;
     /** Invoked when the `/` shortcut requests focusing the search input. */
     onSearchFocus?: () => void;
     /** Invoked when the `l` / `L` shortcut toggles the map legend. */
@@ -780,11 +780,30 @@ export class InteractionController {
         this.options.onContextMenu?.(target, meta);
     };
 
-    private readonly handleCanvasLeave = (): void => {
+    private readonly handleCanvasLeave = (rawEvent?: unknown): void => {
         if (this.disposed) return;
         this.cancelPendingHoverRaf();
         this.hoverRequestSeq++;
         this.hideClusterHoverTooltip();
+
+        let leavePoint: GeoPoint2D | null = null;
+        if (this.isMouseEventLike(rawEvent)) {
+            if (
+                Number.isFinite(rawEvent.clientX) &&
+                Number.isFinite(rawEvent.clientY)
+            ) {
+                leavePoint = { x: rawEvent.clientX, y: rawEvent.clientY };
+            }
+        } else if (rawEvent && typeof rawEvent === 'object') {
+            const orig = (rawEvent as MapPointerEventLike).originalEvent;
+            if (
+                this.isMouseEventLike(orig) &&
+                Number.isFinite(orig.clientX) &&
+                Number.isFinite(orig.clientY)
+            ) {
+                leavePoint = { x: orig.clientX, y: orig.clientY };
+            }
+        }
 
         const prev = this.currentHover;
         const next: HitTarget = {
@@ -797,7 +816,7 @@ export class InteractionController {
         if (!areHitTargetsEqual(prev, next)) {
             this.options.onHoverChange?.(next, prev);
         }
-        this.options.onCanvasLeave?.();
+        this.options.onCanvasLeave?.(leavePoint);
     };
 
     private readonly handleMapMoveStart = (): void => {

@@ -383,9 +383,9 @@ export function parseCameraFormat(raw: unknown): CameraFormat {
 /**
  * Automatically extract a {@link CameraFovSpec} from note YAML frontmatter or GeoJSON
  * `Feature.properties`, recognizing both standard keys (`fov_bearing_deg`, `fov_angle_deg`,
- * `fov_range_km`, `camera_format`, `focal_length_mm`) and existing studio fieldwork properties
- * (`bearing_to_secunda_deg`, `dist_to_secunda_km`, `recommended_4x5_lens_mm`,
- * `primary_lens_4x5_fov_deg`).
+ * `fov_range_km`, `camera_format`, `focal_length_mm`) and studio fieldwork properties
+ * (`bearing_to_secunda_deg`, `dist_to_secunda_km`, `dist_to_b2_km`, `range_km`, `dist_km`,
+ * `recommended_4x5_lens_mm`, `primary_lens_4x5_fov_deg`).
  * @param props Property dictionary from GeoJSON `feature.properties` or Obsidian frontmatter.
  * @returns Resolved {@link CameraFovSpec}, or `null` when no bearing property is present.
  */

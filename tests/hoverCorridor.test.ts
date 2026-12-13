@@ -354,4 +354,84 @@ describe('hoverCorridor (pure safe-corridor geometry & SafeCorridorTracker)', ()
             'inactive',
         );
     });
+
+    it('P0-2: supports armed vs. traversing corridor lifecycle without false stall while resting on anchor', () => {
+        const tracker = new SafeCorridorTracker({ stallTimeoutMs: 1200 });
+        const anchor: CorridorPoint = { x: 400, y: 400 };
+        const popup: CorridorRect = {
+            left: 260,
+            top: 140,
+            right: 540,
+            bottom: 300,
+        };
+
+        // Start in armed mode (pointer still resting on pin)
+        tracker.start(anchor, popup, 1000, true);
+        expect(tracker.isActive()).toBe(true);
+        expect(tracker.isArmed()).toBe(true);
+        expect(tracker.isTraversing()).toBe(false);
+
+        // Even after 2000 ms (> 1200 ms stallTimeoutMs), armed mode never triggers stall timeout
+        const stillArmed = tracker.evaluate({ x: 402, y: 398 }, popup, 3000);
+        expect(stillArmed.locked).toBe(true);
+        expect(stillArmed.reason).toBe('inside-anchor');
+
+        // Refreshing anchor updates exit coordinates and stays armed
+        tracker.refreshAnchor({ x: 406, y: 394 }, popup, 3500);
+        expect(tracker.isArmed()).toBe(true);
+        expect(tracker.getAnchor()).toEqual({ x: 406, y: 394 });
+
+        // Leaving target transitions armed -> traversing with fresh clock at t=4000
+        tracker.beginTraversal(4000);
+        expect(tracker.isArmed()).toBe(false);
+        expect(tracker.isTraversing()).toBe(true);
+
+        // Inside corridor at t=4500 (500 ms after departure) stays locked
+        const traversing = tracker.evaluate({ x: 415, y: 350 }, popup, 4500);
+        expect(traversing.locked).toBe(true);
+        expect(traversing.reason).toBe('inside-corridor');
+
+        // Motionless mid-corridor until t=5701 (1201 ms after last progress) stalls cleanly
+        const stalled = tracker.evaluate({ x: 415, y: 350 }, popup, 5701);
+        expect(stalled.locked).toBe(false);
+        expect(stalled.reason).toBe('stalled');
+    });
+
+    it('P2-5: distinguishes inside-popup vs inside-popup-buffer and guards non-finite hull vertices', () => {
+        const tracker = new SafeCorridorTracker({ bufferPx: 16 });
+        const anchor: CorridorPoint = { x: 400, y: 400 };
+        const popup: CorridorRect = {
+            left: 260,
+            top: 140,
+            right: 540,
+            bottom: 300,
+        };
+        tracker.start(anchor, popup, 1000);
+
+        // 8 px outside bottom edge of popup -> inside 16 px buffer, NOT inside unpadded popup
+        const inBuffer = tracker.evaluate({ x: 400, y: 308 }, popup, 1100);
+        expect(inBuffer.locked).toBe(true);
+        expect(inBuffer.reason).toBe('inside-popup-buffer');
+        expect(inBuffer.distanceToPopupPx).toBeCloseTo(8, 5);
+
+        // Inside unpadded popup -> inside-popup with distance 0
+        const inPopup = tracker.evaluate({ x: 400, y: 220 }, popup, 1200);
+        expect(inPopup.locked).toBe(true);
+        expect(inPopup.reason).toBe('inside-popup');
+        expect(inPopup.distanceToPopupPx).toBe(0);
+
+        // Non-finite vertices in hull are rejected safely
+        expect(
+            isPointInConvexPolygon({ x: 10, y: 10 }, [
+                { x: 0, y: 0 },
+                { x: Number.NaN, y: 0 },
+                { x: 20, y: 20 },
+            ]),
+        ).toBe(false);
+        expect(
+            isPointInConvexPolygon({ x: 10, y: 10 }, [
+                { x: Number.POSITIVE_INFINITY, y: 10 },
+            ]),
+        ).toBe(false);
+    });
 });

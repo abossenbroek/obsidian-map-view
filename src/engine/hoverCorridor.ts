@@ -63,6 +63,7 @@ export type CorridorEvaluationReason =
     | 'invalid-geometry'
     | 'stalled'
     | 'inside-popup'
+    | 'inside-popup-buffer'
     | 'inside-anchor'
     | 'inside-corridor'
     | 'retreated'
@@ -294,6 +295,9 @@ export function isPointInConvexPolygon(
     hull: readonly CorridorPoint[],
 ): boolean {
     if (!isFinitePoint(point) || hull.length === 0) return false;
+    for (let i = 0; i < hull.length; i++) {
+        if (!isFinitePoint(hull[i])) return false;
+    }
     if (hull.length === 1) {
         const dx = point.x - hull[0].x;
         const dy = point.y - hull[0].y;
@@ -417,6 +421,7 @@ export class SafeCorridorTracker {
     private readonly stallTimeoutMs: number;
 
     private active = false;
+    private armed = false;
     private anchor: CorridorPoint | null = null;
     private minDistSqToPopup = Number.POSITIVE_INFINITY;
     private lastProgressAtMs = 0;
@@ -459,17 +464,20 @@ export class SafeCorridorTracker {
      * @param anchor Pointer or projected pin coordinates in viewport CSS pixels.
      * @param popupRect Optional initial popup bounding rectangle to seed closest-approach distance.
      * @param nowMs Current monotonic or epoch timestamp in milliseconds (default `Date.now()`).
+     * @param armed When `true`, starts in armed mode (pointer still on the anchor target; stall ceiling paused until {@link beginTraversal}).
      */
     public start(
         anchor: CorridorPoint,
         popupRect?: CorridorRect | null,
         nowMs: number = Date.now(),
+        armed = false,
     ): void {
         if (!isFinitePoint(anchor)) {
             this.reset();
             return;
         }
         this.active = true;
+        this.armed = armed;
         this.anchor = { x: anchor.x, y: anchor.y };
         this.lastProgressAtMs = Number.isFinite(nowMs) ? nowMs : Date.now();
         this.minDistSqToPopup =
@@ -479,22 +487,102 @@ export class SafeCorridorTracker {
     }
 
     /**
+     * Refresh the corridor exit anchor and baseline distance while the pointer
+     * remains on the popup's own anchor target (armed mode), without starting
+     * the stall ceiling countdown.
+     *
+     * @param anchor Updated pointer coordinates on the anchor target in viewport CSS pixels.
+     * @param popupRect Optional current popup bounding rectangle.
+     * @param nowMs Current timestamp in milliseconds (default `Date.now()`).
+     */
+    public refreshAnchor(
+        anchor: CorridorPoint,
+        popupRect?: CorridorRect | null,
+        nowMs: number = Date.now(),
+    ): void {
+        if (!isFinitePoint(anchor)) return;
+        this.active = true;
+        this.armed = true;
+        this.anchor = { x: anchor.x, y: anchor.y };
+        this.lastProgressAtMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+        this.minDistSqToPopup =
+            popupRect && isFiniteRect(popupRect)
+                ? distanceSquaredToRect(this.anchor, popupRect)
+                : Number.POSITIVE_INFINITY;
+    }
+
+    /**
+     * Transition an armed corridor into active traversal once the pointer leaves
+     * the popup's own anchor target, starting the stall timeout clock from `nowMs`.
+     *
+     * @param nowMs Current timestamp in milliseconds (default `Date.now()`).
+     * @param anchorOverride Optional exit anchor coordinates recorded as the pointer leaves the target.
+     * @param popupRect Optional current popup bounding rectangle used to seed baseline distance.
+     */
+    public beginTraversal(
+        nowMs: number = Date.now(),
+        anchorOverride?: CorridorPoint | null,
+        popupRect?: CorridorRect | null,
+    ): void {
+        if (!this.active || !this.anchor) return;
+        this.armed = false;
+        this.lastProgressAtMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+        if (anchorOverride && isFinitePoint(anchorOverride)) {
+            this.anchor = { x: anchorOverride.x, y: anchorOverride.y };
+            if (popupRect && isFiniteRect(popupRect)) {
+                this.minDistSqToPopup = distanceSquaredToRect(
+                    this.anchor,
+                    popupRect,
+                );
+            }
+        } else if (
+            popupRect &&
+            isFiniteRect(popupRect) &&
+            !Number.isFinite(this.minDistSqToPopup)
+        ) {
+            this.minDistSqToPopup = distanceSquaredToRect(
+                this.anchor,
+                popupRect,
+            );
+        }
+    }
+
+    /**
      * Clear all active corridor tracking state.
      */
     public reset(): void {
         this.active = false;
+        this.armed = false;
         this.anchor = null;
         this.minDistSqToPopup = Number.POSITIVE_INFINITY;
         this.lastProgressAtMs = 0;
     }
 
     /**
-     * Return whether corridor tracking is currently active.
+     * Return whether corridor tracking is currently active (either armed or traversing).
      *
      * @returns `true` if {@link start} has been called and not subsequently {@link reset}.
      */
     public isActive(): boolean {
         return this.active && this.anchor !== null;
+    }
+
+    /**
+     * Return whether corridor tracking is currently armed on the anchor target (stall ceiling paused).
+     *
+     * @returns `true` when active and awaiting target departure via {@link beginTraversal}.
+     */
+    public isArmed(): boolean {
+        return this.active && this.anchor !== null && this.armed;
+    }
+
+    /**
+     * Return whether corridor tracking is actively traversing across the gap toward the popup.
+     *
+     * @returns `true` when active and in traversing mode.
+     */
+    public isTraversing(): boolean {
+        return this.active && this.anchor !== null && !this.armed;
     }
 
     /**
@@ -564,7 +652,10 @@ export class SafeCorridorTracker {
             };
         }
 
-        if (safeNow - this.lastProgressAtMs > this.stallTimeoutMs) {
+        if (
+            !this.armed &&
+            safeNow - this.lastProgressAtMs > this.stallTimeoutMs
+        ) {
             return {
                 locked: false,
                 reason: 'stalled',
@@ -609,6 +700,9 @@ export class SafeCorridorTracker {
         };
 
         if (insideAnchor) {
+            if (this.armed) {
+                this.lastProgressAtMs = safeNow;
+            }
             recordProgress();
             return {
                 locked: true,
@@ -623,7 +717,7 @@ export class SafeCorridorTracker {
             recordProgress();
             return {
                 locked: true,
-                reason: 'inside-popup',
+                reason: 'inside-popup-buffer',
                 progressed,
                 distanceToPopupPx: distPx,
             };

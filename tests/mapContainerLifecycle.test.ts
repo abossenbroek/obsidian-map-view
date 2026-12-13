@@ -1283,9 +1283,144 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
             anyC.scheduleHoverPopupClose();
             container.onClose();
             vi.advanceTimersByTime(2000);
-            expect(anyC.hoverCloseTimer).toBeNull();
-            expect(anyC.corridorStallTimer).toBeNull();
-            expect(anyC.areaHoverIntentTimer).toBeNull();
+            expect(anyC.hoverController.hasPendingTimers()).toBe(false);
+            expect(anyC.hoverController.isCorridorActive()).toBe(false);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('enforces P0-1 close-rehover, P1-3 movestart/zoomstart cleanup, P1-4 Escape focus restore, P2-1 cluster suppression & P2-3 mobile pin omission in MapContainer', async () => {
+        vi.useFakeTimers();
+        try {
+            const { container, harness } = await makeOpenMapContainer(
+                makeTestApp(),
+                {
+                    showNoteNamePopup: true,
+                    showNotePreview: false,
+                    showClusterPreview: true,
+                },
+            );
+            const anyC = container as any;
+            const popupDiv = container.display.popupDiv!;
+            const mapDiv = container.display.mapDiv!;
+            vi.spyOn(popupDiv, 'getBoundingClientRect').mockReturnValue({
+                left: 260,
+                top: 210,
+                right: 540,
+                bottom: 354,
+                width: 280,
+                height: 144,
+                x: 260,
+                y: 210,
+                toJSON: () => ({}),
+            } as DOMRect);
+
+            const file = makeFile('Vantages/SecundaPin.md');
+            const marker = new FileMarker(file, new GeoLatLng(-26.522, 29.15));
+            marker.id = 'marker-secunda-1';
+            container.display.layers.add(marker);
+            const pinCoord = new GeoLatLng(-26.522, 29.15);
+
+            // Desktop: onTogglePin IS passed to MarkerPopup
+            anyC.handleHoverChange(
+                { kind: 'marker', markerId: marker.id, coord: pinCoord },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 400, y: 360 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 400, clientY: 360 } as MouseEvent,
+                },
+            );
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            expect(typeof markerPopupMountSpy.lastProps?.onTogglePin).toBe(
+                'function',
+            );
+
+            // P2-1: Cluster hover preview is suppressed while popup has active corridor
+            const clusterPreviewSpy = vi.spyOn(
+                anyC.markersGpu,
+                'getClusterHoverPreview',
+            );
+            await expect(
+                anyC.resolveClusterHoverPreview(42, 5),
+            ).resolves.toBeNull();
+            expect(clusterPreviewSpy).not.toHaveBeenCalled();
+
+            // P0-1: Clicking Close (doClose) while pointer is over popup resets isPointerOverPopup so re-hover works immediately
+            popupDiv.dispatchEvent(new Event('mouseenter'));
+            expect(anyC.hoverController.isPointerOverPopup()).toBe(true);
+            const doClose = markerPopupMountSpy.lastProps
+                ?.doClose as () => void;
+            doClose();
+            expect(popupDiv.classList.contains('visible')).toBe(false);
+            expect(anyC.hoverController.isPointerOverPopup()).toBe(false);
+
+            anyC.handleHoverChange(
+                { kind: 'marker', markerId: marker.id, coord: pinCoord },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 400, y: 360 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 400, clientY: 360 } as MouseEvent,
+                },
+            );
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+
+            // P1-4: Pressing Escape inside popupDiv closes popup and restores focus to mapDiv
+            const focusSpy = vi.spyOn(mapDiv, 'focus');
+            popupDiv.dispatchEvent(
+                new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+            );
+            expect(popupDiv.classList.contains('visible')).toBe(false);
+            expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
+
+            // P1-3: movestart & zoomstart close unpinned hover popups immediately, but preserve pinned popups
+            anyC.handleHoverChange(
+                { kind: 'marker', markerId: marker.id, coord: pinCoord },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 400, y: 360 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 400, clientY: 360 } as MouseEvent,
+                },
+            );
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            harness.emit('movestart');
+            expect(popupDiv.classList.contains('visible')).toBe(false);
+
+            anyC.handleHoverChange(
+                { kind: 'marker', markerId: marker.id, coord: pinCoord },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 400, y: 360 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 400, clientY: 360 } as MouseEvent,
+                },
+            );
+            harness.emit('zoomstart');
+            expect(popupDiv.classList.contains('visible')).toBe(false);
+
+            // Pinned popup survives movestart
+            anyC.showMarkerPopup(marker, pinCoord, true);
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            harness.emit('movestart');
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+
+            // P2-3: Mobile omits onTogglePin so MarkerPopup hides the Pin button
+            const prevIsMobile = obsidian.Platform.isMobile;
+            obsidian.Platform.isMobile = true;
+            try {
+                markerPopupMountSpy.lastProps = null;
+                anyC.showMarkerPopup(marker, pinCoord, true);
+                expect(
+                    markerPopupMountSpy.lastProps?.onTogglePin,
+                ).toBeUndefined();
+            } finally {
+                obsidian.Platform.isMobile = prevIsMobile;
+            }
+
+            container.onClose();
         } finally {
             vi.useRealTimers();
         }
