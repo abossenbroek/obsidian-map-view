@@ -3,12 +3,19 @@ import { App, Menu, TFile, WorkspaceLeaf } from 'obsidian';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createMockMapLibreFactory, makeFile } from './testHelpers';
 
-const { registerToLocationUpdatesMock, mapLibreFactory } = vi.hoisted(() => ({
-    registerToLocationUpdatesMock: vi.fn(),
-    mapLibreFactory: {
-        current: null as ReturnType<typeof createMockMapLibreFactory> | null,
-    },
-}));
+const { registerToLocationUpdatesMock, mapLibreFactory, markerPopupMountSpy } =
+    vi.hoisted(() => ({
+        registerToLocationUpdatesMock: vi.fn(),
+        mapLibreFactory: {
+            current: null as ReturnType<
+                typeof createMockMapLibreFactory
+            > | null,
+        },
+        markerPopupMountSpy: {
+            lastProps: null as Record<string, unknown> | null,
+            setPinned: vi.fn(),
+        },
+    }));
 
 vi.mock('maplibre-gl', () => ({
     default: {
@@ -28,7 +35,12 @@ vi.mock('src/offlineTiles.svelte', () => ({
     openManagerDialog: vi.fn(),
     saveDownloadedTile: vi.fn(),
 }));
-vi.mock('src/components/MarkerPopup.svelte', () => ({ default: {} }));
+vi.mock('src/components/MarkerPopup.svelte', () => ({
+    default: (_anchor: unknown, props: Record<string, unknown>) => {
+        markerPopupMountSpy.lastProps = props;
+        return { setPinned: markerPopupMountSpy.setPinned };
+    },
+}));
 vi.mock('src/components/CartographicLegend.svelte', () => ({ default: {} }));
 vi.mock('src/components/PinDropSheet.svelte', () => ({ default: {} }));
 vi.mock('src/components/ViewControlsPanel.svelte', () => ({ default: {} }));
@@ -1048,6 +1060,234 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
             container.onClose();
         } finally {
             reqSpy.mockRestore();
+        }
+    });
+
+    it('enforces Safe-Corridor lava-floor immunity, on-card immunity, leave-card grace, and Pin/Menu auto-pin in MapContainer', async () => {
+        vi.useFakeTimers();
+        try {
+            const { container } = await makeOpenMapContainer(makeTestApp(), {
+                showNoteNamePopup: true,
+                showNotePreview: false,
+            });
+            const anyC = container as any;
+            const popupDiv = container.display.popupDiv!;
+            expect(popupDiv).toBeTruthy();
+
+            // Mock a positioned popup card directly above the pin at (400, 360)
+            vi.spyOn(popupDiv, 'getBoundingClientRect').mockReturnValue({
+                left: 260,
+                top: 210,
+                right: 540,
+                bottom: 354,
+                width: 280,
+                height: 144,
+                x: 260,
+                y: 210,
+                toJSON: () => ({}),
+            } as DOMRect);
+
+            const file = makeFile('Vantages/ChrisHani.md');
+            const marker = new FileMarker(file, new GeoLatLng(-26.522, 29.15));
+            marker.id = 'marker-chris-hani';
+            container.display.layers.add(marker);
+
+            const gjFile = makeFile('Secunda/plumes.geojson');
+            const polyFeature: GeoJSON.Feature<GeoJSON.Polygon> = {
+                type: 'Feature',
+                properties: { name: 'Plume Hatch A' },
+                geometry: {
+                    type: 'Polygon',
+                    coordinates: [
+                        [
+                            [29.12, -26.54],
+                            [29.17, -26.54],
+                            [29.17, -26.5],
+                            [29.12, -26.5],
+                            [29.12, -26.54],
+                        ],
+                    ],
+                },
+            };
+            const gjLayer = new GeoJsonLayer(gjFile);
+            gjLayer.geojson = {
+                type: 'FeatureCollection',
+                features: [polyFeature],
+            };
+            gjLayer.id = 'gj-plumes';
+            container.display.layers.add(gjLayer);
+
+            vi.spyOn(anyC.geojsonGpu, 'getFeatureByKey').mockImplementation(
+                (key: string) =>
+                    key === 'poly-1'
+                        ? {
+                              key: 'poly-1',
+                              layerId: 'gj-plumes',
+                              featureIndex: 0,
+                              feature: polyFeature,
+                          }
+                        : undefined,
+            );
+
+            const showSpy = vi.spyOn(anyC, 'showMarkerPopup');
+            const pinCoord = new GeoLatLng(-26.522, 29.15);
+
+            // 1. Hover point marker -> instant open
+            anyC.handleHoverChange(
+                { kind: 'marker', markerId: marker.id, coord: pinCoord },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 400, y: 360 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 400, clientY: 360 } as MouseEvent,
+                },
+            );
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            expect(container.display.popupLayer).toBe(marker);
+            expect(showSpy).toHaveBeenCalledTimes(1);
+
+            // 2. Move into Safe Corridor over underlying polygon -> lava-floor immunity locks point popup
+            anyC.handleHoverChange(
+                {
+                    kind: 'geojson-feature',
+                    featureKey: 'poly-1',
+                    layerId: 'mv-geo-polys-fill',
+                    coord: pinCoord,
+                },
+                { kind: 'marker', markerId: marker.id, coord: pinCoord },
+                {
+                    point: { x: 460, y: 356 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 460, clientY: 356 } as MouseEvent,
+                },
+            );
+            vi.advanceTimersByTime(350);
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            expect(container.display.popupLayer).toBe(marker);
+            expect(showSpy).toHaveBeenCalledTimes(1);
+
+            // 3. Enter popup card -> on-card immunity cancels all timers and survives 2000 ms + stray canvas hover
+            popupDiv.dispatchEvent(new Event('mouseenter'));
+            anyC.handleHoverChange(
+                {
+                    kind: 'geojson-feature',
+                    featureKey: 'poly-1',
+                    layerId: 'mv-geo-polys-fill',
+                    coord: pinCoord,
+                },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 460, y: 260 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 460, clientY: 260 } as MouseEvent,
+                },
+            );
+            vi.advanceTimersByTime(2000);
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            expect(container.display.popupLayer).toBe(marker);
+
+            // 4. Leave-card grace: wobble out for 150 ms -> still visible -> re-enter rescues -> wait 500 ms -> still visible
+            popupDiv.dispatchEvent(new Event('mouseleave'));
+            vi.advanceTimersByTime(150);
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            popupDiv.dispatchEvent(new Event('mouseenter'));
+            vi.advanceTimersByTime(500);
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+
+            // 5. Pin toggle and onOpenMenu auto-pin keep popup open even after leaving card for 1000 ms
+            markerPopupMountSpy.setPinned.mockClear();
+            const onTogglePin = markerPopupMountSpy.lastProps?.onTogglePin as
+                | (() => void)
+                | undefined;
+            const onOpenMenu = markerPopupMountSpy.lastProps?.onOpenMenu as
+                | ((ev: MouseEvent) => void)
+                | undefined;
+            expect(typeof onTogglePin).toBe('function');
+            expect(typeof onOpenMenu).toBe('function');
+            onTogglePin!();
+            expect(popupDiv.classList.contains('mv-popup-pinned')).toBe(true);
+            expect(markerPopupMountSpy.setPinned).toHaveBeenLastCalledWith(
+                true,
+            );
+            popupDiv.dispatchEvent(new Event('mouseleave'));
+            vi.advanceTimersByTime(1000);
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+
+            // Unpin via toggle while outside card schedules 380 ms close grace; onOpenMenu auto-pins and cancels close
+            onTogglePin!();
+            expect(popupDiv.classList.contains('mv-popup-pinned')).toBe(false);
+            vi.spyOn(anyC, 'openLayerContextMenu').mockImplementation(() => {});
+            onOpenMenu!({ clientX: 400, clientY: 250 } as MouseEvent);
+            expect(popupDiv.classList.contains('mv-popup-pinned')).toBe(true);
+            vi.advanceTimersByTime(600);
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+
+            // Unpin while outside card schedules 380 ms close grace and dismisses cleanly
+            anyC.setPopupPinned(false);
+            expect(popupDiv.classList.contains('mv-popup-pinned')).toBe(false);
+            vi.advanceTimersByTime(200);
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            vi.advanceTimersByTime(200);
+            expect(popupDiv.classList.contains('visible')).toBe(false);
+
+            // 6. Fast polygon sweep (< 110 ms) does NOT open polygon popup; 120 ms dwell DOES
+            anyC.handleHoverChange(
+                {
+                    kind: 'geojson-feature',
+                    featureKey: 'poly-1',
+                    layerId: 'mv-geo-polys-fill',
+                    coord: pinCoord,
+                },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 300, y: 300 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 300, clientY: 300 } as MouseEvent,
+                },
+            );
+            vi.advanceTimersByTime(70);
+            anyC.handleHoverChange(
+                { kind: 'none', coord: pinCoord },
+                {
+                    kind: 'geojson-feature',
+                    featureKey: 'poly-1',
+                    layerId: 'mv-geo-polys-fill',
+                    coord: pinCoord,
+                },
+            );
+            vi.advanceTimersByTime(200);
+            expect(popupDiv.classList.contains('visible')).toBe(false);
+
+            // Intentional dwell >= 110 ms opens polygon popup
+            anyC.handleHoverChange(
+                {
+                    kind: 'geojson-feature',
+                    featureKey: 'poly-1',
+                    layerId: 'mv-geo-polys-fill',
+                    coord: pinCoord,
+                },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 300, y: 300 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 300, clientY: 300 } as MouseEvent,
+                },
+            );
+            vi.advanceTimersByTime(120);
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            expect(container.display.popupLayer).toBeInstanceOf(
+                GeoJsonFeatureHandle,
+            );
+
+            // 7. onClose cleans up all pending timers cleanly without throwing
+            anyC.scheduleHoverPopupClose();
+            container.onClose();
+            vi.advanceTimersByTime(2000);
+            expect(anyC.hoverCloseTimer).toBeNull();
+            expect(anyC.corridorStallTimer).toBeNull();
+            expect(anyC.areaHoverIntentTimer).toBeNull();
+        } finally {
+            vi.useRealTimers();
         }
     });
 });

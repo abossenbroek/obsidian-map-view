@@ -38,6 +38,8 @@
         anchorElement,
         doClose,
         onScrubCoord,
+        isPinned = false,
+        onTogglePin,
     } = $props<{
         plugin: MapViewPlugin;
         app: App;
@@ -48,7 +50,27 @@
         anchorElement?: HTMLElement | null;
         doClose: () => void;
         onScrubCoord?: (coord: ElevationScrubCoord | null) => void;
+        isPinned?: boolean;
+        onTogglePin?: () => void;
     }>();
+
+    let pinnedState = $state(false);
+
+    $effect(() => {
+        pinnedState = Boolean(isPinned);
+    });
+
+    export function setPinned(nextPinned: boolean) {
+        pinnedState = nextPinned;
+    }
+
+    function handleTogglePin() {
+        if (onTogglePin) {
+            onTogglePin();
+        } else {
+            pinnedState = !pinnedState;
+        }
+    }
 
     type MetadataChip = { label: string; value: string };
 
@@ -467,6 +489,16 @@
                 onclick={openNote}
                 use:lucideIcon={'external-link'}
             ></div>
+            <button
+                type="button"
+                class="button clickable mv-popup-pin-btn"
+                class:is-pinned={pinnedState}
+                aria-pressed={pinnedState}
+                aria-label={pinnedState ? 'Unpin popup' : 'Pin popup'}
+                title={pinnedState ? 'Unpin popup' : 'Pin popup'}
+                onclick={handleTogglePin}
+                use:lucideIcon={pinnedState ? 'pin-off' : 'pin'}
+            ></button>
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
             <div
                 class="button clickable"
@@ -627,6 +659,10 @@
         justify-content: center;
         width: 24px;
         height: 24px;
+        padding: 0;
+        border: none;
+        background: transparent;
+        box-shadow: none;
         border-radius: var(--radius-s);
         color: var(--text-muted);
         transition:
@@ -641,5 +677,23 @@
     .button:hover {
         background: var(--background-modifier-hover);
         color: var(--text-normal);
+    }
+
+    .mv-popup-pin-btn.is-pinned {
+        background: color-mix(
+            in srgb,
+            var(--interactive-accent, #7c3aed) 16%,
+            transparent
+        );
+        color: var(--interactive-accent, #7c3aed);
+    }
+
+    .mv-popup-pin-btn.is-pinned:hover {
+        background: color-mix(
+            in srgb,
+            var(--interactive-accent, #7c3aed) 24%,
+            transparent
+        );
+        color: var(--interactive-accent, #7c3aed);
     }
 </style>

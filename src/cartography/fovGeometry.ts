@@ -448,6 +448,7 @@ export function extractFovSpecFromProperties(
         parseFirstNumber(props.dist_to_secunda_km) ??
         parseFirstNumber(props.dist_to_b2_km) ??
         parseFirstNumber(props.range_km) ??
+        parseFirstNumber(props.dist_km) ??
         12;
 
     let rangeRadiiKm: number[] | undefined;

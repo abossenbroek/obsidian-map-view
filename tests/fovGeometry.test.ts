@@ -178,5 +178,15 @@ describe('fovGeometry (4x5, 6x7, IQ3 100, 35mm optical & geodesic math)', () => 
         expect(generic?.bearingDeg).toBe(270);
         expect(generic?.cameraFormat).toBe('35mm');
         expect(generic?.fovAngleDeg).toBeCloseTo(3.44, 2);
+
+        // Vault Vantages/ + Shotlist/ dist_km fallback (should not clamp to 12 km default)
+        const distKmSpec = extractFovSpecFromProperties({
+            fov_bearing_deg: 112.5,
+            dist_km: 7.14,
+            camera_format: '4x5',
+            focal_length_mm: 150,
+        });
+        expect(distKmSpec).not.toBeNull();
+        expect(distKmSpec?.rangeKm).toBeCloseTo(7.14, 2);
     });
 });
