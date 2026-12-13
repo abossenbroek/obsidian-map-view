@@ -68,7 +68,10 @@ export const POINT_IN_CORRIDOR_SWITCH_MS = 150;
 
 const STALE_OVER_POPUP_TOLERANCE_PX = 4;
 const POINT_ANCHOR_REFRESH_RADIUS_PX = 24;
-const AREA_ANCHOR_REFRESH_STEP_PX = 28;
+// Caps single-frame jump inside an active area target: accommodates ordinary
+// 60 Hz mouse gliding (~40–60 px/frame) across large polygons while rejecting
+// single-frame fast exit flicks (~150+ px) before the next rAF hit-test runs.
+const AREA_ANCHOR_REFRESH_STEP_PX = 64;
 
 /** Interaction priority tier for hover popups (`point` pins take precedence over `area` polygons/lines). */
 export type HoverPopupPriority = 'point' | 'area';
@@ -178,6 +181,7 @@ export class HoverPopupController {
     private activePriority: HoverPopupPriority | null = null;
     private activeTargetKey: string | null = null;
     private originAnchor: CorridorPoint | null = null;
+    private lastActiveTargetSample: CorridorPoint | null = null;
 
     private lastHoverTarget: HitTarget = {
         kind: 'none',
@@ -321,6 +325,9 @@ export class HoverPopupController {
         this.originAnchor = isFiniteCorridorPoint(event.anchorPoint)
             ? { x: event.anchorPoint.x, y: event.anchorPoint.y }
             : null;
+        this.lastActiveTargetSample = isFiniteCorridorPoint(event.anchorPoint)
+            ? { x: event.anchorPoint.x, y: event.anchorPoint.y }
+            : null;
 
         if (!event.pinned && isFiniteCorridorPoint(event.anchorPoint)) {
             const rect = event.popupRect ?? this.host.getPopupRect();
@@ -365,6 +372,7 @@ export class HoverPopupController {
         this.activePriority = null;
         this.activeTargetKey = null;
         this.originAnchor = null;
+        this.lastActiveTargetSample = null;
     }
 
     /**
@@ -383,6 +391,7 @@ export class HoverPopupController {
             this.corridorTracker.reset();
             this.leaveGraceExpiresAtMs = null;
             this.originAnchor = null;
+            this.lastActiveTargetSample = null;
         } else if (
             !this.pointerOverPopup &&
             this.host.isPopupVisible() &&
@@ -407,6 +416,7 @@ export class HoverPopupController {
         this.clearAreaHoverIntentTimer();
         this.clearPointSwitchTimer();
         this.corridorTracker.reset();
+        this.lastActiveTargetSample = null;
     }
 
     /**
@@ -415,6 +425,7 @@ export class HoverPopupController {
     public handlePopupMouseLeave(): void {
         this.pointerOverPopup = false;
         this.corridorTracker.reset();
+        this.lastActiveTargetSample = null;
         this.clearCorridorStallTimer();
         if (
             !this.pinned &&
@@ -486,6 +497,7 @@ export class HoverPopupController {
                 if (!this.originAnchor) {
                     this.originAnchor = { x: pointer.x, y: pointer.y };
                 }
+                this.lastActiveTargetSample = { x: pointer.x, y: pointer.y };
                 this.corridorTracker.refreshAnchor(
                     pointer,
                     this.host.getPopupRect(),
@@ -504,6 +516,7 @@ export class HoverPopupController {
         }
 
         // Leaving the active target transitions an armed corridor into active traversal
+        this.lastActiveTargetSample = null;
         if (
             popupVisible &&
             this.corridorTracker.isActive() &&
@@ -665,7 +678,10 @@ export class HoverPopupController {
             this.activeTargetKey !== null &&
             this.lastHoverKey === this.activeTargetKey
         ) {
-            if (this.isWithinAnchorRefreshNeighborhood(pointer)) {
+            const withinNeighborhood =
+                this.isWithinAnchorRefreshNeighborhood(pointer);
+            this.lastActiveTargetSample = { x: pointer.x, y: pointer.y };
+            if (withinNeighborhood) {
                 this.corridorTracker.refreshAnchor(
                     pointer,
                     this.host.getPopupRect(),
@@ -767,6 +783,7 @@ export class HoverPopupController {
         this.corridorTracker.reset();
         this.leaveGraceExpiresAtMs = null;
         this.originAnchor = null;
+        this.lastActiveTargetSample = null;
 
         if (
             !this.pinned &&
@@ -808,6 +825,7 @@ export class HoverPopupController {
         this.clearAreaHoverIntentTimer();
         this.clearPointSwitchTimer();
         this.corridorTracker.reset();
+        this.lastActiveTargetSample = null;
     }
 
     /**
@@ -821,6 +839,7 @@ export class HoverPopupController {
         this.activePriority = null;
         this.activeTargetKey = null;
         this.originAnchor = null;
+        this.lastActiveTargetSample = null;
         this.lastHoverKey = null;
         this.lastHoverMeta = undefined;
         this.lastHoverTarget = { kind: 'none', coord: geoLatLng(0, 0) };
@@ -843,10 +862,14 @@ export class HoverPopupController {
                 POINT_ANCHOR_REFRESH_RADIUS_PX * POINT_ANCHOR_REFRESH_RADIUS_PX
             );
         }
-        // For area popups, cap per-frame step against the current anchor so smooth
-        // gliding inside a polygon refreshes normally while a single-frame fast flick
-        // exits the neighborhood instead of dragging the anchor outside the polygon.
-        const ref = this.corridorTracker.getAnchor() ?? this.originAnchor;
+        // For area popups, compare each pointer move against the previous pointer
+        // sample on the active target so ordinary gliding across a large polygon
+        // refreshes the exit anchor while a single-frame fast flick skips refresh
+        // and lets the next rAF hit-test evaluate from the pre-flick anchor.
+        const ref =
+            this.lastActiveTargetSample ??
+            this.corridorTracker.getAnchor() ??
+            this.originAnchor;
         if (!ref) return true;
         const dx = pointer.x - ref.x;
         const dy = pointer.y - ref.y;
@@ -1103,6 +1126,10 @@ export class HoverPopupController {
                           this.lastHoverMeta,
                       );
                 if (isFiniteCorridorPoint(anchor)) {
+                    this.lastActiveTargetSample = {
+                        x: anchor.x,
+                        y: anchor.y,
+                    };
                     this.corridorTracker.refreshAnchor(
                         anchor,
                         this.host.getPopupRect(),

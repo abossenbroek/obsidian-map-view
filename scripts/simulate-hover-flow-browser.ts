@@ -9,7 +9,7 @@
  * pipeline beneath the traverse corridor, `"Chris Hani Cemetery Ext 19"`
  * GeoJSON Point pin, nearby pin, and open empty map space) with real Popper.js
  * v2 popups and the shared {@link HoverPopupController}, and drives real CDP
- * mouse events through all 11 end-to-end user flows:
+ * mouse events through all 12 end-to-end user flows:
  *
  * 1. Normal diagonal traverse across lava-floor polygons + pipeline (320 ms, 18 steps) -> click `Copy` (`copyClicks === 1`).
  * 2. Slow trackpad traverse across lava-floor polygons + pipeline (580 ms, 30 steps) -> click `Copy` (`copyClicks === 2`).
@@ -22,6 +22,7 @@
  * 9. Dwell 1500 ms motionless on pin (> 1200 ms stall timeout) -> diagonal traverse across lava floor -> click `Copy` (`copyClicks === 1`, `hijackCount === 0`).
  * 10. Unpin while on card -> dwell 600 ms on card (stays open) -> leave card -> stays visible at 150 ms grace -> cleanly closes after 450 ms.
  * 11. Contract (c) leave-card wobble onto neighboring pin (~85 ms < 150 ms dwell) -> re-enter card -> preserves original pin popup (`pointOpenCount === 1`).
+ * 12. Contract (c) leave-card wobble onto adjacent hatched polygon (~320 ms > 280 ms steal dwell, < 380 ms leave grace) -> re-enter card preserves original pin popup -> staying past 380 ms switches cleanly to polygon popup.
  *
  * Usage:
  *   npx oxnode scripts/simulate-hover-flow-browser.ts
@@ -1399,6 +1400,95 @@ export async function runHoverFlowSimulation({
                     wobbleDurationMs: 85,
                     preservedTitle: afterRescue.currentTitle,
                     pointOpenCount: afterRescue.pointOpenCount,
+                };
+            },
+        );
+
+        // ── Flow 12: Contract (c) leave-card wobble onto hatched polygon (~320 ms > 280 ms steal dwell, < 380 ms leave grace) ──
+        await runFlow(
+            'flow-12-leave-card-wobble-onto-polygon',
+            'Contract (c): leave card onto hatched polygon for ~320 ms (> 280 ms steal dwell, < 380 ms grace) -> re-enter rescues pin -> staying past grace switches to polygon',
+            async () => {
+                if (!cdp) throw new Error('CDP disconnected');
+                await parkAndReset(true);
+
+                await dispatchMouseMove(cdp, scene.chrisHaniPin);
+                const opened = await waitForCondition(
+                    () => getSimState(cdp!),
+                    (s) =>
+                        s.visible &&
+                        s.currentTitle === 'Chris Hani Cemetery Ext 19' &&
+                        s.buttons.copy !== null,
+                    800,
+                );
+                assertCondition(
+                    opened.matched,
+                    'Primary pin popup did not open for Flow 12',
+                );
+
+                const copyBtn = opened.value.buttons.copy!;
+                await moveMouseSmooth(
+                    cdp,
+                    scene.chrisHaniPin,
+                    copyBtn,
+                    220,
+                    12,
+                );
+                const onCard = await getSimState(cdp);
+                assertCondition(
+                    onCard.visible && onCard.isPointerOverPopup,
+                    `Pointer did not enter card in Flow 12 (state=${JSON.stringify(onCard)})`,
+                );
+
+                // Wobble off card onto adjacent hatched polygon (polyWest) for 320 ms:
+                // strictly > AREA_STEAL_DWELL_MS (280 ms) and < HOVER_POPUP_CLOSE_DELAY_MS (380 ms)
+                await dispatchMouseMove(cdp, scene.polyWest);
+                await sleep(320);
+                const midWobble = await getSimState(cdp);
+                assertCondition(
+                    midWobble.visible &&
+                        midWobble.currentTitle ===
+                            'Chris Hani Cemetery Ext 19' &&
+                        midWobble.polygonHoverHits >= 1 &&
+                        midWobble.polygonOpenCount === 0,
+                    `Hatched polygon stole card before 380 ms leave grace elapsed (state=${JSON.stringify(midWobble)})`,
+                );
+
+                // Re-enter card to rescue the original pin popup and cancel the pending polygon dwell
+                await dispatchMouseMove(cdp, copyBtn);
+                await sleep(250);
+                const afterRescue = await getSimState(cdp);
+                assertCondition(
+                    afterRescue.visible &&
+                        afterRescue.isPointerOverPopup &&
+                        afterRescue.currentTitle ===
+                            'Chris Hani Cemetery Ext 19' &&
+                        afterRescue.polygonOpenCount === 0,
+                    `Re-entering card after 320 ms polygon wobble failed to preserve pin popup (state=${JSON.stringify(afterRescue)})`,
+                );
+
+                // Now leave card onto polyWest and stay past the 380 ms leave grace -> polygon opens cleanly
+                await dispatchMouseMove(cdp, scene.polyWest);
+                const switched = await waitForCondition(
+                    () => getSimState(cdp!),
+                    (s) =>
+                        s.visible &&
+                        s.currentPriority === 'area' &&
+                        s.polygonOpenCount >= 1,
+                    750,
+                    20,
+                );
+                assertCondition(
+                    switched.matched,
+                    `Staying on hatched polygon past 380 ms leave grace did not open polygon popup (state=${JSON.stringify(switched.value)})`,
+                );
+
+                return {
+                    wobbleDurationMs: 320,
+                    rescuedPinTitle: afterRescue.currentTitle,
+                    polygonHoverHitsDuringWobble: midWobble.polygonHoverHits,
+                    switchedToPolygonTitle: switched.value.currentTitle,
+                    switchedElapsedMs: switched.elapsedMs,
                 };
             },
         );

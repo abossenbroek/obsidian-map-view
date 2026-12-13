@@ -801,6 +801,25 @@ describe('InteractionController', () => {
         );
         expect(onCanvasLeave).toHaveBeenCalledTimes(2);
 
+        // Synthetic leave without pointer coordinates must NOT invent {x:0,y:0} or map-center meta
+        harness.containerEl.dispatchEvent(
+            new MouseEvent('pointermove', { clientX: 250, clientY: 200 }),
+        );
+        flushRaf();
+        onHoverChange.mockClear();
+        onCanvasLeave.mockClear();
+
+        harness.emitMapEvent('mouseout', {
+            originalEvent: new Event('mouseout'),
+        });
+        expect(onCanvasLeave).toHaveBeenCalledTimes(1);
+        expect(onCanvasLeave).toHaveBeenCalledWith(null);
+        expect(onHoverChange).toHaveBeenCalledTimes(1);
+        const [synthNext, synthPrev, synthMeta] = onHoverChange.mock.calls[0];
+        expect(synthNext.kind).toBe('none');
+        expect(synthPrev.kind).toBe('marker');
+        expect(synthMeta).toBeUndefined();
+
         ctrl.dispose();
     });
 });

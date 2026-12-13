@@ -812,7 +812,11 @@ export class InteractionController {
         } else if (rawEvent && typeof rawEvent === 'object') {
             const mapEv = rawEvent as MapPointerEventLike;
             originalEvent = mapEv.originalEvent;
-            if (mapEv.point) {
+            if (
+                mapEv.point &&
+                Number.isFinite(mapEv.point.x) &&
+                Number.isFinite(mapEv.point.y)
+            ) {
                 containerPoint = { x: mapEv.point.x, y: mapEv.point.y };
             }
             if (
@@ -853,9 +857,11 @@ export class InteractionController {
 
         if (!areHitTargetsEqual(prev, next)) {
             const meta: InteractionEventMeta | undefined =
-                containerPoint || originalEvent
+                containerPoint &&
+                Number.isFinite(containerPoint.x) &&
+                Number.isFinite(containerPoint.y)
                     ? {
-                          point: containerPoint ?? { x: 0, y: 0 },
+                          point: containerPoint,
                           coord,
                           ...(originalEvent ? { originalEvent } : {}),
                       }

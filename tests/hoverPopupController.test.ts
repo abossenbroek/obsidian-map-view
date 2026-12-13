@@ -173,6 +173,12 @@ const POLY_P: HitTarget = {
     layerId: 'mv-geo-polys-fill',
     coord: geoLatLng(-26.52, 29.15),
 };
+const POLY_Q: HitTarget = {
+    kind: 'geojson-feature',
+    featureKey: 'poly-q',
+    layerId: 'mv-geo-polys-fill',
+    coord: geoLatLng(-26.522, 29.155),
+};
 const NONE_TARGET: HitTarget = {
     kind: 'none',
     coord: geoLatLng(-26.55, 29.15),
@@ -288,12 +294,76 @@ describe('HoverPopupController (unified choreography state machine)', () => {
         expect(state.activeKey).toBe('geojson:poly-p');
         expect(controller.isCorridorArmed()).toBe(true);
 
-        // Fast 40 px downward step INSIDE Polygon P (> 28 px step threshold) with NO hover-change
+        // Fast 40 px downward step INSIDE Polygon P with NO hover-change
         controller.handlePointerMove({ x: 400, y: 420 });
         vi.advanceTimersByTime(1000);
         expect(state.visible).toBe(true);
         expect(state.activeKey).toBe('geojson:poly-p');
         expect(controller.isCorridorActive()).toBe(true);
+    });
+
+    it('P1-A: multi-step ~41 px gliding inside a large polygon refreshes the corridor anchor and recovers after a single large jump', () => {
+        // 1. Ordinary ~41 px steps from (400, 380) to (600, 400) inside POLY_P, then exit toward card
+        const { controller, state } = createHarness();
+
+        controller.handleHoverChange(POLY_P, NONE_TARGET, makeMeta(400, 380));
+        vi.advanceTimersByTime(AREA_OPEN_INTENT_MS + 10);
+        expect(state.visible).toBe(true);
+        expect(state.activeKey).toBe('geojson:poly-p');
+        expect(controller.isCorridorArmed()).toBe(true);
+
+        const glideSteps: readonly CorridorPoint[] = [
+            { x: 441, y: 384 },
+            { x: 482, y: 388 },
+            { x: 523, y: 392 },
+            { x: 564, y: 396 },
+            { x: 600, y: 400 },
+        ];
+        for (const pt of glideSteps) {
+            controller.handlePointerMove(pt);
+        }
+        expect(controller.isCorridorArmed()).toBe(true);
+
+        // Exit POLY_P heading toward popup card {260..540, 180..340}:
+        // (590, 388) is ~70 px from card (> 40 + 28 retreat ceiling from original anchor (400, 380))
+        // and strictly outside the old (400, 380) hull, so this ONLY stays locked if the anchor followed to (600, 400).
+        controller.handleHoverChange(NONE_TARGET, POLY_P, makeMeta(590, 388));
+        expect(controller.isCorridorActive()).toBe(true);
+        vi.advanceTimersByTime(1000);
+        expect(state.visible).toBe(true);
+        expect(state.activeKey).toBe('geojson:poly-p');
+        expect(controller.isCorridorActive()).toBe(true);
+
+        // Continue along the refreshed corridor (> 18 px from (600, 400), strictly inside hull)
+        controller.handlePointerMove({ x: 568, y: 368 });
+        expect(controller.isCorridorActive()).toBe(true);
+        expect(state.visible).toBe(true);
+
+        // 2. Single 90 px jump (> 64 px cap) inside POLY_P followed by ordinary steps still catches up via lastActiveTargetSample
+        const recovery = createHarness();
+        recovery.controller.handleHoverChange(
+            POLY_P,
+            NONE_TARGET,
+            makeMeta(400, 380),
+        );
+        vi.advanceTimersByTime(AREA_OPEN_INTENT_MS + 10);
+        expect(recovery.state.visible).toBe(true);
+
+        // One fast 90 px jump inside POLY_P skips refresh on that frame, then ordinary moves catch up
+        recovery.controller.handlePointerMove({ x: 490, y: 388 });
+        recovery.controller.handlePointerMove({ x: 525, y: 392 });
+        recovery.controller.handlePointerMove({ x: 565, y: 396 });
+        recovery.controller.handlePointerMove({ x: 600, y: 400 });
+        recovery.controller.handleHoverChange(
+            NONE_TARGET,
+            POLY_P,
+            makeMeta(588, 386),
+        );
+        expect(recovery.controller.isCorridorActive()).toBe(true);
+        vi.advanceTimersByTime(1000);
+        expect(recovery.state.visible).toBe(true);
+        expect(recovery.state.activeKey).toBe('geojson:poly-p');
+        expect(recovery.controller.isCorridorActive()).toBe(true);
     });
 
     it('P1-1: preserves pending areaHoverIntentTimer across soft grace close when still hovering target area', () => {
@@ -380,10 +450,11 @@ describe('HoverPopupController (unified choreography state machine)', () => {
         expect(state.visible).toBe(true);
         expect(state.activeKey).toBe('marker:pin-a');
 
-        // 2. Wobble off card onto Polygon P for 250 ms (< 380 ms leave grace) -> re-enter card rescues Pin A
+        // 2. Wobble off card onto Polygon P for 330 ms (> AREA_STEAL_DWELL_MS=280 ms, < 380 ms leave grace)
+        // -> ONLY holds Pin A because remainingLeaveGraceMs extends the polygon dwell to 380 ms
         controller.handlePopupMouseLeave();
         controller.handleHoverChange(POLY_P, NONE_TARGET, makeMeta(544, 260));
-        vi.advanceTimersByTime(250);
+        vi.advanceTimersByTime(330);
         expect(state.visible).toBe(true);
         expect(state.activeKey).toBe('marker:pin-a');
 
@@ -398,9 +469,41 @@ describe('HoverPopupController (unified choreography state machine)', () => {
         vi.advanceTimersByTime(POINT_IN_CORRIDOR_SWITCH_MS + 10);
         expect(state.visible).toBe(true);
         expect(state.activeKey).toBe('marker:pin-b');
+
+        // 4. Open popup belongs to a polygon (POLY_P, AREA_SWITCH_DWELL_MS=200 ms):
+        // leave card -> wobble onto POLY_Q for 300 ms (> 200 ms, < 380 ms) -> re-enter card rescues POLY_P
+        controller.handlePopupMouseLeave();
+        controller.handleHoverChange(POLY_P, NONE_TARGET, makeMeta(120, 500));
+        vi.advanceTimersByTime(HOVER_POPUP_CLOSE_DELAY_MS + 20);
+        expect(state.visible).toBe(true);
+        expect(state.activeKey).toBe('geojson:poly-p');
+        expect(state.activePriority).toBe('area');
+
+        controller.handlePopupMouseEnter();
+        controller.handlePopupMouseLeave();
+        controller.handleHoverChange(POLY_Q, POLY_P, makeMeta(544, 260));
+        vi.advanceTimersByTime(300);
+        expect(state.visible).toBe(true);
+        expect(state.activeKey).toBe('geojson:poly-p');
+
+        controller.handlePopupMouseEnter();
+        vi.advanceTimersByTime(500);
+        expect(state.visible).toBe(true);
+        expect(state.activeKey).toBe('geojson:poly-p');
+
+        // 5. Staying on POLY_Q past the 380 ms leave grace opens POLY_Q cleanly
+        controller.handlePopupMouseLeave();
+        controller.handleHoverChange(POLY_Q, POLY_P, makeMeta(544, 260));
+        vi.advanceTimersByTime(330);
+        expect(state.visible).toBe(true);
+        expect(state.activeKey).toBe('geojson:poly-p');
+        vi.advanceTimersByTime(60);
+        expect(state.visible).toBe(true);
+        expect(state.activeKey).toBe('geojson:poly-q');
+        expect(state.activePriority).toBe('area');
     });
 
-    it('P1-3: onCameraMoveStart closes unpinned hover popups and clears timers while preserving pinned and card-hovered popups', () => {
+    it('onCameraMoveStart closes unpinned hover popups and clears timers while preserving pinned and card-hovered popups', () => {
         const { controller, state } = createHarness();
 
         // 1. Unpinned hover popup with pointer outside card -> closes immediately on movestart
