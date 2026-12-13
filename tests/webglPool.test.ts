@@ -298,4 +298,64 @@ describe('WebGLContextPool', () => {
 
         pool.disposeAll();
     });
+
+    it('never evicts healthy active maps when touching a context-lost client at capacity', () => {
+        const pool = new WebGLContextPool({ maxActiveContexts: 2 });
+        let c1Lost = false;
+        const c1Base = makeMockClient('c1', false);
+        const c1: ReturnType<typeof makeMockClient> = {
+            ...c1Base,
+            mountWebGL() {
+                if (c1Lost) {
+                    // Mirrors MapEngine.mountWebGL() being a no-op while contextLost === true
+                    return;
+                }
+                c1Base.mountWebGL();
+            },
+            evictWebGL(captureSnapshot?: boolean) {
+                return c1Base.evictWebGL(captureSnapshot);
+            },
+            isWebGLActive() {
+                return !c1Lost && c1Base.isWebGLActive();
+            },
+            get mountCount() {
+                return c1Base.mountCount;
+            },
+            get evictCount() {
+                return c1Base.evictCount;
+            },
+        };
+        const c2 = makeMockClient('c2', true);
+        const c3 = makeMockClient('c3', true);
+
+        pool.acquire(c1);
+        pool.acquire(c2);
+        expect(pool.getActiveCount()).toBe(2);
+
+        // Browser loses c1's WebGL context; c3 fills the freed slot so pool is back at cap=2
+        c1Lost = true;
+        pool.notifyContextLost('c1');
+        pool.acquire(c3);
+        expect(pool.getActiveIds()).toEqual(['c2', 'c3']);
+        expect(c2.evictCount).toBe(0);
+        expect(c3.evictCount).toBe(0);
+
+        // Touching the context-lost client at cap must evict ZERO healthy active maps
+        const mountsBeforeTouch = c1.mountCount;
+        pool.touch('c1');
+        pool.touch('c1');
+        expect(c2.evictCount).toBe(0);
+        expect(c3.evictCount).toBe(0);
+        expect(c1.mountCount).toBe(mountsBeforeTouch);
+        expect(pool.getActiveIds()).toEqual(['c2', 'c3']);
+        expect(pool.isActive('c1')).toBe(false);
+
+        // Once the browser restores c1's context, c1 cleanly reclaims a slot
+        c1Lost = false;
+        pool.notifyContextRestored('c1');
+        expect(pool.isActive('c1')).toBe(true);
+        expect(pool.getActiveCount()).toBe(2);
+
+        pool.disposeAll();
+    });
 });

@@ -37,6 +37,13 @@ export const MAX_CLUSTER_SPRITES = 256;
 /** Default HiDPI pixel density multiplier for crisp Retina sprite rasterization. */
 export const DEFAULT_PIXEL_RATIO = 2;
 
+/**
+ * Maximum duration in milliseconds that `frameProtectedIds` remain shielded when a
+ * mounted map never reaches `'idle'` (e.g. continuous `setPaintProperty` animations
+ * such as animated flow arrows), guaranteeing bounded GPU sprite memory.
+ */
+export const FRAME_PROTECTION_MAX_MS = 1000;
+
 /** Canonical IDs for pre-baked GPU-tintable SDF pin silhouettes and line-flow chevron. */
 export const SDF_SPRITE_IDS = {
     PIN_CIRCLE: 'mv-sdf-pin-circle',
@@ -1032,16 +1039,20 @@ export function buildLabelSpriteId(
  *
  * To preserve bounded GPU residency with zero livelock:
  * 1. Every sprite requested or touched during {@link handleStyleImageMissing} is protected in
- *    `frameProtectedIds` until the map reaches `'idle'` (or the next macrotask when `map.once`
- *    is unavailable), spanning multi-tile viewport loads cleanly.
+ *    `frameProtectedIds` until whichever fires FIRST: the mounted map(s) reaching `'idle'`
+ *    (`map.once('idle', ...)`) OR a bounded popout-safe fallback timer
+ *    ({@link FRAME_PROTECTION_MAX_MS} = 1000 ms, or `0 ms` when `map.once` is unavailable).
+ *    The 1 s ceiling guarantees bounded GPU memory even during continuous
+ *    `setPaintProperty` animations (such as animated flow arrows) that prevent MapLibre
+ *    from ever firing `'idle'`.
  * 2. LRU and cluster-cap evictions never call `map.removeImage()` synchronously; they enqueue
  *    unprotected victims into `pendingGpuEvictions` and drain them asynchronously via
  *    {@link flushGpuEvictions} after MapLibre finishes its `_getImagesForIds()` pass.
  * 3. If a queued victim is re-requested or pinned before flush, it is rescued from
  *    `pendingGpuEvictions` without touching GPU residency.
  * 4. If every currently resident cluster sprite belongs to the active viewport burst, eviction
- *    waits gracefully until `'idle'` releases `frameProtectedIds` and a subsequent pan/zoom
- *    introduces new cluster IDs.
+ *    waits gracefully until `'idle'` or the 1 s ceiling releases `frameProtectedIds` and a
+ *    subsequent pan/zoom introduces new cluster IDs.
  */
 export class SpriteAtlas {
     private readonly maxSprites: number;
@@ -1652,39 +1663,89 @@ export class SpriteAtlas {
     }
 
     /**
-     * Schedule release of `frameProtectedIds` once MapLibre finishes loading all
-     * visible tiles for the current frame (`map.once('idle', ...)`), falling back
-     * to a macrotask timer when a map mock does not implement `once()`.
+     * Schedule release of `frameProtectedIds` by arming BOTH:
+     * 1. A one-shot `'idle'` listener (`map.once('idle', ...)`) on every mounted map
+     *    (including `map`) that implements `once()`, AND
+     * 2. A bounded popout-safe fallback timer ({@link FRAME_PROTECTION_MAX_MS} = 1000 ms
+     *    when `once()` is available, or `0 ms` when `once()` is absent).
+     *
+     * Whichever fires FIRST releases `frameProtectedIds`, drains `pendingGpuEvictions`,
+     * and cancels the other cleanly via {@link cancelFrameReleaseHooks}. The 1 s ceiling
+     * guarantees bounded GPU sprite memory even during continuous `setPaintProperty`
+     * animations (such as animated flow arrows) that prevent MapLibre from ever reaching
+     * `'idle'`.
      *
      * @param map Active MapLibre map instance.
      */
     private scheduleFrameProtectionRelease(map: SpriteMapLike): void {
-        if (typeof map.once === 'function') {
-            if (this.pendingIdleListeners.has(map)) {
-                return;
+        let hasIdleHook = false;
+        const targetMaps = new Set<SpriteMapLike>(this.mountedMaps);
+        targetMaps.add(map);
+
+        for (const targetMap of targetMaps) {
+            if (typeof targetMap.once !== 'function') {
+                continue;
+            }
+            hasIdleHook = true;
+            if (this.pendingIdleListeners.has(targetMap)) {
+                continue;
             }
             const onIdle = () => {
-                this.pendingIdleListeners.delete(map);
+                this.pendingIdleListeners.delete(targetMap);
                 if (this.pendingIdleListeners.size === 0) {
-                    this.flushPendingGpuEvictionsOnly();
-                    this.frameProtectedIds.clear();
+                    this.releaseFrameProtection();
                 }
             };
-            this.pendingIdleListeners.set(map, onIdle);
-            map.once('idle', onIdle);
-            return;
+            this.pendingIdleListeners.set(targetMap, onIdle);
+            targetMap.once('idle', onIdle);
         }
+
         if (this.frameReleaseTimer !== null) {
             return;
         }
         const win = this.doc?.defaultView ?? window;
         this.frameReleaseTimerWin = win;
-        this.frameReleaseTimer = win.setTimeout(() => {
+        this.frameReleaseTimer = win.setTimeout(
+            () => {
+                this.frameReleaseTimer = null;
+                this.frameReleaseTimerWin = null;
+                this.releaseFrameProtection();
+            },
+            hasIdleHook ? FRAME_PROTECTION_MAX_MS : 0,
+        );
+    }
+
+    /**
+     * Release the active frame-burst protection window: detach pending `'idle'`
+     * hooks and fallback timers, drain eligible `pendingGpuEvictions`, and clear
+     * `frameProtectedIds`.
+     */
+    private releaseFrameProtection(): void {
+        this.cancelFrameReleaseHooks();
+        this.flushPendingGpuEvictionsOnly();
+        this.frameProtectedIds.clear();
+    }
+
+    /**
+     * Cancel the frame-release fallback timer and detach all pending `'idle'`
+     * listeners without disturbing `gpuEvictionFlushTimer`.
+     */
+    private cancelFrameReleaseHooks(): void {
+        if (this.frameReleaseTimer !== null) {
+            (this.frameReleaseTimerWin ?? window).clearTimeout(
+                this.frameReleaseTimer,
+            );
             this.frameReleaseTimer = null;
             this.frameReleaseTimerWin = null;
-            this.flushPendingGpuEvictionsOnly();
-            this.frameProtectedIds.clear();
-        }, 0);
+        }
+        for (const [map, idleListener] of Array.from(
+            this.pendingIdleListeners.entries(),
+        )) {
+            if (typeof map.off === 'function') {
+                map.off('idle', idleListener);
+            }
+            this.pendingIdleListeners.delete(map);
+        }
     }
 
     /**
@@ -1765,21 +1826,7 @@ export class SpriteAtlas {
             this.gpuEvictionFlushTimer = null;
             this.gpuEvictionFlushTimerWin = null;
         }
-        if (this.frameReleaseTimer !== null) {
-            (this.frameReleaseTimerWin ?? window).clearTimeout(
-                this.frameReleaseTimer,
-            );
-            this.frameReleaseTimer = null;
-            this.frameReleaseTimerWin = null;
-        }
-        for (const [map, idleListener] of Array.from(
-            this.pendingIdleListeners.entries(),
-        )) {
-            if (typeof map.off === 'function') {
-                map.off('idle', idleListener);
-            }
-            this.pendingIdleListeners.delete(map);
-        }
+        this.cancelFrameReleaseHooks();
     }
 
     /**

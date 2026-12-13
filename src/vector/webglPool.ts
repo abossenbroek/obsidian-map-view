@@ -18,11 +18,13 @@
  *   embedded client, and only lastly a visible full-page map—snapshotting the canvas
  *   to a static `<img>` placeholder (`captureSnapshot: true`) before releasing WebGL.
  * - **WebGL Context Loss/Restore Slot Accounting**: {@link WebGLContextPool.notifyContextLost}
- *   frees the active pool slot without invoking `evictWebGL()` (avoiding GPU readback
- *   on a dead context) while keeping registration intact, and
- *   {@link WebGLContextPool.notifyContextRestored} reclaims an active slot (evicting
- *   LRU victims if full) without calling `mountWebGL()` because the canvas context
- *   was restored in place.
+ *   frees the active pool slot and marks the client context-lost without invoking
+ *   `evictWebGL()` (avoiding GPU readback on a dead context) while keeping registration
+ *   intact; {@link WebGLContextPool.touch} ignores context-lost clients so interactions
+ *   or viewport visibility callbacks never evict healthy active maps while the browser
+ *   owns restoring the lost context; and {@link WebGLContextPool.notifyContextRestored}
+ *   clears the context-lost flag and reclaims an active slot (evicting LRU victims if
+ *   full) without calling `mountWebGL()` because the canvas context was restored in place.
  * - **Failed-Mount Slot Guard**: if `client.mountWebGL()` fails to leave
  *   `client.isWebGLActive() === true`, `acquire()` and `touch()` immediately evict
  *   the failed ID from `activeOrder` so pool capacity is never stranded.
@@ -134,6 +136,7 @@ export class WebGLContextPool {
     private readonly maxActiveContexts: number;
     private readonly rootMargin: string;
     private readonly entries = new Map<string, PoolEntry>();
+    private readonly contextLostClients = new Set<string>();
     private readonly elementToId = new WeakMap<Element, string>();
     private activeOrder: string[] = [];
     private observersByWindow = new WeakMap<Window, IntersectionObserver>();
@@ -367,6 +370,8 @@ export class WebGLContextPool {
             this.activeOrder = this.activeOrder.filter(
                 (id) => id !== client.id,
             );
+        } else {
+            this.contextLostClients.delete(client.id);
         }
     }
 
@@ -374,9 +379,16 @@ export class WebGLContextPool {
      * Marks `clientId` as most-recently-used and transparently re-hydrates its
      * WebGL context if it had previously been evicted to a snapshot placeholder.
      *
+     * Returns immediately without evicting any healthy active map while `clientId`
+     * is marked context-lost (awaiting browser `webglcontextrestored`), because
+     * `mountWebGL()` is a no-op during context loss.
+     *
      * @param clientId Identifier of the interacted or newly visible client.
      */
     touch(clientId: string): void {
+        if (this.contextLostClients.has(clientId)) {
+            return;
+        }
         const entry = this.entries.get(clientId);
         if (!entry) {
             return;
@@ -427,6 +439,7 @@ export class WebGLContextPool {
      */
     notifyContextLost(clientId: string): void {
         if (!this.entries.has(clientId)) return;
+        this.contextLostClients.add(clientId);
         this.activeOrder = this.activeOrder.filter((id) => id !== clientId);
     }
 
@@ -434,14 +447,15 @@ export class WebGLContextPool {
      * Notifies the pool that the browser fired `webglcontextrestored` on `clientId`.
      *
      * @remarks
-     * Re-adds `clientId` as most-recently-used in `activeOrder` (evicting LRU victims
-     * via `pickEvictionCandidate` if the pool reached capacity while the context was
-     * lost) WITHOUT invoking `client.mountWebGL()`, because the browser restored the
-     * existing canvas WebGL context in place.
+     * Clears `clientId`'s context-lost marker and re-adds it as most-recently-used
+     * in `activeOrder` (evicting LRU victims via `pickEvictionCandidate` if the pool
+     * reached capacity while the context was lost) WITHOUT invoking `client.mountWebGL()`,
+     * because the browser restored the existing canvas WebGL context in place.
      *
      * @param clientId Identifier of the client whose WebGL context was restored.
      */
     notifyContextRestored(clientId: string): void {
+        this.contextLostClients.delete(clientId);
         if (!this.entries.has(clientId)) return;
         if (this.activeOrder.includes(clientId)) {
             this.promote(clientId);
@@ -471,6 +485,7 @@ export class WebGLContextPool {
             this.detachObservation(entry);
         }
         this.entries.delete(clientId);
+        this.contextLostClients.delete(clientId);
         this.activeOrder = this.activeOrder.filter((id) => id !== clientId);
     }
 
@@ -504,6 +519,7 @@ export class WebGLContextPool {
         this.observerRefCounts.clear();
         this.observersByWindow = new WeakMap<Window, IntersectionObserver>();
         this.entries.clear();
+        this.contextLostClients.clear();
         this.activeOrder = [];
     }
 

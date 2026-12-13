@@ -905,7 +905,6 @@ export class MapEngine implements WebGLPoolClient {
     private instanceContextLostHandler: ((ev: unknown) => void) | null = null;
     private instanceContextRestoredHandler: ((ev: unknown) => void) | null =
         null;
-    private pendingContextRestoreStyleLoadHandler: (() => void) | null = null;
     private contextLost = false;
     private lastMountFailureAt = 0;
     private destroyed = false;
@@ -2725,13 +2724,14 @@ export class MapEngine implements WebGLPoolClient {
      * built-in SDF sprites, and reattaches all registered `CustomLayerInterface`
      * overlays so their shaders and GPU buffers recompile against the fresh context.
      *
-     * **Style-load deferral invariant**: During `WEBGL_lose_context` restoration,
-     * MapLibre GL v5 internally invokes `setStyle(lostStyle, { diff: false })`
+     * **Single-pass style-load deferral invariant**: During `WEBGL_lose_context`
+     * restoration, MapLibre GL v5 internally invokes `setStyle(lostStyle, { diff: false })`
      * asynchronously before firing `webglcontextrestored`, leaving
      * `glMap.isStyleLoaded() === false` at callback time. When `isStyleLoaded()`
-     * returns `false`, custom-layer reattachment is deferred to
-     * `glMap.once('style.load', ...)` (guarded against teardown/replacement) so
-     * recovery never throws `Error: Style is not done loading.`.
+     * returns `false`, this handler simply sets `this.styleReady = false` and lets
+     * the existing `style.load` -> {@link handleStyleLoad} pass register base SDF
+     * sprites and re-add every custom layer exactly once (avoiding duplicate shader
+     * compilation and `Error: Style is not done loading.`).
      *
      * @param glMap Active MapLibre instance whose WebGL context was restored.
      */
@@ -2742,22 +2742,7 @@ export class MapEngine implements WebGLPoolClient {
         this.pool.notifyContextRestored(this.id);
 
         if (glMap.isStyleLoaded?.() === false) {
-            if (this.pendingContextRestoreStyleLoadHandler) {
-                glMap.off(
-                    'style.load',
-                    this.pendingContextRestoreStyleLoadHandler,
-                );
-                this.pendingContextRestoreStyleLoadHandler = null;
-            }
-            const onStyleLoadAfterRestore = () => {
-                this.pendingContextRestoreStyleLoadHandler = null;
-                if (this.glMap !== glMap || this.destroyed) return;
-                this.spriteAtlas.registerBaseSdfSprites(glMap);
-                this.reattachCustomLayersAfterContextRestore(glMap);
-            };
-            this.pendingContextRestoreStyleLoadHandler =
-                onStyleLoadAfterRestore;
-            glMap.once('style.load', onStyleLoadAfterRestore);
+            this.styleReady = false;
             return;
         }
 
@@ -2881,13 +2866,10 @@ export class MapEngine implements WebGLPoolClient {
         const errorHandler = this.instanceErrorHandler;
         const contextLostHandler = this.instanceContextLostHandler;
         const contextRestoredHandler = this.instanceContextRestoredHandler;
-        const pendingRestoreStyleHandler =
-            this.pendingContextRestoreStyleLoadHandler;
         this.instanceStyleLoadHandler = null;
         this.instanceErrorHandler = null;
         this.instanceContextLostHandler = null;
         this.instanceContextRestoredHandler = null;
-        this.pendingContextRestoreStyleLoadHandler = null;
 
         if (instance) {
             this.spriteAtlas.detachFromMap(instance);
@@ -2897,9 +2879,6 @@ export class MapEngine implements WebGLPoolClient {
                 instance.off('zoomend', this.handleCameraSync);
                 if (styleLoadHandler) {
                     instance.off('style.load', styleLoadHandler);
-                }
-                if (pendingRestoreStyleHandler) {
-                    instance.off('style.load', pendingRestoreStyleHandler);
                 }
                 if (errorHandler) {
                     instance.off('error', errorHandler);

@@ -20,6 +20,7 @@ import {
     OVERLAY_ANCHOR_LAYER_ID,
 } from '../src/engine/mapEngine';
 import {
+    computeFramePatternAnchor,
     ProceduralHatchLayer,
     projectRingsToUnwrappedMercator01,
     supportsProceduralHatch,
@@ -2328,8 +2329,11 @@ describe('ProceduralHatchLayer & triangulatePolygonWithHoles (Technique #3)', ()
             addLayerSpy.mockClear();
             removeLayerSpy.mockClear();
 
-            // Simulate real MapLibre v5 WEBGL_lose_context -> restore: style is reloading asynchronously
+            // Simulate real MapLibre v5 WEBGL_lose_context -> restore: setStyle(..., { diff: false })
+            // clears runtime overlay layers and reloads the style asynchronously before firing style.load
             harness.images.clear();
+            harness.layers.clear();
+            harness.layerOrder.length = 0;
             simulatedStyleLoaded = false;
             harness.emit('webglcontextlost');
             harness.emit('webglcontextrestored');
@@ -2340,11 +2344,16 @@ describe('ProceduralHatchLayer & triangulatePolygonWithHoles (Technique #3)', ()
             expect(addLayerSpy).not.toHaveBeenCalled();
             expect(warnSpy).not.toHaveBeenCalled();
 
-            // Once MapLibre finishes reloading the style, custom layer and SDF sprites reattach cleanly
+            // Once MapLibre finishes reloading the style, custom layer is added EXACTLY ONCE (no duplicate compile)
             simulatedStyleLoaded = true;
             harness.completeStyleLoad();
             expect(harness.images.has(SDF_SPRITE_IDS.PIN_CIRCLE)).toBe(true);
-            expect(addLayerSpy).toHaveBeenCalledWith(hatch, undefined);
+            const hatchAddCalls = addLayerSpy.mock.calls.filter(
+                (call) => call[0]?.id === 'ctx-deferred-hatch',
+            );
+            expect(hatchAddCalls).toHaveLength(1);
+            expect(hatchAddCalls[0]).toEqual([hatch, undefined]);
+            expect(removeLayerSpy).not.toHaveBeenCalled();
             expect(warnSpy).not.toHaveBeenCalled();
 
             engine.destroy();
@@ -2352,5 +2361,241 @@ describe('ProceduralHatchLayer & triangulatePolygonWithHoles (Technique #3)', ()
             warnSpy.mockRestore();
             container.remove();
         }
+    });
+
+    it('shares an identical world-grid-snapped u_patternAnchor across touching spatial-cell batches and world copies (k = -1, 0, +1), and unbinds WebGL2 VAO when createVertexArray() returns null', () => {
+        const ctx = createMockWebGLContext('webgl2', {
+            viewportWidth: 800,
+            viewportHeight: 600,
+        });
+        const observedAnchorsAtDraw: Array<[number, number]> = [];
+        let activeAnchor: [number, number] = [Number.NaN, Number.NaN];
+        (ctx.gl.uniform2f as ReturnType<typeof vi.fn>).mockImplementation(
+            (_loc: unknown, x: number, y: number) => {
+                activeAnchor = [x, y];
+            },
+        );
+        const origDraw = ctx.gl.drawElements as ReturnType<typeof vi.fn>;
+        origDraw.mockImplementation(() => {
+            observedAnchorsAtDraw.push([activeAnchor[0], activeAnchor[1]]);
+        });
+
+        const mockMap = {
+            triggerRepaint: vi.fn(),
+            getPixelRatio: () => 2,
+            getZoom: () => 10,
+            getCenter: () => ({ lng: 0.01, lat: 0.02 }),
+            getRenderWorldCopies: () => true,
+            getBounds: () => ({
+                getWest: () => -360,
+                getEast: () => 360,
+            }),
+        } as unknown as MapLibreMap;
+
+        const layer = new ProceduralHatchLayer('seamless-anchor-test');
+        layer.onAdd(mockMap, ctx.gl);
+
+        // Two touching same-style polygons straddling the 2^-10 cell boundary at lng = 0 (Mercator x = 0.5)
+        layer.setPolygons([
+            {
+                rings: [
+                    [
+                        [-0.1, 0.0],
+                        [0.0, 0.0],
+                        [0.0, 0.1],
+                        [-0.1, 0.1],
+                        [-0.1, 0.0],
+                    ],
+                ],
+                pattern: 'diagonal-ne',
+                color: '#2563eb',
+                spacing: 10,
+                opacity: 0.6,
+            },
+            {
+                rings: [
+                    [
+                        [0.0, 0.0],
+                        [0.1, 0.0],
+                        [0.1, 0.1],
+                        [0.0, 0.1],
+                        [0.0, 0.0],
+                    ],
+                ],
+                pattern: 'diagonal-ne',
+                color: '#2563eb',
+                spacing: 10,
+                opacity: 0.6,
+            },
+        ]);
+
+        const zoom = 10;
+        const dpr = 2;
+        const scalePx = 512 * 2 ** zoom * dpr;
+        const vpW = 800;
+        const vpH = 600;
+        const [cx, cy] = [
+            (0.01 + 180) / 360,
+            0.5 -
+                (0.25 *
+                    Math.log(
+                        (1 + Math.sin((0.02 * Math.PI) / 180)) /
+                            (1 - Math.sin((0.02 * Math.PI) / 180)),
+                    )) /
+                    Math.PI,
+        ];
+        const mx = (2 * scalePx) / vpW;
+        const my = (-2 * scalePx) / vpH;
+        const orthoMat = new Float64Array([
+            mx,
+            0,
+            0,
+            0,
+            0,
+            my,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            -cx * mx,
+            -cy * my,
+            0,
+            1,
+        ]);
+
+        layer.render(ctx.gl, {
+            defaultProjectionData: { mainMatrix: orthoMat },
+        } as unknown as CustomRenderMethodInput);
+
+        // Two distinct spatial-cell batches drawn across world copies k = -1, 0, +1 (6 draw calls)
+        expect(layer.getBatchCount()).toBe(2);
+        expect(observedAnchorsAtDraw.length).toBeGreaterThanOrEqual(6);
+
+        // Every batch AND every world copy (k = -1, 0, +1) must receive the EXACT same u_patternAnchor
+        const expectedAnchor = computeFramePatternAnchor(
+            orthoMat,
+            zoom,
+            0.01,
+            0.02,
+            vpW,
+            vpH,
+            10 * 2 * dpr,
+            dpr,
+        );
+        const uniform2fCalls = (ctx.gl.uniform2f as ReturnType<typeof vi.fn>)
+            .mock.calls;
+        expect(uniform2fCalls).toHaveLength(2);
+        expect(uniform2fCalls[0][1]).toBe(expectedAnchor[0]);
+        expect(uniform2fCalls[0][2]).toBe(expectedAnchor[1]);
+        expect(uniform2fCalls[1][1]).toBe(expectedAnchor[0]);
+        expect(uniform2fCalls[1][2]).toBe(expectedAnchor[1]);
+        for (const [ax, ay] of observedAnchorsAtDraw) {
+            expect(ax).toBe(expectedAnchor[0]);
+            expect(ay).toBe(expectedAnchor[1]);
+        }
+
+        // Continuity check across a gridL snap boundary: zero phase jump when Math.floor(cx / gridL) increments
+        const wrapPx = 40;
+        const gridL = wrapPx / scalePx;
+        const makeOrthoForCenter = (centerX: number, centerY: number) =>
+            new Float64Array([
+                mx,
+                0,
+                0,
+                0,
+                0,
+                my,
+                0,
+                0,
+                0,
+                0,
+                1,
+                0,
+                -centerX * mx,
+                -centerY * my,
+                0,
+                1,
+            ]);
+        const kStep = Math.floor(0.5 / gridL);
+        const cxBefore = (kStep - 0.001) * gridL;
+        const cxAfter = (kStep + 0.001) * gridL;
+        const lngBefore = cxBefore * 360 - 180;
+        const lngAfter = cxAfter * 360 - 180;
+        const anchorBefore = computeFramePatternAnchor(
+            makeOrthoForCenter(cxBefore, 0.5),
+            zoom,
+            lngBefore,
+            0,
+            vpW,
+            vpH,
+            wrapPx,
+            dpr,
+        );
+        const anchorAfter = computeFramePatternAnchor(
+            makeOrthoForCenter(cxAfter, 0.5),
+            zoom,
+            lngAfter,
+            0,
+            vpW,
+            vpH,
+            wrapPx,
+            dpr,
+        );
+        // Circular delta modulo wrapPx equals -0.002 * wrapPx = -0.08 px (no wrap jump!)
+        const rawDelta = anchorAfter[0] - anchorBefore[0];
+        const wrappedDelta =
+            ((((rawDelta + wrapPx / 2) % wrapPx) + wrapPx) % wrapPx) -
+            wrapPx / 2;
+        expect(wrappedDelta).toBeCloseTo(-0.002 * wrapPx, 5);
+
+        layer.onRemove(mockMap, ctx.gl);
+
+        // N3: WebGL2 createVertexArray() === null must call bindVertexArray(null) BEFORE bindBuffer
+        const nullVaoCtx = createMockWebGLContext('webgl2');
+        (
+            nullVaoCtx.gl.createVertexArray as ReturnType<typeof vi.fn>
+        ).mockReturnValue(null);
+        (
+            nullVaoCtx.gl.bindVertexArray as ReturnType<typeof vi.fn>
+        ).mockImplementation((vao: unknown) => {
+            nullVaoCtx.callOrder.push(
+                vao === null ? 'bindVao2(null)' : 'bindVao2(obj)',
+            );
+        });
+        const nullVaoLayer = new ProceduralHatchLayer('null-vao-webgl2');
+        nullVaoLayer.onAdd(mockMap, nullVaoCtx.gl);
+        nullVaoLayer.setPolygons([
+            {
+                rings: [
+                    [
+                        [4.88, 52.36],
+                        [4.9, 52.36],
+                        [4.9, 52.38],
+                        [4.88, 52.38],
+                        [4.88, 52.36],
+                    ],
+                ],
+                pattern: 'horizontal',
+                color: '#16a34a',
+            },
+        ]);
+        nullVaoCtx.callOrder.length = 0;
+        nullVaoLayer.render(nullVaoCtx.gl, {
+            defaultProjectionData: { mainMatrix: orthoMat },
+        } as unknown as CustomRenderMethodInput);
+
+        const firstNullUnbind = nullVaoCtx.callOrder.indexOf('bindVao2(null)');
+        const firstArrayBind =
+            nullVaoCtx.callOrder.indexOf('bindBuffer(ARRAY)');
+        expect(firstNullUnbind).toBeGreaterThanOrEqual(0);
+        expect(firstNullUnbind).toBeLessThan(firstArrayBind);
+        // Both upload and render paths unbind VAO before binding buffers
+        expect(
+            nullVaoCtx.callOrder.filter((op) => op === 'bindVao2(null)').length,
+        ).toBeGreaterThanOrEqual(2);
+
+        nullVaoLayer.onRemove(mockMap, nullVaoCtx.gl);
     });
 });

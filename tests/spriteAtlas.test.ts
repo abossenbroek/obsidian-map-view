@@ -9,6 +9,7 @@ import {
     buildPatternSpriteId,
     buildPinSpriteId,
     buildShapeSpriteId,
+    FRAME_PROTECTION_MAX_MS,
     type GeoJsonShapeKind,
     type HatchPatternKind,
     MAX_CLUSTER_SPRITES,
@@ -1082,6 +1083,86 @@ describe('SpriteAtlas', () => {
 
                 atlas.clear();
                 defaultAtlas.clear();
+            },
+        );
+    });
+
+    it('releases frameProtectedIds and drains pending GPU evictions via the 1 s ceiling even when MapLibre never fires idle', () => {
+        withMockCanvas(
+            () => createMockCanvas2dContext({ fillMaskOnDraw: true }),
+            () => {
+                vi.useFakeTimers();
+                try {
+                    const atlas = new SpriteAtlas({
+                        maxSprites: 16,
+                        maxClusterSprites: 6,
+                        pixelRatio: 2,
+                    });
+                    const map = createMockMap();
+                    const idleHandlers = new Set<(ev: unknown) => void>();
+                    map.once = vi.fn(
+                        (type: string, cb: (ev: unknown) => void) => {
+                            if (type === 'idle') idleHandlers.add(cb);
+                        },
+                    );
+                    const origOff = map.off;
+                    map.off = vi.fn(
+                        (type: string, cb: (ev: unknown) => void) => {
+                            if (type === 'idle') idleHandlers.delete(cb);
+                            origOff?.(type, cb);
+                        },
+                    );
+                    atlas.attachToMap(map);
+
+                    // Frame 1: 8 clusters exceed maxClusterSprites=6; map NEVER fires 'idle' (e.g., continuous animation)
+                    for (let i = 2; i <= 9; i++) {
+                        const cid = buildClusterSpriteId(
+                            [{ color: '#2563eb', count: i }],
+                            i,
+                            { paletteGen: 'g0', theme: 'light' },
+                        );
+                        map.emitMissing(cid);
+                    }
+                    expect(map.removeImage).not.toHaveBeenCalled();
+                    expect(idleHandlers.size).toBe(1);
+
+                    // Just before the 1 s ceiling, idle listener is still armed and protection still holds
+                    vi.advanceTimersByTime(FRAME_PROTECTION_MAX_MS - 1);
+                    expect(idleHandlers.size).toBe(1);
+
+                    // At exactly 1000 ms, bounded timer releases frameProtectedIds and detaches stale 'idle' hook
+                    vi.advanceTimersByTime(1);
+                    expect(idleHandlers.size).toBe(0);
+                    expect(map.off).toHaveBeenCalledWith(
+                        'idle',
+                        expect.any(Function),
+                    );
+
+                    // Frame 2: 4 new clusters arrive while map STILL never fires 'idle' -> old Frame 1 sprites queue & drain cleanly
+                    for (let i = 10; i <= 13; i++) {
+                        const cid = buildClusterSpriteId(
+                            [{ color: '#dc2626', count: i }],
+                            i,
+                            { paletteGen: 'g0', theme: 'light' },
+                        );
+                        map.emitMissing(cid);
+                    }
+                    // Zero synchronous removeImage during styleimagemissing
+                    expect(map.removeImage).not.toHaveBeenCalled();
+
+                    // Advance by FRAME_PROTECTION_MAX_MS (1000 ms): pending GPU removeImage() evictions drain and idle hook cancels
+                    vi.advanceTimersByTime(FRAME_PROTECTION_MAX_MS);
+                    expect(map.removeImage).toHaveBeenCalled();
+                    expect(idleHandlers.size).toBe(0);
+                    const liveClusters = Array.from(map.images.keys()).filter(
+                        (k) => k.startsWith('mv-cluster:'),
+                    );
+                    expect(liveClusters.length).toBeLessThanOrEqual(6);
+
+                    atlas.clear();
+                } finally {
+                    vi.useRealTimers();
+                }
             },
         );
     });

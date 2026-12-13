@@ -14,10 +14,14 @@
  *   (`diagonal-ne`, `diagonal-nw`, `crosshatch`, `horizontal`, `vertical`, `dots`,
  *   `sparse-dots`) are evaluated analytically per fragment via `fwidth()` + `smoothstep()`,
  *   staying razor-sharp across arbitrary zoom, rotation, pitch, and DPR without mipmap blur.
- * - **Terrain-locked phase anchoring (`u_patternAnchor`)**: each batch's Float64 origin is
- *   projected to viewport pixel space on CPU and wrapped modulo `spacing * 2 * pixelRatio`
- *   (the LCM of single-period hatches and the `2x`-period `sparse-dots` checkerboard), keeping
- *   screen-space patterns locked to map terrain during panning without Float32 phase drift.
+ * - **Shared frame-level terrain-locked phase anchoring (`u_patternAnchor`)**: once per
+ *   frame per `wrapPx = spacing * 2 * pixelRatio` (the LCM of single-period hatches and
+ *   the `2x`-period `sparse-dots` checkerboard), the viewport center is snapped in Float64
+ *   to the world-aligned grid of spacing `gridL = wrapPx / (512 * 2^zoom * pixelRatio)`
+ *   and projected to viewport pixel space modulo `wrapPx`. Every batch and world copy
+ *   sharing that `wrapPx` receives the exact same `u_patternAnchor`, eliminating phase
+ *   seams across adjacent `2^-10` spatial cells, solo batches, `Uint16` splits, and
+ *   world copies while keeping screen-space patterns locked to terrain during panning.
  * - **Scale-invariant `[0, 1]` normalization + eager `earcut` triangulation**: `setPolygons()`
  *   unwraps antimeridian crossings and normalizes every polygon's outer+hole rings into a
  *   per-polygon `[0, 1]` bounding frame before invoking `earcut`. Raw Web Mercator `[0, 1]`
@@ -27,8 +31,11 @@
  * - **Spatial-cell (`2^-10` ≈ 39.1 km) Float64 origin pre-translation**: WebGL `Float32`
  *   attributes have only ~24 bits of mantissa (~2.4 m quantization globally), so batches are
  *   partitioned into `2^-10` Mercator cells (with dedicated solo batches for spans `> 2^-10`)
- *   and translated relative to a Float64 `(originX, originY)` on CPU; column 3 of `u_matrix`
- *   is shifted in Float64 per frame for sub-millimeter z22 stability across multi-continent datasets.
+ *   and translated relative to a Float64 `(originX, originY)` on CPU while column 3 of
+ *   `u_matrix` is shifted in Float64 per frame. Cell-batched polygons (`<= 2^-10` span)
+ *   achieve sub-millimeter precision at z22, while very large solo polygons spanning
+ *   `> 2^-10` have Float32 precision bounded by their own half-span (roughly `~1 m` for
+ *   continental extents).
  * - **Antimeridian unwrapping & world-copy loop**: rings unwrap consecutive longitudes so
  *   `|deltaLng| <= 180°` and `render()` draws every integer world-copy offset `k` in `[-4, 4]`
  *   intersecting the visible Mercator X span (plus `±1` wrapped copies for dateline-crossing
@@ -102,6 +109,8 @@ interface ProceduralHatchMapLike {
         getEast(): number;
     };
     getCanvas?: () => { width: number; height: number };
+    getZoom?: () => number;
+    getCenter?: () => { lng: number; lat: number };
 }
 
 const PATTERN_CODE: Readonly<Record<ProceduralHatchPattern, number>> = {
@@ -819,6 +828,101 @@ function extractRenderMatrix(
     return null;
 }
 
+/**
+ * Compute a shared frame-level, world-grid-snapped `u_patternAnchor` (in physical
+ * viewport pixels modulo `wrapPx`) so every batch and world copy with the same
+ * `wrapPx` aligns seamlessly without phase seams across spatial cells, solo batches,
+ * `Uint16` batch splits, or repeated worlds.
+ *
+ * @remarks
+ * Snapping the viewport center `(cx, cy)` in Float64 to the world-aligned grid of
+ * spacing `gridL = wrapPx / scalePx` (where `scalePx = 512 * 2^glZoom * dpr`, falling
+ * back to `Math.hypot(matrix[0], matrix[1]) * vpWidth * 0.5` when `glZoom` is
+ * unavailable) keeps the projected reference point near viewport center (well-conditioned
+ * `clipW`) while guaranteeing that stepping `snapX` or `snapY` by `gridL` shifts screen
+ * coordinates by an exact integer multiple of `wrapPx` at zero pitch, so the pattern
+ * never jumps during panning.
+ *
+ * @param matrix Column-major 4x4 Web Mercator `[0..1]` to clip-space projection matrix.
+ * @param glZoom Active MapLibre GL zoom level (or `null`/`undefined` to derive scale from `matrix`).
+ * @param centerLng Active map center longitude in degrees (or `null`/`undefined` to default to `x = 0.5`).
+ * @param centerLat Active map center latitude in degrees (or `null`/`undefined` to default to `y = 0.5`).
+ * @param vpWidth Physical viewport width in pixels.
+ * @param vpHeight Physical viewport height in pixels.
+ * @param wrapPx Pattern wrap period in physical pixels (`spacing * 2 * dpr`).
+ * @param dpr Effective device pixel ratio.
+ * @returns `[anchorX, anchorY]` in `[0, wrapPx)` physical viewport pixels.
+ */
+export function computeFramePatternAnchor(
+    matrix: ArrayLike<number>,
+    glZoom: number | null | undefined,
+    centerLng: number | null | undefined,
+    centerLat: number | null | undefined,
+    vpWidth: number,
+    vpHeight: number,
+    wrapPx: number,
+    dpr: number,
+): [number, number] {
+    if (
+        !Number.isFinite(vpWidth) ||
+        vpWidth <= 0 ||
+        !Number.isFinite(vpHeight) ||
+        vpHeight <= 0 ||
+        !Number.isFinite(wrapPx) ||
+        wrapPx <= 0
+    ) {
+        return [0, 0];
+    }
+
+    let cx = 0.5;
+    let cy = 0.5;
+    if (
+        typeof centerLng === 'number' &&
+        Number.isFinite(centerLng) &&
+        typeof centerLat === 'number' &&
+        Number.isFinite(centerLat)
+    ) {
+        const projectedCenter = lngLatToMercator01(centerLng, centerLat);
+        cx = projectedCenter[0];
+        cy = projectedCenter[1];
+    }
+
+    const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+    const scalePx =
+        typeof glZoom === 'number' && Number.isFinite(glZoom)
+            ? 512 * Math.pow(2, glZoom) * safeDpr
+            : Math.hypot(matrix[0], matrix[1]) * vpWidth * 0.5;
+
+    let snapX = cx;
+    let snapY = cy;
+    if (Number.isFinite(scalePx) && scalePx > 0) {
+        const gridL = wrapPx / scalePx;
+        if (Number.isFinite(gridL) && gridL > 0) {
+            snapX = Math.floor(cx / gridL) * gridL;
+            snapY = Math.floor(cy / gridL) * gridL;
+        }
+    }
+
+    const clipX = matrix[12] + matrix[0] * snapX + matrix[4] * snapY;
+    const clipY = matrix[13] + matrix[1] * snapX + matrix[5] * snapY;
+    const clipW = matrix[15] + matrix[3] * snapX + matrix[7] * snapY;
+    if (!Number.isFinite(clipW) || Math.abs(clipW) <= 1e-6) {
+        return [0, 0];
+    }
+
+    const ndcX = clipX / clipW;
+    const ndcY = clipY / clipW;
+    const rawX = (ndcX * 0.5 + 0.5) * vpWidth;
+    const rawY = (ndcY * 0.5 + 0.5) * vpHeight;
+    if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) {
+        return [0, 0];
+    }
+
+    const anchorX = ((rawX % wrapPx) + wrapPx) % wrapPx;
+    const anchorY = ((rawY % wrapPx) + wrapPx) % wrapPx;
+    return [anchorX, anchorY];
+}
+
 /** Optional configuration for {@link ProceduralHatchLayer}. */
 export interface ProceduralHatchLayerOptions {
     /** Maximum vertices per WebGL1 `UNSIGNED_SHORT` batch (defaults to `65_535`). */
@@ -868,6 +972,9 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
     private pendingDispose = false;
     private overflowed = false;
     private readonly translatedMatrix = new Float32Array(16);
+    private readonly scratchWorldOffsets: number[] = [];
+    private readonly frameAnchorXByWrapPx = new Map<number, number>();
+    private readonly frameAnchorYByWrapPx = new Map<number, number>();
 
     /**
      * Construct a new {@link ProceduralHatchLayer}.
@@ -1072,15 +1179,19 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
      *    (performing zero triangulation).
      * 2. Configures premultiplied-alpha blending (`ONE`, `ONE_MINUS_SRC_ALPHA`) and
      *    disables face culling so CW/CCW rings render identically.
-     * 3. For each batch, computes visible integer world-copy offsets `k` in `[-4, 4]`
-     *    (including `±1` wrapped copies for dateline-crossing batches even when world
-     *    copies are disabled), shifts `u_matrix` column 3 in Float64 by `(originX + k, originY)`,
-     *    and computes `u_patternAnchor` modulo `spacing * 2 * pixelRatio` so hatches stay
-     *    locked to terrain during panning.
-     * 4. On WebGL2, binds and unbinds each batch's dedicated VAO; on WebGL1, explicitly
-     *    calls `vaoExt?.bindVertexArrayOES(null)` before binding buffers and calls
-     *    `gl.disableVertexAttribArray(posAttribLoc)` afterward so MapLibre's own WebGL1
-     *    VAO/attribute state is never polluted.
+     * 3. Computes ONE shared world-grid-snapped `u_patternAnchor` per frame per
+     *    `wrapPx = spacing * 2 * pixelRatio` (via {@link computeFramePatternAnchor})
+     *    so touching polygons across `2^-10` spatial cells, solo batches, `Uint16`
+     *    splits, and world copies align with zero phase seam. For each batch, reuses
+     *    a pre-allocated scratch array for visible integer world-copy offsets `k` in
+     *    `[-4, 4]` (including `±1` wrapped copies for dateline-crossing batches even
+     *    when world copies are disabled) and shifts `u_matrix` column 3 in Float64
+     *    by `(originX + k, originY)`.
+     * 4. On WebGL2, binds and unbinds each batch's dedicated VAO (or explicitly calls
+     *    `bindVertexArray(null)` if `createVertexArray()` returned `null`); on WebGL1,
+     *    explicitly calls `vaoExt?.bindVertexArrayOES(null)` before binding buffers
+     *    and calls `gl.disableVertexAttribArray(posAttribLoc)` afterward so MapLibre's
+     *    own VAO/attribute state is never polluted.
      *
      * @param gl Active WebGL1 or WebGL2 rendering context.
      * @param options MapLibre v5 custom render input containing projection matrices.
@@ -1132,6 +1243,12 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
         const visibleSpan = this.resolveVisibleMercatorXSpan();
         const gl2 = this.isWebGL2 ? (gl as WebGL2RenderingContext) : null;
         const tm = this.translatedMatrix;
+        const glZoom = this.map?.getZoom?.();
+        const center = this.map?.getCenter?.();
+        const centerLng = center?.lng;
+        const centerLat = center?.lat;
+        this.frameAnchorXByWrapPx.clear();
+        this.frameAnchorYByWrapPx.clear();
 
         for (const batch of this.batches) {
             const worldOffsets = this.computeBatchWorldOffsets(
@@ -1154,19 +1271,40 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
             gl.uniform1i(this.uniforms.pattern, batch.patternCode);
 
             const wrapPx = batch.spacing * 2 * pixelRatio;
+            if (
+                this.uniforms.patternAnchor &&
+                typeof gl.uniform2f === 'function'
+            ) {
+                let anchorX = this.frameAnchorXByWrapPx.get(wrapPx);
+                let anchorY = this.frameAnchorYByWrapPx.get(wrapPx);
+                if (anchorX === undefined || anchorY === undefined) {
+                    const anchor = computeFramePatternAnchor(
+                        matrix,
+                        glZoom,
+                        centerLng,
+                        centerLat,
+                        vpWidth,
+                        vpHeight,
+                        wrapPx,
+                        pixelRatio,
+                    );
+                    anchorX = anchor[0];
+                    anchorY = anchor[1];
+                    this.frameAnchorXByWrapPx.set(wrapPx, anchorX);
+                    this.frameAnchorYByWrapPx.set(wrapPx, anchorY);
+                }
+                gl.uniform2f(this.uniforms.patternAnchor, anchorX, anchorY);
+            }
 
             if (gl2 && batch.vao) {
                 gl2.bindVertexArray(batch.vao);
                 for (let w = 0; w < worldOffsets.length; w++) {
-                    this.bindBatchTransformAndAnchor(
+                    this.bindBatchTransform(
                         gl,
                         matrix,
                         tm,
                         batch.originX + worldOffsets[w],
                         batch.originY,
-                        vpWidth,
-                        vpHeight,
-                        wrapPx,
                     );
                     gl.drawElements(
                         gl.TRIANGLES,
@@ -1177,8 +1315,12 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
                 }
                 gl2.bindVertexArray(null);
             } else {
-                // Unbind any active MapLibre WebGL1 VAO before mutating global buffer/attrib bindings
-                this.vaoExt?.bindVertexArrayOES(null);
+                // Unbind any active MapLibre VAO before mutating global buffer/attrib bindings
+                if (gl2) {
+                    gl2.bindVertexArray(null);
+                } else {
+                    this.vaoExt?.bindVertexArrayOES(null);
+                }
                 gl.bindBuffer(gl.ARRAY_BUFFER, batch.vbo);
                 if (this.posAttribLoc >= 0) {
                     gl.enableVertexAttribArray(this.posAttribLoc);
@@ -1193,15 +1335,12 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
                 }
                 gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, batch.ibo);
                 for (let w = 0; w < worldOffsets.length; w++) {
-                    this.bindBatchTransformAndAnchor(
+                    this.bindBatchTransform(
                         gl,
                         matrix,
                         tm,
                         batch.originX + worldOffsets[w],
                         batch.originY,
-                        vpWidth,
-                        vpHeight,
-                        wrapPx,
                     );
                     gl.drawElements(
                         gl.TRIANGLES,
@@ -1338,19 +1477,23 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
             eastX: number;
             hasBounds: boolean;
         } | null,
-    ): number[] {
+    ): readonly number[] {
+        const offsets = this.scratchWorldOffsets;
+        offsets.length = 0;
         if (!visibleSpan) {
-            return [0];
+            offsets.push(0);
+            return offsets;
         }
         if (!visibleSpan.worldCopiesEnabled) {
             // Even without repeated worlds, include wrapped copy if polygon crosses ±180°
-            const offsets = [0];
-            if (batch.maxX > 1) offsets.unshift(-1);
+            if (batch.maxX > 1) offsets.push(-1);
+            offsets.push(0);
             if (batch.minX < 0) offsets.push(1);
             return offsets;
         }
         if (!visibleSpan.hasBounds) {
-            return [-1, 0, 1];
+            offsets.push(-1, 0, 1);
+            return offsets;
         }
         const minK = Math.max(
             -MAX_WORLD_COPY_OFFSET,
@@ -1360,62 +1503,29 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
             MAX_WORLD_COPY_OFFSET,
             Math.floor(visibleSpan.eastX - batch.minX),
         );
-        const offsets: number[] = [];
         for (let k = minK; k <= maxK; k++) {
             offsets.push(k);
         }
         return offsets;
     }
 
-    private bindBatchTransformAndAnchor(
+    private bindBatchTransform(
         gl: WebGLRenderingContext | WebGL2RenderingContext,
         matrix: ArrayLike<number>,
         tm: Float32Array,
         ox: number,
         oy: number,
-        vpWidth: number,
-        vpHeight: number,
-        wrapPx: number,
     ): void {
         if (!this.uniforms) return;
         for (let i = 0; i < 12; i++) {
             tm[i] = matrix[i];
         }
-        const clipX = matrix[12] + matrix[0] * ox + matrix[4] * oy;
-        const clipY = matrix[13] + matrix[1] * ox + matrix[5] * oy;
-        const clipZ = matrix[14] + matrix[2] * ox + matrix[6] * oy;
-        const clipW = matrix[15] + matrix[3] * ox + matrix[7] * oy;
-        tm[12] = clipX;
-        tm[13] = clipY;
-        tm[14] = clipZ;
-        tm[15] = clipW;
+        tm[12] = matrix[12] + matrix[0] * ox + matrix[4] * oy;
+        tm[13] = matrix[13] + matrix[1] * ox + matrix[5] * oy;
+        tm[14] = matrix[14] + matrix[2] * ox + matrix[6] * oy;
+        tm[15] = matrix[15] + matrix[3] * ox + matrix[7] * oy;
 
         gl.uniformMatrix4fv(this.uniforms.matrix, false, tm);
-
-        if (this.uniforms.patternAnchor && typeof gl.uniform2f === 'function') {
-            let anchorX = 0;
-            let anchorY = 0;
-            if (
-                vpWidth > 0 &&
-                vpHeight > 0 &&
-                Number.isFinite(clipW) &&
-                Math.abs(clipW) > 1e-6
-            ) {
-                const ndcX = clipX / clipW;
-                const ndcY = clipY / clipW;
-                const rawX = (ndcX * 0.5 + 0.5) * vpWidth;
-                const rawY = (ndcY * 0.5 + 0.5) * vpHeight;
-                if (
-                    Number.isFinite(rawX) &&
-                    Number.isFinite(rawY) &&
-                    wrapPx > 0
-                ) {
-                    anchorX = ((rawX % wrapPx) + wrapPx) % wrapPx;
-                    anchorY = ((rawY % wrapPx) + wrapPx) % wrapPx;
-                }
-            }
-            gl.uniform2f(this.uniforms.patternAnchor, anchorX, anchorY);
-        }
     }
 
     private compileProgram(
@@ -1688,6 +1798,9 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
                 vao = gl2.createVertexArray();
                 if (vao) {
                     gl2.bindVertexArray(vao);
+                } else {
+                    // Prevent polluting MapLibre's active WebGL2 VAO when VAO creation returns null
+                    gl2.bindVertexArray(null);
                 }
             } else {
                 // Prevent polluting MapLibre's active WebGL1 VAO during buffer uploads
