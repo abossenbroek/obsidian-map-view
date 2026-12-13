@@ -1407,6 +1407,33 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
             harness.emit('movestart');
             expect(popupDiv.classList.contains('visible')).toBe(true);
 
+            // Round-3 P1: Entering draw mode closes an unpinned hover popup (with pending close timer) instead of stranding it
+            anyC.closeMarkerPopup(true);
+            anyC.handleHoverChange(
+                { kind: 'marker', markerId: marker.id, coord: pinCoord },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 400, y: 360 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 400, clientY: 360 } as MouseEvent,
+                },
+            );
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            // Move off pin toward draw toolbar so 380 ms close timer is ticking
+            anyC.handleHoverChange(
+                { kind: 'none', coord: new GeoLatLng(-26.5, 29.1) },
+                { kind: 'marker', markerId: marker.id, coord: pinCoord },
+                {
+                    point: { x: 750, y: 40 },
+                    coord: new GeoLatLng(-26.5, 29.1),
+                    originalEvent: { clientX: 750, clientY: 40 } as MouseEvent,
+                },
+            );
+            anyC.drawController.startDraw('polygon');
+            expect(popupDiv.classList.contains('visible')).toBe(false);
+            expect(anyC.hoverController.hasPendingTimers()).toBe(false);
+            anyC.drawController.cancel();
+
             // P2-3: Mobile omits onTogglePin so MarkerPopup hides the Pin button
             const prevIsMobile = obsidian.Platform.isMobile;
             obsidian.Platform.isMobile = true;

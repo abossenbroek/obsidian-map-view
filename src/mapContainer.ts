@@ -2741,7 +2741,11 @@ export class MapContainer {
                 this.interaction?.setDrawMode(mode !== 'idle');
                 this.inDragMode = mode === 'drag-marker';
                 if (mode !== 'idle') {
-                    this.hoverController.clearAllTimers();
+                    if (!this.hoverController.isPinned()) {
+                        this.closeMarkerPopup(true);
+                    } else {
+                        this.hoverController.clearAllTimers();
+                    }
                 }
                 if (prevMode === 'fov' && mode === 'idle') {
                     const tools = this.display.controls?.editModeTools;

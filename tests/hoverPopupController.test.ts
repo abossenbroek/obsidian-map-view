@@ -466,4 +466,30 @@ describe('HoverPopupController (unified choreography state machine)', () => {
         vi.advanceTimersByTime(HOVER_POPUP_CLOSE_DELAY_MS + 20);
         expect(state.visible).toBe(false);
     });
+
+    it('Round-3 P2: clears stale originAnchor on pin + camera move so re-hovering at new viewport coords stays armed', () => {
+        const { controller, state } = createHarness();
+
+        // Hover-open Pin A at old viewport coords (400, 380)
+        controller.handleHoverChange(PIN_A, NONE_TARGET, makeMeta(400, 380));
+        expect(state.visible).toBe(true);
+
+        // Pin card, pan map so Pin A now lives at (620, 420), then unpin & leave card
+        controller.handlePopupMouseEnter();
+        controller.setPinned(true);
+        controller.onCameraMoveStart();
+        state.popupRect = { left: 500, top: 260, right: 740, bottom: 390 };
+        controller.setPinned(false);
+        controller.handlePopupMouseLeave();
+
+        // Re-hover Pin A at its new viewport coordinates (620, 420)
+        controller.handleHoverChange(PIN_A, NONE_TARGET, makeMeta(620, 420));
+        expect(controller.isCorridorActive()).toBe(true);
+
+        // Small 4 px wiggle on Pin A at new coords must keep corridor armed (not stalled/unlocked)
+        controller.handlePointerMove({ x: 624, y: 420 });
+        vi.advanceTimersByTime(CORRIDOR_STALL_TIMEOUT_MS + 300);
+        expect(state.visible).toBe(true);
+        expect(controller.isCorridorActive()).toBe(true);
+    });
 });

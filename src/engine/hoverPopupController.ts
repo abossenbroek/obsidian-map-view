@@ -374,6 +374,7 @@ export class HoverPopupController {
             this.clearAreaHoverIntentTimer();
             this.clearPointSwitchTimer();
             this.corridorTracker.reset();
+            this.originAnchor = null;
         } else if (
             !this.pointerOverPopup &&
             this.host.isPopupVisible() &&
@@ -724,6 +725,7 @@ export class HoverPopupController {
         this.clearAreaHoverIntentTimer();
         this.clearPointSwitchTimer();
         this.corridorTracker.reset();
+        this.originAnchor = null;
 
         if (
             !this.pinned &&

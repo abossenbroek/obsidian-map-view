@@ -175,6 +175,7 @@ const OSM_TILE_PNG = generateOsmTilePng256();
 // ---------------------------------------------------------------------------
 
 async function buildHoverSimBundle(): Promise<BundlePaths> {
+    const viteBuild = await loadViteBuild();
     const outDir = fs.mkdtempSync(
         path.join(os.tmpdir(), 'mv-hover-sim-bundle-'),
     );
@@ -209,7 +210,6 @@ async function buildHoverSimBundle(): Promise<BundlePaths> {
         },
     };
 
-    const viteBuild = await loadViteBuild();
     try {
         await viteBuild({
             root: REPO_ROOT,
@@ -248,7 +248,11 @@ async function buildHoverSimBundle(): Promise<BundlePaths> {
             },
         });
     } catch (err) {
-        fs.rmSync(outDir, { recursive: true, force: true });
+        try {
+            fs.rmSync(outDir, { recursive: true, force: true });
+        } catch {
+            // Preserve original build error if cleanup fails
+        }
         throw err;
     }
 
