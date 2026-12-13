@@ -1,5 +1,5 @@
 <script lang="ts">
-    import { onMount } from 'svelte';
+    import { onMount, untrack } from 'svelte';
     import MapViewPlugin from '../main';
     import {
         App,
@@ -54,7 +54,7 @@
         onTogglePin?: () => void;
     }>();
 
-    let pinnedState = $state(false);
+    let pinnedState = $state(untrack(() => Boolean(isPinned)));
 
     $effect(() => {
         pinnedState = Boolean(isPinned);

@@ -210,40 +210,47 @@ async function buildHoverSimBundle(): Promise<BundlePaths> {
     };
 
     const viteBuild = await loadViteBuild();
-    await viteBuild({
-        root: REPO_ROOT,
-        logLevel: 'silent',
-        plugins: [virtualPlugin],
-        resolve: {
-            conditions: ['browser'],
-            alias: [{ find: 'src', replacement: path.join(REPO_ROOT, 'src') }],
-        },
-        build: {
-            outDir,
-            emptyOutDir: false,
-            minify: false,
-            cssCodeSplit: false,
-            lib: {
-                entry: entryPath,
-                name: 'MvHoverSimBundle',
-                formats: ['iife'],
-                fileName: () => 'mv-hover-sim-bundle.js',
+    try {
+        await viteBuild({
+            root: REPO_ROOT,
+            logLevel: 'silent',
+            plugins: [virtualPlugin],
+            resolve: {
+                conditions: ['browser'],
+                alias: [
+                    { find: 'src', replacement: path.join(REPO_ROOT, 'src') },
+                ],
             },
-            rollupOptions: {
-                output: {
-                    assetFileNames: (assetInfo: ViteAssetInfo) => {
-                        const firstName =
-                            assetInfo.names?.[0] ??
-                            assetInfo.originalFileNames?.[0] ??
-                            assetInfo.name;
-                        return firstName?.endsWith('.css')
-                            ? 'mv-hover-sim-bundle.css'
-                            : '[name][extname]';
+            build: {
+                outDir,
+                emptyOutDir: false,
+                minify: false,
+                cssCodeSplit: false,
+                lib: {
+                    entry: entryPath,
+                    name: 'MvHoverSimBundle',
+                    formats: ['iife'],
+                    fileName: () => 'mv-hover-sim-bundle.js',
+                },
+                rollupOptions: {
+                    output: {
+                        assetFileNames: (assetInfo: ViteAssetInfo) => {
+                            const firstName =
+                                assetInfo.names?.[0] ??
+                                assetInfo.originalFileNames?.[0] ??
+                                assetInfo.name;
+                            return firstName?.endsWith('.css')
+                                ? 'mv-hover-sim-bundle.css'
+                                : '[name][extname]';
+                        },
                     },
                 },
             },
-        },
-    });
+        });
+    } catch (err) {
+        fs.rmSync(outDir, { recursive: true, force: true });
+        throw err;
+    }
 
     return {
         outDir,

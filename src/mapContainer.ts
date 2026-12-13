@@ -626,6 +626,7 @@ export class MapContainer {
             isHoverAllowed: () =>
                 this._isOpen &&
                 !this.inDragMode &&
+                !this.drawController?.isActive() &&
                 this.allowDesktopHoverPopup(),
             isAutoCloseEnabled: () => this._isOpen && !utils.isMobile(this.app),
             now: () => Date.now(),
@@ -2739,6 +2740,9 @@ export class MapContainer {
             onModeChange: (mode, prevMode) => {
                 this.interaction?.setDrawMode(mode !== 'idle');
                 this.inDragMode = mode === 'drag-marker';
+                if (mode !== 'idle') {
+                    this.hoverController.clearAllTimers();
+                }
                 if (prevMode === 'fov' && mode === 'idle') {
                     const tools = this.display.controls?.editModeTools;
                     if (tools) {
@@ -4108,7 +4112,10 @@ export class MapContainer {
             }
 
             this.setHighlight(handle);
-            this.showMarkerPopup(handle, target.coord, true);
+            this.showMarkerPopup(handle, target.coord, true, {
+                targetKey: `geojson:${target.featureKey}`,
+                priority: this.inferPriorityForLayer(handle),
+            });
             return;
         }
 
@@ -4116,7 +4123,15 @@ export class MapContainer {
             this.closeClusterPicker();
             const specialLayer = this.resolveSpecialPinLayer(target.role);
             if (specialLayer) {
-                this.showMarkerPopup(specialLayer, specialLayer.location, true);
+                this.showMarkerPopup(
+                    specialLayer,
+                    specialLayer.location,
+                    true,
+                    {
+                        targetKey: `special:${target.role}:${target.pinId ?? ''}`,
+                        priority: 'point',
+                    },
+                );
             }
             return;
         }

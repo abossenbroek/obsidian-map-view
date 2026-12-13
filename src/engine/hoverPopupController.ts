@@ -65,6 +65,7 @@ export const POINT_IN_CORRIDOR_SWITCH_MS = 150;
 
 const STALE_OVER_POPUP_TOLERANCE_PX = 4;
 const POINT_ANCHOR_REFRESH_RADIUS_PX = 24;
+const AREA_ANCHOR_REFRESH_STEP_PX = 28;
 
 /** Interaction priority tier for hover popups (`point` pins take precedence over `area` polygons/lines). */
 export type HoverPopupPriority = 'point' | 'area';
@@ -466,6 +467,9 @@ export class HoverPopupController {
             this.clearAreaHoverIntentTimer();
             this.clearPointSwitchTimer();
             if (isFiniteCorridorPoint(pointer)) {
+                if (!this.originAnchor) {
+                    this.originAnchor = { x: pointer.x, y: pointer.y };
+                }
                 this.corridorTracker.refreshAnchor(
                     pointer,
                     this.host.getPopupRect(),
@@ -785,14 +789,26 @@ export class HoverPopupController {
     }
 
     private isWithinAnchorRefreshNeighborhood(pointer: CorridorPoint): boolean {
-        if (this.activePriority !== 'point' || !this.originAnchor) {
-            return true;
+        if (this.activePriority === 'point') {
+            const ref = this.originAnchor ?? this.corridorTracker.getAnchor();
+            if (!ref) return true;
+            const dx = pointer.x - ref.x;
+            const dy = pointer.y - ref.y;
+            return (
+                dx * dx + dy * dy <=
+                POINT_ANCHOR_REFRESH_RADIUS_PX * POINT_ANCHOR_REFRESH_RADIUS_PX
+            );
         }
-        const dx = pointer.x - this.originAnchor.x;
-        const dy = pointer.y - this.originAnchor.y;
+        // For area popups, cap per-frame step against the current anchor so smooth
+        // gliding inside a polygon refreshes normally while a single-frame fast flick
+        // exits the neighborhood instead of dragging the anchor outside the polygon.
+        const ref = this.corridorTracker.getAnchor() ?? this.originAnchor;
+        if (!ref) return true;
+        const dx = pointer.x - ref.x;
+        const dy = pointer.y - ref.y;
         return (
             dx * dx + dy * dy <=
-            POINT_ANCHOR_REFRESH_RADIUS_PX * POINT_ANCHOR_REFRESH_RADIUS_PX
+            AREA_ANCHOR_REFRESH_STEP_PX * AREA_ANCHOR_REFRESH_STEP_PX
         );
     }
 

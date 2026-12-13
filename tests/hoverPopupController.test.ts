@@ -410,4 +410,60 @@ describe('HoverPopupController (unified choreography state machine)', () => {
         vi.advanceTimersByTime(80);
         expect(state.activeKey).toBe('geojson:poly-p');
     });
+
+    it('Round-2 P1a: single-frame fast flick off an area popup does NOT drag the corridor anchor outside the polygon', () => {
+        const { controller, state } = createHarness();
+
+        // Dwell on Polygon P at (400, 380) so polygon popup opens with armed corridor
+        controller.handleHoverChange(POLY_P, NONE_TARGET, makeMeta(400, 380));
+        vi.advanceTimersByTime(AREA_OPEN_INTENT_MS + 10);
+        expect(state.visible).toBe(true);
+        expect(state.activeKey).toBe('geojson:poly-p');
+
+        // Smooth small glide inside Polygon P refreshes anchor cleanly
+        controller.handlePointerMove({ x: 408, y: 384 });
+        expect(controller.isCorridorActive()).toBe(true);
+
+        // Single-frame fast flick 180 px downward BEFORE rAF hover update fires
+        controller.handlePointerMove({ x: 408, y: 564 });
+        // Corridor must have unlocked instead of dragging the anchor to (408, 564)
+        expect(controller.isCorridorActive()).toBe(false);
+
+        // Next rAF delivers NONE_TARGET -> soft 380 ms grace dismisses cleanly (never 1580 ms stall)
+        controller.handleHoverChange(NONE_TARGET, POLY_P, makeMeta(408, 564));
+        vi.advanceTimersByTime(HOVER_POPUP_CLOSE_DELAY_MS + 20);
+        expect(state.visible).toBe(false);
+    });
+
+    it('Round-2 P1b: unpinned click-opened point popup initializes originAnchor on re-hover so fast flick cannot drag corridor', () => {
+        const { controller, state } = createHarness();
+
+        // Click-opened pinned point popup (anchorPoint: null)
+        state.visible = true;
+        state.pinned = true;
+        state.activeKey = 'marker:pin-a';
+        state.activePriority = 'point';
+        controller.notifyPopupOpened({
+            pinned: true,
+            priority: 'point',
+            targetKey: 'marker:pin-a',
+            anchorPoint: null,
+            popupRect: state.popupRect,
+        });
+
+        // Unpin on card, leave card, and re-hover Pin A within 380 ms
+        controller.handlePopupMouseEnter();
+        controller.setPinned(false);
+        controller.handlePopupMouseLeave();
+        controller.handleHoverChange(PIN_A, NONE_TARGET, makeMeta(400, 380));
+        expect(controller.isCorridorActive()).toBe(true);
+
+        // Single-frame fast flick 160 px away from Pin A before rAF updates lastHoverKey
+        controller.handlePointerMove({ x: 400, y: 540 });
+        expect(controller.isCorridorActive()).toBe(false);
+
+        controller.handleHoverChange(NONE_TARGET, PIN_A, makeMeta(400, 540));
+        vi.advanceTimersByTime(HOVER_POPUP_CLOSE_DELAY_MS + 20);
+        expect(state.visible).toBe(false);
+    });
 });
