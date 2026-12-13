@@ -21,6 +21,7 @@ import {
 } from '../src/engine/mapEngine';
 import {
     computeFramePatternAnchor,
+    createStickyPatternAnchorState,
     ProceduralHatchLayer,
     projectRingsToUnwrappedMercator01,
     supportsProceduralHatch,
@@ -2597,5 +2598,282 @@ describe('ProceduralHatchLayer & triangulatePolygonWithHoles (Technique #3)', ()
         ).toBeGreaterThanOrEqual(2);
 
         nullVaoLayer.onRemove(mockMap, nullVaoCtx.gl);
+    });
+
+    it('keeps u_patternAnchor smooth without jumps while panning at 30° bearing and 45° pitch across gridL boundaries', () => {
+        // Replicates the exact zoom=10, dpr=2, wrapPx=32, bearing=30° scenario
+        // across a gridL snap boundary where axis-aligned snapping used to jump
+        // by (-4.34, +15.97) px for a 0.064 px pan.
+        const zoom = 10;
+        const dpr = 2;
+        const wrapPx = 32;
+        const vpW = 1200;
+        const vpH = 800;
+        const scalePx = 512 * Math.pow(2, zoom) * dpr;
+        const gridL = wrapPx / scalePx;
+
+        // Build a 2D rotated column-major clip matrix for bearing theta (radians)
+        // mapping Mercator (x, y) around (centerX, centerY) into NDC:
+        //   screenDx = scalePx * ((x - cx)*cosT + (y - cy)*sinT)
+        //   screenDy = scalePx * ((x - cx)*sinT - (y - cy)*cosT)
+        const makeRotatedMatrix = (
+            centerX: number,
+            centerY: number,
+            bearingDeg: number,
+            pitchDeg = 0,
+        ): Float64Array => {
+            const theta = (bearingDeg * Math.PI) / 180;
+            const cosT = Math.cos(theta);
+            const sinT = Math.sin(theta);
+            const cosP = Math.cos((pitchDeg * Math.PI) / 180);
+            const sx = (2 * scalePx) / vpW;
+            const sy = (2 * scalePx * cosP) / vpH;
+            const m0 = sx * cosT;
+            const m1 = sy * sinT;
+            const m4 = sx * sinT;
+            const m5 = -sy * cosT;
+            const m12 = -(m0 * centerX + m4 * centerY);
+            const m13 = -(m1 * centerX + m5 * centerY);
+            return new Float64Array([
+                m0,
+                m1,
+                0,
+                0,
+                m4,
+                m5,
+                0,
+                0,
+                0,
+                0,
+                1,
+                0,
+                m12,
+                m13,
+                0,
+                1,
+            ]);
+        };
+
+        const wrappedDiff = (a: number, b: number, period: number): number =>
+            ((((a - b + period / 2) % period) + period) % period) - period / 2;
+
+        // 1. Direct computeFramePatternAnchor continuity test with stickyState across gridL at 30° bearing
+        const sticky = createStickyPatternAnchorState();
+        const kStep = Math.floor(0.5 / gridL);
+        const cx0 = (kStep - 0.001) * gridL;
+        const cx1 = (kStep + 0.001) * gridL;
+        const cy0 = 0.5;
+        const lng0 = cx0 * 360 - 180;
+        const lng1 = cx1 * 360 - 180;
+        const mat0 = makeRotatedMatrix(cx0, cy0, 30, 0);
+        const mat1 = makeRotatedMatrix(cx1, cy0, 30, 0);
+
+        const a0 = computeFramePatternAnchor(
+            mat0,
+            zoom,
+            lng0,
+            0,
+            vpW,
+            vpH,
+            wrapPx,
+            dpr,
+            sticky,
+            30,
+            0,
+        );
+        const a1 = computeFramePatternAnchor(
+            mat1,
+            zoom,
+            lng1,
+            0,
+            vpW,
+            vpH,
+            wrapPx,
+            dpr,
+            sticky,
+            30,
+            0,
+        );
+
+        // Exact map-content displacement in physical viewport pixels for pan (cx0 -> cx1) at bearing 30°
+        const dMercX = cx1 - cx0;
+        const theta30 = (30 * Math.PI) / 180;
+        const expectedDx = -scalePx * dMercX * Math.cos(theta30);
+        const expectedDy = -scalePx * dMercX * Math.sin(theta30);
+        expect(wrappedDiff(a1[0], a0[0], wrapPx)).toBeCloseTo(expectedDx, 5);
+        expect(wrappedDiff(a1[1], a0[1], wrapPx)).toBeCloseTo(expectedDy, 5);
+
+        // 2. End-to-end ProceduralHatchLayer.render() across 2 touching spatial-cell batches
+        //    panning 20 steps across multiple gridL boundaries at 30° bearing & 45° pitch
+        const ctx = createMockWebGLContext('webgl2');
+        const testVpW = ctx.gl.drawingBufferWidth;
+        const testVpH = ctx.gl.drawingBufferHeight;
+        const makeRenderMatrix = (
+            centerX: number,
+            centerY: number,
+            bearingDeg: number,
+            pitchDeg = 0,
+        ): Float64Array => {
+            const theta = (bearingDeg * Math.PI) / 180;
+            const cosT = Math.cos(theta);
+            const sinT = Math.sin(theta);
+            const cosP = Math.cos((pitchDeg * Math.PI) / 180);
+            const sx = (2 * scalePx) / testVpW;
+            const sy = (2 * scalePx * cosP) / testVpH;
+            const m0 = sx * cosT;
+            const m1 = sy * sinT;
+            const m4 = sx * sinT;
+            const m5 = -sy * cosT;
+            const m12 = -(m0 * centerX + m4 * centerY);
+            const m13 = -(m1 * centerX + m5 * centerY);
+            return new Float64Array([
+                m0,
+                m1,
+                0,
+                0,
+                m4,
+                m5,
+                0,
+                0,
+                0,
+                0,
+                1,
+                0,
+                m12,
+                m13,
+                0,
+                1,
+            ]);
+        };
+        let activeCenterLng = lng0;
+        let activeCenterLat = 0;
+        let activeBearing = 30;
+        let activePitch = 0;
+        const mockMap = {
+            triggerRepaint: vi.fn(),
+            getPixelRatio: () => dpr,
+            getRenderWorldCopies: () => false,
+            getCanvas: () => ({ width: testVpW, height: testVpH }),
+            getZoom: () => zoom,
+            getCenter: () => ({ lng: activeCenterLng, lat: activeCenterLat }),
+            getBearing: () => activeBearing,
+            getPitch: () => activePitch,
+        } as unknown as MapLibreMap;
+
+        const layer = new ProceduralHatchLayer('rotated-pan-continuity');
+        layer.onAdd(mockMap, ctx.gl);
+        // Two touching same-style polygons straddling a 2^-10 cell boundary near lng=0
+        layer.setPolygons([
+            {
+                rings: [
+                    [
+                        [-0.02, -0.01],
+                        [0.0, -0.01],
+                        [0.0, 0.01],
+                        [-0.02, 0.01],
+                        [-0.02, -0.01],
+                    ],
+                ],
+                pattern: 'diagonal-ne',
+                color: '#dc2626',
+                spacing: 8, // wrapPx = 8 * 2 * 2 = 32
+            },
+            {
+                rings: [
+                    [
+                        [0.0, -0.01],
+                        [0.02, -0.01],
+                        [0.02, 0.01],
+                        [0.0, 0.01],
+                        [0.0, -0.01],
+                    ],
+                ],
+                pattern: 'diagonal-ne',
+                color: '#dc2626',
+                spacing: 8,
+            },
+        ]);
+
+        const uniform2fMock = ctx.gl.uniform2f as ReturnType<typeof vi.fn>;
+        let prevAnchor: [number, number] | null = null;
+        let prevCx = cx0;
+        const stepMerc = gridL * 0.37; // crosses gridL boundaries repeatedly
+        for (let step = 0; step < 20; step++) {
+            const curCx = cx0 + step * stepMerc;
+            activeCenterLng = curCx * 360 - 180;
+            uniform2fMock.mockClear();
+            layer.render(ctx.gl, {
+                defaultProjectionData: {
+                    mainMatrix: makeRenderMatrix(curCx, cy0, 30, 0),
+                },
+            } as unknown as CustomRenderMethodInput);
+
+            // Both touching batches share the exact same anchor
+            expect(uniform2fMock.mock.calls).toHaveLength(2);
+            const curAnchor: [number, number] = [
+                uniform2fMock.mock.calls[0][1] as number,
+                uniform2fMock.mock.calls[0][2] as number,
+            ];
+            expect(uniform2fMock.mock.calls[1][1]).toBe(curAnchor[0]);
+            expect(uniform2fMock.mock.calls[1][2]).toBe(curAnchor[1]);
+
+            if (prevAnchor) {
+                const dx = curCx - prevCx;
+                const expDx = -scalePx * dx * Math.cos(theta30);
+                const expDy = -scalePx * dx * Math.sin(theta30);
+                expect(
+                    wrappedDiff(curAnchor[0], prevAnchor[0], wrapPx),
+                ).toBeCloseTo(expDx, 5);
+                expect(
+                    wrappedDiff(curAnchor[1], prevAnchor[1], wrapPx),
+                ).toBeCloseTo(expDy, 5);
+            }
+            prevAnchor = curAnchor;
+            prevCx = curCx;
+        }
+
+        // 3. Tilted (pitch = 45°, bearing = 0°) panning along Y: zero pitch jump!
+        activeBearing = 0;
+        activePitch = 45;
+        const cos45 = Math.cos((45 * Math.PI) / 180);
+        const cyStart = 0.5;
+        const stepMercY = gridL * 0.41;
+        prevAnchor = null;
+        let prevCy = cyStart;
+        for (let step = 0; step < 10; step++) {
+            const curCy = cyStart + step * stepMercY;
+            activeCenterLng = 0;
+            activeCenterLat =
+                (2 * Math.atan(Math.exp((0.5 - curCy) * 2 * Math.PI)) -
+                    Math.PI / 2) *
+                (180 / Math.PI);
+            uniform2fMock.mockClear();
+            layer.render(ctx.gl, {
+                defaultProjectionData: {
+                    mainMatrix: makeRenderMatrix(0.5, curCy, 0, 45),
+                },
+            } as unknown as CustomRenderMethodInput);
+            const curAnchor: [number, number] = [
+                uniform2fMock.mock.calls[0][1] as number,
+                uniform2fMock.mock.calls[0][2] as number,
+            ];
+            expect(uniform2fMock.mock.calls[1][1]).toBe(curAnchor[0]);
+            expect(uniform2fMock.mock.calls[1][2]).toBe(curAnchor[1]);
+            if (prevAnchor) {
+                const dy = curCy - prevCy;
+                // Screen Y moves by +scalePx * cos(45°) * dy (Mercator Y points south, screen Y points north)
+                const expDy = scalePx * cos45 * dy;
+                expect(
+                    wrappedDiff(curAnchor[1], prevAnchor[1], wrapPx),
+                ).toBeCloseTo(expDy, 5);
+                expect(
+                    wrappedDiff(curAnchor[0], prevAnchor[0], wrapPx),
+                ).toBeCloseTo(0, 5);
+            }
+            prevAnchor = curAnchor;
+            prevCy = curCy;
+        }
+
+        layer.onRemove(mockMap, ctx.gl);
     });
 });

@@ -111,6 +111,8 @@ interface ProceduralHatchMapLike {
     getCanvas?: () => { width: number; height: number };
     getZoom?: () => number;
     getCenter?: () => { lng: number; lat: number };
+    getBearing?: () => number;
+    getPitch?: () => number;
 }
 
 const PATTERN_CODE: Readonly<Record<ProceduralHatchPattern, number>> = {
@@ -829,19 +831,69 @@ function extractRenderMatrix(
 }
 
 /**
- * Compute a shared frame-level, world-grid-snapped `u_patternAnchor` (in physical
- * viewport pixels modulo `wrapPx`) so every batch and world copy with the same
- * `wrapPx` aligns seamlessly without phase seams across spatial cells, solo batches,
- * `Uint16` batch splits, or repeated worlds.
+ * Mutable per-layer sticky Mercator reference point used by
+ * {@link computeFramePatternAnchor} when the map is rotated (`bearing !== 0`) or
+ * tilted (`pitch !== 0`). Keeping a single Earth-fixed point across consecutive
+ * pan frames prevents periodic phase jumps when grid-snapping cannot align with
+ * both screen axes simultaneously.
+ */
+export interface StickyPatternAnchorState {
+    /** Whether `refX`/`refY` currently hold an active Earth-fixed reference point. */
+    active: boolean;
+    /** Sticky Mercator-01 X coordinate. */
+    refX: number;
+    /** Sticky Mercator-01 Y coordinate. */
+    refY: number;
+    /** Last observed scale factor (`512 * 2^glZoom * dpr` or matrix-derived). */
+    scalePx: number;
+    /** Last observed camera bearing in radians (derived from `matrix` / `getBearing`). */
+    bearingRad: number;
+    /** Last observed camera pitch in degrees (`0` when unavailable). */
+    pitchDeg: number;
+    /** Last observed matrix perspective signature (`hypot(m[3], m[7])`). */
+    perspectiveNorm: number;
+}
+
+/**
+ * Create a fresh, inactive {@link StickyPatternAnchorState} container that can be
+ * mutated in place across frames without per-frame allocations.
+ *
+ * @returns Initialized inactive {@link StickyPatternAnchorState}.
+ */
+export function createStickyPatternAnchorState(): StickyPatternAnchorState {
+    return {
+        active: false,
+        refX: 0.5,
+        refY: 0.5,
+        scalePx: 0,
+        bearingRad: 0,
+        pitchDeg: 0,
+        perspectiveNorm: 0,
+    };
+}
+
+/**
+ * Compute a shared frame-level `u_patternAnchor` (in physical viewport pixels modulo
+ * `wrapPx`) so every batch and world copy with the same `wrapPx` aligns seamlessly
+ * without phase seams across spatial cells, solo batches, `Uint16` batch splits, or
+ * repeated worlds — and never jumps while panning at any bearing or pitch.
  *
  * @remarks
- * Snapping the viewport center `(cx, cy)` in Float64 to the world-aligned grid of
- * spacing `gridL = wrapPx / scalePx` (where `scalePx = 512 * 2^glZoom * dpr`, falling
- * back to `Math.hypot(matrix[0], matrix[1]) * vpWidth * 0.5` when `glZoom` is
- * unavailable) keeps the projected reference point near viewport center (well-conditioned
- * `clipW`) while guaranteeing that stepping `snapX` or `snapY` by `gridL` shifts screen
- * coordinates by an exact integer multiple of `wrapPx` at zero pitch, so the pattern
- * never jumps during panning.
+ * - **Axis-aligned camera (`bearing === 0` and `pitch === 0`):** Snaps the viewport
+ *   center `(cx, cy)` in Float64 to the world-aligned grid of spacing
+ *   `gridL = wrapPx / scalePx` (`scalePx = 512 * 2^glZoom * dpr`). Because one grid
+ *   step shifts screen coordinates by an exact integer multiple of `wrapPx` on both
+ *   axes, the anchor tracks terrain smoothly across arbitrary pan distances with zero
+ *   phase jump.
+ * - **Rotated or tilted camera (`bearing !== 0` or `pitch !== 0`):** Axis-aligned
+ *   Mercator grid steps move screen space by `wrapPx * (cos θ, sin θ)`, which would
+ *   jump every `gridL` if snapped per frame. Instead, `stickyState` holds one
+ *   Earth-fixed Mercator reference point `(refX, refY)` across consecutive pan frames
+ *   until zoom, bearing, or pitch changes, `clipW <= 1e-4`, or the projected point
+ *   drifts more than `64 * max(vpWidth, vpHeight)` pixels from viewport center. Every
+ *   batch and world copy projects that same Earth-fixed reference point in Float64, so
+ *   panning moves the anchor by the exact screen displacement of the map content with
+ *   zero jumps and zero inter-batch seams.
  *
  * @param matrix Column-major 4x4 Web Mercator `[0..1]` to clip-space projection matrix.
  * @param glZoom Active MapLibre GL zoom level (or `null`/`undefined` to derive scale from `matrix`).
@@ -851,6 +903,9 @@ function extractRenderMatrix(
  * @param vpHeight Physical viewport height in pixels.
  * @param wrapPx Pattern wrap period in physical pixels (`spacing * 2 * dpr`).
  * @param dpr Effective device pixel ratio.
+ * @param stickyState Optional mutable per-layer {@link StickyPatternAnchorState} reused across frames for jump-free rotated/tilted panning.
+ * @param bearingDeg Optional map bearing in degrees (if omitted, rotation is detected directly from `matrix`).
+ * @param pitchDeg Optional map pitch in degrees (if omitted, tilt is detected directly from `matrix`).
  * @returns `[anchorX, anchorY]` in `[0, wrapPx)` physical viewport pixels.
  */
 export function computeFramePatternAnchor(
@@ -862,6 +917,9 @@ export function computeFramePatternAnchor(
     vpHeight: number,
     wrapPx: number,
     dpr: number,
+    stickyState?: StickyPatternAnchorState | null,
+    bearingDeg?: number | null,
+    pitchDeg?: number | null,
 ): [number, number] {
     if (
         !Number.isFinite(vpWidth) ||
@@ -888,24 +946,110 @@ export function computeFramePatternAnchor(
     }
 
     const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+    const matrixScaleX = Math.hypot(matrix[0], matrix[1]) * vpWidth * 0.5;
     const scalePx =
         typeof glZoom === 'number' && Number.isFinite(glZoom)
             ? 512 * Math.pow(2, glZoom) * safeDpr
-            : Math.hypot(matrix[0], matrix[1]) * vpWidth * 0.5;
+            : matrixScaleX;
 
-    let snapX = cx;
-    let snapY = cy;
-    if (Number.isFinite(scalePx) && scalePx > 0) {
-        const gridL = wrapPx / scalePx;
-        if (Number.isFinite(gridL) && gridL > 0) {
-            snapX = Math.floor(cx / gridL) * gridL;
-            snapY = Math.floor(cy / gridL) * gridL;
+    const matrixBearingRad = Math.atan2(matrix[1], matrix[0]);
+    const matrixPerspectiveNorm = Math.hypot(matrix[3], matrix[7]);
+    const effectiveBearingDeg =
+        typeof bearingDeg === 'number' && Number.isFinite(bearingDeg)
+            ? bearingDeg
+            : (matrixBearingRad * 180) / Math.PI;
+    const effectivePitchDeg =
+        typeof pitchDeg === 'number' && Number.isFinite(pitchDeg)
+            ? pitchDeg
+            : 0;
+
+    // An axis-aligned, untilted camera has ~0 bearing, ~0 pitch, ~0 off-diagonal
+    // XY shear/rotation, ~0 perspective W coupling, and matching X/Y pixel scales.
+    const matrixScaleY = Math.hypot(matrix[4], matrix[5]) * vpHeight * 0.5;
+    const scaleAnisotropy =
+        matrixScaleX > 1e-6 && matrixScaleY > 1e-6
+            ? Math.abs(matrixScaleX - matrixScaleY) /
+              Math.max(matrixScaleX, matrixScaleY)
+            : 0;
+    const isAxisAligned =
+        Math.abs(effectiveBearingDeg) < 1e-4 &&
+        Math.abs(effectivePitchDeg) < 1e-4 &&
+        Math.abs(matrix[1]) <= 1e-7 * Math.max(1, Math.abs(matrix[0])) &&
+        Math.abs(matrix[4]) <= 1e-7 * Math.max(1, Math.abs(matrix[5])) &&
+        matrixPerspectiveNorm <= 1e-7 &&
+        scaleAnisotropy < 1e-4;
+
+    let refX = cx;
+    let refY = cy;
+
+    if (isAxisAligned) {
+        if (stickyState) {
+            stickyState.active = false;
+        }
+        if (Number.isFinite(scalePx) && scalePx > 0) {
+            const gridL = wrapPx / scalePx;
+            if (Number.isFinite(gridL) && gridL > 0) {
+                refX = Math.floor(cx / gridL) * gridL;
+                refY = Math.floor(cy / gridL) * gridL;
+            }
+        }
+    } else if (stickyState) {
+        const maxPanPx = Math.max(vpWidth, vpHeight) * 64;
+        const cameraUnchanged =
+            stickyState.active &&
+            Math.abs(stickyState.scalePx - scalePx) <=
+                1e-5 * Math.max(1, scalePx) &&
+            Math.abs(stickyState.bearingRad - matrixBearingRad) < 1e-5 &&
+            Math.abs(stickyState.pitchDeg - effectivePitchDeg) < 1e-4 &&
+            Math.abs(stickyState.perspectiveNorm - matrixPerspectiveNorm) <
+                1e-6;
+
+        let reuseSticky = false;
+        if (cameraUnchanged) {
+            const sClipX =
+                matrix[12] +
+                matrix[0] * stickyState.refX +
+                matrix[4] * stickyState.refY;
+            const sClipY =
+                matrix[13] +
+                matrix[1] * stickyState.refX +
+                matrix[5] * stickyState.refY;
+            const sClipW =
+                matrix[15] +
+                matrix[3] * stickyState.refX +
+                matrix[7] * stickyState.refY;
+            if (Number.isFinite(sClipW) && sClipW > 1e-4) {
+                const sRawX = ((sClipX / sClipW) * 0.5 + 0.5) * vpWidth;
+                const sRawY = ((sClipY / sClipW) * 0.5 + 0.5) * vpHeight;
+                if (
+                    Number.isFinite(sRawX) &&
+                    Number.isFinite(sRawY) &&
+                    Math.hypot(sRawX - vpWidth * 0.5, sRawY - vpHeight * 0.5) <=
+                        maxPanPx
+                ) {
+                    refX = stickyState.refX;
+                    refY = stickyState.refY;
+                    reuseSticky = true;
+                }
+            }
+        }
+
+        if (!reuseSticky) {
+            stickyState.active = true;
+            stickyState.refX = cx;
+            stickyState.refY = cy;
+            stickyState.scalePx = scalePx;
+            stickyState.bearingRad = matrixBearingRad;
+            stickyState.pitchDeg = effectivePitchDeg;
+            stickyState.perspectiveNorm = matrixPerspectiveNorm;
+            refX = cx;
+            refY = cy;
         }
     }
 
-    const clipX = matrix[12] + matrix[0] * snapX + matrix[4] * snapY;
-    const clipY = matrix[13] + matrix[1] * snapX + matrix[5] * snapY;
-    const clipW = matrix[15] + matrix[3] * snapX + matrix[7] * snapY;
+    const clipX = matrix[12] + matrix[0] * refX + matrix[4] * refY;
+    const clipY = matrix[13] + matrix[1] * refX + matrix[5] * refY;
+    const clipW = matrix[15] + matrix[3] * refX + matrix[7] * refY;
     if (!Number.isFinite(clipW) || Math.abs(clipW) <= 1e-6) {
         return [0, 0];
     }
@@ -975,6 +1119,8 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
     private readonly scratchWorldOffsets: number[] = [];
     private readonly frameAnchorXByWrapPx = new Map<number, number>();
     private readonly frameAnchorYByWrapPx = new Map<number, number>();
+    private readonly stickyAnchorState: StickyPatternAnchorState =
+        createStickyPatternAnchorState();
 
     /**
      * Construct a new {@link ProceduralHatchLayer}.
@@ -1087,6 +1233,7 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
         this.gpuDirty = false;
         this.pendingDispose = true;
         this.overflowed = false;
+        this.stickyAnchorState.active = false;
         this.map?.triggerRepaint?.();
     }
 
@@ -1115,6 +1262,7 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
         this.supportsUint32Indices = false;
         this.pendingDispose = false;
         this.gpuDirty = this.cpuBatches.length > 0;
+        this.stickyAnchorState.active = false;
     }
 
     /**
@@ -1247,6 +1395,8 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
         const center = this.map?.getCenter?.();
         const centerLng = center?.lng;
         const centerLat = center?.lat;
+        const bearingDeg = this.map?.getBearing?.();
+        const pitchDeg = this.map?.getPitch?.();
         this.frameAnchorXByWrapPx.clear();
         this.frameAnchorYByWrapPx.clear();
 
@@ -1287,6 +1437,9 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
                         vpHeight,
                         wrapPx,
                         pixelRatio,
+                        this.stickyAnchorState,
+                        bearingDeg,
+                        pitchDeg,
                     );
                     anchorX = anchor[0];
                     anchorY = anchor[1];
@@ -1386,6 +1539,7 @@ export class ProceduralHatchLayer implements CustomLayerInterface {
         this.uniforms = null;
         this.pendingDispose = false;
         this.gpuDirty = this.cpuBatches.length > 0;
+        this.stickyAnchorState.active = false;
     }
 
     private resolveViewportSize(
