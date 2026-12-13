@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { DocLintIssue } from '../scripts/check-docs.d.ts';
-import { checkSourceText } from '../scripts/check-docs.mjs';
+import { checkSourceText, type DocLintIssue } from '../scripts/check-docs.ts';
 
 function rulesOf(issues: DocLintIssue[]): string[] {
     return issues.map((i) => i.rule);

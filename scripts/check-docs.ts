@@ -12,6 +12,58 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
+/** Diagnostic issue reported by the AST ESDoc/JSDoc linter. */
+export interface DocLintIssue {
+    file: string;
+    line: number;
+    rule: string;
+    message: string;
+}
+
+interface LeadingJsDoc {
+    text: string;
+    line: number;
+    pos: number;
+    end: number;
+}
+
+interface ParsedJsDocTag {
+    name: string;
+    raw: string;
+    rest: string;
+}
+
+interface ParsedJsDoc {
+    summary: string;
+    tags: ParsedJsDocTag[];
+}
+
+interface SignatureParam {
+    index: number;
+    name: string | null;
+}
+
+interface DocumentedParam {
+    name: string;
+    desc: string;
+}
+
+interface SubPropertyParam {
+    rawName: string;
+    desc: string;
+}
+
+type ReturnExpectation = 'none' | 'void' | 'promise-void' | 'value' | 'unknown';
+
+type FunctionLikeNode =
+    | ts.FunctionDeclaration
+    | ts.FunctionExpression
+    | ts.ArrowFunction
+    | ts.MethodDeclaration
+    | ts.ConstructorDeclaration
+    | ts.GetAccessorDeclaration
+    | ts.SetAccessorDeclaration;
+
 // CommonMark fenced code block opener: backtick fences cannot contain backticks in the info string
 // (so inline quadruple-backtick code spans like ```` ```mapview ```` at line start are NOT fences).
 const FENCE_RE = /^(?:(`{3,})[^`]*$|(~{3,}).*$)/;
@@ -25,8 +77,8 @@ const INLINE_CODE_SPAN_RE = /`[^`]*`/g;
  * @param dir Directory path to walk.
  * @returns Sorted list of TypeScript file paths.
  */
-export function collectTsFiles(dir) {
-    const results = [];
+export function collectTsFiles(dir: string): string[] {
+    const results: string[] = [];
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         const full = path.join(dir, entry.name);
         if (entry.isDirectory()) {
@@ -46,7 +98,10 @@ export function collectTsFiles(dir) {
  * @param sourceFile Containing TypeScript source file.
  * @returns Raw comment text and 1-based starting line, or `null` if none.
  */
-function getLeadingJsDoc(node, sourceFile) {
+function getLeadingJsDoc(
+    node: ts.Node,
+    sourceFile: ts.SourceFile,
+): LeadingJsDoc | null {
     const fullText = sourceFile.getFullText();
     const ranges = ts.getLeadingCommentRanges(fullText, node.getFullStart());
     if (!ranges || ranges.length === 0) return null;
@@ -68,7 +123,7 @@ function getLeadingJsDoc(node, sourceFile) {
  * @param rawComment Raw `/** ... * /` comment text.
  * @returns Array of line strings stripped of leading `*` prefixes.
  */
-function splitJsDocLines(rawComment) {
+function splitJsDocLines(rawComment: string): string[] {
     return rawComment
         .replace(/^\/\*\*/, '')
         .replace(/\*\/$/, '')
@@ -82,12 +137,12 @@ function splitJsDocLines(rawComment) {
  * @param rawComment Raw JSDoc comment text including delimiters.
  * @returns Parsed summary text and structured tag list.
  */
-function parseJsDocComment(rawComment) {
+function parseJsDocComment(rawComment: string): ParsedJsDoc {
     const inner = splitJsDocLines(rawComment);
-    const summaryLines = [];
-    const tags = [];
-    let currentTag = null;
-    let activeFenceChar = null;
+    const summaryLines: string[] = [];
+    const tags: ParsedJsDocTag[] = [];
+    let currentTag: ParsedJsDocTag | null = null;
+    let activeFenceChar: string | null = null;
     let activeFenceLen = 0;
 
     for (const line of inner) {
@@ -161,7 +216,7 @@ function parseJsDocComment(rawComment) {
  * @param rawComment Raw `/** ... * /` comment text.
  * @returns `true` if a non-empty `@module` tag is present.
  */
-function hasModuleTag(rawComment) {
+function hasModuleTag(rawComment: string): boolean {
     return parseJsDocComment(rawComment).tags.some(
         (tag) => tag.name === 'module' && /^@module\s+\S+/.test(tag.raw),
     );
@@ -173,12 +228,12 @@ function hasModuleTag(rawComment) {
  * @param body Function body AST node.
  * @returns `true` if a value-returning `return` statement exists.
  */
-function bodyHasValueReturn(body) {
+function bodyHasValueReturn(body: ts.ConciseBody | undefined): boolean {
     if (!body) return false;
     if (!ts.isBlock(body)) return true;
 
     let found = false;
-    function visit(node) {
+    function visit(node: ts.Node): void {
         if (found) return;
         if (ts.isReturnStatement(node)) {
             if (node.expression) found = true;
@@ -206,7 +261,7 @@ function bodyHasValueReturn(body) {
  * @param node Function, method, getter, or arrow function node.
  * @returns `'none'`, `'void'`, `'promise-void'`, `'value'`, or `'unknown'`.
  */
-function classifyReturnExpectation(node) {
+function classifyReturnExpectation(node: FunctionLikeNode): ReturnExpectation {
     if (
         ts.isConstructorDeclaration(node) ||
         ts.isSetAccessorDeclaration(node)
@@ -257,7 +312,7 @@ function classifyReturnExpectation(node) {
  * @param node AST node to inspect.
  * @returns `true` if exported.
  */
-function isExported(node) {
+function isExported(node: ts.Node): boolean {
     return Boolean(
         ts.canHaveModifiers(node) &&
         ts
@@ -271,7 +326,7 @@ function isExported(node) {
  * @param member Class element node.
  * @returns `true` if non-public.
  */
-function isNonPublicMember(member) {
+function isNonPublicMember(member: ts.ClassElement): boolean {
     if (
         'name' in member &&
         member.name &&
@@ -297,9 +352,14 @@ function isNonPublicMember(member) {
  * @param startLine 1-based starting line of the comment.
  * @param issues Mutable list to append diagnostics to.
  */
-function checkCommentTagHygiene(rawComment, filePath, startLine, issues) {
+function checkCommentTagHygiene(
+    rawComment: string,
+    filePath: string,
+    startLine: number,
+    issues: DocLintIssue[],
+): void {
     const lines = splitJsDocLines(rawComment);
-    let activeFenceChar = null;
+    let activeFenceChar: string | null = null;
     let activeFenceLen = 0;
 
     for (let i = 0; i < lines.length; i++) {
@@ -366,7 +426,12 @@ function checkCommentTagHygiene(rawComment, filePath, startLine, issues) {
  * @param filePath File path for diagnostics.
  * @param issues Mutable list to append diagnostics to.
  */
-function checkNonEmptyJsDoc(symbolName, jsdoc, filePath, issues) {
+function checkNonEmptyJsDoc(
+    symbolName: string,
+    jsdoc: LeadingJsDoc,
+    filePath: string,
+    issues: DocLintIssue[],
+): void {
     const parsed = parseJsDocComment(jsdoc.text);
     if (!parsed.summary && parsed.tags.length === 0) {
         issues.push({
@@ -389,13 +454,13 @@ function checkNonEmptyJsDoc(symbolName, jsdoc, filePath, issues) {
  * @param issues Mutable list to append diagnostics to.
  */
 function checkFunctionJsDoc(
-    fnNode,
-    symbolName,
-    jsdoc,
-    filePath,
-    requireReturns,
-    issues,
-) {
+    fnNode: FunctionLikeNode,
+    symbolName: string,
+    jsdoc: LeadingJsDoc,
+    filePath: string,
+    requireReturns: boolean,
+    issues: DocLintIssue[],
+): void {
     const parsed = parseJsDocComment(jsdoc.text);
 
     if (!parsed.summary && parsed.tags.length === 0) {
@@ -408,15 +473,15 @@ function checkFunctionJsDoc(
     }
 
     // Collect signature parameters (skip TypeScript's synthetic `this` parameter)
-    const sigParams = (fnNode.parameters ?? [])
+    const sigParams: SignatureParam[] = (fnNode.parameters ?? [])
         .filter((p) => !(ts.isIdentifier(p.name) && p.name.text === 'this'))
         .map((p, idx) => ({
             index: idx,
             name: ts.isIdentifier(p.name) ? p.name.text : null,
         }));
 
-    const sigNameToIndex = new Map();
-    const destructuredIndices = [];
+    const sigNameToIndex = new Map<string, number>();
+    const destructuredIndices: number[] = [];
     for (const p of sigParams) {
         if (p.name !== null) {
             sigNameToIndex.set(p.name, p.index);
@@ -426,9 +491,9 @@ function checkFunctionJsDoc(
     }
 
     // Collect top-level @param tags and dotted sub-property @param tags
-    const docParams = [];
-    const seenDocParams = new Set();
-    const subPropertyTags = [];
+    const docParams: DocumentedParam[] = [];
+    const seenDocParams = new Set<string>();
+    const subPropertyTags: SubPropertyParam[] = [];
 
     for (const tag of parsed.tags) {
         if (tag.name !== 'param') continue;
@@ -482,7 +547,7 @@ function checkFunctionJsDoc(
     }
 
     // Validate sub-property root names against named params or documented destructured aliases
-    const destructuredDocNames = new Set();
+    const destructuredDocNames = new Set<string>();
     let destructuredCursor = 0;
     for (const dp of docParams) {
         if (!sigNameToIndex.has(dp.name)) {
@@ -602,8 +667,11 @@ function checkFunctionJsDoc(
  * @param sourceText Full TypeScript source contents.
  * @returns Array of lint issues (empty when clean).
  */
-export function checkSourceText(filePath, sourceText) {
-    const issues = [];
+export function checkSourceText(
+    filePath: string,
+    sourceText: string,
+): DocLintIssue[] {
+    const issues: DocLintIssue[] = [];
     const sourceFile = ts.createSourceFile(
         filePath,
         sourceText,
@@ -644,8 +712,8 @@ export function checkSourceText(filePath, sourceText) {
     }
 
     // 2. Scan all JSDoc comment blocks in the file for tag syntax hygiene
-    const visitedCommentStarts = new Set();
-    function scanAllComments(node) {
+    const visitedCommentStarts = new Set<number>();
+    function scanAllComments(node: ts.Node): void {
         const ranges = ts.getLeadingCommentRanges(
             sourceText,
             node.getFullStart(),
@@ -674,7 +742,7 @@ export function checkSourceText(filePath, sourceText) {
     scanAllComments(sourceFile);
 
     // Collect local identifiers exported via `export { localName }` (without `from`)
-    const locallyReExportedNames = new Set();
+    const locallyReExportedNames = new Set<string>();
     for (const stmt of sourceFile.statements) {
         if (
             ts.isExportDeclaration(stmt) &&
@@ -691,7 +759,7 @@ export function checkSourceText(filePath, sourceText) {
     }
 
     // 3. Check top-level declarations and exported class members
-    const documentedFunctionOverloads = new Set();
+    const documentedFunctionOverloads = new Set<string>();
 
     for (const stmt of sourceFile.statements) {
         const { line: stmtLine0 } = sourceFile.getLineAndCharacterOfPosition(
@@ -754,7 +822,7 @@ export function checkSourceText(filePath, sourceText) {
                 checkNonEmptyJsDoc(className, classJsDoc, filePath, issues);
             }
 
-            const documentedMethodOverloads = new Set();
+            const documentedMethodOverloads = new Set<string>();
             for (const member of stmt.members) {
                 const isFnMember =
                     ts.isMethodDeclaration(member) ||
@@ -919,8 +987,11 @@ export function checkSourceText(filePath, sourceText) {
  * @param rootDir Base directory for formatting relative paths in diagnostics.
  * @returns Aggregated list of issues across all files.
  */
-export function checkFiles(filePaths, rootDir = process.cwd()) {
-    const allIssues = [];
+export function checkFiles(
+    filePaths: readonly string[],
+    rootDir = process.cwd(),
+): DocLintIssue[] {
+    const allIssues: DocLintIssue[] = [];
     for (const filePath of filePaths) {
         const text = fs.readFileSync(filePath, 'utf8');
         const rel = path.relative(rootDir, filePath);
@@ -935,14 +1006,17 @@ export function checkFiles(filePaths, rootDir = process.cwd()) {
  * @param repoRoot Repository root directory.
  * @returns Resolved list of `.ts` file paths.
  */
-function resolveCliTargets(cliArgs, repoRoot) {
+function resolveCliTargets(
+    cliArgs: readonly string[],
+    repoRoot: string,
+): string[] {
     if (cliArgs.length === 0) {
         return collectTsFiles(path.join(repoRoot, 'src'));
     }
-    const targets = [];
+    const targets: string[] = [];
     for (const arg of cliArgs) {
         const abs = path.resolve(process.cwd(), arg);
-        let stat;
+        let stat: fs.Stats;
         try {
             stat = fs.statSync(abs);
         } catch {
@@ -961,11 +1035,11 @@ function resolveCliTargets(cliArgs, repoRoot) {
     return targets;
 }
 
-function main() {
+function main(): void {
     const cliArgs = process.argv.slice(2);
     if (cliArgs.includes('-h') || cliArgs.includes('--help')) {
         console.log(
-            'Usage: node scripts/check-docs.mjs [file-or-dir ...]\n\nLints TypeScript files for @module headers and accurate JSDoc/ESDoc tags. Defaults to `src/`.',
+            'Usage: oxnode scripts/check-docs.ts [file-or-dir ...]\n\nLints TypeScript files for @module headers and accurate JSDoc/ESDoc tags. Defaults to `src/`.',
         );
         process.exit(0);
     }
@@ -999,9 +1073,9 @@ function main() {
 /**
  * Determine whether this module was invoked directly as a CLI script,
  * resolving symlinks and handling Windows drive-letter casing.
- * @returns `true` if executed directly via `node scripts/check-docs.mjs`.
+ * @returns `true` if executed directly via `oxnode scripts/check-docs.ts`.
  */
-function isInvokedDirectly() {
+function isInvokedDirectly(): boolean {
     if (!process.argv[1]) return false;
     try {
         const invoked = fs.realpathSync(path.resolve(process.argv[1]));

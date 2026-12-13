@@ -21,34 +21,57 @@ import path from 'node:path';
 import vm from 'node:vm';
 import ts from 'typescript';
 
+interface ManifestJson {
+    isDesktopOnly?: unknown;
+}
+
+interface AstScanResult {
+    lookbehinds: string[];
+    disallowedRequires: string[];
+    guardedPropertyRequires: string[];
+}
+
+interface PluginPrototype {
+    onload?: unknown;
+    onunload?: unknown;
+}
+
+interface SandboxContext extends vm.Context {
+    module?: {
+        exports?: unknown;
+    };
+}
+
 const ROOT = process.cwd();
 const MANIFEST_PATH = path.join(ROOT, 'manifest.json');
 const BUNDLE_PATH = path.join(ROOT, 'dist', 'main.js');
 const JSC_BIN =
     '/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc';
 
-const ALLOWED_EXTERNALS = new Set([
+const ALLOWED_EXTERNALS = new Set<string>([
     'obsidian',
     '@codemirror/view',
     '@codemirror/state',
     'codemirror',
 ]);
 
-const NODE_BUILTINS = new Set([
+const NODE_BUILTINS = new Set<string>([
     ...builtinModules,
     ...builtinModules.map((m) => (m.startsWith('node:') ? m : `node:${m}`)),
 ]);
 
 /**
  * Check `manifest.json` declares mobile support (`isDesktopOnly === false`).
- * @returns {string[]} List of error messages (empty on success).
+ * @returns List of error messages (empty on success).
  */
-function checkManifest() {
-    const errors = [];
-    const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
-    if (manifest.isDesktopOnly !== false) {
+function checkManifest(): string[] {
+    const errors: string[] = [];
+    const manifest = JSON.parse(
+        fs.readFileSync(MANIFEST_PATH, 'utf8'),
+    ) as ManifestJson;
+    if (manifest?.isDesktopOnly !== false) {
         errors.push(
-            `manifest.json must have isDesktopOnly === false (got ${JSON.stringify(manifest.isDesktopOnly)})`,
+            `manifest.json must have isDesktopOnly === false (got ${JSON.stringify(manifest?.isDesktopOnly)})`,
         );
     }
     return errors;
@@ -59,10 +82,10 @@ function checkManifest() {
  * 1. Regex lookbehinds (`(?<=` / `(?<!`) in regex literals AND static `RegExp(...)` / `new RegExp(...)` calls.
  * 2. Bare `require(<string>)` calls referencing any module outside `ALLOWED_EXTERNALS` (including all Node builtins).
  * 3. Any guarded property-access `*.require(<node-builtin>)` calls (reported for visibility).
- * @param {string} source Bundle JavaScript source text.
- * @returns {{ lookbehinds: string[]; disallowedRequires: string[]; guardedPropertyRequires: string[] }} Detected findings.
+ * @param source Bundle JavaScript source text.
+ * @returns Detected lookbehind and require findings.
  */
-function scanBundleAst(source) {
+function scanBundleAst(source: string): AstScanResult {
     const sf = ts.createSourceFile(
         BUNDLE_PATH,
         source,
@@ -70,16 +93,16 @@ function scanBundleAst(source) {
         false,
         ts.ScriptKind.JS,
     );
-    const lookbehinds = [];
-    const disallowedRequires = [];
-    const guardedPropertyRequires = [];
+    const lookbehinds: string[] = [];
+    const disallowedRequires: string[] = [];
+    const guardedPropertyRequires: string[] = [];
 
     /**
      * Extract a static string literal text when `expr` is a plain string or no-substitution template literal.
-     * @param {ts.Expression | undefined} expr Candidate expression node.
-     * @returns {string | null} Literal string text or `null`.
+     * @param expr Candidate expression node.
+     * @returns Literal string text or `null`.
      */
-    function getStaticString(expr) {
+    function getStaticString(expr: ts.Expression | undefined): string | null {
         if (!expr) return null;
         if (
             ts.isStringLiteral(expr) ||
@@ -92,9 +115,9 @@ function scanBundleAst(source) {
 
     /**
      * Recursively inspect every AST node in the bundle.
-     * @param {ts.Node} node Current TypeScript AST node.
+     * @param node Current TypeScript AST node.
      */
-    function visit(node) {
+    function visit(node: ts.Node): void {
         if (ts.isRegularExpressionLiteral(node)) {
             const raw = node.getText(sf);
             if (raw.includes('(?<=') || raw.includes('(?<!')) {
@@ -102,7 +125,7 @@ function scanBundleAst(source) {
             }
         } else if (ts.isNewExpression(node) || ts.isCallExpression(node)) {
             const callee = node.expression;
-            const args = node.arguments ?? [];
+            const args: readonly ts.Expression[] = node.arguments ?? [];
 
             if (ts.isIdentifier(callee) && callee.text === 'RegExp') {
                 const pattern = getStaticString(args[0]);
@@ -146,9 +169,9 @@ function scanBundleAst(source) {
 /**
  * Build the self-contained iOS WKWebView stub harness JavaScript string used in
  * both Node `vm` and macOS `jsc`.
- * @returns {string} JavaScript harness code defining `globalThis.__createSandboxEnv()`.
+ * @returns JavaScript harness code defining `globalThis.__createSandboxEnv()`.
  */
-function buildBrowserHarnessSource() {
+function buildBrowserHarnessSource(): string {
     return `
 (function () {
     function makeElement(tag) {
@@ -424,9 +447,9 @@ function buildBrowserHarnessSource() {
 
 /**
  * Evaluate `dist/main.js` inside a zero-Node-global `vm.Context`.
- * @param {string} bundleSource Built bundle source text.
+ * @param bundleSource Built bundle source text.
  */
-function runNodeVmSandbox(bundleSource) {
+function runNodeVmSandbox(bundleSource: string): void {
     const sandbox = {
         console,
         setTimeout,
@@ -442,21 +465,22 @@ function runNodeVmSandbox(bundleSource) {
         atob,
         btoa,
     };
-    const context = vm.createContext(sandbox);
+    const context = vm.createContext(sandbox) as SandboxContext;
     vm.runInContext(buildBrowserHarnessSource(), context, {
         filename: 'ios-harness.js',
     });
     vm.runInContext(bundleSource, context, { filename: 'dist/main.js' });
 
-    const exported = context.module?.exports;
+    const exported: unknown = context.module?.exports;
     if (typeof exported !== 'function') {
         throw new Error(
             `Expected default export to be a constructor function in VM sandbox, got ${typeof exported}`,
         );
     }
+    const proto = (exported as { prototype?: PluginPrototype }).prototype;
     if (
-        typeof exported.prototype?.onload !== 'function' ||
-        typeof exported.prototype?.onunload !== 'function'
+        typeof proto?.onload !== 'function' ||
+        typeof proto?.onunload !== 'function'
     ) {
         throw new Error(
             'Exported MapViewPlugin class is missing onload/onunload on prototype in VM sandbox',
@@ -467,10 +491,10 @@ function runNodeVmSandbox(bundleSource) {
 /**
  * When running on macOS with JavaScriptCore (`jsc`) available, execute the bundle
  * inside Apple's actual Safari/WebKit JS engine as an extra iOS fidelity check.
- * @param {string} bundleSource Built bundle source text.
- * @returns {boolean} `true` if `jsc` ran and succeeded, `false` if `jsc` is unavailable.
+ * @param bundleSource Built bundle source text.
+ * @returns `true` if `jsc` ran and succeeded, `false` if `jsc` is unavailable.
  */
-function runJscSandboxIfAvailable(bundleSource) {
+function runJscSandboxIfAvailable(bundleSource: string): boolean {
     if (!fs.existsSync(JSC_BIN)) {
         return false;
     }
@@ -508,7 +532,7 @@ print('JSC_OK:' + module.exports.name);
     }
 }
 
-function main() {
+function main(): void {
     if (!fs.existsSync(BUNDLE_PATH)) {
         console.error(
             `iOS check failed: ${BUNDLE_PATH} does not exist. Run "npm run build" first.`,

@@ -1,9 +1,9 @@
-#!/usr/bin/env node
+#!/usr/bin/env -S oxnode
 /**
  * Real Headless Google Chrome Adversarial Performance & Memory-Leak Fuzzer (Pure-WebGL v7.0).
  *
  * Launches real Headless Chrome with WebGL2 (ANGLE SwiftShader by default, or native Metal
- * via `--gpu`) using shared CDP / browser helpers from `scripts/bench-webgl-browser.mjs`,
+ * via `--gpu`) using shared CDP / browser helpers from `scripts/bench-webgl-browser.ts`,
  * bundling real `MapEngine`, `GeoJsonGpuLayer`, `MarkerClusterGpuLayer`, `InteractionController`,
  * `MapDrawController`, `SpriteAtlas`, and Svelte 5 `ClusterPickerPopup.svelte` to test:
  *  - Surface 1 (Adversarial Geometry): Depth-3,000 nested GeometryCollection, 250k-vertex
@@ -19,24 +19,112 @@
  *    canvases/tooltips, and post-warmup JS heap delta `< 10 MB`.
  *
  * Usage:
- *   node scripts/fuzz-perf-browser.mjs
- *   node scripts/fuzz-perf-browser.mjs --gpu
- *   node scripts/fuzz-perf-browser.mjs --json
+ *   oxnode scripts/fuzz-perf-browser.ts
+ *   oxnode scripts/fuzz-perf-browser.ts --gpu
+ *   oxnode scripts/fuzz-perf-browser.ts --json
  */
 
+import type { ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import type { Server } from 'node:http';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compile as svelteCompile } from 'svelte/compiler';
-import { build as viteBuild } from 'vite';
+import type {
+    ViteAssetInfo,
+    ViteVirtualPlugin,
+} from './bench-webgl-browser.ts';
 import {
     CdpClient,
     findChromeBinary,
     getPageWsUrl,
     launchHeadlessChromeWebGL,
-} from './bench-webgl-browser.mjs';
+    loadViteBuild,
+} from './bench-webgl-browser.ts';
+
+// ---------------------------------------------------------------------------
+// Exported Fuzz Telemetry Types
+// ---------------------------------------------------------------------------
+
+export interface FuzzSurface1Result {
+    deepGeometryCollectionHandledSafely: boolean;
+    mountedValidFeatures: number;
+    mountMs: number;
+    mapOverlaySvgPaths: number;
+    webglCanvasCount: number;
+}
+
+export interface FuzzSurface2Result {
+    cameraStorm50Ms: number;
+    markerCountAfter30Reentries: number;
+    expectedMarkerCount: number;
+}
+
+export interface FuzzSurface3Result {
+    open250PinMs: number;
+    items250Count: number;
+    filteredCountForHash12: number;
+    maxConcurrentPickers: number;
+    pickersAfterClose: number;
+    xssTriggered: boolean;
+    selectedCount: number;
+    pngIconValid: boolean;
+}
+
+export interface FuzzSurface4Baseline {
+    baselineDomNodes: number;
+    baselineIntervals: number;
+    baselineDocListeners: number;
+    heapMB: number | null;
+}
+
+export interface FuzzSurface4CycleResult {
+    cycle: number;
+    domNodeDelta: number;
+    activeIntervalsDelta: number;
+    docListenerDelta: number;
+    orphanCanvases: number;
+    orphanPickers: number;
+    heapMB: number | null;
+}
+
+export interface FuzzSurface4Result {
+    cycles: number;
+    baseline: FuzzSurface4Baseline;
+    warmupCycle3HeapAfterGcMB: number | null;
+    finalCycle25HeapAfterGcMB: number | null;
+    heapDeltaPostWarmupMB: number | null;
+    finalCycleState: FuzzSurface4CycleResult | null;
+}
+
+export interface FuzzBrowserOptions {
+    useNativeGpu?: boolean;
+    jsonOnly?: boolean;
+}
+
+export interface FuzzBrowserResult {
+    timestamp: string;
+    gpuBackend: 'angle-metal' | 'angle-swiftshader-webgl';
+    passed: boolean;
+    failures: string[];
+    engineErrors: string[];
+    surface1_malformed_geojson_webgl: FuzzSurface1Result;
+    surface2_camera_storm_reentry_webgl: FuzzSurface2Result;
+    surface3_cluster_picker_250pin_churn_webgl: FuzzSurface3Result;
+    surface4_25cycle_lifecycle_memory_webgl: FuzzSurface4Result;
+}
+
+interface FuzzBundlePaths {
+    jsPath: string;
+    cssPath: string;
+}
+
+interface FuzzServerHandle {
+    server: Server;
+    baseUrl: string;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -50,7 +138,7 @@ const TRANSPARENT_PNG = Buffer.from(
     'base64',
 );
 
-async function buildFuzzBundle() {
+async function buildFuzzBundle(): Promise<FuzzBundlePaths> {
     const outDir = '/tmp/mv-webgl-fuzz-bundle';
     fs.mkdirSync(outDir, { recursive: true });
 
@@ -523,15 +611,15 @@ function createWebGlHost(hostId: string, tileBaseUrl: string) {
 };
 `;
 
-    const virtualPlugin = {
+    const virtualPlugin: ViteVirtualPlugin = {
         name: 'mv-webgl-fuzz-virtual',
         enforce: 'pre',
-        resolveId(id) {
+        resolveId(id: string): string | null {
             if (id === virtualEntryId) return virtualEntryId;
             if (id === 'obsidian') return '\0obsidian-fuzz-stub';
             return null;
         },
-        transform(code, id) {
+        transform(code: string, id: string) {
             const cleanId = id.split('?')[0];
             if (cleanId.endsWith('.svelte')) {
                 const compiled = svelteCompile(code, {
@@ -543,7 +631,7 @@ function createWebGlHost(hostId: string, tileBaseUrl: string) {
             }
             return null;
         },
-        load(id) {
+        load(id: string): string | null {
             if (id === virtualEntryId) return entrySource;
             if (id === '\0obsidian-fuzz-stub') {
                 return `
@@ -568,6 +656,7 @@ function createWebGlHost(hostId: string, tileBaseUrl: string) {
         },
     };
 
+    const viteBuild = await loadViteBuild();
     await viteBuild({
         root: REPO_ROOT,
         logLevel: 'silent',
@@ -589,10 +678,15 @@ function createWebGlHost(hostId: string, tileBaseUrl: string) {
             },
             rollupOptions: {
                 output: {
-                    assetFileNames: (assetInfo) =>
-                        assetInfo.name?.endsWith('.css')
+                    assetFileNames: (assetInfo: ViteAssetInfo) => {
+                        const firstName =
+                            assetInfo.names?.[0] ??
+                            assetInfo.originalFileNames?.[0] ??
+                            assetInfo.name;
+                        return firstName?.endsWith('.css')
                             ? 'mv-webgl-fuzz-bundle.css'
-                            : '[name][extname]',
+                            : '[name][extname]';
+                    },
                 },
             },
         },
@@ -604,7 +698,10 @@ function createWebGlHost(hostId: string, tileBaseUrl: string) {
     };
 }
 
-function startLocalServer(jsPath, cssPath) {
+function startLocalServer(
+    jsPath: string,
+    cssPath: string,
+): Promise<FuzzServerHandle> {
     const jsBytes = fs.readFileSync(jsPath);
     const cssBytes = fs.existsSync(cssPath)
         ? fs.readFileSync(cssPath)
@@ -662,12 +759,29 @@ html, body { margin: 0; padding: 0; width: 1280px; height: 800px; overflow: hidd
         server.on('error', reject);
         server.listen(0, '127.0.0.1', () => {
             const addr = server.address();
+            if (!addr || typeof addr === 'string') {
+                reject(
+                    new Error(
+                        'Failed to bind local fuzz HTTP server to a TCP port',
+                    ),
+                );
+                return;
+            }
             resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}` });
         });
     });
 }
 
-async function main() {
+/**
+ * Executes all 4 Pure-WebGL v7.0 adversarial performance & leak fuzz surfaces in Headless Chrome.
+ *
+ * @param options - Execution flags for GPU backend and output format.
+ * @returns Full structured fuzz telemetry report across all 4 surfaces.
+ */
+export async function runFuzzPerfBrowserSuite({
+    useNativeGpu = USE_NATIVE_GPU,
+    jsonOnly = JSON_ONLY,
+}: FuzzBrowserOptions = {}): Promise<FuzzBrowserResult> {
     const chromePath = findChromeBinary();
     const { jsPath, cssPath } = await buildFuzzBundle();
     const { server, baseUrl } = await startLocalServer(jsPath, cssPath);
@@ -675,14 +789,14 @@ async function main() {
         path.join(os.tmpdir(), 'mv-chrome-webgl-fuzz-'),
     );
 
-    let chromeProc = null;
-    let cdp = null;
+    let chromeProc: ChildProcess | null = null;
+    let cdp: CdpClient | null = null;
 
     try {
         const launched = await launchHeadlessChromeWebGL(
             chromePath,
             userDataDir,
-            USE_NATIVE_GPU,
+            useNativeGpu,
         );
         chromeProc = launched.proc;
         const pageWsUrl = await getPageWsUrl(launched.port);
@@ -700,7 +814,7 @@ async function main() {
         });
 
         await cdp.send('Page.navigate', { url: baseUrl });
-        await cdp.evaluate(
+        await cdp.evaluate<boolean>(
             `new Promise((resolve, reject) => {
                 const start = Date.now();
                 const check = () => {
@@ -713,43 +827,43 @@ async function main() {
             15_000,
         );
 
-        const surface1 = await cdp.evaluate(
+        const surface1 = await cdp.evaluate<FuzzSurface1Result>(
             `window.__mvWebGlFuzz.runSurface1(${JSON.stringify(baseUrl)})`,
             30_000,
         );
-        const surface2 = await cdp.evaluate(
+        const surface2 = await cdp.evaluate<FuzzSurface2Result>(
             `window.__mvWebGlFuzz.runSurface2(${JSON.stringify(baseUrl)})`,
             30_000,
         );
-        const surface3 = await cdp.evaluate(
+        const surface3 = await cdp.evaluate<FuzzSurface3Result>(
             `window.__mvWebGlFuzz.runSurface3(${JSON.stringify(baseUrl)})`,
             30_000,
         );
 
         await cdp.send('HeapProfiler.collectGarbage');
-        const baseline = await cdp.evaluate(
+        const baseline = await cdp.evaluate<FuzzSurface4Baseline>(
             `window.__mvWebGlFuzz.initSurface4Baseline()`,
             10_000,
         );
-        let warmupHeapMB = null;
-        let finalCycle = null;
+        let warmupHeapMB: number | null = null;
+        let finalCycle: FuzzSurface4CycleResult | null = null;
         const TOTAL_CYCLES = 25;
 
         for (let c = 1; c <= TOTAL_CYCLES; c++) {
-            finalCycle = await cdp.evaluate(
+            finalCycle = await cdp.evaluate<FuzzSurface4CycleResult>(
                 `window.__mvWebGlFuzz.runSurface4Cycle(${c}, ${JSON.stringify(baseUrl)}, ${JSON.stringify(baseline)})`,
                 25_000,
             );
             if (c === 3) {
                 await cdp.send('HeapProfiler.collectGarbage');
-                warmupHeapMB = await cdp.evaluate(
+                warmupHeapMB = await cdp.evaluate<number | null>(
                     `performance.memory ? Number((performance.memory.usedJSHeapSize / (1024 * 1024)).toFixed(2)) : null`,
                     5_000,
                 );
             }
         }
         await cdp.send('HeapProfiler.collectGarbage');
-        const finalHeapAfterGcMB = await cdp.evaluate(
+        const finalHeapAfterGcMB = await cdp.evaluate<number | null>(
             `performance.memory ? Number((performance.memory.usedJSHeapSize / (1024 * 1024)).toFixed(2)) : null`,
             5_000,
         );
@@ -758,12 +872,12 @@ async function main() {
                 ? Number((finalHeapAfterGcMB - warmupHeapMB).toFixed(2))
                 : null;
 
-        const engineErrors = await cdp.evaluate(
+        const engineErrors = await cdp.evaluate<string[]>(
             `window.__mvWebGlFuzz.getEngineErrors()`,
             5_000,
         );
 
-        const surface4 = {
+        const surface4: FuzzSurface4Result = {
             cycles: TOTAL_CYCLES,
             baseline,
             warmupCycle3HeapAfterGcMB: warmupHeapMB,
@@ -772,7 +886,7 @@ async function main() {
             finalCycleState: finalCycle,
         };
 
-        const failures = [];
+        const failures: string[] = [];
         if (engineErrors.length > 0) {
             failures.push(
                 `MapEngine errors (${engineErrors.length}): ${engineErrors.slice(0, 5).join(' | ')}`,
@@ -803,7 +917,9 @@ async function main() {
                 `Surface 3 cluster picker fuzz failed: ${JSON.stringify(surface3)}`,
             );
         }
-        if (
+        if (!finalCycle) {
+            failures.push('Surface 4: No lifecycle cycles completed');
+        } else if (
             finalCycle.domNodeDelta !== 0 ||
             finalCycle.activeIntervalsDelta !== 0 ||
             finalCycle.docListenerDelta !== 0 ||
@@ -820,9 +936,9 @@ async function main() {
             );
         }
 
-        const report = {
+        const report: FuzzBrowserResult = {
             timestamp: new Date().toISOString(),
-            gpuBackend: USE_NATIVE_GPU
+            gpuBackend: useNativeGpu
                 ? 'angle-metal'
                 : 'angle-swiftshader-webgl',
             passed: failures.length === 0,
@@ -834,24 +950,25 @@ async function main() {
             surface4_25cycle_lifecycle_memory_webgl: surface4,
         };
 
-        if (JSON_ONLY) {
-            console.log(JSON.stringify(report, null, 2));
+        const serialized = JSON.stringify(report, null, 2);
+        if (jsonOnly) {
+            process.stdout.write(`${serialized}\n`);
         } else {
-            console.log(
-                '\n=== Real Headless Chrome Pure-WebGL v7.0 Adversarial Fuzz Telemetry ===',
+            process.stdout.write(
+                `\n=== Real Headless Chrome Pure-WebGL v7.0 Adversarial Fuzz Telemetry ===\n${serialized}\n`,
             );
-            console.log(JSON.stringify(report, null, 2));
         }
 
         if (failures.length > 0) {
             process.exitCode = 1;
         }
+        return report;
     } finally {
         cdp?.close();
         if (chromeProc && chromeProc.exitCode === null) {
             chromeProc.kill('SIGKILL');
-            await new Promise((resolve) => {
-                chromeProc.once('exit', resolve);
+            await new Promise<void>((resolve) => {
+                chromeProc?.once('exit', () => resolve());
                 setTimeout(resolve, 1000);
             });
         }
@@ -869,7 +986,22 @@ async function main() {
     }
 }
 
-main().catch((err) => {
-    console.error('Pure-WebGL Chrome perf fuzzer failed:', err);
-    process.exitCode = 1;
-});
+function isExecutedDirectly(scriptFilename: string): boolean {
+    const argvEntry = process.argv[1];
+    if (!argvEntry) return false;
+    try {
+        return (
+            fs.realpathSync(path.resolve(argvEntry)) ===
+            fs.realpathSync(scriptFilename)
+        );
+    } catch {
+        return path.resolve(argvEntry) === path.resolve(scriptFilename);
+    }
+}
+
+if (isExecutedDirectly(__filename)) {
+    runFuzzPerfBrowserSuite().catch((err: unknown) => {
+        console.error('Pure-WebGL Chrome perf fuzzer failed:', err);
+        process.exitCode = 1;
+    });
+}

@@ -1,10 +1,10 @@
-#!/usr/bin/env node
+#!/usr/bin/env -S oxnode
 /**
  * Real Headless Google Chrome Heavy Map Stress Harness (Secunda Vault Scale — Pure-WebGL v7.0).
  *
  * Runs the real Chrome WebGL2 MapLibre GL v5 engine (`MapEngine`, `GeoJsonGpuLayer`,
  * `ProceduralHatchLayer`, `MarkerClusterGpuLayer`, `SpriteAtlas`, `WebGLContextPool`) via
- * `scripts/bench-webgl-browser.mjs` and outputs Secunda-scale stress telemetry covering:
+ * `scripts/bench-webgl-browser.ts` and outputs Secunda-scale stress telemetry covering:
  *  - WebGL2 + GLSL ES 3.00 `fwidth()` procedural hatch compilation & zero map `<svg><path>`
  *  - 6 simultaneous GeoJSON layers (100k+ polygon vertices, all 7 hatches, all 6 dash presets,
  *    128 directional GPU chevron lines, 10 Camera FOV wedges w/ range rings, 30 edge labels,
@@ -14,17 +14,22 @@
  *  - 12-embed `WebGLContextPool` eviction/rehydration & 25-cycle heap leak verification
  *
  * Usage:
- *   node scripts/stress-test-browser.mjs
- *   node scripts/stress-test-browser.mjs --gpu
- *   node scripts/stress-test-browser.mjs --json
+ *   oxnode scripts/stress-test-browser.ts
+ *   oxnode scripts/stress-test-browser.ts --gpu
+ *   oxnode scripts/stress-test-browser.ts --json
  */
 
-import { runWebGlBenchSuite } from './bench-webgl-browser.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { WebGlBenchResult } from './bench-webgl-browser.ts';
+import { runWebGlBenchSuite } from './bench-webgl-browser.ts';
 
+const __filename = fileURLToPath(import.meta.url);
 const USE_NATIVE_GPU = process.argv.includes('--gpu');
 const JSON_ONLY = process.argv.includes('--json');
 
-async function main() {
+async function main(): Promise<WebGlBenchResult> {
     const report = await runWebGlBenchSuite({
         useNativeGpu: USE_NATIVE_GPU,
         jsonOnly: true,
@@ -45,9 +50,26 @@ async function main() {
     if (!report.passed) {
         process.exitCode = 1;
     }
+
+    return report;
 }
 
-main().catch((err) => {
-    console.error('Pure-WebGL Chrome stress harness failed:', err);
-    process.exitCode = 1;
-});
+function isExecutedDirectly(scriptFilename: string): boolean {
+    const argvEntry = process.argv[1];
+    if (!argvEntry) return false;
+    try {
+        return (
+            fs.realpathSync(path.resolve(argvEntry)) ===
+            fs.realpathSync(scriptFilename)
+        );
+    } catch {
+        return path.resolve(argvEntry) === path.resolve(scriptFilename);
+    }
+}
+
+if (isExecutedDirectly(__filename)) {
+    main().catch((err: unknown) => {
+        console.error('Pure-WebGL Chrome stress harness failed:', err);
+        process.exitCode = 1;
+    });
+}

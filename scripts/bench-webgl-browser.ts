@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env -S oxnode
 /**
  * Real Headless Google Chrome WebGL2 Benchmark & Adversarial Fuzz Suite (Pure-WebGL v7.0).
  *
@@ -31,32 +31,352 @@
  *    post-warmup heap delta `< 10 MB`, 0 orphan canvases/listeners/tooltips/WebGL contexts).
  *
  * Usage:
- *   node scripts/bench-webgl-browser.mjs
- *   node scripts/bench-webgl-browser.mjs --gpu
- *   node scripts/bench-webgl-browser.mjs --json
+ *   oxnode scripts/bench-webgl-browser.ts
+ *   oxnode scripts/bench-webgl-browser.ts --gpu
+ *   oxnode scripts/bench-webgl-browser.ts --json
  */
 
+import type { ChildProcess } from 'node:child_process';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import type { Server } from 'node:http';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { compile as svelteCompile } from 'svelte/compiler';
-import { build as viteBuild } from 'vite';
+
+// ---------------------------------------------------------------------------
+// Exported Protocol & Telemetry Types
+// ---------------------------------------------------------------------------
+
+export interface ViteAssetInfo {
+    name?: string;
+    names?: string[];
+    originalFileNames?: string[];
+}
+
+export interface ViteTransformResult {
+    code: string;
+    map?: unknown;
+}
+
+export interface ViteVirtualPlugin {
+    name: string;
+    enforce?: 'pre' | 'post';
+    resolveId?: (id: string) => string | null | undefined;
+    transform?: (
+        code: string,
+        id: string,
+    ) => ViteTransformResult | null | undefined;
+    load?: (id: string) => string | null | undefined;
+}
+
+export interface ViteInlineConfig {
+    root?: string;
+    logLevel?: 'info' | 'warn' | 'error' | 'silent';
+    plugins?: ViteVirtualPlugin[];
+    resolve?: {
+        conditions?: string[];
+        alias?: Array<{ find: string | RegExp; replacement: string }>;
+    };
+    build?: {
+        outDir?: string;
+        emptyOutDir?: boolean;
+        minify?: boolean | 'terser' | 'esbuild';
+        cssCodeSplit?: boolean;
+        lib?: {
+            entry: string;
+            name?: string;
+            formats?: Array<'es' | 'cjs' | 'umd' | 'iife'>;
+            fileName?: (format: string, entryName: string) => string;
+        };
+        rollupOptions?: {
+            output?: {
+                assetFileNames?: (assetInfo: ViteAssetInfo) => string;
+            };
+        };
+    };
+}
+
+interface ViteModule {
+    build: (inlineConfig: ViteInlineConfig) => Promise<unknown>;
+}
+
+/**
+ * Loads Vite's programmatic `build` API via Node ESM resolution.
+ *
+ * Uses a runtime module specifier so TypeScript with `moduleResolution: "node"`
+ * does not fail on Vite 8's `exports`-only type declarations.
+ *
+ * @returns Vite's programmatic `build` function.
+ */
+export async function loadViteBuild(): Promise<ViteModule['build']> {
+    const viteSpecifier = 'vite';
+    const mod = (await import(viteSpecifier)) as ViteModule;
+    return mod.build;
+}
+
+export interface LaunchedChrome {
+    proc: ChildProcess;
+    port: number;
+    browserWsUrl: string;
+}
+
+export interface ChromeTarget {
+    id: string;
+    type: string;
+    title: string;
+    url: string;
+    webSocketDebuggerUrl?: string;
+}
+
+export interface CdpError {
+    code: number;
+    message: string;
+    data?: string;
+}
+
+export interface CdpResponse<TResult = Record<string, unknown>> {
+    id: number;
+    result?: TResult;
+    error?: CdpError;
+}
+
+export interface CdpEvent<TParams = Record<string, unknown>> {
+    method: string;
+    params?: TParams;
+}
+
+export type CdpMessage =
+    | CdpResponse<Record<string, unknown>>
+    | CdpEvent<Record<string, unknown>>;
+
+export interface CdpRemoteObject {
+    type: string;
+    subtype?: string;
+    value?: unknown;
+    description?: string;
+}
+
+export interface CdpExceptionDetails {
+    text: string;
+    exception?: CdpRemoteObject;
+}
+
+export interface CdpEvaluateResult {
+    result?: CdpRemoteObject;
+    exceptionDetails?: CdpExceptionDetails;
+}
+
+export interface CdpConsoleApiCalledParams {
+    type?: string;
+    args?: CdpRemoteObject[];
+}
+
+export interface CdpExceptionThrownParams {
+    exceptionDetails?: CdpExceptionDetails;
+}
+
+export interface CdpLogEntryAddedParams {
+    entry?: {
+        source: string;
+        level: string;
+        text: string;
+    };
+}
+
+export type CdpEventHandler = (params: Record<string, unknown>) => void;
+
+export interface WebGlBenchOptions {
+    useNativeGpu?: boolean;
+    jsonOnly?: boolean;
+}
+
+export interface Stage1Result {
+    bootMs: number;
+    isWebGL2: boolean;
+    glVersion: string | null;
+    glRenderer: string | null;
+    glErrorCode: number;
+    supportsProceduralHatchHelper: boolean;
+    proceduralHatchSupported: boolean;
+    proceduralHatchActive: boolean;
+    proceduralHatchBatchCount: number;
+    mapOverlaySvgPaths: number;
+    hudControlsMounted: number;
+    canvasExists: boolean;
+}
+
+export interface Stage2Result {
+    layerCount: number;
+    totalPolygonVertices: number;
+    hatchedPatternCount: number;
+    dashPresetCount: number;
+    directionalFlowLines: number;
+    cameraFovWedges: number;
+    edgeLabelPills: number;
+    pointShapesCount: number;
+    letterInCircleCount: number;
+    mountMs: number;
+    fuzz20Ms: number;
+    initialFeatureCount: number;
+    restoredFeatureCount: number;
+    featureCountExactMatch: boolean;
+    sampleRecordPresent: boolean;
+    lookupIntegrityFailures: number;
+    hatchPolygonCount: number;
+    hatchBatchCount: number;
+    glErrorCode: number;
+}
+
+export interface Stage3Result {
+    totalSwitches: number;
+    persistentSwitches: number;
+    fullStyleRoundTrips: number;
+    persistentSwapSetStyleCalls: number;
+    fullStyleSetStyleCalls: number;
+    hybridOpacityChecksPassed: number;
+    droppedSources: number;
+    droppedLayers: number;
+    droppedSprites: number;
+    hasOverlayAnchor: boolean;
+    totalSwitchMs: number;
+    glErrorCode: number;
+}
+
+export interface Stage4Result {
+    markerCount: number;
+    linkCount: number;
+    sync5000Ms: number;
+    atlasSizeAfter5000: number;
+    atlasCapacity: number;
+    lruBounded: boolean;
+    incrementalUpsertOk: boolean;
+    hoverDimMedianMs: number;
+    hoverDimMaxMs: number;
+    cluster250Count: number;
+    donutClusterSpritePresent: boolean;
+    inspectKind: string;
+    pickerItemsCount: number;
+    pngIconDataUrlsValid: number;
+    open250PinPickerMs: number;
+    renderedPickerDomItems: number;
+    xssTriggered: boolean;
+    injectedDangerEls: number;
+}
+
+export interface Stage5Result {
+    samples: number;
+    p50Ms: number;
+    p95Ms: number;
+    p99Ms: number;
+    maxMs: number;
+    meanMs: number;
+}
+
+export interface PoolCapScenarioResult {
+    maxContexts: number;
+    totalEmbeds: number;
+    peakActivePoolCount: number;
+    peakLiveCanvasCount: number;
+    evictedCount: number;
+    validPngSnapshots: number;
+    rehydratedActive: boolean;
+    cameraRestored: boolean;
+    overlayRestored: boolean;
+    snapshotClearedOnIdle: boolean;
+}
+
+export interface Stage6Result {
+    desktop: PoolCapScenarioResult;
+    mobile: PoolCapScenarioResult;
+}
+
+export interface Stage7Baseline {
+    baselineDomNodes: number;
+    baselineIntervals: number;
+    baselineDocListeners: number;
+    baselineCanvases: number;
+    heapMB: number | null;
+}
+
+export interface Stage7CycleResult {
+    cycle: number;
+    domNodeDelta: number;
+    activeIntervalsDelta: number;
+    docListenerDelta: number;
+    orphanCanvases: number;
+    orphanTooltips: number;
+    activePoolContexts: number;
+    heapMB: number | null;
+}
+
+export interface Stage7Result {
+    cycles: number;
+    baseline: Stage7Baseline;
+    warmupCycle3HeapAfterGcMB: number | null;
+    finalCycle25HeapAfterGcMB: number | null;
+    heapDeltaPostWarmupMB: number | null;
+    finalCycleState: Stage7CycleResult | null;
+}
+
+export interface RuntimeErrorsSummary {
+    engineErrors: string[];
+    webglContextLostCount: number;
+}
+
+export interface WebGlBenchErrors extends RuntimeErrorsSummary {
+    consoleErrors: string[];
+    uncaughtExceptions: string[];
+    browserLogErrors: string[];
+}
+
+export interface WebGlBenchResult {
+    timestamp: string;
+    gpuBackend: 'angle-metal' | 'angle-swiftshader-webgl';
+    passed: boolean;
+    failures: string[];
+    errors: WebGlBenchErrors;
+    stage1_webgl2_boot_and_zero_svg: Stage1Result;
+    stage2_multilayer_secunda_cartography: Stage2Result;
+    stage3_basemap_switching_fuzzer: Stage3Result;
+    stage4_multi_icon_clusters_links_and_picker: Stage4Result;
+    stage5_continuous_camera_frame_histogram: Stage5Result;
+    stage6_12embed_webgl_pool_eviction: Stage6Result;
+    stage7_25cycle_heap_and_resource_leak_audit: Stage7Result;
+}
+
+interface PendingCdpRequest {
+    resolve: (result: Record<string, unknown>) => void;
+    reject: (error: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+}
+
+interface BundlePaths {
+    jsPath: string;
+    cssPath: string;
+}
+
+interface LocalServerHandle {
+    server: Server;
+    baseUrl: string;
+}
+
+type TileKind = 'satellite' | 'osm';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 
-const CHROME_CANDIDATES = [
+const CHROME_CANDIDATES: string[] = [
     process.env.CHROME_PATH,
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     '/Applications/Chromium.app/Contents/MacOS/Chromium',
     '/usr/bin/google-chrome',
     '/usr/bin/chromium',
-].filter(Boolean);
+].filter((candidate): candidate is string => Boolean(candidate));
 
 const USE_NATIVE_GPU = process.argv.includes('--gpu');
 const JSON_ONLY = process.argv.includes('--json');
@@ -77,7 +397,7 @@ const CRC32_TABLE = (() => {
     return tbl;
 })();
 
-function crc32(buf) {
+function crc32(buf: Buffer): number {
     let c = 0xffffffff;
     for (let i = 0; i < buf.length; i++) {
         c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
@@ -85,7 +405,7 @@ function crc32(buf) {
     return (c ^ 0xffffffff) >>> 0;
 }
 
-function pngChunk(type, data) {
+function pngChunk(type: string, data: Buffer): Buffer {
     const len = Buffer.alloc(4);
     len.writeUInt32BE(data.length, 0);
     const typeBuf = Buffer.from(type, 'ascii');
@@ -95,7 +415,7 @@ function pngChunk(type, data) {
     return Buffer.concat([len, typeBuf, data, crcBuf]);
 }
 
-function generateTilePng256(kind) {
+function generateTilePng256(kind: TileKind): Buffer {
     const w = 256;
     const h = 256;
     const stride = w * 4 + 1;
@@ -154,7 +474,7 @@ function generateTilePng256(kind) {
 const SATELLITE_TILE_PNG = generateTilePng256('satellite');
 const OSM_TILE_PNG = generateTilePng256('osm');
 
-function buildLocalVectorStyleJson() {
+function buildLocalVectorStyleJson(): Record<string, unknown> {
     return {
         version: 8,
         name: 'Local Mock Vector Style (Offline)',
@@ -238,9 +558,14 @@ function buildLocalVectorStyleJson() {
     };
 }
 
-export function findChromeBinary() {
+/**
+ * Locates a local Chrome or Chromium executable for headless WebGL testing.
+ *
+ * @returns Absolute path to the Chrome or Chromium binary.
+ */
+export function findChromeBinary(): string {
     for (const candidate of CHROME_CANDIDATES) {
-        if (candidate && fs.existsSync(candidate)) return candidate;
+        if (fs.existsSync(candidate)) return candidate;
     }
     throw new Error(
         `Could not locate Chrome/Chromium binary. Checked: ${CHROME_CANDIDATES.join(', ')}`,
@@ -251,7 +576,7 @@ export function findChromeBinary() {
 // Vite Bundle Builder for Pure-WebGL v7.0 Harness
 // ---------------------------------------------------------------------------
 
-async function buildWebGlBenchBundle() {
+async function buildWebGlBenchBundle(): Promise<BundlePaths> {
     const outDir = '/tmp/mv-webgl-bench-bundle';
     fs.mkdirSync(outDir, { recursive: true });
 
@@ -1991,15 +2316,15 @@ function percentile(sorted: number[], p: number): number {
 };
 `;
 
-    const virtualPlugin = {
+    const virtualPlugin: ViteVirtualPlugin = {
         name: 'mv-webgl-bench-virtual',
         enforce: 'pre',
-        resolveId(id) {
+        resolveId(id: string): string | null {
             if (id === virtualEntryId) return virtualEntryId;
             if (id === 'obsidian') return '\0obsidian-bench-stub';
             return null;
         },
-        transform(code, id) {
+        transform(code: string, id: string) {
             const cleanId = id.split('?')[0];
             if (cleanId.endsWith('.svelte')) {
                 const compiled = svelteCompile(code, {
@@ -2011,7 +2336,7 @@ function percentile(sorted: number[], p: number): number {
             }
             return null;
         },
-        load(id) {
+        load(id: string): string | null {
             if (id === virtualEntryId) return entrySource;
             if (id === '\0obsidian-bench-stub') {
                 return `
@@ -2052,6 +2377,7 @@ function percentile(sorted: number[], p: number): number {
         },
     };
 
+    const viteBuild = await loadViteBuild();
     await viteBuild({
         root: REPO_ROOT,
         logLevel: 'silent',
@@ -2073,10 +2399,15 @@ function percentile(sorted: number[], p: number): number {
             },
             rollupOptions: {
                 output: {
-                    assetFileNames: (assetInfo) =>
-                        assetInfo.name?.endsWith('.css')
+                    assetFileNames: (assetInfo: ViteAssetInfo) => {
+                        const firstName =
+                            assetInfo.names?.[0] ??
+                            assetInfo.originalFileNames?.[0] ??
+                            assetInfo.name;
+                        return firstName?.endsWith('.css')
                             ? 'mv-webgl-bench-bundle.css'
-                            : '[name][extname]',
+                            : '[name][extname]';
+                    },
                 },
             },
         },
@@ -2092,7 +2423,10 @@ function percentile(sorted: number[], p: number): number {
 // Local Offline HTTP Server (Bundle + 256x256 PNG Tiles + Local Vector Style)
 // ---------------------------------------------------------------------------
 
-function startLocalServer(jsPath, cssPath) {
+function startLocalServer(
+    jsPath: string,
+    cssPath: string,
+): Promise<LocalServerHandle> {
     const jsBytes = fs.readFileSync(jsPath);
     const cssBytes = fs.existsSync(cssPath)
         ? fs.readFileSync(cssPath)
@@ -2200,6 +2534,14 @@ html, body { margin: 0; padding: 0; width: 1280px; height: 800px; overflow: hidd
         server.on('error', reject);
         server.listen(0, '127.0.0.1', () => {
             const addr = server.address();
+            if (!addr || typeof addr === 'string') {
+                reject(
+                    new Error(
+                        'Failed to bind local benchmark HTTP server to a TCP port',
+                    ),
+                );
+                return;
+            }
             resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}` });
         });
     });
@@ -2209,11 +2551,19 @@ html, body { margin: 0; padding: 0; width: 1280px; height: 800px; overflow: hidd
 // Headless Chrome Launcher (Real WebGL2: SwiftShader default or Metal --gpu)
 // ---------------------------------------------------------------------------
 
+/**
+ * Launches Headless Chrome configured for WebGL2 over CDP.
+ *
+ * @param chromePath - Absolute path to the Chrome or Chromium binary.
+ * @param userDataDir - Isolated temporary profile directory path.
+ * @param useNativeGpu - When true, uses native Metal ANGLE backend instead of SwiftShader.
+ * @returns Launched process handle, DevTools port, and browser WebSocket URL.
+ */
 export function launchHeadlessChromeWebGL(
-    chromePath,
-    userDataDir,
-    useNativeGpu = USE_NATIVE_GPU,
-) {
+    chromePath: string,
+    userDataDir: string,
+    useNativeGpu: boolean = USE_NATIVE_GPU,
+): Promise<LaunchedChrome> {
     return new Promise((resolve, reject) => {
         const glFlags = useNativeGpu
             ? [
@@ -2256,7 +2606,7 @@ export function launchHeadlessChromeWebGL(
             );
         }, 20_000);
 
-        proc.stderr.on('data', (chunk) => {
+        proc.stderr.on('data', (chunk: Buffer) => {
             stderrBuf += chunk.toString('utf8');
             const match = stderrBuf.match(
                 /DevTools listening on (ws:\/\/127\.0\.0\.1:(\d+)\/[^\s]+)/,
@@ -2292,30 +2642,36 @@ export function launchHeadlessChromeWebGL(
 // ---------------------------------------------------------------------------
 
 export class CdpClient {
-    constructor(wsUrl) {
+    private readonly wsUrl: string;
+    private ws: WebSocket | null = null;
+    private nextId = 1;
+    private readonly pending = new Map<number, PendingCdpRequest>();
+    private readonly eventHandlers = new Map<string, CdpEventHandler[]>();
+
+    constructor(wsUrl: string) {
         this.wsUrl = wsUrl;
-        this.ws = null;
-        this.nextId = 1;
-        this.pending = new Map();
-        this.eventHandlers = new Map();
     }
 
-    on(method, handler) {
-        if (!this.eventHandlers.has(method)) {
-            this.eventHandlers.set(method, []);
+    on(method: string, handler: CdpEventHandler): void {
+        const existing = this.eventHandlers.get(method);
+        if (existing) {
+            existing.push(handler);
+        } else {
+            this.eventHandlers.set(method, [handler]);
         }
-        this.eventHandlers.get(method).push(handler);
     }
 
-    connect() {
+    connect(): Promise<void> {
         return new Promise((resolve, reject) => {
             const ws = new WebSocket(this.wsUrl);
             this.ws = ws;
             ws.addEventListener('open', () => resolve());
-            ws.addEventListener('error', (err) => reject(err));
+            ws.addEventListener('error', () =>
+                reject(new Error(`CDP WebSocket error for ${this.wsUrl}`)),
+            );
             ws.addEventListener('message', (ev) => {
-                const msg = JSON.parse(String(ev.data));
-                if (typeof msg.id === 'number') {
+                const msg = JSON.parse(String(ev.data)) as CdpMessage;
+                if ('id' in msg && typeof msg.id === 'number') {
                     const slot = this.pending.get(msg.id);
                     if (slot) {
                         this.pending.delete(msg.id);
@@ -2327,13 +2683,14 @@ export class CdpClient {
                                 ),
                             );
                         } else {
-                            slot.resolve(msg.result);
+                            slot.resolve(msg.result ?? {});
                         }
                     }
-                } else if (msg.method) {
+                } else if ('method' in msg && msg.method) {
                     const handlers = this.eventHandlers.get(msg.method);
                     if (handlers) {
-                        for (const fn of handlers) fn(msg.params);
+                        const eventParams = msg.params ?? {};
+                        for (const fn of handlers) fn(eventParams);
                     }
                 }
             });
@@ -2347,8 +2704,16 @@ export class CdpClient {
         });
     }
 
-    send(method, params = {}, timeoutMs = 30_000) {
+    send<TResult = Record<string, unknown>>(
+        method: string,
+        params: Record<string, unknown> = {},
+        timeoutMs = 30_000,
+    ): Promise<TResult> {
         return new Promise((resolve, reject) => {
+            if (!this.ws) {
+                reject(new Error('CDP WebSocket is not connected'));
+                return;
+            }
             const id = this.nextId++;
             const timer = setTimeout(() => {
                 this.pending.delete(id);
@@ -2358,13 +2723,20 @@ export class CdpClient {
                     ),
                 );
             }, timeoutMs);
-            this.pending.set(id, { resolve, reject, timer });
+            this.pending.set(id, {
+                resolve: (result) => resolve(result as TResult),
+                reject,
+                timer,
+            });
             this.ws.send(JSON.stringify({ id, method, params }));
         });
     }
 
-    async evaluate(expression, timeoutMs = 45_000) {
-        const res = await this.send(
+    async evaluate<T = unknown>(
+        expression: string,
+        timeoutMs = 45_000,
+    ): Promise<T> {
+        const res = await this.send<CdpEvaluateResult>(
             'Runtime.evaluate',
             { expression, awaitPromise: true, returnByValue: true },
             timeoutMs,
@@ -2376,10 +2748,10 @@ export class CdpClient {
                 'Runtime evaluation exception';
             throw new Error(`Browser exception: ${detail}`);
         }
-        return res.result?.value;
+        return res.result?.value as T;
     }
 
-    close() {
+    close(): void {
         try {
             this.ws?.close();
         } catch {
@@ -2388,14 +2760,21 @@ export class CdpClient {
     }
 }
 
-export async function getPageWsUrl(port) {
+/**
+ * Fetches the DevTools WebSocket URL for the first available Chrome page target.
+ *
+ * @param port - Local DevTools debugging port.
+ * @returns WebSocket debugger URL for the active page target.
+ */
+export async function getPageWsUrl(port: number): Promise<string> {
     const res = await fetch(`http://127.0.0.1:${port}/json/list`);
-    const targets = await res.json();
+    const targets = (await res.json()) as ChromeTarget[];
     const page = targets.find(
-        (t) => t.type === 'page' && t.webSocketDebuggerUrl,
+        (t) => t.type === 'page' && typeof t.webSocketDebuggerUrl === 'string',
     );
-    if (!page)
+    if (!page || !page.webSocketDebuggerUrl) {
         throw new Error(`No page target found: ${JSON.stringify(targets)}`);
+    }
     return page.webSocketDebuggerUrl;
 }
 
@@ -2403,10 +2782,16 @@ export async function getPageWsUrl(port) {
 // Main Benchmark & Fuzzer Orchestrator
 // ---------------------------------------------------------------------------
 
+/**
+ * Executes all 7 Pure-WebGL v7.0 verification stages inside Headless Chrome.
+ *
+ * @param options - Benchmark execution flags for GPU backend and output format.
+ * @returns Full structured telemetry report across all 7 verification stages.
+ */
 export async function runWebGlBenchSuite({
     useNativeGpu = USE_NATIVE_GPU,
     jsonOnly = JSON_ONLY,
-} = {}) {
+}: WebGlBenchOptions = {}): Promise<WebGlBenchResult> {
     const chromePath = findChromeBinary();
     const { jsPath, cssPath } = await buildWebGlBenchBundle();
     const { server, baseUrl } = await startLocalServer(jsPath, cssPath);
@@ -2414,12 +2799,12 @@ export async function runWebGlBenchSuite({
         path.join(os.tmpdir(), 'mv-chrome-webgl-bench-'),
     );
 
-    let chromeProc = null;
-    let cdp = null;
+    let chromeProc: ChildProcess | null = null;
+    let cdp: CdpClient | null = null;
 
-    const consoleErrors = [];
-    const uncaughtExceptions = [];
-    const browserLogErrors = [];
+    const consoleErrors: string[] = [];
+    const uncaughtExceptions: string[] = [];
+    const browserLogErrors: string[] = [];
 
     try {
         const launched = await launchHeadlessChromeWebGL(
@@ -2432,22 +2817,25 @@ export async function runWebGlBenchSuite({
         cdp = new CdpClient(pageWsUrl);
         await cdp.connect();
 
-        cdp.on('Runtime.consoleAPICalled', (params) => {
+        cdp.on('Runtime.consoleAPICalled', (rawParams) => {
+            const params = rawParams as CdpConsoleApiCalledParams;
             if (params.type === 'error') {
-                const text = (params.args || [])
-                    .map((a) => a.value ?? a.description ?? '')
+                const text = (params.args ?? [])
+                    .map((a) => String(a.value ?? a.description ?? ''))
                     .join(' ');
                 consoleErrors.push(text);
             }
         });
-        cdp.on('Runtime.exceptionThrown', (params) => {
+        cdp.on('Runtime.exceptionThrown', (rawParams) => {
+            const params = rawParams as CdpExceptionThrownParams;
             const desc =
                 params.exceptionDetails?.exception?.description ||
                 params.exceptionDetails?.text ||
                 'Uncaught page exception';
             uncaughtExceptions.push(desc);
         });
-        cdp.on('Log.entryAdded', (params) => {
+        cdp.on('Log.entryAdded', (rawParams) => {
+            const params = rawParams as CdpLogEntryAddedParams;
             const entry = params.entry;
             if (entry && entry.level === 'error') {
                 browserLogErrors.push(`${entry.source}: ${entry.text}`);
@@ -2466,7 +2854,7 @@ export async function runWebGlBenchSuite({
         });
 
         await cdp.send('Page.navigate', { url: baseUrl });
-        await cdp.evaluate(
+        await cdp.evaluate<boolean>(
             `new Promise((resolve, reject) => {
                 const start = Date.now();
                 const check = () => {
@@ -2480,66 +2868,66 @@ export async function runWebGlBenchSuite({
         );
 
         // Stage 1 — Real WebGL2 Boot & Zero Map SVG Paths
-        const stage1 = await cdp.evaluate(
+        const stage1 = await cdp.evaluate<Stage1Result>(
             `window.__mvWebGlBench.runStage1(${JSON.stringify(baseUrl)})`,
             30_000,
         );
 
         // Stage 2 — Multi-Layer Heavy Cartography Stress (Secunda Scale)
-        const stage2 = await cdp.evaluate(
+        const stage2 = await cdp.evaluate<Stage2Result>(
             `window.__mvWebGlBench.runStage2()`,
             45_000,
         );
 
         // Stage 3 — Live Satellite / OSM Offline / Vector / Hybrid / Dark-Mode Basemap Fuzz
-        const stage3 = await cdp.evaluate(
+        const stage3 = await cdp.evaluate<Stage3Result>(
             `window.__mvWebGlBench.runStage3(${JSON.stringify(baseUrl)})`,
             60_000,
         );
 
         // Stage 4 — 5,000 Markers, 0–4 Badges, Semantic Donut Clusters, Stacked 250-Pin Picker & O(deg(v)) Hover
-        const stage4 = await cdp.evaluate(
+        const stage4 = await cdp.evaluate<Stage4Result>(
             `window.__mvWebGlBench.runStage4()`,
             60_000,
         );
 
         // Stage 5 — Continuous Pan / Zoom / Rotate / 3D-Tilt Frame-Time Histogram
-        const stage5 = await cdp.evaluate(
+        const stage5 = await cdp.evaluate<Stage5Result>(
             `window.__mvWebGlBench.runStage5()`,
             60_000,
         );
 
         // Stage 6 — 12-Embed WebGLContextPool Eviction & Rehydration (Desktop 6 + Mobile 4)
-        const stage6 = await cdp.evaluate(
+        const stage6 = await cdp.evaluate<Stage6Result>(
             `window.__mvWebGlBench.runStage6(${JSON.stringify(baseUrl)})`,
             60_000,
         );
 
         // Stage 7 — 25-Cycle Mount/Unmount Heap & Resource Leak Audit
         await cdp.send('HeapProfiler.collectGarbage');
-        const s7Baseline = await cdp.evaluate(
+        const s7Baseline = await cdp.evaluate<Stage7Baseline>(
             `window.__mvWebGlBench.initStage7Baseline()`,
             10_000,
         );
-        let warmupHeapMB = null;
-        let finalCycle = null;
+        let warmupHeapMB: number | null = null;
+        let finalCycle: Stage7CycleResult | null = null;
         const TOTAL_CYCLES = 25;
 
         for (let c = 1; c <= TOTAL_CYCLES; c++) {
-            finalCycle = await cdp.evaluate(
+            finalCycle = await cdp.evaluate<Stage7CycleResult>(
                 `window.__mvWebGlBench.runStage7Cycle(${c}, ${JSON.stringify(baseUrl)}, ${JSON.stringify(s7Baseline)})`,
                 30_000,
             );
             if (c === 3) {
                 await cdp.send('HeapProfiler.collectGarbage');
-                warmupHeapMB = await cdp.evaluate(
+                warmupHeapMB = await cdp.evaluate<number | null>(
                     `performance.memory ? Number((performance.memory.usedJSHeapSize / (1024 * 1024)).toFixed(2)) : null`,
                     5_000,
                 );
             }
         }
         await cdp.send('HeapProfiler.collectGarbage');
-        const finalHeapAfterGcMB = await cdp.evaluate(
+        const finalHeapAfterGcMB = await cdp.evaluate<number | null>(
             `performance.memory ? Number((performance.memory.usedJSHeapSize / (1024 * 1024)).toFixed(2)) : null`,
             5_000,
         );
@@ -2548,7 +2936,7 @@ export async function runWebGlBenchSuite({
                 ? Number((finalHeapAfterGcMB - warmupHeapMB).toFixed(2))
                 : null;
 
-        const stage7 = {
+        const stage7: Stage7Result = {
             cycles: TOTAL_CYCLES,
             baseline: s7Baseline,
             warmupCycle3HeapAfterGcMB: warmupHeapMB,
@@ -2557,7 +2945,7 @@ export async function runWebGlBenchSuite({
             finalCycleState: finalCycle,
         };
 
-        const runtimeErrors = await cdp.evaluate(
+        const runtimeErrors = await cdp.evaluate<RuntimeErrorsSummary>(
             `window.__mvWebGlBench.getErrors()`,
             5_000,
         );
@@ -2565,7 +2953,7 @@ export async function runWebGlBenchSuite({
         // -------------------------------------------------------------------
         // Strict Assertions Across All 7 Stages
         // -------------------------------------------------------------------
-        const failures = [];
+        const failures: string[] = [];
 
         // Global WebGL / Console / Uncaught Error Checks
         if (consoleErrors.length > 0) {
@@ -2740,10 +3128,11 @@ export async function runWebGlBenchSuite({
         }
 
         // Stage 6
-        for (const [modeName, res] of [
+        const poolScenarios: ReadonlyArray<[string, PoolCapScenarioResult]> = [
             ['desktop', stage6.desktop],
             ['mobile', stage6.mobile],
-        ]) {
+        ];
+        for (const [modeName, res] of poolScenarios) {
             if (
                 res.peakActivePoolCount > res.maxContexts ||
                 res.peakLiveCanvasCount > res.maxContexts
@@ -2773,29 +3162,33 @@ export async function runWebGlBenchSuite({
         }
 
         // Stage 7
-        if (finalCycle.domNodeDelta !== 0) {
-            failures.push(
-                `Stage 7: Leaked DOM nodes after 25 cycles (delta=${finalCycle.domNodeDelta})`,
-            );
-        }
-        if (finalCycle.activeIntervalsDelta !== 0) {
-            failures.push(
-                `Stage 7: Leaked setInterval timers after 25 cycles (delta=${finalCycle.activeIntervalsDelta})`,
-            );
-        }
-        if (finalCycle.docListenerDelta !== 0) {
-            failures.push(
-                `Stage 7: Leaked document listeners after 25 cycles (delta=${finalCycle.docListenerDelta})`,
-            );
-        }
-        if (
-            finalCycle.orphanCanvases !== 0 ||
-            finalCycle.orphanTooltips !== 0 ||
-            finalCycle.activePoolContexts !== 0
-        ) {
-            failures.push(
-                `Stage 7: Orphan resources remaining (${JSON.stringify(finalCycle)})`,
-            );
+        if (!finalCycle) {
+            failures.push('Stage 7: No lifecycle cycles completed');
+        } else {
+            if (finalCycle.domNodeDelta !== 0) {
+                failures.push(
+                    `Stage 7: Leaked DOM nodes after 25 cycles (delta=${finalCycle.domNodeDelta})`,
+                );
+            }
+            if (finalCycle.activeIntervalsDelta !== 0) {
+                failures.push(
+                    `Stage 7: Leaked setInterval timers after 25 cycles (delta=${finalCycle.activeIntervalsDelta})`,
+                );
+            }
+            if (finalCycle.docListenerDelta !== 0) {
+                failures.push(
+                    `Stage 7: Leaked document listeners after 25 cycles (delta=${finalCycle.docListenerDelta})`,
+                );
+            }
+            if (
+                finalCycle.orphanCanvases !== 0 ||
+                finalCycle.orphanTooltips !== 0 ||
+                finalCycle.activePoolContexts !== 0
+            ) {
+                failures.push(
+                    `Stage 7: Orphan resources remaining (${JSON.stringify(finalCycle)})`,
+                );
+            }
         }
         if (heapDeltaPostWarmupMB !== null && heapDeltaPostWarmupMB >= 10) {
             failures.push(
@@ -2803,7 +3196,7 @@ export async function runWebGlBenchSuite({
             );
         }
 
-        const report = {
+        const report: WebGlBenchResult = {
             timestamp: new Date().toISOString(),
             gpuBackend: useNativeGpu
                 ? 'angle-metal'
@@ -2826,13 +3219,13 @@ export async function runWebGlBenchSuite({
             stage7_25cycle_heap_and_resource_leak_audit: stage7,
         };
 
+        const serialized = JSON.stringify(report, null, 2);
         if (jsonOnly) {
-            console.log(JSON.stringify(report, null, 2));
+            process.stdout.write(`${serialized}\n`);
         } else {
-            console.log(
-                '\n=== Real Headless Chrome Pure-WebGL v7.0 Benchmark & Fuzz Telemetry ===',
+            process.stdout.write(
+                `\n=== Real Headless Chrome Pure-WebGL v7.0 Benchmark & Fuzz Telemetry ===\n${serialized}\n`,
             );
-            console.log(JSON.stringify(report, null, 2));
         }
 
         if (failures.length > 0) {
@@ -2843,8 +3236,8 @@ export async function runWebGlBenchSuite({
         cdp?.close();
         if (chromeProc && chromeProc.exitCode === null) {
             chromeProc.kill('SIGKILL');
-            await new Promise((resolve) => {
-                chromeProc.once('exit', resolve);
+            await new Promise<void>((resolve) => {
+                chromeProc?.once('exit', () => resolve());
                 setTimeout(resolve, 1000);
             });
         }
@@ -2862,12 +3255,22 @@ export async function runWebGlBenchSuite({
     }
 }
 
+function isExecutedDirectly(scriptFilename: string): boolean {
+    const argvEntry = process.argv[1];
+    if (!argvEntry) return false;
+    try {
+        return (
+            fs.realpathSync(path.resolve(argvEntry)) ===
+            fs.realpathSync(scriptFilename)
+        );
+    } catch {
+        return path.resolve(argvEntry) === path.resolve(scriptFilename);
+    }
+}
+
 // Run when executed directly as CLI script
-const isDirectRun =
-    process.argv[1] &&
-    path.resolve(process.argv[1]) === path.resolve(__filename);
-if (isDirectRun) {
-    runWebGlBenchSuite().catch((err) => {
+if (isExecutedDirectly(__filename)) {
+    runWebGlBenchSuite().catch((err: unknown) => {
         console.error('Pure-WebGL Chrome benchmark failed:', err);
         process.exitCode = 1;
     });
