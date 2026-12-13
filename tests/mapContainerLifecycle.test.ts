@@ -48,7 +48,9 @@ vi.mock('src/components/TextBoxDialog.svelte', () => ({ default: {} }));
 vi.mock('src/components/ImportDialog.svelte', () => ({ default: {} }));
 vi.mock('src/components/DisplayRules.svelte', () => ({ default: {} }));
 vi.mock('src/components/OfflineManagerDialog.svelte', () => ({ default: {} }));
-vi.mock('src/components/ClusterPickerPopup.svelte', () => ({ default: {} }));
+vi.mock('src/components/ClusterPickerPopup.svelte', () => ({
+    default: () => ({}),
+}));
 vi.mock('src/settingsReactive.svelte', () => ({
     makeSettingsReactive: (s: unknown) => s,
 }));
@@ -123,8 +125,14 @@ vi.mock('src/realTimeLocation', () => ({
     unregisterLocationUpdates: vi.fn(),
 }));
 
+import type { BaseGeoLayer } from '../src/baseGeoLayer';
 import { BaseMapView } from '../src/baseMapView';
 import { EmbeddedMap } from '../src/embeddedMap';
+import type { HoverPopupController } from '../src/engine/hoverPopupController';
+import type {
+    HitTarget,
+    InteractionEventMeta,
+} from '../src/engine/interactionController';
 import { FileMarker } from '../src/fileMarker';
 import { GeoLatLng } from '../src/geo/latLng';
 import { GeoJsonFeatureHandle, GeoJsonLayer } from '../src/geojsonLayer';
@@ -132,6 +140,53 @@ import { LayerCache } from '../src/layerCache';
 import { MapContainer } from '../src/mapContainer';
 import { DEFAULT_SETTINGS, type PluginSettings } from '../src/settings';
 import { combineIterables } from '../src/utils';
+
+interface TestMapContainerAccess {
+    geojsonGpu: {
+        getFeatureByKey(key: string):
+            | {
+                  key: string;
+                  layerId: string;
+                  featureIndex: number;
+                  feature: GeoJSON.Feature;
+              }
+            | undefined;
+    };
+    markersGpu: {
+        getClusterHoverPreview(
+            clusterId: number,
+            pointCount: number,
+        ): Promise<unknown>;
+    };
+    drawController: {
+        startDraw(mode: string): void;
+        cancel(): void;
+    };
+    hoverController: HoverPopupController;
+    handleHoverChange(
+        next: HitTarget,
+        prev: HitTarget,
+        meta?: InteractionEventMeta,
+    ): void;
+    showMarkerPopup(
+        layer: BaseGeoLayer,
+        coord: GeoLatLng,
+        pinned: boolean,
+    ): void;
+    closeMarkerPopup(hardClose: boolean): void;
+    setPopupPinned(pinned: boolean): void;
+    openLayerContextMenu(
+        layer: BaseGeoLayer,
+        coord: GeoLatLng,
+        ev: MouseEvent,
+        onMenuHide?: () => void,
+    ): void;
+    scheduleHoverPopupClose(forceReset?: boolean): void;
+    resolveClusterHoverPreview(
+        clusterId: number,
+        pointCount: number,
+    ): Promise<unknown>;
+}
 
 function attachObsidianDomHelpers<T extends HTMLElement>(el: T): T {
     const anyEl = el as any;
@@ -1070,7 +1125,7 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
                 showNoteNamePopup: true,
                 showNotePreview: false,
             });
-            const anyC = container as any;
+            const testC = container as unknown as TestMapContainerAccess;
             const popupDiv = container.display.popupDiv!;
             expect(popupDiv).toBeTruthy();
 
@@ -1117,7 +1172,7 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
             gjLayer.id = 'gj-plumes';
             container.display.layers.add(gjLayer);
 
-            vi.spyOn(anyC.geojsonGpu, 'getFeatureByKey').mockImplementation(
+            vi.spyOn(testC.geojsonGpu, 'getFeatureByKey').mockImplementation(
                 (key: string) =>
                     key === 'poly-1'
                         ? {
@@ -1129,11 +1184,11 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
                         : undefined,
             );
 
-            const showSpy = vi.spyOn(anyC, 'showMarkerPopup');
+            const showSpy = vi.spyOn(testC, 'showMarkerPopup');
             const pinCoord = new GeoLatLng(-26.522, 29.15);
 
             // 1. Hover point marker -> instant open
-            anyC.handleHoverChange(
+            testC.handleHoverChange(
                 { kind: 'marker', markerId: marker.id, coord: pinCoord },
                 { kind: 'none', coord: pinCoord },
                 {
@@ -1147,7 +1202,7 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
             expect(showSpy).toHaveBeenCalledTimes(1);
 
             // 2. Move into Safe Corridor over underlying polygon -> lava-floor immunity locks point popup
-            anyC.handleHoverChange(
+            testC.handleHoverChange(
                 {
                     kind: 'geojson-feature',
                     featureKey: 'poly-1',
@@ -1168,7 +1223,7 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
 
             // 3. Enter popup card -> on-card immunity cancels all timers and survives 2000 ms + stray canvas hover
             popupDiv.dispatchEvent(new Event('mouseenter'));
-            anyC.handleHoverChange(
+            testC.handleHoverChange(
                 {
                     kind: 'geojson-feature',
                     featureKey: 'poly-1',
@@ -1194,7 +1249,7 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
             vi.advanceTimersByTime(500);
             expect(popupDiv.classList.contains('visible')).toBe(true);
 
-            // 5. Pin toggle and onOpenMenu auto-pin keep popup open even after leaving card for 1000 ms
+            // 5. Pin toggle and onOpenMenu temporary auto-pin (restored on menu hide)
             markerPopupMountSpy.setPinned.mockClear();
             const onTogglePin = markerPopupMountSpy.lastProps?.onTogglePin as
                 | (() => void)
@@ -1213,17 +1268,25 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
             vi.advanceTimersByTime(1000);
             expect(popupDiv.classList.contains('visible')).toBe(true);
 
-            // Unpin via toggle while outside card schedules 380 ms close grace; onOpenMenu auto-pins and cancels close
+            // Unpin via toggle while outside card schedules 380 ms close grace;
+            // onOpenMenu temporarily pins until menu hides, then restores unpinned state
             onTogglePin!();
             expect(popupDiv.classList.contains('mv-popup-pinned')).toBe(false);
-            vi.spyOn(anyC, 'openLayerContextMenu').mockImplementation(() => {});
+            let capturedHideCb: (() => void) | undefined;
+            const openMenuSpy = vi
+                .spyOn(testC, 'openLayerContextMenu')
+                .mockImplementation((_l, _c, _e, onMenuHide) => {
+                    capturedHideCb = onMenuHide;
+                });
             onOpenMenu!({ clientX: 400, clientY: 250 } as MouseEvent);
             expect(popupDiv.classList.contains('mv-popup-pinned')).toBe(true);
             vi.advanceTimersByTime(600);
             expect(popupDiv.classList.contains('visible')).toBe(true);
 
-            // Unpin while outside card schedules 380 ms close grace and dismisses cleanly
-            anyC.setPopupPinned(false);
+            // Menu closes -> restores unpinned state and schedules 380 ms close grace
+            expect(typeof capturedHideCb).toBe('function');
+            capturedHideCb!();
+            openMenuSpy.mockRestore();
             expect(popupDiv.classList.contains('mv-popup-pinned')).toBe(false);
             vi.advanceTimersByTime(200);
             expect(popupDiv.classList.contains('visible')).toBe(true);
@@ -1231,7 +1294,7 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
             expect(popupDiv.classList.contains('visible')).toBe(false);
 
             // 6. Fast polygon sweep (< 110 ms) does NOT open polygon popup; 120 ms dwell DOES
-            anyC.handleHoverChange(
+            testC.handleHoverChange(
                 {
                     kind: 'geojson-feature',
                     featureKey: 'poly-1',
@@ -1246,7 +1309,7 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
                 },
             );
             vi.advanceTimersByTime(70);
-            anyC.handleHoverChange(
+            testC.handleHoverChange(
                 { kind: 'none', coord: pinCoord },
                 {
                     kind: 'geojson-feature',
@@ -1259,7 +1322,7 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
             expect(popupDiv.classList.contains('visible')).toBe(false);
 
             // Intentional dwell >= 110 ms opens polygon popup
-            anyC.handleHoverChange(
+            testC.handleHoverChange(
                 {
                     kind: 'geojson-feature',
                     featureKey: 'poly-1',
@@ -1280,11 +1343,11 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
             );
 
             // 7. onClose cleans up all pending timers cleanly without throwing
-            anyC.scheduleHoverPopupClose();
+            testC.scheduleHoverPopupClose();
             container.onClose();
             vi.advanceTimersByTime(2000);
-            expect(anyC.hoverController.hasPendingTimers()).toBe(false);
-            expect(anyC.hoverController.isCorridorActive()).toBe(false);
+            expect(testC.hoverController.hasPendingTimers()).toBe(false);
+            expect(testC.hoverController.isCorridorActive()).toBe(false);
         } finally {
             vi.useRealTimers();
         }
@@ -1301,7 +1364,7 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
                     showClusterPreview: true,
                 },
             );
-            const anyC = container as any;
+            const testC = container as unknown as TestMapContainerAccess;
             const popupDiv = container.display.popupDiv!;
             const mapDiv = container.display.mapDiv!;
             vi.spyOn(popupDiv, 'getBoundingClientRect').mockReturnValue({
@@ -1323,7 +1386,7 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
             const pinCoord = new GeoLatLng(-26.522, 29.15);
 
             // Desktop: onTogglePin IS passed to MarkerPopup
-            anyC.handleHoverChange(
+            testC.handleHoverChange(
                 { kind: 'marker', markerId: marker.id, coord: pinCoord },
                 { kind: 'none', coord: pinCoord },
                 {
@@ -1339,24 +1402,24 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
 
             // P2-1: Cluster hover preview is suppressed while popup has active corridor
             const clusterPreviewSpy = vi.spyOn(
-                anyC.markersGpu,
+                testC.markersGpu,
                 'getClusterHoverPreview',
             );
             await expect(
-                anyC.resolveClusterHoverPreview(42, 5),
+                testC.resolveClusterHoverPreview(42, 5),
             ).resolves.toBeNull();
             expect(clusterPreviewSpy).not.toHaveBeenCalled();
 
             // P0-1: Clicking Close (doClose) while pointer is over popup resets isPointerOverPopup so re-hover works immediately
             popupDiv.dispatchEvent(new Event('mouseenter'));
-            expect(anyC.hoverController.isPointerOverPopup()).toBe(true);
+            expect(testC.hoverController.isPointerOverPopup()).toBe(true);
             const doClose = markerPopupMountSpy.lastProps
                 ?.doClose as () => void;
             doClose();
             expect(popupDiv.classList.contains('visible')).toBe(false);
-            expect(anyC.hoverController.isPointerOverPopup()).toBe(false);
+            expect(testC.hoverController.isPointerOverPopup()).toBe(false);
 
-            anyC.handleHoverChange(
+            testC.handleHoverChange(
                 { kind: 'marker', markerId: marker.id, coord: pinCoord },
                 { kind: 'none', coord: pinCoord },
                 {
@@ -1367,7 +1430,23 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
             );
             expect(popupDiv.classList.contains('visible')).toBe(true);
 
-            // P1-4: Pressing Escape inside popupDiv closes popup and restores focus to mapDiv
+            // P2-10: Pressing Escape inside an editable input/contenteditable child does NOT swallow Escape or close popup
+            const embeddedInput = document.createElement('input');
+            popupDiv.appendChild(embeddedInput);
+            const parentKeySpy = vi.fn();
+            container.display.viewDiv.addEventListener('keydown', parentKeySpy);
+            embeddedInput.dispatchEvent(
+                new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+            );
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            expect(parentKeySpy).toHaveBeenCalledTimes(1);
+            container.display.viewDiv.removeEventListener(
+                'keydown',
+                parentKeySpy,
+            );
+            embeddedInput.remove();
+
+            // P1-4: Pressing Escape directly inside popupDiv closes popup and restores focus to mapDiv
             const focusSpy = vi.spyOn(mapDiv, 'focus');
             popupDiv.dispatchEvent(
                 new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
@@ -1376,7 +1455,7 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
             expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
 
             // P1-3: movestart & zoomstart close unpinned hover popups immediately, but preserve pinned popups
-            anyC.handleHoverChange(
+            testC.handleHoverChange(
                 { kind: 'marker', markerId: marker.id, coord: pinCoord },
                 { kind: 'none', coord: pinCoord },
                 {
@@ -1389,7 +1468,7 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
             harness.emit('movestart');
             expect(popupDiv.classList.contains('visible')).toBe(false);
 
-            anyC.handleHoverChange(
+            testC.handleHoverChange(
                 { kind: 'marker', markerId: marker.id, coord: pinCoord },
                 { kind: 'none', coord: pinCoord },
                 {
@@ -1401,15 +1480,67 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
             harness.emit('zoomstart');
             expect(popupDiv.classList.contains('visible')).toBe(false);
 
+            // P2-8: webglcontextlost closes unpinned hover popups and clears pending timers
+            testC.handleHoverChange(
+                { kind: 'marker', markerId: marker.id, coord: pinCoord },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 400, y: 360 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 400, clientY: 360 } as MouseEvent,
+                },
+            );
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            harness.emit('webglcontextlost');
+            expect(popupDiv.classList.contains('visible')).toBe(false);
+            expect(testC.hoverController.hasPendingTimers()).toBe(false);
+
+            // P2-7: openClusterPicker closes unpinned hover popups and suppresses hover while open
+            testC.handleHoverChange(
+                { kind: 'marker', markerId: marker.id, coord: pinCoord },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 400, y: 360 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 400, clientY: 360 } as MouseEvent,
+                },
+            );
+            expect(popupDiv.classList.contains('visible')).toBe(true);
+            container.openClusterPicker(
+                [
+                    {
+                        id: marker.id,
+                        markerId: marker.id,
+                        title: 'SecundaPin',
+                        location: pinCoord,
+                        fileMarker: marker,
+                    },
+                ],
+                pinCoord,
+            );
+            expect(popupDiv.classList.contains('visible')).toBe(false);
+            // Attempting to hover another pin while cluster picker is open must be suppressed
+            testC.handleHoverChange(
+                { kind: 'marker', markerId: marker.id, coord: pinCoord },
+                { kind: 'none', coord: pinCoord },
+                {
+                    point: { x: 400, y: 360 },
+                    coord: pinCoord,
+                    originalEvent: { clientX: 400, clientY: 360 } as MouseEvent,
+                },
+            );
+            expect(popupDiv.classList.contains('visible')).toBe(false);
+            container.closeClusterPicker();
+
             // Pinned popup survives movestart
-            anyC.showMarkerPopup(marker, pinCoord, true);
+            testC.showMarkerPopup(marker, pinCoord, true);
             expect(popupDiv.classList.contains('visible')).toBe(true);
             harness.emit('movestart');
             expect(popupDiv.classList.contains('visible')).toBe(true);
 
             // Round-3 P1: Entering draw mode closes an unpinned hover popup (with pending close timer) instead of stranding it
-            anyC.closeMarkerPopup(true);
-            anyC.handleHoverChange(
+            testC.closeMarkerPopup(true);
+            testC.handleHoverChange(
                 { kind: 'marker', markerId: marker.id, coord: pinCoord },
                 { kind: 'none', coord: pinCoord },
                 {
@@ -1420,7 +1551,7 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
             );
             expect(popupDiv.classList.contains('visible')).toBe(true);
             // Move off pin toward draw toolbar so 380 ms close timer is ticking
-            anyC.handleHoverChange(
+            testC.handleHoverChange(
                 { kind: 'none', coord: new GeoLatLng(-26.5, 29.1) },
                 { kind: 'marker', markerId: marker.id, coord: pinCoord },
                 {
@@ -1429,17 +1560,17 @@ describe('MapContainer, EmbeddedMap & BaseMapView Pure-WebGL lifecycle guards', 
                     originalEvent: { clientX: 750, clientY: 40 } as MouseEvent,
                 },
             );
-            anyC.drawController.startDraw('polygon');
+            testC.drawController.startDraw('polygon');
             expect(popupDiv.classList.contains('visible')).toBe(false);
-            expect(anyC.hoverController.hasPendingTimers()).toBe(false);
-            anyC.drawController.cancel();
+            expect(testC.hoverController.hasPendingTimers()).toBe(false);
+            testC.drawController.cancel();
 
             // P2-3: Mobile omits onTogglePin so MarkerPopup hides the Pin button
             const prevIsMobile = obsidian.Platform.isMobile;
             obsidian.Platform.isMobile = true;
             try {
                 markerPopupMountSpy.lastProps = null;
-                anyC.showMarkerPopup(marker, pinCoord, true);
+                testC.showMarkerPopup(marker, pinCoord, true);
                 expect(
                     markerPopupMountSpy.lastProps?.onTogglePin,
                 ).toBeUndefined();

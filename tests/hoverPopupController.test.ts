@@ -266,12 +266,34 @@ describe('HoverPopupController (unified choreography state machine)', () => {
         controller.handleHoverChange(PIN_A, NONE_TARGET, makeMeta(400, 380));
         expect(controller.isCorridorArmed()).toBe(true);
 
-        // Sudden 180 px downward flick away from popup while lastHoverKey is still PIN_A
+        // Sudden 180 px downward flick away from popup while lastHoverKey is still PIN_A:
+        // does NOT drag anchor and awaits authoritative rAF hover-change
         controller.handlePointerMove({ x: 400, y: 560 });
+        expect(controller.isCorridorArmed()).toBe(true);
+
+        // Next rAF delivers NONE_TARGET -> evaluates against original (400, 380) anchor, unlocks, and closes in 380 ms
+        controller.handleHoverChange(NONE_TARGET, PIN_A, makeMeta(400, 560));
         expect(controller.isCorridorActive()).toBe(false);
-        // Should schedule 380 ms grace close rather than dragging anchor to (400, 560)
         vi.advanceTimersByTime(HOVER_POPUP_CLOSE_DELAY_MS + 10);
         expect(state.visible).toBe(false);
+    });
+
+    it('P1-1: fast 40 px movement inside an active polygon away from card keeps popup open without false close', () => {
+        const { controller, state } = createHarness();
+
+        // Dwell on Polygon P at (400, 380) so polygon popup opens with armed corridor
+        controller.handleHoverChange(POLY_P, NONE_TARGET, makeMeta(400, 380));
+        vi.advanceTimersByTime(AREA_OPEN_INTENT_MS + 10);
+        expect(state.visible).toBe(true);
+        expect(state.activeKey).toBe('geojson:poly-p');
+        expect(controller.isCorridorArmed()).toBe(true);
+
+        // Fast 40 px downward step INSIDE Polygon P (> 28 px step threshold) with NO hover-change
+        controller.handlePointerMove({ x: 400, y: 420 });
+        vi.advanceTimersByTime(1000);
+        expect(state.visible).toBe(true);
+        expect(state.activeKey).toBe('geojson:poly-p');
+        expect(controller.isCorridorActive()).toBe(true);
     });
 
     it('P1-1: preserves pending areaHoverIntentTimer across soft grace close when still hovering target area', () => {
@@ -299,7 +321,7 @@ describe('HoverPopupController (unified choreography state machine)', () => {
         expect(state.activePriority).toBe('area');
     });
 
-    it('P1-2: immediately breaks area corridor for higher-priority point, and switches point-in-corridor at 150 ms', () => {
+    it('P1-3: keeps both area and point corridors traverse-immune across pins and switches after 150 ms dwell', () => {
         const { controller, state } = createHarness();
 
         // 1. Open area popup (Polygon P) after 110 ms dwell
@@ -308,8 +330,14 @@ describe('HoverPopupController (unified choreography state machine)', () => {
         expect(state.visible).toBe(true);
         expect(state.activePriority).toBe('area');
 
-        // Move onto Pin A sitting inside Polygon P's corridor -> immediately breaks area lock!
+        // Fast traverse from Polygon P across Pin A inside Polygon P's corridor (< 150 ms) stays locked
         controller.handleHoverChange(PIN_A, POLY_P, makeMeta(410, 355));
+        vi.advanceTimersByTime(80);
+        expect(state.activeKey).toBe('geojson:poly-p');
+        expect(state.activePriority).toBe('area');
+
+        // Intentionally dwelling on Pin A for 150 ms switches cleanly to Pin A
+        vi.advanceTimersByTime(POINT_IN_CORRIDOR_SWITCH_MS - 70);
         expect(state.activeKey).toBe('marker:pin-a');
         expect(state.activePriority).toBe('point');
 
@@ -330,6 +358,46 @@ describe('HoverPopupController (unified choreography state machine)', () => {
         vi.advanceTimersByTime(15);
         expect(state.activeKey).toBe('marker:pin-b');
         expect(state.activePriority).toBe('point');
+    });
+
+    it('P1-2 (Contract c): leave-card grace wobble onto neighboring pin or polygon does not replace card before re-entry', () => {
+        const { controller, state } = createHarness();
+
+        // 1. Hover Pin A -> enter card -> wobble off card onto PIN_B for 100 ms -> re-enter card
+        controller.handleHoverChange(PIN_A, NONE_TARGET, makeMeta(400, 380));
+        expect(state.activeKey).toBe('marker:pin-a');
+        controller.handlePopupMouseEnter();
+
+        controller.handlePopupMouseLeave();
+        controller.handleHoverChange(PIN_B, NONE_TARGET, makeMeta(544, 260));
+        vi.advanceTimersByTime(100);
+        expect(state.visible).toBe(true);
+        expect(state.activeKey).toBe('marker:pin-a');
+
+        // Re-entering card rescues Pin A and cancels both point-switch and close timers
+        controller.handlePopupMouseEnter();
+        vi.advanceTimersByTime(500);
+        expect(state.visible).toBe(true);
+        expect(state.activeKey).toBe('marker:pin-a');
+
+        // 2. Wobble off card onto Polygon P for 250 ms (< 380 ms leave grace) -> re-enter card rescues Pin A
+        controller.handlePopupMouseLeave();
+        controller.handleHoverChange(POLY_P, NONE_TARGET, makeMeta(544, 260));
+        vi.advanceTimersByTime(250);
+        expect(state.visible).toBe(true);
+        expect(state.activeKey).toBe('marker:pin-a');
+
+        controller.handlePopupMouseEnter();
+        vi.advanceTimersByTime(500);
+        expect(state.visible).toBe(true);
+        expect(state.activeKey).toBe('marker:pin-a');
+
+        // 3. Intentionally staying on PIN_B for >= 150 ms switches cleanly to PIN_B
+        controller.handlePopupMouseLeave();
+        controller.handleHoverChange(PIN_B, NONE_TARGET, makeMeta(544, 260));
+        vi.advanceTimersByTime(POINT_IN_CORRIDOR_SWITCH_MS + 10);
+        expect(state.visible).toBe(true);
+        expect(state.activeKey).toBe('marker:pin-b');
     });
 
     it('P1-3: onCameraMoveStart closes unpinned hover popups and clears timers while preserving pinned and card-hovered popups', () => {
@@ -395,11 +463,9 @@ describe('HoverPopupController (unified choreography state machine)', () => {
         });
         expect(controller.getActivePriority()).toBe('point');
 
-        // Unpin while pointer is on card, then leave card onto Polygon P
-        controller.handlePopupMouseEnter();
+        // Unpin while pointer is outside card (no leave-card grace active), then hover Polygon P
         controller.setPinned(false);
         expect(controller.getActivePriority()).toBe('point');
-        controller.handlePopupMouseLeave();
         controller.handleHoverChange(POLY_P, NONE_TARGET, makeMeta(120, 500));
 
         // At 210 ms (> AREA_SWITCH_DWELL_MS=200, < AREA_STEAL_DWELL_MS=280): Polygon P must NOT steal yet!
@@ -424,13 +490,14 @@ describe('HoverPopupController (unified choreography state machine)', () => {
         controller.handlePointerMove({ x: 408, y: 384 });
         expect(controller.isCorridorActive()).toBe(true);
 
-        // Single-frame fast flick 180 px downward BEFORE rAF hover update fires
+        // Single-frame fast flick 180 px downward BEFORE rAF hover update fires:
+        // does NOT drag anchor to (408, 564) and awaits authoritative rAF hover-change
         controller.handlePointerMove({ x: 408, y: 564 });
-        // Corridor must have unlocked instead of dragging the anchor to (408, 564)
-        expect(controller.isCorridorActive()).toBe(false);
+        expect(controller.isCorridorArmed()).toBe(true);
 
-        // Next rAF delivers NONE_TARGET -> soft 380 ms grace dismisses cleanly (never 1580 ms stall)
+        // Next rAF delivers NONE_TARGET -> evaluates against (408, 384), unlocks immediately, and closes in 380 ms
         controller.handleHoverChange(NONE_TARGET, POLY_P, makeMeta(408, 564));
+        expect(controller.isCorridorActive()).toBe(false);
         vi.advanceTimersByTime(HOVER_POPUP_CLOSE_DELAY_MS + 20);
         expect(state.visible).toBe(false);
     });
@@ -458,11 +525,14 @@ describe('HoverPopupController (unified choreography state machine)', () => {
         controller.handleHoverChange(PIN_A, NONE_TARGET, makeMeta(400, 380));
         expect(controller.isCorridorActive()).toBe(true);
 
-        // Single-frame fast flick 160 px away from Pin A before rAF updates lastHoverKey
+        // Single-frame fast flick 160 px away from Pin A before rAF updates lastHoverKey:
+        // does NOT drag anchor to (400, 540)
         controller.handlePointerMove({ x: 400, y: 540 });
-        expect(controller.isCorridorActive()).toBe(false);
+        expect(controller.isCorridorArmed()).toBe(true);
 
+        // Next rAF delivers NONE_TARGET -> unlocks immediately and closes in 380 ms
         controller.handleHoverChange(NONE_TARGET, PIN_A, makeMeta(400, 540));
+        expect(controller.isCorridorActive()).toBe(false);
         vi.advanceTimersByTime(HOVER_POPUP_CLOSE_DELAY_MS + 20);
         expect(state.visible).toBe(false);
     });

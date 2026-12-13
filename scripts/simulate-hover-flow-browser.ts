@@ -9,7 +9,7 @@
  * pipeline beneath the traverse corridor, `"Chris Hani Cemetery Ext 19"`
  * GeoJSON Point pin, nearby pin, and open empty map space) with real Popper.js
  * v2 popups and the shared {@link HoverPopupController}, and drives real CDP
- * mouse events through all 10 end-to-end user flows:
+ * mouse events through all 11 end-to-end user flows:
  *
  * 1. Normal diagonal traverse across lava-floor polygons + pipeline (320 ms, 18 steps) -> click `Copy` (`copyClicks === 1`).
  * 2. Slow trackpad traverse across lava-floor polygons + pipeline (580 ms, 30 steps) -> click `Copy` (`copyClicks === 2`).
@@ -21,6 +21,7 @@
  * 8. Close-button then immediate re-hover (without `resetCounters()`): hover pin -> enter card -> click `Close (×)` -> immediately move back to pin -> popup re-opens cleanly (`isPointerOverPopup === false`).
  * 9. Dwell 1500 ms motionless on pin (> 1200 ms stall timeout) -> diagonal traverse across lava floor -> click `Copy` (`copyClicks === 1`, `hijackCount === 0`).
  * 10. Unpin while on card -> dwell 600 ms on card (stays open) -> leave card -> stays visible at 150 ms grace -> cleanly closes after 450 ms.
+ * 11. Contract (c) leave-card wobble onto neighboring pin (~85 ms < 150 ms dwell) -> re-enter card -> preserves original pin popup (`pointOpenCount === 1`).
  *
  * Usage:
  *   npx oxnode scripts/simulate-hover-flow-browser.ts
@@ -480,25 +481,23 @@ function assertCondition(condition: boolean, message: string): void {
 }
 
 // ---------------------------------------------------------------------------
-// Main 10-Flow Simulation Orchestrator
+// Main 11-Flow Simulation Orchestrator
 // ---------------------------------------------------------------------------
 
 /**
- * Execute all 10 real-Chrome WebGL2 hover-to-button user-flow simulations.
+ * Execute all 11 real-Chrome WebGL2 hover-to-button user-flow simulations.
  *
  * @param options Execution options for GPU backend and JSON-only output mode.
- * @returns Full structured telemetry report covering all 10 user flows.
+ * @returns Full structured telemetry report covering all 11 user flows.
  */
 export async function runHoverFlowSimulation({
     useNativeGpu = USE_NATIVE_GPU,
     jsonOnly = JSON_ONLY,
 }: HoverSimOptions = {}): Promise<HoverSimReport> {
     const chromePath = findChromeBinary();
-    const bundle = await buildHoverSimBundle();
-    const userDataDir = fs.mkdtempSync(
-        path.join(os.tmpdir(), 'mv-chrome-hover-sim-'),
-    );
 
+    let bundle: BundlePaths | null = null;
+    let userDataDir: string | null = null;
     let server: Server | null = null;
     let chromeProc: ChildProcess | null = null;
     let cdp: CdpClient | null = null;
@@ -508,6 +507,10 @@ export async function runHoverFlowSimulation({
     const flows: HoverFlowReport[] = [];
 
     try {
+        bundle = await buildHoverSimBundle();
+        userDataDir = fs.mkdtempSync(
+            path.join(os.tmpdir(), 'mv-chrome-hover-sim-'),
+        );
         const started = await startLocalServer(bundle.jsPath, bundle.cssPath);
         server = started.server;
         const { baseUrl } = started;
@@ -1334,6 +1337,72 @@ export async function runHoverFlowSimulation({
             },
         );
 
+        // ── Flow 11: Contract (c) leave-card wobble onto neighboring pin for ~90 ms -> re-enter card rescues original pin ──
+        await runFlow(
+            'flow-11-leave-card-wobble-onto-neighbor-pin',
+            'Contract (c): leave card onto neighboring pin for ~90 ms (< 150 ms dwell) -> re-enter card keeps original pin open',
+            async () => {
+                if (!cdp) throw new Error('CDP disconnected');
+                await parkAndReset(true);
+
+                await dispatchMouseMove(cdp, scene.chrisHaniPin);
+                const opened = await waitForCondition(
+                    () => getSimState(cdp!),
+                    (s) =>
+                        s.visible &&
+                        s.currentTitle === 'Chris Hani Cemetery Ext 19' &&
+                        s.buttons.copy !== null,
+                    800,
+                );
+                assertCondition(
+                    opened.matched,
+                    'Primary pin popup did not open for Flow 11',
+                );
+
+                const copyBtn = opened.value.buttons.copy!;
+                await moveMouseSmooth(
+                    cdp,
+                    scene.chrisHaniPin,
+                    copyBtn,
+                    220,
+                    12,
+                );
+                const onCard = await getSimState(cdp);
+                assertCondition(
+                    onCard.visible && onCard.isPointerOverPopup,
+                    `Pointer did not enter card in Flow 11 (state=${JSON.stringify(onCard)})`,
+                );
+
+                // Brief wobble off card directly onto neighboring Synfuels pin (~85 ms < 150 ms), then back to card
+                await dispatchMouseMove(cdp, scene.synfuelsPin);
+                await sleep(85);
+                const midWobble = await getSimState(cdp);
+                assertCondition(
+                    midWobble.visible &&
+                        midWobble.currentTitle === 'Chris Hani Cemetery Ext 19',
+                    `Neighboring pin immediately replaced card during leave-grace wobble (state=${JSON.stringify(midWobble)})`,
+                );
+
+                await dispatchMouseMove(cdp, copyBtn);
+                await sleep(250);
+                const afterRescue = await getSimState(cdp);
+                assertCondition(
+                    afterRescue.visible &&
+                        afterRescue.isPointerOverPopup &&
+                        afterRescue.currentTitle ===
+                            'Chris Hani Cemetery Ext 19' &&
+                        afterRescue.pointOpenCount === 1,
+                    `Re-entering card after brief pin wobble failed to preserve original popup (state=${JSON.stringify(afterRescue)})`,
+                );
+
+                return {
+                    wobbleDurationMs: 85,
+                    preservedTitle: afterRescue.currentTitle,
+                    pointOpenCount: afterRescue.pointOpenCount,
+                };
+            },
+        );
+
         const runtimeErrors = await cdp.evaluate<string[]>(
             'window.__mvHoverSim.getErrors()',
         );
@@ -1398,7 +1467,8 @@ export async function runHoverFlowSimulation({
             });
         }
         server?.close();
-        for (const tempDir of [userDataDir, bundle.outDir]) {
+        for (const tempDir of [userDataDir, bundle?.outDir]) {
+            if (!tempDir) continue;
             try {
                 fs.rmSync(tempDir, {
                     recursive: true,

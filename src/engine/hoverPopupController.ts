@@ -17,11 +17,14 @@
  *    where browsers suppress `mouseleave` on hidden elements), backed by
  *    visibility and bounding-box reconciliation in `handleHoverChange` and
  *    `handlePointerMove`.
- * 3. **Priority-Aware Corridor Unlocking**: hovering a higher-priority point
- *    immediately breaks an area popup's corridor lock; hovering an adjacent
- *    point inside another point popup's corridor stays immune to fast diagonal
- *    traverses while switching cleanly after {@link POINT_IN_CORRIDOR_SWITCH_MS}
- *    (`150 ms`) if the pointer stops intentionally on the adjacent pin.
+ * 3. **Uniform Safe-Corridor & Leave-Grace Protection**: hovering any other
+ *    point inside a locked safe corridor (whether the active popup is `point`
+ *    or `area`) stays immune to fast diagonal traverses while switching cleanly
+ *    after {@link POINT_IN_CORRIDOR_SWITCH_MS} (`150 ms`) if the pointer stops
+ *    intentionally on that pin. Likewise, during the `380 ms` leave-card grace
+ *    window after `mouseleave`, small wobbles onto a neighboring pin wait
+ *    `150 ms` and wobbles onto an area wait at least the remaining grace time
+ *    so re-entering the card rescues the original popup.
  * 4. **Soft-Close Area Intent Preservation**: when the `380 ms` grace close
  *    timer expires, a pending polygon/line dwell intent targeting the currently
  *    hovered area is preserved instead of canceled so the dwell completes.
@@ -171,6 +174,7 @@ export class HoverPopupController {
 
     private pinned = false;
     private pointerOverPopup = false;
+    private leaveGraceExpiresAtMs: number | null = null;
     private activePriority: HoverPopupPriority | null = null;
     private activeTargetKey: string | null = null;
     private originAnchor: CorridorPoint | null = null;
@@ -309,6 +313,8 @@ export class HoverPopupController {
         this.corridorTracker.reset();
 
         this.pinned = event.pinned;
+        this.pointerOverPopup = false;
+        this.leaveGraceExpiresAtMs = null;
         // Preserve activePriority even when pinned so unpinning retains point-vs-area dwell semantics
         this.activePriority = event.priority;
         this.activeTargetKey = event.targetKey;
@@ -354,6 +360,7 @@ export class HoverPopupController {
         this.corridorTracker.reset();
         // Unconditionally clear pointerOverPopup because hiding a popup suppresses browser mouseleave
         this.pointerOverPopup = false;
+        this.leaveGraceExpiresAtMs = null;
         this.pinned = false;
         this.activePriority = null;
         this.activeTargetKey = null;
@@ -374,6 +381,7 @@ export class HoverPopupController {
             this.clearAreaHoverIntentTimer();
             this.clearPointSwitchTimer();
             this.corridorTracker.reset();
+            this.leaveGraceExpiresAtMs = null;
             this.originAnchor = null;
         } else if (
             !this.pointerOverPopup &&
@@ -393,6 +401,7 @@ export class HoverPopupController {
             return;
         }
         this.pointerOverPopup = true;
+        this.leaveGraceExpiresAtMs = null;
         this.clearHoverCloseTimer();
         this.clearCorridorStallTimer();
         this.clearAreaHoverIntentTimer();
@@ -412,7 +421,11 @@ export class HoverPopupController {
             this.host.isPopupVisible() &&
             this.isAutoCloseEnabled()
         ) {
+            this.leaveGraceExpiresAtMs =
+                this.host.now() + HOVER_POPUP_CLOSE_DELAY_MS;
             this.scheduleHoverPopupClose(true);
+        } else {
+            this.leaveGraceExpiresAtMs = null;
         }
     }
 
@@ -437,6 +450,7 @@ export class HoverPopupController {
         const popupVisible = this.host.isPopupVisible();
         if (!popupVisible) {
             this.pointerOverPopup = false;
+            this.leaveGraceExpiresAtMs = null;
         }
 
         // On-card immunity and pinned immunity only apply while the popup is actually visible
@@ -463,6 +477,7 @@ export class HoverPopupController {
             nextInfo !== null &&
             nextInfo.key === this.activeTargetKey
         ) {
+            this.leaveGraceExpiresAtMs = null;
             this.clearHoverCloseTimer();
             this.clearCorridorStallTimer();
             this.clearAreaHoverIntentTimer();
@@ -501,22 +516,6 @@ export class HoverPopupController {
             );
         }
 
-        // Higher-priority point immediately breaks an area popup's corridor lock
-        if (
-            popupVisible &&
-            this.corridorTracker.isActive() &&
-            this.activePriority === 'area' &&
-            nextInfo?.priority === 'point'
-        ) {
-            this.corridorTracker.reset();
-            this.clearCorridorStallTimer();
-            this.clearHoverCloseTimer();
-            this.clearAreaHoverIntentTimer();
-            this.clearPointSwitchTimer();
-            this.openTargetNow(next, nextInfo, meta, pointer);
-            return;
-        }
-
         // Safe-Corridor evaluation while traversing from anchor to popup card
         const corridorEval = this.evaluateActiveCorridor(pointer);
         if (corridorEval?.locked) {
@@ -525,9 +524,8 @@ export class HoverPopupController {
             if (corridorEval.progressed || this.corridorStallTimer === null) {
                 this.scheduleCorridorStallFallback();
             }
-            // Adjacent point inside an active point corridor: stay traverse-immune, switch after 150 ms dwell
+            // Any point target inside a locked corridor (point or area): stay traverse-immune, switch after 150 ms dwell
             if (
-                this.activePriority === 'point' &&
                 nextInfo?.priority === 'point' &&
                 nextInfo.key !== this.activeTargetKey
             ) {
@@ -544,6 +542,44 @@ export class HoverPopupController {
             this.corridorTracker.reset();
             this.clearCorridorStallTimer();
             this.clearPointSwitchTimer();
+        }
+
+        const remainingLeaveGraceMs =
+            this.leaveGraceExpiresAtMs !== null
+                ? Math.max(0, this.leaveGraceExpiresAtMs - this.host.now())
+                : 0;
+        if (remainingLeaveGraceMs === 0) {
+            this.leaveGraceExpiresAtMs = null;
+        }
+
+        // Contract (c) leave-card grace wobble immunity: brief slip off card onto a
+        // neighboring pin or polygon must not instantly replace the card before re-entry.
+        if (
+            popupVisible &&
+            remainingLeaveGraceMs > 0 &&
+            nextInfo !== null &&
+            nextInfo.key !== this.activeTargetKey
+        ) {
+            if (nextInfo.priority === 'point') {
+                this.clearAreaHoverIntentTimer();
+                this.schedulePointInCorridorSwitch(
+                    next,
+                    nextInfo,
+                    meta,
+                    pointer,
+                );
+                return;
+            }
+            this.clearPointSwitchTimer();
+            const delayMs = Math.max(
+                this.resolveAreaIntentDelayMs(),
+                remainingLeaveGraceMs,
+            );
+            this.scheduleAreaHoverIntent(next, nextInfo, pointer, delayMs);
+            if (this.isAutoCloseEnabled()) {
+                this.scheduleHoverPopupClose(false);
+            }
+            return;
         }
 
         if (nextInfo?.priority === 'point') {
@@ -584,6 +620,7 @@ export class HoverPopupController {
         const popupVisible = this.host.isPopupVisible();
         if (!popupVisible) {
             this.pointerOverPopup = false;
+            this.leaveGraceExpiresAtMs = null;
         } else if (this.pointerOverPopup) {
             const rect = this.host.getPopupRect();
             if (
@@ -621,18 +658,21 @@ export class HoverPopupController {
             return;
         }
 
-        // While pointer remains on the popup's own anchor target, keep corridor armed & refresh exit anchor
+        // While pointer remains on the popup's own anchor target, trust rAF hit-testing
+        // as the authority on target departure: refresh anchor inside the local neighborhood
+        // and simply return on fast moves without dragging the anchor or starting traversal.
         if (
             this.activeTargetKey !== null &&
-            this.lastHoverKey === this.activeTargetKey &&
-            this.isWithinAnchorRefreshNeighborhood(pointer)
+            this.lastHoverKey === this.activeTargetKey
         ) {
-            this.corridorTracker.refreshAnchor(
-                pointer,
-                this.host.getPopupRect(),
-                this.host.now(),
-            );
-            this.clearCorridorStallTimer();
+            if (this.isWithinAnchorRefreshNeighborhood(pointer)) {
+                this.corridorTracker.refreshAnchor(
+                    pointer,
+                    this.host.getPopupRect(),
+                    this.host.now(),
+                );
+                this.clearCorridorStallTimer();
+            }
             return;
         }
 
@@ -725,6 +765,7 @@ export class HoverPopupController {
         this.clearAreaHoverIntentTimer();
         this.clearPointSwitchTimer();
         this.corridorTracker.reset();
+        this.leaveGraceExpiresAtMs = null;
         this.originAnchor = null;
 
         if (
@@ -775,6 +816,7 @@ export class HoverPopupController {
     public dispose(): void {
         this.clearAllTimers();
         this.pointerOverPopup = false;
+        this.leaveGraceExpiresAtMs = null;
         this.pinned = false;
         this.activePriority = null;
         this.activeTargetKey = null;
@@ -1053,15 +1095,22 @@ export class HoverPopupController {
         const currentTarget = this.lastHoverTarget;
         const currentInfo = this.host.describeTarget(currentTarget);
         if (currentInfo !== null && currentInfo.key === this.activeTargetKey) {
-            if (
-                !isFiniteCorridorPoint(pointer) ||
-                this.isWithinAnchorRefreshNeighborhood(pointer)
-            ) {
-                return;
+            if (this.host.isPopupVisible() && !this.pinned) {
+                const anchor = isFiniteCorridorPoint(pointer)
+                    ? pointer
+                    : this.host.resolveViewportPoint(
+                          currentInfo.coord,
+                          this.lastHoverMeta,
+                      );
+                if (isFiniteCorridorPoint(anchor)) {
+                    this.corridorTracker.refreshAnchor(
+                        anchor,
+                        this.host.getPopupRect(),
+                        this.host.now(),
+                    );
+                }
             }
-            if (this.host.isPopupVisible() && this.isAutoCloseEnabled()) {
-                this.scheduleHoverPopupClose(false);
-            }
+            this.clearCorridorStallTimer();
             return;
         }
         if (currentInfo?.priority === 'point' && this.host.isHoverAllowed()) {

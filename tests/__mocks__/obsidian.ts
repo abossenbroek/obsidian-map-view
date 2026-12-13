@@ -248,8 +248,17 @@ export class Notice {
 }
 
 export class Menu {
+    private hideCallbacks: Array<() => void> = [];
     addItem(_fn: (item: MenuItem) => void) {
         return this;
+    }
+    onHide(cb: () => void) {
+        this.hideCallbacks.push(cb);
+    }
+    triggerHide() {
+        for (const cb of this.hideCallbacks) {
+            cb();
+        }
     }
     showAtMouseEvent(_ev: MouseEvent) {}
     showAtPosition(_pos: any) {}

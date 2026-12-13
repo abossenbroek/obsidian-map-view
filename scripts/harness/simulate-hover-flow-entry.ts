@@ -149,12 +149,14 @@ function waitForStyleLoad(
     if (typeof raw.isStyleLoaded === 'function' && raw.isStyleLoaded()) {
         return Promise.resolve(true);
     }
+    const ownerWin =
+        engine.getContainerElement()?.ownerDocument?.defaultView ?? window;
     return new Promise((resolve) => {
         let done = false;
         const finish = (ok: boolean): void => {
             if (done) return;
             done = true;
-            clearTimeout(timer);
+            ownerWin.clearTimeout(timer);
             try {
                 raw.off('style.load', onLoad);
             } catch {
@@ -163,7 +165,7 @@ function waitForStyleLoad(
             resolve(ok);
         };
         const onLoad = (): void => finish(true);
-        const timer = setTimeout(() => finish(false), timeoutMs);
+        const timer = ownerWin.setTimeout(() => finish(false), timeoutMs);
         raw.on('style.load', onLoad);
     });
 }
@@ -343,11 +345,13 @@ function waitForIdle(engine: MapEngine, timeoutMs = 8000): Promise<boolean> {
             resolve(false);
             return;
         }
+        const ownerWin =
+            engine.getContainerElement()?.ownerDocument?.defaultView ?? window;
         let done = false;
         const finish = (ok: boolean): void => {
             if (done) return;
             done = true;
-            clearTimeout(timer);
+            ownerWin.clearTimeout(timer);
             try {
                 raw.off('idle', onIdle);
             } catch {
@@ -356,7 +360,7 @@ function waitForIdle(engine: MapEngine, timeoutMs = 8000): Promise<boolean> {
             resolve(ok);
         };
         const onIdle = (): void => finish(true);
-        const timer = setTimeout(() => finish(false), timeoutMs);
+        const timer = ownerWin.setTimeout(() => finish(false), timeoutMs);
         raw.on('idle', onIdle);
         if (typeof raw.triggerRepaint === 'function') {
             raw.triggerRepaint();
@@ -469,9 +473,10 @@ class HoverSimHarness {
             isAutoCloseEnabled: () => true,
             now: () => Date.now(),
             scheduleTimer: (callback, delayMs) => {
-                const id = window.setTimeout(callback, delayMs);
+                const ownerWin = viewDiv.ownerDocument?.defaultView ?? window;
+                const id = ownerWin.setTimeout(callback, delayMs);
                 return {
-                    cancel: () => window.clearTimeout(id),
+                    cancel: () => ownerWin.clearTimeout(id),
                 };
             },
             describeTarget: (target) => this.describeTarget(target),

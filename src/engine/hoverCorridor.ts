@@ -94,6 +94,7 @@ export const DEFAULT_RETREAT_TOLERANCE_PX = 28;
 export const CORRIDOR_STALL_TIMEOUT_MS = 1200;
 
 const GEOMETRY_EPSILON = 1e-9;
+const MIN_PROGRESS_GAIN_PX = 0.75;
 
 function isFinitePoint(point: CorridorPoint | null | undefined): boolean {
     return Boolean(
@@ -423,6 +424,7 @@ export class SafeCorridorTracker {
     private active = false;
     private armed = false;
     private anchor: CorridorPoint | null = null;
+    private lastPopupRect: CorridorRect | null = null;
     private minDistSqToPopup = Number.POSITIVE_INFINITY;
     private lastProgressAtMs = 0;
 
@@ -480,10 +482,13 @@ export class SafeCorridorTracker {
         this.armed = armed;
         this.anchor = { x: anchor.x, y: anchor.y };
         this.lastProgressAtMs = Number.isFinite(nowMs) ? nowMs : Date.now();
-        this.minDistSqToPopup =
+        this.lastPopupRect =
             popupRect && isFiniteRect(popupRect)
-                ? distanceSquaredToRect(this.anchor, popupRect)
-                : Number.POSITIVE_INFINITY;
+                ? normalizeCorridorRect(popupRect)
+                : null;
+        this.minDistSqToPopup = this.lastPopupRect
+            ? distanceSquaredToRect(this.anchor, this.lastPopupRect)
+            : Number.POSITIVE_INFINITY;
     }
 
     /**
@@ -505,10 +510,13 @@ export class SafeCorridorTracker {
         this.armed = true;
         this.anchor = { x: anchor.x, y: anchor.y };
         this.lastProgressAtMs = Number.isFinite(nowMs) ? nowMs : Date.now();
-        this.minDistSqToPopup =
+        this.lastPopupRect =
             popupRect && isFiniteRect(popupRect)
-                ? distanceSquaredToRect(this.anchor, popupRect)
-                : Number.POSITIVE_INFINITY;
+                ? normalizeCorridorRect(popupRect)
+                : null;
+        this.minDistSqToPopup = this.lastPopupRect
+            ? distanceSquaredToRect(this.anchor, this.lastPopupRect)
+            : Number.POSITIVE_INFINITY;
     }
 
     /**
@@ -527,22 +535,24 @@ export class SafeCorridorTracker {
         if (!this.active || !this.anchor) return;
         this.armed = false;
         this.lastProgressAtMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+        const normRect =
+            popupRect && isFiniteRect(popupRect)
+                ? normalizeCorridorRect(popupRect)
+                : null;
         if (anchorOverride && isFinitePoint(anchorOverride)) {
             this.anchor = { x: anchorOverride.x, y: anchorOverride.y };
-            if (popupRect && isFiniteRect(popupRect)) {
+            if (normRect) {
+                this.lastPopupRect = normRect;
                 this.minDistSqToPopup = distanceSquaredToRect(
                     this.anchor,
-                    popupRect,
+                    normRect,
                 );
             }
-        } else if (
-            popupRect &&
-            isFiniteRect(popupRect) &&
-            !Number.isFinite(this.minDistSqToPopup)
-        ) {
+        } else if (normRect && !Number.isFinite(this.minDistSqToPopup)) {
+            this.lastPopupRect = normRect;
             this.minDistSqToPopup = distanceSquaredToRect(
                 this.anchor,
-                popupRect,
+                normRect,
             );
         }
     }
@@ -554,6 +564,7 @@ export class SafeCorridorTracker {
         this.active = false;
         this.armed = false;
         this.anchor = null;
+        this.lastPopupRect = null;
         this.minDistSqToPopup = Number.POSITIVE_INFINITY;
         this.lastProgressAtMs = 0;
     }
@@ -640,6 +651,28 @@ export class SafeCorridorTracker {
         const distSq = distanceSquaredToRect(point, normRect);
         const distPx = Math.sqrt(distSq);
 
+        // Detect async Popper flip/reposition (e.g. after note preview loads) and
+        // re-baseline closest approach against the new rectangle so the flip never
+        // falsely triggers the directional retreat guard.
+        let rectShifted = false;
+        if (this.lastPopupRect) {
+            const prevCx =
+                (this.lastPopupRect.left + this.lastPopupRect.right) * 0.5;
+            const prevCy =
+                (this.lastPopupRect.top + this.lastPopupRect.bottom) * 0.5;
+            const nextCx = (normRect.left + normRect.right) * 0.5;
+            const nextCy = (normRect.top + normRect.bottom) * 0.5;
+            if (
+                Math.hypot(nextCx - prevCx, nextCy - prevCy) >
+                this.bufferPx + GEOMETRY_EPSILON
+            ) {
+                this.minDistSqToPopup = distSq;
+                this.lastProgressAtMs = safeNow;
+                rectShifted = true;
+            }
+        }
+        this.lastPopupRect = normRect;
+
         // Unpadded popup hit always locks and refreshes progress
         if (distSq <= GEOMETRY_EPSILON) {
             this.minDistSqToPopup = 0;
@@ -649,6 +682,35 @@ export class SafeCorridorTracker {
                 reason: 'inside-popup',
                 progressed: true,
                 distanceToPopupPx: 0,
+            };
+        }
+
+        const hasPriorApproach = Number.isFinite(this.minDistSqToPopup);
+        const minDistPx = hasPriorApproach
+            ? Math.sqrt(this.minDistSqToPopup)
+            : distPx;
+        const progressed =
+            rectShifted ||
+            !hasPriorApproach ||
+            minDistPx - distPx >= MIN_PROGRESS_GAIN_PX;
+
+        const recordProgress = (): void => {
+            if (progressed) {
+                this.minDistSqToPopup = distSq;
+                this.lastProgressAtMs = safeNow;
+            }
+        };
+
+        // Padded popup buffer is checked BEFORE stall timeout so resting 1..bufferPx
+        // from the card edge never stalls out and unlocks underneath the cursor.
+        const padded = expandCorridorRect(normRect, this.bufferPx);
+        if (isPointInRect(point, padded)) {
+            recordProgress();
+            return {
+                locked: true,
+                reason: 'inside-popup-buffer',
+                progressed,
+                distanceToPopupPx: distPx,
             };
         }
 
@@ -670,11 +732,6 @@ export class SafeCorridorTracker {
             dxAnchor * dxAnchor + dyAnchor * dyAnchor <=
             this.anchorRadiusPx * this.anchorRadiusPx + GEOMETRY_EPSILON;
 
-        const hasPriorApproach = Number.isFinite(this.minDistSqToPopup);
-        const minDistPx = hasPriorApproach
-            ? Math.sqrt(this.minDistSqToPopup)
-            : distPx;
-
         // Directional retreat guard (applies once outside anchor slop radius)
         if (
             !insideAnchor &&
@@ -689,16 +746,6 @@ export class SafeCorridorTracker {
             };
         }
 
-        const progressed =
-            !hasPriorApproach || distSq < this.minDistSqToPopup - 1e-6;
-
-        const recordProgress = (): void => {
-            if (progressed) {
-                this.minDistSqToPopup = distSq;
-                this.lastProgressAtMs = safeNow;
-            }
-        };
-
         if (insideAnchor) {
             if (this.armed) {
                 this.lastProgressAtMs = safeNow;
@@ -707,17 +754,6 @@ export class SafeCorridorTracker {
             return {
                 locked: true,
                 reason: 'inside-anchor',
-                progressed,
-                distanceToPopupPx: distPx,
-            };
-        }
-
-        const padded = expandCorridorRect(normRect, this.bufferPx);
-        if (isPointInRect(point, padded)) {
-            recordProgress();
-            return {
-                locked: true,
-                reason: 'inside-popup-buffer',
                 progressed,
                 distanceToPopupPx: distPx,
             };

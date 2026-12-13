@@ -56,10 +56,6 @@
 
     let pinnedState = $state(untrack(() => Boolean(isPinned)));
 
-    $effect(() => {
-        pinnedState = Boolean(isPinned);
-    });
-
     export function setPinned(nextPinned: boolean) {
         pinnedState = nextPinned;
     }
@@ -495,7 +491,7 @@
                     class="button clickable mv-popup-pin-btn"
                     class:is-pinned={pinnedState}
                     aria-pressed={pinnedState}
-                    aria-label={pinnedState ? 'Unpin popup' : 'Pin popup'}
+                    aria-label="Pin popup"
                     title={pinnedState ? 'Unpin popup' : 'Pin popup'}
                     onclick={handleTogglePin}
                     use:lucideIcon={pinnedState ? 'pin-off' : 'pin'}

@@ -379,6 +379,33 @@ function isMouseEventLike(ev: unknown): ev is MouseEvent {
     );
 }
 
+/**
+ * Realm-safe check whether an event target is an editable control or editor
+ * whose `Escape` key handling must not be intercepted by the popup container.
+ *
+ * @param target Event target originating the `keydown` event.
+ * @returns `true` if `target` is an input, textarea, select, or contenteditable element.
+ */
+function isEditableTarget(target: EventTarget | null): boolean {
+    if (!target || typeof target !== 'object') return false;
+    const el = target as HTMLElement;
+    const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+        return true;
+    }
+    if (el.isContentEditable === true) {
+        return true;
+    }
+    if (
+        typeof el.getAttribute === 'function' &&
+        (el.getAttribute('contenteditable') === '' ||
+            el.getAttribute('contenteditable') === 'true')
+    ) {
+        return true;
+    }
+    return false;
+}
+
 type GeoJsonGpuLayerCompat = GeoJsonGpuLayer & {
     setHighlightByFeature?: (
         layerId: string | null,
@@ -627,6 +654,7 @@ export class MapContainer {
                 this._isOpen &&
                 !this.inDragMode &&
                 !this.drawController?.isActive() &&
+                !this.display.clusterPickerEl &&
                 this.allowDesktopHoverPopup(),
             isAutoCloseEnabled: () => this._isOpen && !utils.isMobile(this.app),
             now: () => Date.now(),
@@ -1719,6 +1747,15 @@ export class MapContainer {
         if (!items || items.length === 0) return;
 
         this.interaction?.hideClusterHoverTooltip();
+        if (this.isHoverPopupVisible()) {
+            if (!this.hoverController.isPinned()) {
+                this.closeMarkerPopup(true);
+            } else {
+                this.hoverController.clearAllTimers();
+            }
+        } else {
+            this.hoverController.clearAllTimers();
+        }
         this.closeClusterPicker();
 
         const pickerItems: ClusterPickerItem[] = items.map((entry) =>
@@ -2812,6 +2849,15 @@ export class MapContainer {
             this.closeClusterPicker();
             this.hoverController.onCameraMoveStart();
         });
+        engine.on('webglcontextlost', () => {
+            this.interaction?.hideClusterHoverTooltip();
+            this.closeClusterPicker();
+            if (!this.hoverController.isPinned()) {
+                this.closeMarkerPopup(true);
+            } else {
+                this.hoverController.clearAllTimers();
+            }
+        });
         engine.on('move', () => {
             void this.display.popperInstance?.update();
             void this.display.clusterPickerPopper?.update();
@@ -3506,6 +3552,7 @@ export class MapContainer {
         };
         this.popupKeyDownListener = (ev: KeyboardEvent) => {
             if (ev.key !== 'Escape' || !this.isHoverPopupVisible()) return;
+            if (isEditableTarget(ev.target)) return;
             ev.preventDefault();
             ev.stopPropagation();
             this.closeMarkerPopup(true);
@@ -3840,7 +3887,8 @@ export class MapContainer {
             this.inDragMode ||
             !this._isOpen ||
             !this.engine ||
-            !this.display.popupDiv
+            !this.display.popupDiv ||
+            (!pinned && this.display.clusterPickerEl)
         ) {
             return;
         }
@@ -3867,8 +3915,18 @@ export class MapContainer {
                           },
                       }),
                 onOpenMenu: (ev: MouseEvent) => {
+                    const wasPinned = this.hoverController.isPinned();
+                    const popupLayerAtOpen = this.display.popupLayer;
                     this.setPopupPinned(true);
-                    this.openLayerContextMenu(layer, coord, ev);
+                    this.openLayerContextMenu(layer, coord, ev, () => {
+                        if (
+                            !wasPinned &&
+                            this.isHoverPopupVisible() &&
+                            this.display.popupLayer === popupLayerAtOpen
+                        ) {
+                            this.setPopupPinned(false);
+                        }
+                    });
                 },
                 doClose: () => {
                     this.closeMarkerPopup(true);
@@ -4304,22 +4362,30 @@ export class MapContainer {
         layer: BaseGeoLayer,
         coord: GeoLatLng,
         ev: MouseEvent,
+        onMenuHide?: () => void,
     ): void {
         if (layer instanceof FileMarker) {
-            this.openMarkerContextMenu(layer, ev);
+            this.openMarkerContextMenu(layer, ev, onMenuHide);
         } else if (layer instanceof GeoJsonFeatureHandle) {
-            this.openGeoJsonContextMenu(layer, ev);
+            this.openGeoJsonContextMenu(layer, ev, onMenuHide);
         } else if (layer instanceof FloatingPath) {
-            this.openCalculatedRouteContextMenu(layer, ev);
+            this.openCalculatedRouteContextMenu(layer, ev, onMenuHide);
         } else {
-            this.openBlankMapContextMenu(coord, ev);
+            this.openBlankMapContextMenu(coord, ev, onMenuHide);
         }
     }
 
-    private openMarkerContextMenu(marker: FileMarker, ev?: MouseEvent): void {
+    private openMarkerContextMenu(
+        marker: FileMarker,
+        ev?: MouseEvent,
+        onMenuHide?: () => void,
+    ): void {
         this.setHighlight(marker);
         if (!ev) return;
         const mapPopup = new Menu();
+        if (onMenuHide && typeof mapPopup.onHide === 'function') {
+            mapPopup.onHide(onMenuHide);
+        }
         menus.populateOpenNote(this, marker, mapPopup, this.settings);
         if (this.state?.editMode) {
             menus.populateRename(
@@ -4370,9 +4436,13 @@ export class MapContainer {
     private openGeoJsonContextMenu(
         handle: GeoJsonFeatureHandle,
         ev?: MouseEvent,
+        onMenuHide?: () => void,
     ): void {
         if (!ev) return;
         const menu = new Menu();
+        if (onMenuHide && typeof menu.onHide === 'function') {
+            menu.onHide(onMenuHide);
+        }
         if (
             handle.parentLayer.sourceType === 'geojson' &&
             isEditableGeometry(handle.feature?.geometry)
@@ -4404,9 +4474,13 @@ export class MapContainer {
     private openCalculatedRouteContextMenu(
         routePath: FloatingPath,
         ev?: MouseEvent,
+        onMenuHide?: () => void,
     ): void {
         if (!ev) return;
         const menu = new Menu();
+        if (onMenuHide && typeof menu.onHide === 'function') {
+            menu.onHide(onMenuHide);
+        }
         menus.addPathAddToNote(
             menu,
             routePath.geojson,
@@ -4483,9 +4557,16 @@ export class MapContainer {
         routingSourcePopup.showAtPosition(ev);
     }
 
-    private openBlankMapContextMenu(coord: GeoLatLng, ev?: MouseEvent): void {
+    private openBlankMapContextMenu(
+        coord: GeoLatLng,
+        ev?: MouseEvent,
+        onMenuHide?: () => void,
+    ): void {
         if (!ev) return;
         const mapPopup = new Menu();
+        if (onMenuHide && typeof mapPopup.onHide === 'function') {
+            mapPopup.onHide(onMenuHide);
+        }
         menus.addMapContextMenuItems(
             mapPopup,
             coord,

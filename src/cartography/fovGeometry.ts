@@ -357,6 +357,32 @@ function parseFirstNumber(raw: unknown): number | null {
     return null;
 }
 
+const POSITIVE_KM_RE = /^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(?:km)?\s*$/i;
+
+/**
+ * Parse a strictly positive distance in kilometers from a numeric scalar,
+ * plain or `km`-suffixed string (e.g. `"7.14 km"`), or the first element of
+ * an array. Non-positive values (`<= 0`) and unrecognized units return `null`
+ * so callers fall through to subsequent fallback keys or defaults.
+ * @param raw Candidate property value.
+ * @returns Strictly positive finite kilometer distance, or `null` if invalid/non-positive.
+ */
+function parsePositiveKm(raw: unknown): number | null {
+    if (typeof raw === 'number') {
+        return Number.isFinite(raw) && raw > 0 ? raw : null;
+    }
+    if (typeof raw === 'string') {
+        const match = POSITIVE_KM_RE.exec(raw);
+        if (!match) return null;
+        const parsed = Number(match[1]);
+        return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+    }
+    if (Array.isArray(raw) && raw.length > 0) {
+        return parsePositiveKm(raw[0]);
+    }
+    return null;
+}
+
 /**
  * Parse a camera format token into a canonical {@link CameraFormat}.
  * @param raw Candidate format string.
@@ -386,6 +412,15 @@ export function parseCameraFormat(raw: unknown): CameraFormat {
  * `fov_range_km`, `camera_format`, `focal_length_mm`) and studio fieldwork properties
  * (`bearing_to_secunda_deg`, `dist_to_secunda_km`, `dist_to_b2_km`, `range_km`, `dist_km`,
  * `recommended_4x5_lens_mm`, `primary_lens_4x5_fov_deg`).
+ *
+ * @remarks
+ * Range keys are evaluated in strict precedence order:
+ * `fov_range_km` -> `fov-range-km` -> `dist_to_secunda_km` -> `dist_to_b2_km` ->
+ * `range_km` -> `dist_km`, falling back to `12 km` when absent or invalid.
+ * Each candidate accepts a strictly positive finite number or optional `km`-suffixed
+ * string (e.g. `"7.14 km"`); non-positive (`<= 0`), non-numeric, or non-kilometer
+ * values (e.g. `"10 m"`) fall through to the next key or the `12 km` default.
+ *
  * @param props Property dictionary from GeoJSON `feature.properties` or Obsidian frontmatter.
  * @returns Resolved {@link CameraFovSpec}, or `null` when no bearing property is present.
  */
@@ -443,12 +478,12 @@ export function extractFovSpecFromProperties(
     );
 
     const rangeKm =
-        parseFirstNumber(props.fov_range_km) ??
-        parseFirstNumber(props['fov-range-km']) ??
-        parseFirstNumber(props.dist_to_secunda_km) ??
-        parseFirstNumber(props.dist_to_b2_km) ??
-        parseFirstNumber(props.range_km) ??
-        parseFirstNumber(props.dist_km) ??
+        parsePositiveKm(props.fov_range_km) ??
+        parsePositiveKm(props['fov-range-km']) ??
+        parsePositiveKm(props.dist_to_secunda_km) ??
+        parsePositiveKm(props.dist_to_b2_km) ??
+        parsePositiveKm(props.range_km) ??
+        parsePositiveKm(props.dist_km) ??
         12;
 
     let rangeRadiiKm: number[] | undefined;

@@ -751,6 +751,58 @@ describe('InteractionController', () => {
         // Idempotent second dispose
         expect(() => ctrl.dispose()).not.toThrow();
     });
+
+    it('deduplicates DOM mouseleave + MapEngine mouseout and forwards leave InteractionEventMeta onHoverChange', () => {
+        const onHoverChange = vi.fn();
+        const onCanvasLeave = vi.fn();
+        const ctrl = new InteractionController(harness.engine, {
+            onHoverChange,
+            onCanvasLeave,
+        });
+
+        // Hover over a marker first
+        harness.setQueryResult([
+            {
+                layer: { id: 'mv-markers-unclustered' },
+                geometry: { type: 'Point', coordinates: [4.2, 52.2] },
+                properties: { markerId: 'marker-1' },
+            } as unknown as MapGeoJSONFeature,
+        ]);
+        harness.containerEl.dispatchEvent(
+            new MouseEvent('pointermove', { clientX: 250, clientY: 200 }),
+        );
+        flushRaf();
+        expect(onHoverChange).toHaveBeenCalledTimes(1);
+        onHoverChange.mockClear();
+
+        // Both DOM mouseleave and MapLibre mouseout fire for the same exit
+        const leaveEv = new MouseEvent('mouseleave', {
+            clientX: 300,
+            clientY: 160,
+        });
+        harness.containerEl.dispatchEvent(leaveEv);
+        harness.emitMapEvent('mouseout', { originalEvent: leaveEv });
+
+        // Deduplicated: each callback fires exactly once, and onHoverChange receives full leave meta
+        expect(onCanvasLeave).toHaveBeenCalledTimes(1);
+        expect(onCanvasLeave).toHaveBeenCalledWith({ x: 300, y: 160 });
+        expect(onHoverChange).toHaveBeenCalledTimes(1);
+        const [nextTarget, prevTarget, leaveMeta] = onHoverChange.mock.calls[0];
+        expect(nextTarget.kind).toBe('none');
+        expect(prevTarget.kind).toBe('marker');
+        expect(leaveMeta).toBeDefined();
+        expect(leaveMeta.originalEvent).toBe(leaveEv);
+        expect(leaveMeta.point).toEqual({ x: 250, y: 120 }); // 300-50, 160-40
+
+        // Re-entering canvas via pointerenter resets deduplication for the next exit
+        harness.containerEl.dispatchEvent(new MouseEvent('pointerenter'));
+        harness.containerEl.dispatchEvent(
+            new MouseEvent('mouseleave', { clientX: 310, clientY: 170 }),
+        );
+        expect(onCanvasLeave).toHaveBeenCalledTimes(2);
+
+        ctrl.dispose();
+    });
 });
 
 // ============================================================================

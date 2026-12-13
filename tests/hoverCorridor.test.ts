@@ -434,4 +434,114 @@ describe('hoverCorridor (pure safe-corridor geometry & SafeCorridorTracker)', ()
             ]),
         ).toBe(false);
     });
+
+    it('re-baselines closest approach when Popper flips popupRect by more than bufferPx', () => {
+        const tracker = new SafeCorridorTracker({
+            bufferPx: 16,
+            anchorRadiusPx: 18,
+            retreatTolerancePx: 28,
+            stallTimeoutMs: 1200,
+        });
+        const anchor: CorridorPoint = { x: 400, y: 400 };
+        const topPopup: CorridorRect = {
+            left: 260,
+            top: 140,
+            right: 540,
+            bottom: 300,
+        };
+        tracker.start(anchor, topPopup, 1000);
+
+        // Approach close to top popup (dist = 20 px)
+        const approach = tracker.evaluate({ x: 400, y: 320 }, topPopup, 1100);
+        expect(approach.locked).toBe(true);
+        expect(approach.distanceToPopupPx).toBeCloseTo(20, 5);
+
+        // Async note preview loads and Popper flips card below anchor (center shifts > 16 px)
+        const flippedPopup: CorridorRect = {
+            left: 260,
+            top: 410,
+            right: 540,
+            bottom: 570,
+        };
+        // Pointer is now 85 px from flippedPopup; without baseline reset this would exceed 20 + 28 and falsely retreat
+        const afterFlip = tracker.evaluate(
+            { x: 400, y: 325 },
+            flippedPopup,
+            1200,
+        );
+        expect(afterFlip.reason).not.toBe('retreated');
+        expect(afterFlip.distanceToPopupPx).toBeCloseTo(85, 5);
+
+        // Moving inside the new corridor toward flippedPopup stays locked without false retreat
+        const towardFlipped = tracker.evaluate(
+            { x: 400, y: 405 },
+            flippedPopup,
+            1250,
+        );
+        expect(towardFlipped.locked).toBe(true);
+        expect(towardFlipped.reason).toBe('inside-popup-buffer');
+    });
+
+    it('never stalls out while resting inside the 1..bufferPx padded popup rect', () => {
+        const tracker = new SafeCorridorTracker({
+            bufferPx: 16,
+            stallTimeoutMs: 1200,
+        });
+        const anchor: CorridorPoint = { x: 400, y: 400 };
+        const popup: CorridorRect = {
+            left: 260,
+            top: 140,
+            right: 540,
+            bottom: 300,
+        };
+        tracker.start(anchor, popup, 1000);
+
+        // Move to 8 px outside bottom edge of popup (inside 16 px padded rect)
+        const enterBuffer = tracker.evaluate({ x: 400, y: 308 }, popup, 1100);
+        expect(enterBuffer.locked).toBe(true);
+        expect(enterBuffer.reason).toBe('inside-popup-buffer');
+
+        // Rest motionless 8 px outside card edge for 2000 ms (> 1200 ms stallTimeoutMs)
+        const restingInBuffer = tracker.evaluate(
+            { x: 400, y: 308 },
+            popup,
+            3100,
+        );
+        expect(restingInBuffer.locked).toBe(true);
+        expect(restingInBuffer.reason).toBe('inside-popup-buffer');
+    });
+
+    it('ignores sub-pixel 0.2 px high-DPI jitter so it does not reset the stall timer', () => {
+        const tracker = new SafeCorridorTracker({
+            bufferPx: 16,
+            stallTimeoutMs: 1200,
+        });
+        const anchor: CorridorPoint = { x: 400, y: 400 };
+        const popup: CorridorRect = {
+            left: 260,
+            top: 140,
+            right: 540,
+            bottom: 300,
+        };
+        tracker.start(anchor, popup, 1000);
+
+        // Real progress to dist = 50 px at t=1100
+        const step = tracker.evaluate({ x: 400, y: 350 }, popup, 1100);
+        expect(step.locked).toBe(true);
+        expect(step.progressed).toBe(true);
+
+        // Repeated ±0.2 px high-DPI jitter at t=1600 and t=2100 must NOT count as progress
+        const jitter1 = tracker.evaluate({ x: 400, y: 349.8 }, popup, 1600);
+        expect(jitter1.locked).toBe(true);
+        expect(jitter1.progressed).toBe(false);
+
+        const jitter2 = tracker.evaluate({ x: 400, y: 350.0 }, popup, 2100);
+        expect(jitter2.locked).toBe(true);
+        expect(jitter2.progressed).toBe(false);
+
+        // At t=2301 (1201 ms after last real progress at t=1100), stalls cleanly!
+        const stalled = tracker.evaluate({ x: 400, y: 349.8 }, popup, 2301);
+        expect(stalled.locked).toBe(false);
+        expect(stalled.reason).toBe('stalled');
+    });
 });
