@@ -1068,8 +1068,10 @@ export class SpriteAtlas {
         (event: unknown) => void
     >();
     private styleImageMissingDepth = 0;
-    private gpuEvictionFlushTimer: ReturnType<typeof setTimeout> | null = null;
-    private frameReleaseTimer: ReturnType<typeof setTimeout> | null = null;
+    private gpuEvictionFlushTimer: number | null = null;
+    private gpuEvictionFlushTimerWin: Window | null = null;
+    private frameReleaseTimer: number | null = null;
+    private frameReleaseTimerWin: Window | null = null;
 
     /**
      * Create a new {@link SpriteAtlas} instance.
@@ -1675,8 +1677,11 @@ export class SpriteAtlas {
         if (this.frameReleaseTimer !== null) {
             return;
         }
-        this.frameReleaseTimer = setTimeout(() => {
+        const win = this.doc?.defaultView ?? window;
+        this.frameReleaseTimerWin = win;
+        this.frameReleaseTimer = win.setTimeout(() => {
             this.frameReleaseTimer = null;
+            this.frameReleaseTimerWin = null;
             this.flushPendingGpuEvictionsOnly();
             this.frameProtectedIds.clear();
         }, 0);
@@ -1711,8 +1716,11 @@ export class SpriteAtlas {
         if (this.gpuEvictionFlushTimer !== null) {
             return;
         }
-        this.gpuEvictionFlushTimer = setTimeout(() => {
+        const win = this.doc?.defaultView ?? window;
+        this.gpuEvictionFlushTimerWin = win;
+        this.gpuEvictionFlushTimer = win.setTimeout(() => {
             this.gpuEvictionFlushTimer = null;
+            this.gpuEvictionFlushTimerWin = null;
             this.flushPendingGpuEvictionsOnly();
         }, 0);
     }
@@ -1751,12 +1759,18 @@ export class SpriteAtlas {
      */
     private cancelScheduledFlushes(): void {
         if (this.gpuEvictionFlushTimer !== null) {
-            clearTimeout(this.gpuEvictionFlushTimer);
+            (this.gpuEvictionFlushTimerWin ?? window).clearTimeout(
+                this.gpuEvictionFlushTimer,
+            );
             this.gpuEvictionFlushTimer = null;
+            this.gpuEvictionFlushTimerWin = null;
         }
         if (this.frameReleaseTimer !== null) {
-            clearTimeout(this.frameReleaseTimer);
+            (this.frameReleaseTimerWin ?? window).clearTimeout(
+                this.frameReleaseTimer,
+            );
             this.frameReleaseTimer = null;
+            this.frameReleaseTimerWin = null;
         }
         for (const [map, idleListener] of Array.from(
             this.pendingIdleListeners.entries(),
