@@ -152,11 +152,22 @@ export interface EmojiContextRecoveryReport {
     glErrorCodeAfterRestore: number;
 }
 
+/** Label placement verification report proving `'emoji-pin'` labels align with the well without clipping corner badges. */
+export interface EmojiLabelPlacementReport {
+    hotelLabelHitAtWellCenter: boolean;
+    hotelLabelMissAtTipBase: boolean;
+    badgedLabelHitAtClearedOffset: boolean;
+    badgedTopBadgeFreeOfLabel: boolean;
+    badgedBottomBadgeFreeOfLabel: boolean;
+    glErrorCode: number;
+}
+
 /** Browser global API exposed on `window.__mvEmojiSim` for CDP evaluation. */
 export interface MvEmojiSimApi {
     setup(baseUrl: string): Promise<EmojiSimSetupReport>;
     inspectClusterZoomStates(): Promise<ClusterZoomStateReport>;
     verifyPopupClearance(): Promise<EmojiPopupClearanceReport>;
+    verifyLabelWellPlacement(): Promise<EmojiLabelPlacementReport>;
     getInteractionState(): EmojiInteractionReport;
     resetInteractionState(): EmojiInteractionReport;
     runContextLossRecovery(): Promise<EmojiContextRecoveryReport>;
@@ -1027,6 +1038,90 @@ class EmojiPinsSimHarness {
         } finally {
             popper?.destroy();
             popupEl.remove();
+        }
+    }
+
+    public async verifyLabelWellPlacement(): Promise<EmojiLabelPlacementReport> {
+        const engine = this.engine;
+        const clusterGpu = this.clusterGpu;
+        const rawMap = engine?.getRawMap();
+        if (!engine || !clusterGpu || !rawMap) {
+            throw new Error('EmojiPinsSimHarness not initialized');
+        }
+        const win = getOwnerWindow(this.viewDiv);
+        const badgedCoord: [number, number] = [-26.515, 29.132];
+        const badgedId = 'label-check-badged';
+
+        try {
+            clusterGpu.upsertMarker({
+                id: badgedId,
+                location: geoLatLng(badgedCoord[0], badgedCoord[1]),
+                title: 'Badged Pin',
+                icon: {
+                    shape: 'emoji-pin',
+                    icon: '⛏️',
+                    markerColor: '#d63e2a',
+                    badges: [{ badge: '!', backColor: '#000000' }],
+                },
+            });
+            clusterGpu.setMarkerLabelsMode('right');
+            await nextFrames(win, 3);
+            await waitForIdle(engine, 5000);
+            await nextFrames(win, 2);
+
+            const hotelTip = engine.project(STANDALONE_HOTEL_COORD);
+            const badgedTip = engine.project(badgedCoord);
+            const hasLabelAt = (
+                x: number,
+                y: number,
+                expectedId: string,
+            ): boolean => {
+                const hits = rawMap.queryRenderedFeatures([x, y], {
+                    layers: [GPU_LAYER_IDS.MARKERS_LABELS],
+                });
+                return hits.some((f) => f.properties?._mvId === expectedId);
+            };
+
+            const hotelLabelHitAtWellCenter = hasLabelAt(
+                hotelTip.x + 28,
+                hotelTip.y - 27,
+                'standalone-hotel',
+            );
+            const hotelLabelMissAtTipBase = !hasLabelAt(
+                hotelTip.x + 28,
+                hotelTip.y - 4,
+                'standalone-hotel',
+            );
+            const badgedLabelHitAtClearedOffset = hasLabelAt(
+                badgedTip.x + 32,
+                badgedTip.y - 27,
+                badgedId,
+            );
+            const badgedTopBadgeFreeOfLabel = !hasLabelAt(
+                badgedTip.x + 14,
+                badgedTip.y - 46,
+                badgedId,
+            );
+            const badgedBottomBadgeFreeOfLabel = !hasLabelAt(
+                badgedTip.x + 14,
+                badgedTip.y - 20,
+                badgedId,
+            );
+
+            const gl = getGlContextFromEngine(engine);
+            return {
+                hotelLabelHitAtWellCenter,
+                hotelLabelMissAtTipBase,
+                badgedLabelHitAtClearedOffset,
+                badgedTopBadgeFreeOfLabel,
+                badgedBottomBadgeFreeOfLabel,
+                glErrorCode: gl ? gl.getError() : -1,
+            };
+        } finally {
+            clusterGpu.removeMarker(badgedId);
+            clusterGpu.setMarkerLabelsMode('off');
+            await nextFrames(win, 2);
+            await waitForIdle(engine, 5000);
         }
     }
 

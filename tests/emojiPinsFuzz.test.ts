@@ -53,7 +53,10 @@ import { buildLegendEmojiPointSvg } from 'src/cartography/legendSwatches';
 import DisplayRuleLine from 'src/components/DisplayRuleLine.svelte';
 import DisplayRules from 'src/components/DisplayRules.svelte';
 import EditDisplayRuleDialog from 'src/components/EditDisplayRuleDialog.svelte';
-import { DisplayRulesCache } from 'src/displayRulesCache';
+import {
+    DisplayRulesCache,
+    resolveRulePreviewIconOptions,
+} from 'src/displayRulesCache';
 import { GeoJsonGpuLayer } from 'src/engine/geojsonGpuLayer';
 import {
     createMapVirtualAnchor,
@@ -334,6 +337,16 @@ describe('emojiPinsFuzz — Unicode validation, security sanitization & seeded f
         expect(normalizeEmojiGlyph('  🇿🇦  ')).toBe('🇿🇦');
         expect(normalizeEmojiGlyph('🏭🔥')).toBe('🏭🔥');
         expect(countGraphemes('🏭🔥')).toBe(2);
+        // Two-flag sequences (4 Regional Indicator scalars) are accepted as 2 graphemes
+        expect(isEmojiGlyph('🇿🇦🇺🇸')).toBe(true);
+        expect(normalizeEmojiGlyph('🇿🇦🇺🇸')).toBe('🇿🇦🇺🇸');
+        expect(countGraphemes('🇿🇦🇺🇸')).toBe(2);
+        expect(resolveIconGlyph('🇿🇦🇺🇸')).toEqual({
+            kind: 'emoji',
+            emoji: '🇿🇦🇺🇸',
+        });
+        expect(isEmojiGlyph('🏃\u200D♀\uFE0F')).toBe(true);
+        expect(normalizeEmojiGlyph('🏃\u200D♀\uFE0F')).toBe('🏃\u200D♀\uFE0F');
 
         // Quick field & picker catalogs must 100% normalize cleanly
         expect(QUICK_FIELD_EMOJIS.length).toBe(10);
@@ -385,6 +398,11 @@ describe('emojiPinsFuzz — Unicode validation, security sanitization & seeded f
             '🇿',
             '#',
             '*',
+            // Unqualified keycap & BMP ZWJ sequences lacking VS16 (\uFE0F) are consistently rejected
+            '1\u20E3',
+            '#\u20E3',
+            '*\u20E3',
+            '🏃\u200D♀',
             // Text-default monochrome BMP dingbats without VS16 must NOT become emoji pins
             '✔',
             '♥',
@@ -672,6 +690,18 @@ describe('emojiPinsFuzz — SpriteAtlas, pixel differentiation & bounded LRU fuz
             expect(gjSprite.image.width).toBe(72);
             expect(gjSprite.image.height).toBe(92);
             expect(teardrop.image.data).not.toEqual(floatingBare.image.data);
+
+            // Whitespace-only icon falls back to trimmed number identically in buildPinSpriteId & rasterizePinSprite
+            const numFallbackSpec = {
+                shape: 'circle',
+                icon: '   ',
+                number: '7',
+            };
+            const numSprite = atlas.getOrCreatePinSprite(numFallbackSpec);
+            expect(numSprite.id).toBe(buildPinSpriteId(numFallbackSpec));
+            expect(getLastCtx().fillTexts.some((f) => f.text === '7')).toBe(
+                true,
+            );
         });
     });
 
@@ -1620,7 +1650,7 @@ describe('emojiPinsFuzz — GPU Anchors & All 5 Emoji Input Channels', () => {
         );
         expect(reloadedAfterNone[0].emoji).toBeUndefined();
 
-        // Frontmatter marker open + emoji change via processFrontMatter + delete
+        // Frontmatter marker open + emoji change via processFrontMatter preserves location & generic emoji key
         const fmPin = new FileMarker(dropFile, geoLatLng(-26.5, 29.17));
         fmPin.emoji = '🪦';
         fmPin.emojiSource = 'frontmatter';
@@ -1635,9 +1665,11 @@ describe('emojiPinsFuzz — GPU Anchors & All 5 Emoji Input Channels', () => {
         await new Promise((r) => setTimeout(r, 15));
         expect(processFrontMatter).toHaveBeenCalled();
         expect(fmData['marker-emoji']).toBe('🏭');
-        expect(fmData.location).toBe('-26.5,29.17');
+        expect(fmData.location).toBe('-26.50,29.17');
 
-        // Clicking Delete on frontmatter pin cleans location and emoji properties via processFrontMatter
+        // Clicking Delete on frontmatter pin cleans location & marker-emoji while preserving markerColor/non-emoji shape
+        fmData['marker-shape'] = 'square';
+        fmData.markerColor = '#16a34a';
         const delBtn = mapDiv.querySelector(
             'button[aria-label="Delete pin"]',
         ) as HTMLButtonElement | null;
@@ -1645,6 +1677,8 @@ describe('emojiPinsFuzz — GPU Anchors & All 5 Emoji Input Channels', () => {
         await new Promise((r) => setTimeout(r, 15));
         expect(fmData.location).toBeUndefined();
         expect(fmData['marker-emoji']).toBeUndefined();
+        expect(fmData['marker-shape']).toBe('square');
+        expect(fmData.markerColor).toBe('#16a34a');
 
         // 4. GeoJSON 'pin' + emoji unifies to 'emoji-pin', and legend dedup collapses numbered symbols "1", "2"
         const gjLayer = new GeoJsonLayer(makeFile('unified.geojson'));
@@ -1724,17 +1758,22 @@ describe('emojiPinsFuzz — GPU Anchors & All 5 Emoji Input Channels', () => {
         )?.layout?.['icon-offset'];
         expect(Array.isArray(initialLabelOffset)).toBe(true);
         expect(JSON.stringify(initialLabelOffset)).toContain('[20,0]');
+        expect(JSON.stringify(initialLabelOffset)).toContain('[20,-27]');
+        expect(JSON.stringify(initialLabelOffset)).toContain('[24,-27]');
         expect(JSON.stringify(initialLabelOffset)).toContain('[22,-18]');
         clusterGpu.setMarkerLabelsMode('left');
         const leftLabelOffset = clusterHarness.layoutProps
             .get(GPU_LAYER_IDS.MARKERS_LABELS)
             ?.get('icon-offset');
         expect(JSON.stringify(leftLabelOffset)).toContain('[-20,0]');
+        expect(JSON.stringify(leftLabelOffset)).toContain('[-20,-27]');
+        expect(JSON.stringify(leftLabelOffset)).toContain('[-24,-27]');
         expect(JSON.stringify(leftLabelOffset)).toContain('[-22,-18]');
         const trackedFeatures =
             clusterEngine.getTrackedGeoJsonData(GPU_SOURCE_IDS.MARKERS)
                 ?.features ?? [];
         expect(trackedFeatures[0]?.properties?._mvAnchor).toBe('bottom');
+        expect(trackedFeatures[0]?.properties?._mvShape).toBe('emoji-pin');
         expect(trackedFeatures[1]?.properties?._mvAnchor).toBe('center');
 
         // 6. getIconFromOptions natural dimensions + transparent ringless emoji + popup bounds
@@ -1915,5 +1954,611 @@ describe('emojiPinsFuzz — GPU Anchors & All 5 Emoji Input Channels', () => {
         controller.destroy();
         mapDiv.remove();
         engine.destroy();
+    });
+
+    it('Round-3 hardening: 1:1 preview/map/cluster color parity, non-destructive frontmatter edits, display-rule PinDrop precedence/drag/hitbox & inline invalid emoji hint', async () => {
+        // 1. Preview vs Live Map vs PinDrop vs Cluster color parity
+        const defaultBluePreset: DisplayRule = {
+            query: '',
+            preset: true,
+            iconDetails: {
+                prefix: 'fas',
+                icon: 'fa-circle',
+                markerColor: 'blue',
+                opacity: 1.0,
+            },
+        };
+        const customWaterBlueRule: DisplayRule = {
+            query: 'tag:#water',
+            preset: false,
+            iconDetails: {
+                icon: '💧',
+                shape: 'emoji',
+                markerColor: 'blue',
+            },
+        };
+        const presetEmojiBlueRule: DisplayRule = {
+            query: '',
+            preset: true,
+            iconDetails: {
+                icon: '💧',
+                shape: 'emoji',
+                markerColor: 'blue',
+            },
+        };
+        const presetEmojiPinBlueRule: DisplayRule = {
+            query: '',
+            preset: true,
+            iconDetails: {
+                icon: '🏭',
+                shape: 'emoji-pin',
+                markerColor: 'blue',
+            },
+        };
+
+        // Custom rule { shape: 'emoji', markerColor: 'blue' } keeps blue in preview AND map
+        const customPreviewOpts = resolveRulePreviewIconOptions(
+            defaultBluePreset.iconDetails,
+            customWaterBlueRule.iconDetails,
+            false,
+        );
+        expect(customPreviewOpts.markerColor).toBe('blue');
+        expect(getIconFromOptions(customPreviewOpts).color).toBe('#38aadd');
+
+        // Preset rules with 'emoji' or 'emoji-pin' strip preset markerColor in BOTH preview and map
+        const presetEmojiPreviewOpts = resolveRulePreviewIconOptions(
+            presetEmojiBlueRule.iconDetails,
+            presetEmojiBlueRule.iconDetails,
+            true,
+        );
+        expect(presetEmojiPreviewOpts.markerColor).toBeUndefined();
+        expect(getIconFromOptions(presetEmojiPreviewOpts).color).toBe(
+            'transparent',
+        );
+
+        const presetPinPreviewOpts = resolveRulePreviewIconOptions(
+            presetEmojiPinBlueRule.iconDetails,
+            presetEmojiPinBlueRule.iconDetails,
+            true,
+        );
+        expect(presetPinPreviewOpts.markerColor).toBeUndefined();
+        expect(getIconFromOptions(presetPinPreviewOpts).color).toBe('#d63e2a');
+
+        // Verify live FileMarker + DisplayRuleLine + EditDisplayRuleDialog + DisplayRules + MarkerClusterGpuLayer parity
+        const { app } = makeApp({ frontmatter: {} });
+        const customCache = new DisplayRulesCache(app);
+        customCache.build([defaultBluePreset, customWaterBlueRule]);
+        const waterMarker = new FileMarker(
+            makeFile('Water.md'),
+            geoLatLng(-26.51, 29.18),
+        );
+        waterMarker.tags = ['#water'];
+        waterMarker.runDisplayRules({
+            settings: {
+                ...DEFAULT_SETTINGS,
+                displayRules: [defaultBluePreset, customWaterBlueRule],
+            },
+            displayRulesCache: customCache,
+        } as unknown as MapViewPlugin);
+        expect(waterMarker.icon?.shape).toBe('emoji');
+        expect(waterMarker.icon?.markerColor).toBe('blue');
+
+        const defaultPinNoteMarker = new FileMarker(
+            makeFile('Factory.md'),
+            geoLatLng(-26.52, 29.19),
+        );
+        defaultPinNoteMarker.emoji = '🏭';
+        defaultPinNoteMarker.emojiSource = 'token';
+        defaultPinNoteMarker.runDisplayRules({
+            settings: {
+                ...DEFAULT_SETTINGS,
+                defaultEmojiPinStyle: 'emoji-pin',
+                displayRules: [defaultBluePreset, customWaterBlueRule],
+            },
+            displayRulesCache: customCache,
+        } as unknown as MapViewPlugin);
+        expect(defaultPinNoteMarker.icon?.shape).toBe('emoji-pin');
+        expect(defaultPinNoteMarker.icon?.markerColor).toBeUndefined();
+        expect(getIconFromOptions(defaultPinNoteMarker.icon!).color).toBe(
+            '#d63e2a',
+        );
+
+        // Preset { shape: 'emoji', markerColor: 'blue' } on live FileMarker also strips blue -> transparent
+        const presetEmojiCache = new DisplayRulesCache(app);
+        presetEmojiCache.build([presetEmojiBlueRule]);
+        const presetEmojiMarker = new FileMarker(
+            makeFile('PresetEmoji.md'),
+            geoLatLng(-26.53, 29.2),
+        );
+        presetEmojiMarker.runDisplayRules({
+            settings: {
+                ...DEFAULT_SETTINGS,
+                displayRules: [presetEmojiBlueRule],
+            },
+            displayRulesCache: presetEmojiCache,
+        } as unknown as MapViewPlugin);
+        expect(presetEmojiMarker.icon?.shape).toBe('emoji');
+        expect(presetEmojiMarker.icon?.markerColor).toBeUndefined();
+
+        // Semantic cluster palette receives #d63e2a for default emoji-pin and #38aadd for custom blue-ringed emoji
+        const parityFactory = createMockMapLibreFactory();
+        const parityMapDiv = attachObsidianDomHelpers(
+            document.createElement('div'),
+        );
+        document.body.appendChild(parityMapDiv);
+        parityMapDiv.getBoundingClientRect = () =>
+            ({
+                left: 0,
+                top: 0,
+                right: 800,
+                bottom: 600,
+                width: 800,
+                height: 600,
+                x: 0,
+                y: 0,
+                toJSON: () => ({}),
+            }) as DOMRect;
+        const { MapEngine } = await import('src/engine/mapEngine');
+        const parityEngine = new MapEngine({
+            container: parityMapDiv,
+            id: 'r3-parity-sim',
+            center: geoLatLng(-26.51, 29.18),
+            zoom: 15,
+            mapFactory: parityFactory.mapFactory,
+            pool: new WebGLContextPool(),
+        });
+        const parityCluster = new MarkerClusterGpuLayer(parityEngine);
+        parityCluster.syncMarkers([
+            {
+                id: 'r3-factory',
+                location: defaultPinNoteMarker.location,
+                title: 'Factory',
+                icon: defaultPinNoteMarker.toPinSpriteSpec(),
+            },
+            {
+                id: 'r3-water',
+                location: waterMarker.location,
+                title: 'Water',
+                icon: waterMarker.toPinSpriteSpec(),
+            },
+        ]);
+        expect(parityCluster.getClusterPalette()).toEqual(
+            expect.arrayContaining(['#d63e2a', '#38aadd']),
+        );
+
+        // UI Rule Previews (DisplayRuleLine & EditDisplayRuleDialog & DisplayRules Rule Tester) match live map 1:1
+        const origEmpty = (HTMLElement.prototype as { empty?: () => void })
+            .empty;
+        (HTMLElement.prototype as { empty?: () => void }).empty = function (
+            this: HTMLElement,
+        ) {
+            this.replaceChildren();
+        };
+        try {
+            const lineHost = document.createElement('div');
+            document.body.appendChild(lineHost);
+            const lineCmp = mount(DisplayRuleLine, {
+                target: lineHost,
+                props: {
+                    displayRule: customWaterBlueRule,
+                    allRules: [defaultBluePreset, customWaterBlueRule],
+                    plugin: {
+                        iconFactory: undefined,
+                        layerCache: { map: new Map() },
+                    } as unknown as MapViewPlugin,
+                    app,
+                    doDelete: vi.fn(),
+                    doMove: vi.fn(),
+                },
+            });
+            flushSync();
+            const linePreviewEl = lineHost.querySelector(
+                '.icon-preview .mv-pin-preview',
+            ) as HTMLElement | null;
+            expect(linePreviewEl?.style.backgroundColor).toBe(
+                'rgb(56, 170, 221)',
+            );
+            void unmount(lineCmp);
+            lineHost.remove();
+
+            const dlgHost = document.createElement('div');
+            document.body.appendChild(dlgHost);
+            const dlgCmp = mount(EditDisplayRuleDialog, {
+                target: dlgHost,
+                props: {
+                    close: vi.fn(),
+                    displayRule: customWaterBlueRule,
+                    allRules: [defaultBluePreset, customWaterBlueRule],
+                    plugin: {
+                        iconFactory: undefined,
+                    } as unknown as MapViewPlugin,
+                    app,
+                    onSave: vi.fn(),
+                },
+            });
+            flushSync();
+            const dlgPreviewEl = dlgHost.querySelector(
+                '.icon-preview .mv-pin-preview',
+            ) as HTMLElement | null;
+            expect(dlgPreviewEl?.style.backgroundColor).toBe(
+                'rgb(56, 170, 221)',
+            );
+            void unmount(dlgCmp);
+            dlgHost.remove();
+
+            const rulesHost = document.createElement('div');
+            document.body.appendChild(rulesHost);
+            const rulesCmp = mount(DisplayRules, {
+                target: rulesHost,
+                props: {
+                    close: vi.fn(),
+                    app,
+                    plugin: {
+                        iconFactory: undefined,
+                        layerCache: {
+                            layers: new Set([waterMarker]),
+                            map: new Map([['w', waterMarker]]),
+                            findName: (n: string) =>
+                                n === waterMarker.name ? waterMarker : null,
+                        },
+                    } as unknown as MapViewPlugin,
+                    settings: {
+                        ...DEFAULT_SETTINGS,
+                        displayRules: [defaultBluePreset, customWaterBlueRule],
+                    },
+                },
+            });
+            flushSync();
+            const testerInput = rulesHost.querySelector(
+                'input.input',
+            ) as HTMLInputElement;
+            testerInput.value = waterMarker.name;
+            testerInput.dispatchEvent(new Event('input', { bubbles: true }));
+            flushSync();
+            const testerPreviewEl = rulesHost.querySelector(
+                '.setting-item-control .icon-preview .mv-pin-preview',
+            ) as HTMLElement | null;
+            expect(testerPreviewEl?.style.backgroundColor).toBe(
+                'rgb(56, 170, 221)',
+            );
+            void unmount(rulesCmp);
+            rulesHost.remove();
+        } finally {
+            (HTMLElement.prototype as { empty?: () => void }).empty = origEmpty;
+        }
+
+        // 2 & 3. PinDropController: frontmatter preservation + display-rule precedence + drag + tight hitbox + inline hint
+        const tripRule: DisplayRule = {
+            query: 'tag:#trip',
+            preset: false,
+            iconDetails: {
+                prefix: 'fas',
+                icon: 'fa-hiking',
+                markerColor: 'green',
+            },
+        };
+        const dropRulesCache = new DisplayRulesCache(app);
+        dropRulesCache.build([
+            defaultBluePreset,
+            tripRule,
+            customWaterBlueRule,
+        ]);
+
+        let liveNote = '- [🏨 Alpine Lodge](geo:-26.51,29.18) #trip';
+        let fmState: Record<string, unknown> = {
+            location: [-26.5, 29.17],
+            emoji: '🪦',
+            'marker-shape': 'emoji-pin',
+            markerColor: '#16a34a',
+        };
+        const dropFile = makeFile('Sites/R3PinDrop.md');
+        const dropApp = {
+            vault: {
+                read: vi.fn(async () => liveNote),
+                process: vi.fn(
+                    async (_f: TFile, cb: (content: string) => string) => {
+                        liveNote = cb(liveNote);
+                    },
+                ),
+            },
+            fileManager: {
+                processFrontMatter: vi.fn(
+                    async (
+                        _f: TFile,
+                        cb: (fm: Record<string, unknown>) => void,
+                    ) => {
+                        cb(fmState);
+                    },
+                ),
+            },
+            metadataCache: {
+                getFileCache: vi.fn(() => ({ frontmatter: fmState })),
+            },
+            workspace: {
+                getActiveViewOfType: vi.fn(() => null),
+                getActiveFile: vi.fn(() => null),
+                getLeaf: vi.fn(() => ({ openFile: vi.fn() })),
+            },
+        } as unknown as App;
+
+        const setPinDropState = vi.fn();
+        const dropController = new PinDropController(
+            dropApp,
+            {
+                layerCache: { layers: [] },
+                displayRulesCache: dropRulesCache,
+            } as unknown as MapViewPlugin,
+            {
+                ...DEFAULT_SETTINGS,
+                defaultEmojiPinStyle: 'emoji-pin',
+                displayRules: [
+                    defaultBluePreset,
+                    tripRule,
+                    customWaterBlueRule,
+                ],
+            },
+            {
+                display: {
+                    mapDiv: parityMapDiv,
+                    engine: parityEngine,
+                    controls: {},
+                },
+                state: { lock: false },
+                viewSettings: { showPinDropControls: true },
+                setPinDropState,
+            } as unknown as MapContainer,
+        );
+        dropController.attachToMap();
+
+        // 2a-c. Frontmatter array location & unrelated keys preservation
+        const fmMarker = new FileMarker(dropFile, geoLatLng(-26.5, 29.17));
+        fmMarker.emoji = '🪦';
+        fmMarker.emojiSource = 'frontmatter';
+        fmMarker.emojiShape = 'emoji-pin';
+        fmMarker.frontmatterMarkerColor = '#16a34a';
+        fmMarker.icon = {
+            shape: 'emoji-pin',
+            icon: '🪦',
+            markerColor: '#16a34a',
+        };
+        dropController.openExistingMarker(fmMarker);
+        flushSync();
+
+        // Setting marker-emoji preserves [lat, lng] array AND pre-existing generic `emoji` key!
+        const factoryChip = Array.from(
+            parityMapDiv.querySelectorAll('button'),
+        ).find((b) => b.getAttribute('aria-label') === 'Use 🏭 pin emoji');
+        factoryChip?.click();
+        await new Promise((r) => setTimeout(r, 15));
+        expect(fmState['marker-emoji']).toBe('🏭');
+        expect(fmState.emoji).toBe('🪦');
+        expect(fmState.location).toEqual([-26.5, 29.17]);
+
+        // Clicking "None" removes marker-emoji, valid-emoji `emoji`, and `marker-shape: emoji-pin`
+        const noneBtn = parityMapDiv.querySelector(
+            'button.mv-pin-emoji-none',
+        ) as HTMLButtonElement;
+        noneBtn.click();
+        await new Promise((r) => setTimeout(r, 15));
+        expect(fmState['marker-emoji']).toBeUndefined();
+        expect(fmState.emoji).toBeUndefined();
+        expect(fmState['marker-shape']).toBeUndefined();
+        expect(fmState.location).toEqual([-26.5, 29.17]);
+
+        // Clicking "None" preserves non-emoji `emoji` text AND non-emoji `marker-shape: square`
+        fmState = {
+            location: [-26.5, 29.17],
+            'marker-emoji': '🏭',
+            emoji: 'custom-non-emoji-flag',
+            'marker-shape': 'square',
+            markerShape: 'emoji',
+        };
+        dropController.openExistingMarker(fmMarker);
+        flushSync();
+        (
+            parityMapDiv.querySelector(
+                'button.mv-pin-emoji-none',
+            ) as HTMLButtonElement
+        ).click();
+        await new Promise((r) => setTimeout(r, 15));
+        expect(fmState['marker-emoji']).toBeUndefined();
+        expect(fmState.emoji).toBe('custom-non-emoji-flag');
+        expect(fmState['marker-shape']).toBe('square');
+        expect(fmState.markerShape).toBeUndefined();
+
+        // 2d. Deleting frontmatter pin preserves markerColor, generic `emoji`, and non-emoji `marker-shape`
+        fmState = {
+            location: '-26.50,29.17',
+            'marker-emoji': '🏭',
+            emoji: '🪦',
+            'marker-shape': 'square',
+            markerShape: 'emoji-pin',
+            'marker-color': '#dc2626',
+            markerColor: '#16a34a',
+        };
+        dropController.openExistingMarker(fmMarker);
+        flushSync();
+        (
+            parityMapDiv.querySelector(
+                'button[aria-label="Delete pin"]',
+            ) as HTMLButtonElement
+        ).click();
+        await new Promise((r) => setTimeout(r, 15));
+        expect(fmState.location).toBeUndefined();
+        expect(fmState['marker-emoji']).toBeUndefined();
+        expect(fmState.emoji).toBe('🪦');
+        expect(fmState['marker-shape']).toBe('square');
+        expect(fmState.markerShape).toBeUndefined();
+        expect(fmState['marker-color']).toBe('#dc2626');
+        expect(fmState.markerColor).toBe('#16a34a');
+
+        // 3a. openExistingMarker respects display-rule precedence over 'label' emoji
+        const lodgeMarker = new FileMarker(dropFile, geoLatLng(-26.51, 29.18));
+        lodgeMarker.fileLine = 0;
+        lodgeMarker.extraName = '🏨 Alpine Lodge';
+        lodgeMarker.inlineTags = ['#trip'];
+        lodgeMarker.emoji = '🏨';
+        lodgeMarker.emojiSource = 'label';
+        lodgeMarker.tags = ['#trip'];
+        lodgeMarker.runDisplayRules({
+            settings: {
+                ...DEFAULT_SETTINGS,
+                displayRules: [
+                    defaultBluePreset,
+                    tripRule,
+                    customWaterBlueRule,
+                ],
+            },
+            displayRulesCache: dropRulesCache,
+        } as unknown as MapViewPlugin);
+        expect(lodgeMarker.icon?.icon).toBe('fa-hiking');
+        dropController.openExistingMarker(lodgeMarker);
+        flushSync();
+        expect(setPinDropState.mock.calls.at(-1)?.[0]?.icon).toMatchObject({
+            icon: 'fa-hiking',
+            markerColor: 'green',
+        });
+        expect(
+            parityMapDiv
+                .querySelector('button.mv-pin-emoji-none')
+                ?.classList.contains('is-active'),
+        ).toBe(true);
+
+        // Editing note only does NOT write sticky emoji: token
+        const noteField = parityMapDiv.querySelector(
+            'input.mv-pin-note-input',
+        ) as HTMLInputElement;
+        noteField.value = 'Trailhead';
+        noteField.dispatchEvent(new Event('input', { bubbles: true }));
+        noteField.dispatchEvent(new Event('blur', { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 15));
+        expect(liveNote).toBe(
+            '- [🏨 Alpine Lodge](geo:-26.51,29.18) #trip Trailhead',
+        );
+
+        // Picking a chip promotes to emojiSource='token' and writes emoji:🔥
+        const fireChip = Array.from(
+            parityMapDiv.querySelectorAll('button'),
+        ).find((b) => b.getAttribute('aria-label') === 'Use 🔥 pin emoji');
+        fireChip?.click();
+        await new Promise((r) => setTimeout(r, 15));
+        expect(liveNote).toContain('emoji:🔥');
+
+        // 3b. Display-rule emoji pin preserves actual emoji overlay when opened/dragged
+        dropController.openExistingMarker(waterMarker);
+        flushSync();
+        const waterOverlay = setPinDropState.mock.calls.at(-1)?.[0];
+        expect(waterOverlay.icon).toMatchObject({
+            shape: 'emoji',
+            icon: '💧',
+            markerColor: 'blue',
+        });
+
+        // 3c. PinDrop overlay on saved default emoji-pin stays #d63e2a (no red -> blue jump!)
+        // AND opening a non-emoji preset-blue marker and tapping 🏭 renders #d63e2a (not blue!)
+        dropController.openExistingMarker(defaultPinNoteMarker);
+        flushSync();
+        expect(setPinDropState.mock.calls.at(-1)?.[0]?.icon).toMatchObject({
+            shape: 'emoji-pin',
+            icon: '🏭',
+            markerColor: '#d63e2a',
+        });
+
+        const plainPresetMarker = new FileMarker(
+            dropFile,
+            geoLatLng(-26.54, 29.21),
+        );
+        plainPresetMarker.fileLine = 0;
+        plainPresetMarker.extraName = 'Plain Stop';
+        plainPresetMarker.tags = [];
+        plainPresetMarker.runDisplayRules({
+            settings: {
+                ...DEFAULT_SETTINGS,
+                displayRules: [defaultBluePreset, customWaterBlueRule],
+            },
+            displayRulesCache: dropRulesCache,
+        } as unknown as MapViewPlugin);
+        expect(plainPresetMarker.icon?.markerColor).toBe('blue');
+        dropController.openExistingMarker(plainPresetMarker);
+        flushSync();
+        const plainFactoryChip = Array.from(
+            parityMapDiv.querySelectorAll('button'),
+        ).find((b) => b.getAttribute('aria-label') === 'Use 🏭 pin emoji');
+        plainFactoryChip?.click();
+        await new Promise((r) => setTimeout(r, 15));
+        expect(setPinDropState.mock.calls.at(-1)?.[0]?.icon).toMatchObject({
+            shape: 'emoji-pin',
+            icon: '🏭',
+            markerColor: '#d63e2a',
+        });
+        dropController.openExistingMarker(defaultPinNoteMarker);
+        flushSync();
+
+        // Tightened 'emoji-pin' drag hitbox (±20 px horizontal, 48 px above tip, 10 px below tip)
+        const epPx = parityEngine.project(defaultPinNoteMarker.location);
+        const epInside = new PointerEvent('pointerdown', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            pointerType: 'mouse',
+            pointerId: 201,
+            clientX: epPx.x + 19,
+            clientY: epPx.y - 46,
+        });
+        parityMapDiv.dispatchEvent(epInside);
+        expect(epInside.defaultPrevented).toBe(true);
+        parityMapDiv.dispatchEvent(
+            new PointerEvent('pointerup', {
+                bubbles: true,
+                pointerType: 'mouse',
+                pointerId: 201,
+            }),
+        );
+        for (const [dx, dy] of [
+            [22, -18],
+            [0, 12],
+            [0, -50],
+        ]) {
+            const epMiss = new PointerEvent('pointerdown', {
+                bubbles: true,
+                cancelable: true,
+                button: 0,
+                pointerType: 'mouse',
+                pointerId: 202,
+                clientX: epPx.x + dx,
+                clientY: epPx.y + dy,
+            });
+            parityMapDiv.dispatchEvent(epMiss);
+            expect(epMiss.defaultPrevented).toBe(false);
+        }
+
+        // 3d. PinDropSheet custom emoji input shows accessible inline hint (role="status") on invalid commit and clears on valid input
+        const customEmojiField = parityMapDiv.querySelector(
+            'input.mv-pin-emoji-custom',
+        ) as HTMLInputElement;
+        customEmojiField.value = 'not-emoji';
+        customEmojiField.dispatchEvent(new Event('input', { bubbles: true }));
+        customEmojiField.dispatchEvent(new Event('change', { bubbles: true }));
+        flushSync();
+        const statusHint = parityMapDiv.querySelector(
+            '.mv-pin-emoji-error[role="status"]',
+        );
+        expect(statusHint?.textContent).toMatch(/valid emoji/i);
+        expect(customEmojiField.getAttribute('aria-invalid')).toBe('true');
+
+        customEmojiField.value = '📸';
+        customEmojiField.dispatchEvent(new Event('input', { bubbles: true }));
+        flushSync();
+        expect(
+            parityMapDiv.querySelector('.mv-pin-emoji-error[role="status"]'),
+        ).toBeNull();
+        customEmojiField.dispatchEvent(new Event('change', { bubbles: true }));
+        flushSync();
+        expect(setPinDropState.mock.calls.at(-1)?.[0]?.icon?.icon).toBe('📸');
+
+        dropController.destroy();
+        parityCluster.dispose();
+        parityEngine.destroy();
+        parityMapDiv.remove();
     });
 });

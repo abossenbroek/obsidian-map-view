@@ -45,6 +45,7 @@ import type {
     ClusterZoomStateReport,
     EmojiContextRecoveryReport,
     EmojiInteractionReport,
+    EmojiLabelPlacementReport,
     EmojiPopupClearanceReport,
     EmojiSimSetupReport,
     EmojiSimViewportPoint,
@@ -891,6 +892,21 @@ export async function runEmojiPinsSimulation({
                     `Popup clearance check failed: ${JSON.stringify(popupClearance)}`,
                 );
 
+                // Verify emoji-pin label vertical centering with the emoji well and zero badge clipping
+                const labelPlacement =
+                    await cdp.evaluate<EmojiLabelPlacementReport>(
+                        'window.__mvEmojiSim.verifyLabelWellPlacement()',
+                    );
+                assertCondition(
+                    labelPlacement.hotelLabelHitAtWellCenter &&
+                        labelPlacement.hotelLabelMissAtTipBase &&
+                        labelPlacement.badgedLabelHitAtClearedOffset &&
+                        labelPlacement.badgedTopBadgeFreeOfLabel &&
+                        labelPlacement.badgedBottomBadgeFreeOfLabel &&
+                        labelPlacement.glErrorCode === 0,
+                    `Label placement check failed: ${JSON.stringify(labelPlacement)}`,
+                );
+
                 // Clear onto empty space
                 await dispatchMouseMove(cdp, liveTargets.emptySpace);
                 const cleared = await waitForCondition(
@@ -934,6 +950,7 @@ export async function runEmojiPinsSimulation({
                     hoverTargets: afterWheel.hoverHistory,
                     clickTargets: afterWheel.clickHistory,
                     popupClearance,
+                    labelPlacement,
                     panDeltaLatLng: [movedLat, movedLng],
                     zoomBeforeWheel: afterPan.zoomAfterWheel,
                     zoomAfterWheel: afterWheel.zoomAfterWheel,

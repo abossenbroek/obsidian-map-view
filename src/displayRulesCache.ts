@@ -10,7 +10,11 @@ import { BaseGeoLayer } from 'src/baseGeoLayer';
 import type { MarkerIconOptions } from 'src/consts';
 import type { VectorPathStyle } from 'src/geo/pathStyle';
 import { Query } from 'src/query';
-import { type DisplayRule, type IconBadgeOptions } from 'src/settings';
+import {
+    type DisplayRule,
+    type IconBadgeOptions,
+    type IconDetails,
+} from 'src/settings';
 
 /** Evaluation provenance metadata produced by {@link DisplayRulesCache.runOnWithMeta}. */
 export interface DisplayRulesRunMeta {
@@ -24,16 +28,17 @@ export interface DisplayRulesRunMeta {
 
 /**
  * Resolve preview `MarkerIconOptions` for a single display rule by merging non-empty
- * overrides onto `defaultIconDetails` and stripping inherited `markerColor` on ringless
- * `'emoji'` rules so rule previews match the live WebGL map 1:1.
+ * overrides onto `defaultIconDetails` and stripping inherited/preset `markerColor` on
+ * `'emoji'` (ringless) and `'emoji-pin'` (Google-Maps red) rules unless a non-preset
+ * rule explicitly defines `markerColor`, matching the live WebGL map 1:1.
  * @param defaultIconDetails Icon options from the baseline `preset: true` default rule.
  * @param ruleIconDetails Icon options declared on the previewed rule.
  * @param isPreset Whether the previewed rule itself is the baseline `preset: true` rule.
  * @returns Effective `MarkerIconOptions` ready for `createIconElement`.
  */
 export function resolveRulePreviewIconOptions(
-    defaultIconDetails: MarkerIconOptions | undefined,
-    ruleIconDetails: MarkerIconOptions | undefined,
+    defaultIconDetails: MarkerIconOptions | IconDetails | undefined,
+    ruleIconDetails: MarkerIconOptions | IconDetails | undefined,
     isPreset = false,
 ): MarkerIconOptions {
     const cleanedRuleIcon: Record<string, unknown> = {};
@@ -53,14 +58,14 @@ export function resolveRulePreviewIconOptions(
         typeof merged.shape === 'string'
             ? merged.shape.trim().toLowerCase()
             : '';
-    const hasExplicitRuleColor = Boolean(
+    const hasExplicitRuleColor =
+        !isPreset &&
         typeof cleanedRuleIcon.markerColor === 'string' &&
-        cleanedRuleIcon.markerColor.trim().length > 0 &&
-        (isPreset ||
-            !defaultIconDetails?.markerColor ||
-            cleanedRuleIcon.markerColor !== defaultIconDetails.markerColor),
-    );
-    if (shapeLower === 'emoji' && !hasExplicitRuleColor) {
+        cleanedRuleIcon.markerColor.trim().length > 0;
+    if (
+        (shapeLower === 'emoji' || shapeLower === 'emoji-pin') &&
+        !hasExplicitRuleColor
+    ) {
         delete merged.markerColor;
     }
     return merged;

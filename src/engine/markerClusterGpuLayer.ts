@@ -372,6 +372,7 @@ interface StoredMarkerRecord {
     spriteId: string;
     labelSpriteId: string | null;
     anchor: 'bottom' | 'center';
+    shape: string;
     hasBadges: boolean;
 }
 
@@ -864,7 +865,10 @@ function buildMarkersDimmedOpacityExpr(): ExpressionSpecification {
 }
 
 /**
- * Compute MapLibre `icon-anchor` and `icon-offset` for permanent marker label pills.
+ * Compute MapLibre `icon-anchor` and `icon-offset` for permanent marker label pills,
+ * centering floating `'emoji'` / `'simple-circle'` labels at `y = 0`, centering
+ * `'emoji-pin'` labels alongside the emoji well (`y = -27`) without clipping corner
+ * badges, and preserving classic teardrop placement (`y = -18`).
  *
  * @param mode Active {@link MarkerLabelMode}.
  * @returns Layout anchor and offset tuple.
@@ -873,34 +877,32 @@ function getLabelPlacementLayout(mode: MarkerLabelMode): {
     anchor: 'left' | 'right';
     offset: ExpressionSpecification;
 } {
-    if (mode === 'left') {
-        return {
-            anchor: 'right',
-            offset: [
-                'case',
-                ['==', ['get', '_mvAnchor'], 'center'],
-                [
-                    'case',
-                    ['boolean', ['get', '_mvHasBadges'], false],
-                    ['literal', [-23, 0]],
-                    ['literal', [-20, 0]],
-                ],
-                ['literal', [-22, -18]],
-            ],
-        };
-    }
+    const sign = mode === 'left' ? -1 : 1;
+    const anchor: 'left' | 'right' = mode === 'left' ? 'right' : 'left';
     return {
-        anchor: 'left',
+        anchor,
         offset: [
             'case',
             ['==', ['get', '_mvAnchor'], 'center'],
             [
                 'case',
                 ['boolean', ['get', '_mvHasBadges'], false],
-                ['literal', [23, 0]],
-                ['literal', [20, 0]],
+                ['literal', [sign * 23, 0]],
+                ['literal', [sign * 20, 0]],
             ],
-            ['literal', [22, -18]],
+            ['==', ['get', '_mvShape'], 'emoji-pin'],
+            [
+                'case',
+                ['boolean', ['get', '_mvHasBadges'], false],
+                ['literal', [sign * 24, -27]],
+                ['literal', [sign * 20, -27]],
+            ],
+            [
+                'case',
+                ['boolean', ['get', '_mvHasBadges'], false],
+                ['literal', [sign * 24, -18]],
+                ['literal', [sign * 22, -18]],
+            ],
         ],
     };
 }
@@ -2474,6 +2476,10 @@ export class MarkerClusterGpuLayer {
                 Boolean(b && b.badge && b.badge.trim()),
             ),
         );
+        const shape =
+            typeof iconSpec.shape === 'string' && iconSpec.shape.trim()
+                ? iconSpec.shape.trim().toLowerCase()
+                : 'circle';
         return {
             input,
             location,
@@ -2482,6 +2488,7 @@ export class MarkerClusterGpuLayer {
             spriteId: pinId,
             labelSpriteId,
             anchor: resolvePinAnchor(iconSpec.shape),
+            shape,
             hasBadges,
         };
     }
@@ -2495,6 +2502,7 @@ export class MarkerClusterGpuLayer {
             _mvColorBucket: bucket,
             _mvSpriteId: record.spriteId,
             _mvAnchor: record.anchor,
+            _mvShape: record.shape,
             _mvHasBadges: record.hasBadges,
             _mvOpacity: record.opacity,
         };

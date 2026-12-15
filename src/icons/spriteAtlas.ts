@@ -2373,8 +2373,9 @@ export class SpriteAtlas {
             Boolean(b && b.badge && b.badge.trim()),
         );
         const hasBadges = activeBadges.length > 0;
+        const glyphRaw = (spec.icon || '').trim() || (spec.number || '').trim();
         const glyph = resolveIconGlyph(
-            spec.icon || spec.number,
+            glyphRaw,
             spec.prefix,
             this.iconResolver,
         );

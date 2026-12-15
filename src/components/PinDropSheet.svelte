@@ -49,6 +49,7 @@
         seedState.mode === 'pin' ? (seedState.emoji ?? '') : '',
     );
     let customEmojiInput = $state<string>('');
+    let customEmojiError = $state<string>('');
     let isComposingCustomEmoji = $state(false);
 
     export function updateState(
@@ -63,6 +64,7 @@
             draftTags = [...next.tags];
             draftEmoji = next.emoji ?? '';
             customEmojiInput = '';
+            customEmojiError = '';
             isComposingCustomEmoji = false;
         }
     }
@@ -92,6 +94,9 @@
             if (normalizedCustom) {
                 draftEmoji = normalizedCustom;
                 customEmojiInput = '';
+                customEmojiError = '';
+            } else {
+                customEmojiError = 'Enter 1–2 valid emoji characters.';
             }
         }
         const normalizedEmoji = normalizeEmojiGlyph(draftEmoji);
@@ -106,6 +111,7 @@
     function selectEmoji(emoji: string) {
         draftEmoji = emoji;
         customEmojiInput = '';
+        customEmojiError = '';
         isComposingCustomEmoji = false;
         commitDraft();
     }
@@ -118,11 +124,27 @@
             'value' in (ev.currentTarget as HTMLInputElement)
                 ? (ev.currentTarget as HTMLInputElement).value
                 : customEmojiInput;
-        const normalized = normalizeEmojiGlyph(targetVal);
+        const trimmed = targetVal.trim();
+        if (!trimmed) {
+            customEmojiError = '';
+            return;
+        }
+        const normalized = normalizeEmojiGlyph(trimmed);
         if (normalized) {
             draftEmoji = normalized;
             customEmojiInput = '';
+            customEmojiError = '';
             commitDraft();
+        } else {
+            customEmojiError = 'Enter 1–2 valid emoji characters.';
+        }
+    }
+
+    function handleCustomEmojiInput(ev: Event) {
+        if (isComposingCustomEmoji || !customEmojiError) return;
+        const targetVal = (ev.currentTarget as HTMLInputElement).value.trim();
+        if (!targetVal || normalizeEmojiGlyph(targetVal)) {
+            customEmojiError = '';
         }
     }
 
@@ -332,6 +354,7 @@
                 class="mv-pin-emoji-custom"
                 placeholder="+"
                 aria-label="Custom emoji"
+                aria-invalid={customEmojiError ? 'true' : undefined}
                 title="Paste or enter any custom emoji"
                 bind:value={customEmojiInput}
                 oncompositionstart={() => {
@@ -340,6 +363,7 @@
                 oncompositionend={() => {
                     isComposingCustomEmoji = false;
                 }}
+                oninput={handleCustomEmojiInput}
                 onchange={handleCustomEmojiChange}
                 onblur={handleCustomEmojiChange}
                 onkeydown={(ev) => {
@@ -355,6 +379,12 @@
                 }}
             />
         </div>
+
+        {#if customEmojiError}
+            <div class="mv-pin-emoji-error" role="status" aria-live="polite">
+                {customEmojiError}
+            </div>
+        {/if}
 
         {#if !sheetState.isFrontmatter && sheetState.suggestedTags.length > 0}
             <div class="mv-pin-tags-row">

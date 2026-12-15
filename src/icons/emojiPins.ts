@@ -138,8 +138,9 @@ const STRIPPABLE_INVISIBLE_RE =
 /** Markup and delimiter characters forbidden anywhere in normalized emoji strings. */
 const FORBIDDEN_MARKUP_RE = /[<>"'`\\&;{}()/=[\]]/;
 
-const KEYCAP_SEQUENCE_RE = /^[#*0-9]\uFE0F?\u20E3$/u;
+const KEYCAP_SEQUENCE_RE = /^[#*0-9]\uFE0F\u20E3$/u;
 const REGIONAL_INDICATOR_PAIR_RE = /^\p{Regional_Indicator}{2}$/u;
+const REGIONAL_INDICATOR_PAIR_SEQ_RE = /^(?:\p{RI}{2}){1,2}$/u;
 const TAG_SEQUENCE_RE = /^\u{1F3F4}[\u{E0020}-\u{E007E}]+\u{E007F}$/u;
 const EXTENDED_PICTOGRAPHIC_RE = /\p{Extended_Pictographic}/u;
 const EMOJI_PRESENTATION_RE = /\p{Emoji_Presentation}/u;
@@ -363,9 +364,10 @@ export function countGraphemes(text: string): number {
 
 /**
  * Validate whether a single segmented grapheme cluster is a genuine Unicode emoji
- * (Extended Pictographic, Regional Indicator pair, keycap sequence, or valid ZWJ sequence),
- * rejecting text-default BMP copyright/trademark glyphs lacking VS16 (`©`, `™`), VS15
- * text-presentation glyphs, dangling ZWJs, and plain alphanumeric text.
+ * (Extended Pictographic, Regional Indicator pair, VS16-qualified keycap sequence,
+ * `🏴` subdivision tag sequence, or valid ZWJ sequence), rejecting text-default BMP
+ * glyphs and keycaps lacking VS16 (`©`, `™`, `⚠`, `1⃣`), VS15 text-presentation glyphs,
+ * dangling ZWJs, and plain alphanumeric text.
  * @param grapheme Single segmented grapheme cluster.
  * @returns `true` if `grapheme` is a valid emoji cluster; otherwise `false`.
  */
@@ -431,10 +433,11 @@ function isValidEmojiGrapheme(grapheme: string): boolean {
  * 1. Rejects non-strings, strings exceeding `256` raw characters, and lone UTF-16 surrogates.
  * 2. Trims surrounding ASCII whitespace (`' '`, `\t`, `\r`, `\n`), then rejects remaining
  *    interior ASCII/C1 control characters (`0x00..0x1F`, `0x7F..0x9F`).
- * 3. Strips bidirectional overrides / non-ZWJ zero-width formatters (`U+200B`, `U+200C`,
- *    `U+202A..U+202E`, `U+2066..U+2069`, `U+FEFF`), collapses repeated `U+FE0F` variation
- *    selectors to a single canonical `U+FE0F`, and rejects internal whitespace, ASCII letters,
- *    HTML/script/CSS markup tokens, and unassigned Unicode code points (`\p{Cn}`).
+ * 3. Strips bidirectional overrides and non-ZWJ invisible formatters (`U+00AD`, `U+061C`,
+ *    `U+200B`, `U+200C`, `U+200E`, `U+200F`, `U+202A`–`U+202E`, `U+2060`, `U+2066`–`U+2069`,
+ *    `U+FEFF`), collapses repeated `U+FE0F` variation selectors to a single canonical `U+FE0F`,
+ *    and rejects internal whitespace, ASCII letters, HTML/script/CSS markup tokens, unqualified
+ *    BMP/keycap sequences lacking `U+FE0F`, and unassigned Unicode code points (`\p{Cn}`).
  * 4. Caps length at `<= 32` UTF-16 code units and `1..2` validated grapheme clusters.
  *
  * @param raw Candidate emoji value from frontmatter, GeoJSON properties, inline `emoji:` tokens, or UI inputs.
@@ -478,7 +481,7 @@ export function normalizeEmojiGlyph(raw: unknown): string | undefined {
     // Fast scalar check before grapheme segmentation so plain digits/symbols exit immediately
     if (
         !EXTENDED_PICTOGRAPHIC_RE.test(cleaned) &&
-        !REGIONAL_INDICATOR_PAIR_RE.test(cleaned) &&
+        !REGIONAL_INDICATOR_PAIR_SEQ_RE.test(cleaned) &&
         !cleaned.includes(KEYCAP_MARK)
     ) {
         return undefined;

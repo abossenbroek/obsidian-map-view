@@ -140,13 +140,14 @@ export function resolveMarkerRuleStyling(
         mergedOptions.shape = fmMarker.emojiShape;
     }
 
-    // Preserve clean white halo for floating `'emoji'` markers unless a custom color or frontmatter color is active
+    // Preserve clean white halo for floating `'emoji'` and Google-Maps red for `'emoji-pin'`
+    // unless a matched non-preset color rule or frontmatter color override is active.
     const effectiveShape =
         typeof mergedOptions.shape === 'string'
             ? mergedOptions.shape.trim().toLowerCase()
             : '';
     if (
-        effectiveShape === 'emoji' &&
+        (effectiveShape === 'emoji' || effectiveShape === 'emoji-pin') &&
         !fmMarker?.frontmatterMarkerColor &&
         !hasMatchedColorRule
     ) {
