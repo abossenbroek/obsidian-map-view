@@ -24,12 +24,20 @@ npm run stylecheck
 # Lint (Oxlint + Obsidian ESLint)
 npm run lint
 
-# Type-check, JSDoc lint, tests, and iOS bundle check
+# Type-check, JSDoc lint, changelog check, tests, and iOS bundle check
 npm run typecheck
 npm run doc-lint
+npm run changelog-check
 npm test
 npm run ios-check
 ```
+
+### Changelog & Versioning Policy
+
+- **Maintain `CHANGELOG.md` on every PR that changes user-facing behavior, fixes a bug, or bumps the plugin version.**
+- When preparing a new release/version bump, update `manifest.json` and `package.json` together to the exact same SemVer version and add a matching `## <version> — YYYY-MM-DD` section at the top of `CHANGELOG.md` (below an optional `## Unreleased` section) with clear bullet entries grouped under `Added`, `Improved`, `Fixed`, etc.
+- For intermediate PRs that do not bump the version yet, add bullets under `## Unreleased` at the top of `CHANGELOG.md` so nothing is lost before the next version bump.
+- `npm run changelog-check` (`scripts/check-changelog.ts`) is wired directly into `npm run doc-lint` (executed in both `stylecheck.yml` and `release.yml`) and into `lefthook.yml` to enforce `manifest.json` / `package.json` version parity and require documented `CHANGELOG.md` entries; run `npx --no-install oxnode scripts/check-changelog.ts --base-ref origin/master` locally before opening a PR. See [`CONTRIBUTING.md`](./CONTRIBUTING.md) and [`.github/PULL_REQUEST_TEMPLATE.md`](./.github/PULL_REQUEST_TEMPLATE.md) for the full contributor workflow.
 
 ### Automation, CI & Workflow Scripts Rule
 

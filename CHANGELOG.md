@@ -1,6 +1,50 @@
 # Changelog
 
-All notable changes to Map View are documented here.
+All notable changes to Map View (Hardened) are documented here. Every feature, fix, or version bump in `manifest.json` / `package.json` must add an entry under the corresponding version heading (verified in CI by `npm run changelog-check`).
+
+---
+
+## 7.1.0 — 2026-12-15
+
+### Added
+
+- **Google-Maps-style Pure-WebGL emoji pins** ([#14](https://github.com/abossenbroek/obsidian-map-view/pull/14)):
+    - Dedicated Pure-WebGL2 `2×` HiDPI emoji sprites rendered directly in MapLibre's GPU sprite atlas (`0` DOM markers, `0` SVG overlay paths):
+        - **`emoji-pin`** (`36×46` / `44×52` badged, bottom-anchored): Google-Maps teardrop silhouette (`#d63e2a` default) with a crisp white inner well holding native color emoji glyphs.
+        - **`emoji`** (`36×36` / `42×42` badged, center-anchored): floating haloed emoji with optional colored accent ring.
+    - Full multi-codepoint Unicode support (ZWJ sequences, skin-tone modifiers, regional flags, keycaps, VS16) via `Intl.Segmenter` plus an iOS-WebKit-safe zero-lookbehind grapheme fallback and measure-and-fit font scaling (`fitEmojiFontSize`).
+    - **Five emoji input channels**:
+        - **YAML frontmatter**: `marker-emoji` / `emoji` and optional `marker-shape: emoji-pin | emoji` with non-destructive persistence (preserves `[lat, lng]` arrays, custom `markerColor`, and unrelated fields).
+        - **Inline `geo:` pins**: `emoji:<glyph>` token plus optional leading-emoji auto-detection from pin labels (`autoEmojiFromPinLabel`), deferring to explicit non-preset Display Rules.
+        - **GeoJSON layers**: `marker-emoji` / `marker-symbol` / `marker-shape` on Point features plus live emoji legend swatches.
+        - **Display Rules UI**: tabbed Emoji Picker in `EditDisplayRuleDialog` with live preview and stock-preset color stripping.
+        - **Field Pin Drop (`PinDropSheet`)**: 1-tap quick-field emoji bar and IME-safe custom emoji input with accessible validation hints for both inline and frontmatter pins.
+    - Matching bottom vs. center GPU anchors (`MarkerClusterGpuLayer` and `GeoJsonGpuLayer`), exact Popper v2 hover-popup clearance, well-aligned marker labels (clearing corner badges on badged pins), and automatic sprite recovery across `WEBGL_lose_context`.
+- **Automated Changelog & Version Parity Gate**: added `scripts/check-changelog.ts` (`npm run changelog-check`) wired into CI and release workflows to verify `manifest.json` / `package.json` version parity and require documented `CHANGELOG.md` entries on every release.
+
+### Testing & Verification
+
+- Added deterministic Mulberry32 adversarial fuzzing suite (`tests/emojiPinsFuzz.test.ts`) and real Headless Chrome WebGL2 CDP simulation (`npm run simulate:emoji`) verifying sprite rasterization, anchor hit-testing, Supercluster split/merge, Popper v2 clearance, label vertical/horizontal alignment, and `WEBGL_lose_context` recovery.
+
+---
+
+## 7.0.0 — 2026-12-13 (untagged master milestones)
+
+> Note: PRs [#4](https://github.com/abossenbroek/obsidian-map-view/pull/4)–[#13](https://github.com/abossenbroek/obsidian-map-view/pull/13) landed on `master` prior to bumping `manifest.json` from `6.2.0` to `7.1.0` and are grouped here for full historical continuity.
+
+### Added
+
+- **Pure-WebGL2 MapLibre GL rendering engine** ([#12](https://github.com/abossenbroek/obsidian-map-view/pull/12)): migrated map rendering, cartographic hatches/fills, flow arrows, and semantic donut clustering to a pure-WebGL2 GPU pipeline with Obsidian-native HUD styling, `oxc-minify` bundle optimization, and strict TypeScript Oxc automation scripts.
+- **Hover-popup Safe Corridor, leave grace & Pin toggle** ([#13](https://github.com/abossenbroek/obsidian-map-view/pull/13)): added pointer travel Safe Corridor and hover leave-grace timing so buttons on hover cards remain clickable, Pin toggle to keep a card open, FOV `dist_km` support, and a 10-flow Headless Chrome WebGL2 interaction simulation (`npm run simulate:hover`).
+- **100% FOSS vector basemaps & offline PMTiles engine** ([#8](https://github.com/abossenbroek/obsidian-map-view/pull/8)): five vector/hybrid style categories with offline PMTiles archive support.
+- **Rich GeoJSON cartography, Layer Manager & camera FOV wedges** ([#7](https://github.com/abossenbroek/obsidian-map-view/pull/7)): multi-layer opacity/visibility controls, camera field-of-view sightline wedges, PinDrop quick-tags, and iOS hardening.
+- **Stacked cluster picker & Canvas flow arrows** ([#11](https://github.com/abossenbroek/obsidian-map-view/pull/11)): interactive stacked-pin picker for overlapping coordinates plus performance and security hardening.
+- **Mobile debug log viewer & iOS embedded-map hardening** ([#10](https://github.com/abossenbroek/obsidian-map-view/pull/10)).
+- **Tooling & Documentation**: migrated linting/formatting to Oxc (`oxlint` + `oxfmt`, [#6](https://github.com/abossenbroek/obsidian-map-view/pull/6)), added behavioral TSDoc + AST `doc-lint` CI ([#4](https://github.com/abossenbroek/obsidian-map-view/pull/4)), and documented v6.2.0 pin-drop, iOS GPS, `listMode`, and `heading` queries ([#5](https://github.com/abossenbroek/obsidian-map-view/pull/5)).
+
+### Fixed
+
+- Guarded `MapContainer` async lifecycle after `onClose()` and cleared remote PMTiles cache on error ([#9](https://github.com/abossenbroek/obsidian-map-view/pull/9)).
 
 ---
 
