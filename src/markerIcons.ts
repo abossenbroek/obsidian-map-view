@@ -896,12 +896,19 @@ function renderDescriptorElement(
         img.src = descriptor.dataUrl;
         img.alt = '';
         img.setAttribute('aria-hidden', 'true');
-        if (shape === 'simple-circle' || shape === 'emoji') {
-            img.width = 30;
-            img.height = 30;
+        const hasBadges = descriptor.badges.length > 0;
+        if (shape === 'emoji') {
+            img.width = hasBadges ? 42 : 36;
+            img.height = hasBadges ? 42 : 36;
+        } else if (shape === 'emoji-pin') {
+            img.width = hasBadges ? 44 : 36;
+            img.height = hasBadges ? 52 : 46;
+        } else if (shape === 'simple-circle') {
+            img.width = 38;
+            img.height = 38;
         } else {
-            img.width = 34;
-            img.height = 44;
+            img.width = 44;
+            img.height = 52;
         }
         wrapper.appendChild(img);
         return wrapper;
@@ -915,7 +922,9 @@ function renderDescriptorElement(
     wrapper.style.backgroundColor = descriptor.color;
 
     const glyph = iconFactory.resolveGlyph(descriptor.options);
-    const glyphColor = descriptor.options.iconColor || 'white';
+    const glyphColor =
+        descriptor.options.iconColor ||
+        (shape === 'emoji' || shape === 'emoji-pin' ? '#1e293b' : 'white');
     if (glyph.kind === 'lucide') {
         const svgEl = iconFactory.getIcon(descriptor.options);
         if (svgEl) {
@@ -1013,7 +1022,15 @@ export function getIconFromOptions(
     if (safeSpec.number) spriteSpec.number = safeSpec.number;
     if (safeBadges.length > 0) spriteSpec.badges = safeBadges;
 
-    const color = resolveMarkerColor(safeSpec.markerColor);
+    const shapeLower = (safeSpec.shape ?? '').trim().toLowerCase();
+    const color =
+        shapeLower === 'emoji'
+            ? safeSpec.markerColor
+                ? resolveMarkerColor(safeSpec.markerColor, 'transparent')
+                : 'transparent'
+            : shapeLower === 'emoji-pin'
+              ? resolveMarkerColor(safeSpec.markerColor, '#d63e2a')
+              : resolveMarkerColor(safeSpec.markerColor);
     const rawDataUrl = factory.renderPinDataUrl(spriteSpec);
     const dataUrl = isSafePngDataUrl(rawDataUrl) ? rawDataUrl : undefined;
     const html = buildPinFallbackHtml(safeSpec, color, factory);

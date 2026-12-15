@@ -14,14 +14,17 @@
  * and confirms live `WEBGL_lose_context` recovery with zero DOM marker elements.
  */
 
+import { createPopper, type Instance as PopperInstance } from '@popperjs/core';
 import {
     GeoJsonGpuLayer,
     GEOJSON_GPU_LAYER_IDS,
     type GeoJsonGpuInput,
 } from '../../src/engine/geojsonGpuLayer.ts';
 import {
+    createMapVirtualAnchor,
     type HitTarget,
     InteractionController,
+    resolvePinPopupAnchorBounds,
 } from '../../src/engine/interactionController.ts';
 import { MapEngine } from '../../src/engine/mapEngine.ts';
 import {
@@ -54,6 +57,7 @@ export interface EmojiSpritePixelReport {
     opaquePixels: number;
     centerNonWhitePixels: number;
     chromaticPixels: number;
+    centerChromaticPixels: number;
     distinctCenterRatio: number;
 }
 
@@ -73,12 +77,18 @@ export interface EmojiSimSetupReport {
         markerWaterAnchor: string | null;
         geojsonCemeteryAnchor: string | null;
         geojsonFlareAnchor: string | null;
+        cemeteryFeatureKey: string | null;
+        flareFeatureKey: string | null;
         unclusteredLayerCount: number;
         geojsonSymbolLayerCount: number;
     };
     targets: {
         hotelPinHit: EmojiSimViewportPoint;
+        hotelTopBodyHit: EmojiSimViewportPoint;
+        hotelBelowTipMiss: EmojiSimViewportPoint;
         waterFloatingHit: EmojiSimViewportPoint;
+        waterLowerHaloHit: EmojiSimViewportPoint;
+        waterAboveMiss: EmojiSimViewportPoint;
         geojsonCemeteryHit: EmojiSimViewportPoint;
         geojsonFlareHit: EmojiSimViewportPoint;
         clusterCenter: EmojiSimViewportPoint;
@@ -86,6 +96,19 @@ export interface EmojiSimSetupReport {
         dragStart: EmojiSimViewportPoint;
         dragEnd: EmojiSimViewportPoint;
     };
+}
+
+/** Popper v2 clearance verification report proving hover popups never cover emoji pins. */
+export interface EmojiPopupClearanceReport {
+    hotelPopupBottom: number;
+    hotelSpriteTop: number;
+    hotelClearancePx: number;
+    hotelOverlapsPin: boolean;
+    hotelWellElementTag: string | null;
+    waterPopupBottom: number;
+    waterSpriteTop: number;
+    waterClearancePx: number;
+    waterOverlapsPin: boolean;
 }
 
 /** Supercluster zoom-out merge & zoom-in split telemetry report. */
@@ -120,7 +143,11 @@ export interface EmojiContextRecoveryReport {
     restoredEventObserved: boolean;
     engineActiveAfterRestore: boolean;
     contextLostAfterRestore: boolean;
+    styleImageMissingEvictedCount: number;
+    styleImageMissingAutoRecovered: boolean;
     spritesIntactAfterRestore: boolean;
+    renderedMarkersAfterRestore: number;
+    renderedGeoSymbolsAfterRestore: number;
     domMarkerCount: number;
     glErrorCodeAfterRestore: number;
 }
@@ -129,6 +156,7 @@ export interface EmojiContextRecoveryReport {
 export interface MvEmojiSimApi {
     setup(baseUrl: string): Promise<EmojiSimSetupReport>;
     inspectClusterZoomStates(): Promise<ClusterZoomStateReport>;
+    verifyPopupClearance(): Promise<EmojiPopupClearanceReport>;
     getInteractionState(): EmojiInteractionReport;
     resetInteractionState(): EmojiInteractionReport;
     runContextLossRecovery(): Promise<EmojiContextRecoveryReport>;
@@ -296,6 +324,7 @@ function analyzeSpritePixels(
     let opaquePixels = 0;
     let centerNonWhitePixels = 0;
     let chromaticPixels = 0;
+    let centerChromaticPixels = 0;
     const cx = Math.round(width * 0.5);
     const cy = Math.round(height * wellCenterRatioY);
     const halfBox = Math.max(6, Math.round(9 * pixelRatio));
@@ -311,15 +340,20 @@ function analyzeSpritePixels(
                 opaquePixels++;
                 const maxCh = Math.max(r, g, b);
                 const minCh = Math.min(r, g, b);
-                if (maxCh - minCh >= 15) {
+                const isChromatic = maxCh - minCh >= 15;
+                if (isChromatic) {
                     chromaticPixels++;
                 }
                 if (
                     Math.abs(x - cx) <= halfBox &&
-                    Math.abs(y - cy) <= halfBox &&
-                    (r < 244 || g < 244 || b < 244)
+                    Math.abs(y - cy) <= halfBox
                 ) {
-                    centerNonWhitePixels++;
+                    if (isChromatic) {
+                        centerChromaticPixels++;
+                    }
+                    if (r < 244 || g < 244 || b < 244) {
+                        centerNonWhitePixels++;
+                    }
                 }
             }
         }
@@ -335,6 +369,7 @@ function analyzeSpritePixels(
         opaquePixels,
         centerNonWhitePixels,
         chromaticPixels,
+        centerChromaticPixels,
         distinctCenterRatio: Number(
             (centerNonWhitePixels / Math.max(1, centerBoxArea)).toFixed(3),
         ),
@@ -766,6 +801,16 @@ class EmojiPinsSimHarness {
             (f) => f.properties?._mvIconAnchor === 'center',
         );
 
+        const activeMapSprites = [
+            hotelFeature?.properties?._mvSpriteId,
+            waterFeature?.properties?._mvSpriteId,
+            cemeteryGeoFeature?.properties?._mvShapeSpriteId,
+            flareGeoFeature?.properties?._mvShapeSpriteId,
+        ].filter((id): id is string => typeof id === 'string' && id.length > 0);
+        if (activeMapSprites.length > 0) {
+            this.trackedSpriteIds = activeMapSprites;
+        }
+
         const viewportBox: [[number, number], [number, number]] = [
             [0, 0],
             [1280, 800],
@@ -820,6 +865,14 @@ class EmojiPinsSimHarness {
                     'string'
                         ? flareGeoFeature.properties._mvIconAnchor
                         : null,
+                cemeteryFeatureKey:
+                    typeof cemeteryGeoFeature?.properties?._mvKey === 'string'
+                        ? cemeteryGeoFeature.properties._mvKey
+                        : null,
+                flareFeatureKey:
+                    typeof flareGeoFeature?.properties?._mvKey === 'string'
+                        ? flareGeoFeature.properties._mvKey
+                        : null,
                 unclusteredLayerCount: renderedMarkers.length,
                 geojsonSymbolLayerCount: renderedGeoSymbols.length,
             },
@@ -841,9 +894,29 @@ class EmojiPinsSimHarness {
                 x: Math.round(hotelTip.x),
                 y: Math.round(hotelTip.y - 18),
             },
+            // Near top of 46 px bottom-anchored pin body (outside center-anchored ±18 px halo)
+            hotelTopBodyHit: {
+                x: Math.round(hotelTip.x),
+                y: Math.round(hotelTip.y - 38),
+            },
+            // 8 px below bottom tip (inside ±18 px if wrongly center-anchored, outside bottom-anchored)
+            hotelBelowTipMiss: {
+                x: Math.round(hotelTip.x),
+                y: Math.round(hotelTip.y + 8),
+            },
             waterFloatingHit: {
                 x: Math.round(waterCenter.x),
                 y: Math.round(waterCenter.y),
+            },
+            // 10 px below center (inside ±18 px center-anchored halo, outside bottom-anchored)
+            waterLowerHaloHit: {
+                x: Math.round(waterCenter.x),
+                y: Math.round(waterCenter.y + 10),
+            },
+            // 26 px above center (outside ±18 px center-anchored halo, inside 46 px if wrongly bottom-anchored)
+            waterAboveMiss: {
+                x: Math.round(waterCenter.x),
+                y: Math.round(waterCenter.y - 26),
             },
             geojsonCemeteryHit: {
                 x: Math.round(cemeteryTip.x),
@@ -864,6 +937,97 @@ class EmojiPinsSimHarness {
             dragStart: { x: 240, y: 620 },
             dragEnd: { x: 360, y: 560 },
         };
+    }
+
+    public async verifyPopupClearance(): Promise<EmojiPopupClearanceReport> {
+        const engine = this.engine;
+        const viewDiv = this.viewDiv;
+        if (!engine || !viewDiv) {
+            throw new Error('EmojiPinsSimHarness not initialized');
+        }
+        const popupEl = document.createElement('div');
+        popupEl.className =
+            'mv-marker-popup-container popover hover-popup visible';
+        popupEl.style.cssText =
+            'position:fixed;width:220px;height:92px;pointer-events:auto;background:#fff;border:1px solid #cbd5e1;border-radius:8px;z-index:20;';
+        popupEl.textContent = 'Test Popup';
+        viewDiv.appendChild(popupEl);
+
+        let popper: PopperInstance | null = null;
+        try {
+            const hotelAnchor = createMapVirtualAnchor(
+                engine,
+                STANDALONE_HOTEL_COORD,
+                resolvePinPopupAnchorBounds({ shape: 'emoji-pin' }),
+            );
+            popper = createPopper(hotelAnchor, popupEl, {
+                placement: 'top',
+                modifiers: [
+                    {
+                        name: 'flip',
+                        options: {
+                            fallbackPlacements: ['bottom', 'right', 'left'],
+                        },
+                    },
+                    {
+                        name: 'preventOverflow',
+                        options: { boundary: viewDiv, padding: 8 },
+                    },
+                    { name: 'offset', options: { offset: [0, 6] } },
+                ],
+            });
+            await popper.update();
+            const hotelTip = engine.project(STANDALONE_HOTEL_COORD);
+            const hotelRect = popupEl.getBoundingClientRect();
+            const hotelSpriteTop = hotelTip.y - 46;
+            const hotelClearancePx = Math.round(
+                hotelSpriteTop - hotelRect.bottom,
+            );
+            const hotelOverlapsPin =
+                hotelRect.bottom > hotelSpriteTop + 1 &&
+                hotelRect.top < hotelTip.y &&
+                hotelRect.right > hotelTip.x - 18 &&
+                hotelRect.left < hotelTip.x + 18;
+            const hitEl = document.elementFromPoint(
+                Math.round(hotelTip.x),
+                Math.round(hotelTip.y - 18),
+            );
+            const hotelWellElementTag = hitEl ? hitEl.tagName : null;
+
+            const waterAnchor = createMapVirtualAnchor(
+                engine,
+                STANDALONE_WATER_COORD,
+                resolvePinPopupAnchorBounds({ shape: 'emoji' }),
+            );
+            popper.state.elements.reference = waterAnchor;
+            await popper.update();
+            const waterCenter = engine.project(STANDALONE_WATER_COORD);
+            const waterRect = popupEl.getBoundingClientRect();
+            const waterSpriteTop = waterCenter.y - 18;
+            const waterClearancePx = Math.round(
+                waterSpriteTop - waterRect.bottom,
+            );
+            const waterOverlapsPin =
+                waterRect.bottom > waterSpriteTop + 1 &&
+                waterRect.top < waterCenter.y + 18 &&
+                waterRect.right > waterCenter.x - 18 &&
+                waterRect.left < waterCenter.x + 18;
+
+            return {
+                hotelPopupBottom: Math.round(hotelRect.bottom),
+                hotelSpriteTop: Math.round(hotelSpriteTop),
+                hotelClearancePx,
+                hotelOverlapsPin,
+                hotelWellElementTag,
+                waterPopupBottom: Math.round(waterRect.bottom),
+                waterSpriteTop: Math.round(waterSpriteTop),
+                waterClearancePx,
+                waterOverlapsPin,
+            };
+        } finally {
+            popper?.destroy();
+            popupEl.remove();
+        }
     }
 
     public async inspectClusterZoomStates(): Promise<ClusterZoomStateReport> {
@@ -990,12 +1154,33 @@ class EmojiPinsSimHarness {
                 restoredEventObserved: false,
                 engineActiveAfterRestore: false,
                 contextLostAfterRestore: true,
+                styleImageMissingEvictedCount: 0,
+                styleImageMissingAutoRecovered: false,
                 spritesIntactAfterRestore: false,
+                renderedMarkersAfterRestore: 0,
+                renderedGeoSymbolsAfterRestore: 0,
                 domMarkerCount:
                     document.querySelectorAll('.maplibregl-marker').length,
                 glErrorCodeAfterRestore: -1,
             };
         }
+
+        // First exercise genuine MapLibre `styleimagemissing` synthesis by removing live sprites
+        // from rawMap AND triggering a repaint without calling atlas.handleStyleImageMissing manually!
+        let styleImageMissingEvictedCount = 0;
+        for (const id of this.trackedSpriteIds) {
+            if (rawMap.hasImage(id)) {
+                rawMap.removeImage?.(id);
+                styleImageMissingEvictedCount++;
+            }
+        }
+        rawMap.triggerRepaint?.();
+        await nextFrames(win, 4);
+        await waitForIdle(engine, 5000);
+        await nextFrames(win, 2);
+        const styleImageMissingAutoRecovered =
+            styleImageMissingEvictedCount > 0 &&
+            this.trackedSpriteIds.every((id) => rawMap.hasImage(id));
 
         const loseExt = glBefore.getExtension('WEBGL_lose_context');
         let method: 'WEBGL_lose_context' | 'synthetic-event' =
@@ -1036,7 +1221,8 @@ class EmojiPinsSimHarness {
                 canvas.dispatchEvent(new Event('webglcontextrestored'));
             }
             restoredEventObserved = await restoredPromise;
-            await nextFrames(win, 3);
+            rawMap.triggerRepaint?.();
+            await nextFrames(win, 4);
             await waitForIdle(engine, 5000);
             await nextFrames(win, 2);
         } finally {
@@ -1046,15 +1232,21 @@ class EmojiPinsSimHarness {
             );
         }
 
-        const atlas = engine.getSpriteAtlas();
-        for (const id of this.trackedSpriteIds) {
-            if (!rawMap.hasImage(id)) {
-                atlas.handleStyleImageMissing(rawMap, id);
-            }
-        }
         const spritesIntactAfterRestore = this.trackedSpriteIds.every((id) =>
             rawMap.hasImage(id),
         );
+        const viewportBox: [[number, number], [number, number]] = [
+            [0, 0],
+            [1280, 800],
+        ];
+        const renderedMarkersAfterRestore = rawMap.queryRenderedFeatures(
+            viewportBox,
+            { layers: [GPU_LAYER_IDS.MARKERS_UNCLUSTERED] },
+        ).length;
+        const renderedGeoSymbolsAfterRestore = rawMap.queryRenderedFeatures(
+            viewportBox,
+            { layers: [GEOJSON_GPU_LAYER_IDS.POINTS_SYMBOLS] },
+        ).length;
         const glAfter = getGlContextFromEngine(engine);
 
         return {
@@ -1063,7 +1255,11 @@ class EmojiPinsSimHarness {
             restoredEventObserved,
             engineActiveAfterRestore: engine.isWebGLActive(),
             contextLostAfterRestore: glAfter ? glAfter.isContextLost() : true,
+            styleImageMissingEvictedCount,
+            styleImageMissingAutoRecovered,
             spritesIntactAfterRestore,
+            renderedMarkersAfterRestore,
+            renderedGeoSymbolsAfterRestore,
             domMarkerCount:
                 document.querySelectorAll('.maplibregl-marker').length,
             glErrorCodeAfterRestore: glAfter ? glAfter.getError() : -1,

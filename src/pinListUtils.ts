@@ -70,6 +70,8 @@ export type PinDropSheetState =
           tags: string[];
           /** Optional normalized emoji glyph stored on this pin (`emoji:<glyph>`). */
           emoji?: string;
+          /** `true` when editing a note-level frontmatter marker instead of an inline Markdown pin line. */
+          isFrontmatter?: boolean;
           /** Quick-pick tag suggestions shown in the sheet. */
           suggestedTags: string[];
           /** Basename of the backing note. */
@@ -299,7 +301,8 @@ export function parseInlinePinTail(
     const stripped = withoutTags.replace(
         INLINE_EMOJI_TOKEN_REGEX,
         (full, lead: string, candidate: string) => {
-            const normalized = normalizeEmojiGlyph(candidate);
+            const cleanedCandidate = candidate.replace(/[,.;)\]]+$/, '');
+            const normalized = normalizeEmojiGlyph(cleanedCandidate);
             if (!normalized) {
                 return full;
             }

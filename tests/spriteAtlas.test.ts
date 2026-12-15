@@ -1169,4 +1169,100 @@ describe('SpriteAtlas', () => {
             },
         );
     });
+
+    it('keeps GeoJSON emoji shape size/color parity across buildShapeSpriteId, eviction, and styleimagemissing; preserves transparent non-emoji fill, badge textColor, and buildPinSpriteId empty icon fallback', () => {
+        withMockCanvas(
+            () => createMockCanvas2dContext({ fillMaskOnDraw: true }),
+            (getLastCtx) => {
+                const atlas = new SpriteAtlas({
+                    maxSprites: 8,
+                    pixelRatio: 2,
+                });
+                const map = createMockMap();
+                atlas.attachToMap(map);
+
+                // 1. GeoJSON emoji-pin with empty fill encodes size=36 and #d63e2a, and survives LRU eviction + styleimagemissing
+                const gjId = buildShapeSpriteId({
+                    shape: 'EMOJI-PIN' as GeoJsonShapeKind,
+                    fill: '',
+                    symbol: '🪦',
+                });
+                expect(gjId).toBe(
+                    `mv-shape:emoji-pin:${encodeURIComponent('#d63e2a')}:${encodeURIComponent('#ffffff')}:36:${encodeURIComponent('🪦')}`,
+                );
+                const first = atlas.getOrCreateShapeSprite({
+                    shape: 'emoji-pin',
+                    fill: '',
+                    symbol: '🪦',
+                });
+                expect(first.image.width).toBe(72);
+                expect(first.image.height).toBe(92);
+
+                // Evict from CPU LRU cache and re-synthesize via styleimagemissing
+                for (let i = 0; i < 10; i++) {
+                    atlas.getOrCreateShapeSprite({
+                        shape: 'circle',
+                        fill: `#11223${i}`,
+                        size: 20,
+                    });
+                }
+                expect(atlas.has(first.id)).toBe(false);
+                map.emitMissing(first.id);
+                const restored = map.images.get(first.id)?.image;
+                expect(restored?.width).toBe(72);
+                expect(restored?.height).toBe(92);
+                expect(getLastCtx().fillStyles).toContain('#d63e2a');
+
+                // 2. Non-emoji shape with fill: 'transparent' does NOT get forced to #d63e2a red
+                atlas.getOrCreateShapeSprite({
+                    shape: 'circle',
+                    fill: 'transparent',
+                    stroke: '#0ea5e9',
+                    size: 24,
+                });
+                expect(getLastCtx().fillStyles).toContain('transparent');
+                expect(getLastCtx().fillStyles).not.toContain('#d63e2a');
+
+                // 3. Badge emoji explicitly sets ctx.fillStyle = textColor before fillText
+                atlas.getOrCreatePinSprite({
+                    shape: 'circle',
+                    markerColor: '#2563eb',
+                    icon: 'fa-industry',
+                    badges: [
+                        {
+                            badge: '🔥',
+                            backColor: '#111827',
+                            textColor: '#facc15',
+                        },
+                    ],
+                });
+                const badgeCtx = getLastCtx();
+                const yellowIdx = badgeCtx.fillStyles.indexOf('#facc15');
+                expect(yellowIdx).toBeGreaterThan(-1);
+
+                // 4. buildPinSpriteId uses (spec.icon || '').trim() || (spec.number || '').trim()
+                expect(
+                    buildPinSpriteId({
+                        shape: 'circle',
+                        icon: '',
+                        number: '7',
+                    }),
+                ).toBe(
+                    buildPinSpriteId({
+                        shape: 'circle',
+                        number: '7',
+                    }),
+                );
+                expect(
+                    buildPinSpriteId({
+                        shape: 'circle',
+                        icon: '',
+                        number: '7',
+                    }),
+                ).not.toBe(buildPinSpriteId({ shape: 'circle' }));
+
+                atlas.clear();
+            },
+        );
+    });
 });

@@ -8,10 +8,12 @@
  * and optional PNG data URLs for Svelte UI previews without async `Image.onload`,
  * `data:image/svg+xml`, or remote MapLibre glyph servers:
  * 1. Exact Euclidean SDF pin silhouettes & directional flow chevron (`sdf: true`).
- * 2. Composite marker pins (`circle`, `square`, `star`, `penta`, `simple-circle`) with
- *    Lucide vector glyphs (via {@link drawSvgElementToCanvas2d}) or emoji/text + up to 4 corner badges.
+ * 2. Composite marker pins (`circle`, `square`, `star`, `penta`, `simple-circle`, `emoji-pin`,
+ *    `emoji`) with Lucide vector glyphs (via {@link drawSvgElementToCanvas2d}) or emoji/text
+ *    + up to 4 corner badges.
  * 3. GeoJSON geometric point shapes (`circle`, `square`, `diamond`, `triangle`, `star`,
- *    `cross`, `hexagon`, `pin`, `dot`, `ring`, `crosshair`) + letter-in-shape markers.
+ *    `cross`, `hexagon`, `pin`, `dot`, `ring`, `crosshair`, `emoji-pin`, `emoji`) +
+ *    letter/emoji-in-shape markers.
  * 4. Seamless integer-tile HiDPI hatch & stipple `fill-pattern` sprites (all 7 patterns).
  * 5. Semantic proportional donut cluster rings with offline Canvas2D count numerals.
  * 6. Offline-safe rounded label pills for marker labels and polyline/ring edge callouts.
@@ -400,6 +402,68 @@ function resolvePinSpecColor(spec: PinSpriteSpec, shape: PinShape): string {
         return resolveMarkerColor(spec.markerColor, DEFAULT_EMOJI_PIN_COLOR);
     }
     return resolveMarkerColor(spec.markerColor, DEFAULT_PIN_COLOR);
+}
+
+/**
+ * Normalize a raw GeoJSON point shape string to a supported {@link GeoJsonShapeKind}.
+ * @param raw Candidate GeoJSON shape name.
+ * @returns Normalized {@link GeoJsonShapeKind} (defaults to `'circle'`).
+ */
+function normalizeGeoJsonShapeKind(raw?: string): GeoJsonShapeKind {
+    if (typeof raw !== 'string') return 'circle';
+    const lower = raw.trim().toLowerCase() as GeoJsonShapeKind;
+    return VALID_GEOJSON_SHAPES.has(lower) ? lower : 'circle';
+}
+
+/**
+ * Resolve the shared default logical size in CSS pixels for a GeoJSON point shape
+ * so `buildShapeSpriteId`, `parseShapeSpriteId`, and `rasterizeGeoJsonShape` never drift.
+ * @param shape Normalized GeoJSON shape kind.
+ * @returns Default logical width/height (`36` for `'emoji-pin'` / `'emoji'`, `24` otherwise).
+ */
+function resolveDefaultGeoJsonShapeSize(shape: GeoJsonShapeKind): number {
+    return shape === 'emoji-pin' || shape === 'emoji' ? 36 : 24;
+}
+
+/**
+ * Resolve the shared default fill CSS color for a GeoJSON point shape.
+ * @param shape Normalized GeoJSON shape kind.
+ * @returns Default fill color (`'#d63e2a'` for `'emoji-pin'`, `'transparent'` for `'emoji'`, `'#2563eb'` otherwise).
+ */
+function resolveDefaultGeoJsonShapeFill(shape: GeoJsonShapeKind): string {
+    if (shape === 'emoji-pin') return DEFAULT_EMOJI_PIN_COLOR;
+    if (shape === 'emoji') return 'transparent';
+    return DEFAULT_PIN_COLOR;
+}
+
+/**
+ * Measure `emoji` in `ctx` at `baseFontPx` and scale the font down smoothly when the
+ * rendered width exceeds `maxWidthPx` (e.g. Windows text fallback `"ZA"` or multi-glyph
+ * sequences on platforms lacking ZWJ ligatures).
+ * @param ctx Active Canvas2D rendering context.
+ * @param emoji Normalized emoji glyph string.
+ * @param baseFontPx Target baseline font size in logical pixels.
+ * @param maxWidthPx Maximum allowed rendered glyph width inside its well or halo.
+ * @param minFontPx Minimum permissible scaled font size in logical pixels.
+ * @returns Clamped font size in logical pixels that fits within `maxWidthPx`.
+ */
+function fitEmojiFontSize(
+    ctx: CanvasRenderingContext2D,
+    emoji: string,
+    baseFontPx: number,
+    maxWidthPx: number,
+    minFontPx = 7,
+): number {
+    ctx.font = `${baseFontPx}px ${EMOJI_FONT_STACK}`;
+    if (typeof ctx.measureText !== 'function') {
+        return baseFontPx;
+    }
+    const measured = ctx.measureText(emoji)?.width ?? 0;
+    if (!Number.isFinite(measured) || measured <= maxWidthPx || measured <= 0) {
+        return baseFontPx;
+    }
+    const scaled = Math.floor(((baseFontPx * maxWidthPx) / measured) * 10) / 10;
+    return Math.max(minFontPx, Math.min(baseFontPx, scaled));
 }
 
 /**
@@ -953,7 +1017,7 @@ export function buildPinSpriteId(spec: PinSpriteSpec): string {
     const shape = normalizePinShape(spec.shape);
     const markerColor = resolvePinSpecColor(spec, shape);
     const iconColor = resolveMarkerColor(spec.iconColor, DEFAULT_GLYPH_COLOR);
-    const glyphRaw = (spec.icon ?? spec.number ?? '').trim();
+    const glyphRaw = (spec.icon || '').trim() || (spec.number || '').trim();
     const prefix = (spec.prefix ?? '').trim().toLowerCase();
     const badges = (spec.badges ?? [])
         .filter((b) => Boolean(b && b.badge && b.badge.trim()))
@@ -981,12 +1045,16 @@ export function buildPinSpriteId(spec: PinSpriteSpec): string {
  * @returns Deterministic MapLibre sprite identifier parseable by `handleStyleImageMissing`.
  */
 export function buildShapeSpriteId(spec: GeoJsonShapeSpec): string {
-    const shape: GeoJsonShapeKind = VALID_GEOJSON_SHAPES.has(spec.shape)
-        ? spec.shape
-        : 'circle';
-    const fill = resolveMarkerColor(spec.fill, DEFAULT_PIN_COLOR);
+    const shape = normalizeGeoJsonShapeKind(spec.shape);
+    const defaultFill = resolveDefaultGeoJsonShapeFill(shape);
+    const resolvedFill = resolveMarkerColor(spec.fill, defaultFill);
+    const fill =
+        shape === 'emoji-pin' && resolvedFill === 'transparent'
+            ? DEFAULT_EMOJI_PIN_COLOR
+            : resolvedFill;
     const stroke = resolveMarkerColor(spec.stroke, '#ffffff');
-    const size = Math.round(clampNumber(spec.size, 8, 64, 24));
+    const defaultSize = resolveDefaultGeoJsonShapeSize(shape);
+    const size = Math.round(clampNumber(spec.size, 8, 64, defaultSize));
     const symbol = (spec.symbol ?? '').trim();
     const base = `mv-shape:${shape}:${encodeURIComponent(fill)}:${encodeURIComponent(stroke)}:${size}`;
     return symbol ? `${base}:${encodeURIComponent(symbol)}` : base;
@@ -1580,7 +1648,7 @@ export class SpriteAtlas {
     /**
      * Get or synthesize a GeoJSON geometric point shape sprite
      * (`circle`, `square`, `diamond`, `triangle`, `star`, `cross`, `hexagon`,
-     * `pin`, `dot`, `ring`, `crosshair`) with optional centered letter/symbol.
+     * `pin`, `dot`, `ring`, `crosshair`, `emoji-pin`, `emoji`) with optional centered glyph/symbol.
      * @param spec Geometric point shape specification.
      * @returns Deterministic sprite ID and RGBA {@link SpriteImageData}.
      */
@@ -2387,8 +2455,16 @@ export class SpriteAtlas {
 
                 if (glyph.kind === 'emoji') {
                     const gCount = countGraphemes(glyph.emoji);
-                    const fontSize = gCount >= 2 ? 16 : 22;
+                    const baseFontSize = gCount >= 2 ? 16 : 22;
+                    const fontSize = fitEmojiFontSize(
+                        ctx,
+                        glyph.emoji,
+                        baseFontSize,
+                        headR * 1.7,
+                        8,
+                    );
                     ctx.save();
+                    ctx.fillStyle = floatingGlyphColor;
                     ctx.font = `${fontSize}px ${EMOJI_FONT_STACK}`;
                     ctx.textAlign = 'center';
                     ctx.textBaseline = 'middle';
@@ -2478,8 +2554,16 @@ export class SpriteAtlas {
 
                 if (glyph.kind === 'emoji') {
                     const gCount = countGraphemes(glyph.emoji);
-                    const fontSize = gCount >= 2 ? 14 : 18;
+                    const baseFontSize = gCount >= 2 ? 14 : 18;
+                    const fontSize = fitEmojiFontSize(
+                        ctx,
+                        glyph.emoji,
+                        baseFontSize,
+                        wellR * 1.8,
+                        7.5,
+                    );
                     ctx.save();
+                    ctx.fillStyle = wellGlyphColor;
                     ctx.font = `${fontSize}px ${EMOJI_FONT_STACK}`;
                     ctx.textAlign = 'center';
                     ctx.textBaseline = 'middle';
@@ -2606,7 +2690,15 @@ export class SpriteAtlas {
                 } else if (glyph.kind === 'emoji') {
                     ctx.save();
                     const gCount = countGraphemes(glyph.emoji);
-                    const fontSize = gCount >= 2 ? 11 : 14.5;
+                    const baseFontSize = gCount >= 2 ? 11 : 14.5;
+                    const fontSize = fitEmojiFontSize(
+                        ctx,
+                        glyph.emoji,
+                        baseFontSize,
+                        headR * 1.32,
+                        7,
+                    );
+                    ctx.fillStyle = iconColor;
                     ctx.font = `${fontSize}px ${EMOJI_FONT_STACK}`;
                     ctx.textAlign = 'center';
                     ctx.textBaseline = 'middle';
@@ -2730,8 +2822,16 @@ export class SpriteAtlas {
                 );
             }
         } else if (glyph.kind === 'emoji') {
+            ctx.fillStyle = textColor;
             const gCount = countGraphemes(glyph.emoji);
-            const fontSize = gCount >= 2 ? 7 : 8.5;
+            const baseFontSize = gCount >= 2 ? 7 : 8.5;
+            const fontSize = fitEmojiFontSize(
+                ctx,
+                glyph.emoji,
+                baseFontSize,
+                r * 1.65,
+                6,
+            );
             ctx.font = `${fontSize}px ${EMOJI_FONT_STACK}`;
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
@@ -2754,19 +2854,15 @@ export class SpriteAtlas {
      * @returns Rasterized RGBA {@link SpriteImageData}.
      */
     private rasterizeGeoJsonShape(spec: GeoJsonShapeSpec): SpriteImageData {
-        const shape: GeoJsonShapeKind = VALID_GEOJSON_SHAPES.has(spec.shape)
-            ? spec.shape
-            : 'circle';
-        const defaultFill =
-            shape === 'emoji-pin'
+        const shape = normalizeGeoJsonShapeKind(spec.shape);
+        const defaultFill = resolveDefaultGeoJsonShapeFill(shape);
+        const resolvedFill = resolveMarkerColor(spec.fill, defaultFill);
+        const fill =
+            shape === 'emoji-pin' && resolvedFill === 'transparent'
                 ? DEFAULT_EMOJI_PIN_COLOR
-                : shape === 'emoji'
-                  ? 'transparent'
-                  : DEFAULT_PIN_COLOR;
-        const fill = resolveMarkerColor(spec.fill, defaultFill);
+                : resolvedFill;
         const stroke = resolveMarkerColor(spec.stroke, '#ffffff');
-        const defaultSize =
-            shape === 'emoji-pin' || shape === 'emoji' ? 36 : 24;
+        const defaultSize = resolveDefaultGeoJsonShapeSize(shape);
         const size = Math.round(clampNumber(spec.size, 8, 64, defaultSize));
         const logicalW = size;
         const logicalH =
@@ -2789,8 +2885,7 @@ export class SpriteAtlas {
             const strokeW = Math.max(1.2, size * 0.08);
 
             ctx.save();
-            ctx.fillStyle =
-                fill === 'transparent' ? DEFAULT_EMOJI_PIN_COLOR : fill;
+            ctx.fillStyle = fill;
             ctx.strokeStyle = stroke;
             ctx.lineWidth = strokeW;
             ctx.lineJoin = 'round';
@@ -3033,7 +3128,21 @@ export class SpriteAtlas {
                               : gCount >= 2
                                 ? 0.34
                                 : 0.46;
-                    const fontSize = Math.max(8, size * scale);
+                    const baseFontSize = Math.max(8, size * scale);
+                    const maxEmojiW =
+                        shape === 'emoji'
+                            ? size * 0.72
+                            : shape === 'emoji-pin'
+                              ? size * 0.62
+                              : size * 0.56;
+                    const fontSize = fitEmojiFontSize(
+                        ctx,
+                        glyph.emoji,
+                        baseFontSize,
+                        maxEmojiW,
+                        7,
+                    );
+                    ctx.fillStyle = glyphColor;
                     ctx.font = `${fontSize}px ${EMOJI_FONT_STACK}`;
                     ctx.textAlign = 'center';
                     ctx.textBaseline = 'middle';
@@ -3392,11 +3501,13 @@ export class SpriteAtlas {
     private parseShapeSpriteId(id: string): GeoJsonShapeSpec | null {
         const parts = id.split(':');
         if (parts.length < 5 || parts[0] !== 'mv-shape') return null;
-        const shape = parts[1].toLowerCase() as GeoJsonShapeKind;
-        if (!VALID_GEOJSON_SHAPES.has(shape)) return null;
+        const rawShape = parts[1].trim().toLowerCase() as GeoJsonShapeKind;
+        if (!VALID_GEOJSON_SHAPES.has(rawShape)) return null;
+        const shape = rawShape;
         const fill = safeDecodeUri(parts[2]);
         const stroke = safeDecodeUri(parts[3]);
         const size = Number.parseFloat(parts[4]);
+        const defaultSize = resolveDefaultGeoJsonShapeSize(shape);
         const symbol =
             parts.length >= 6
                 ? safeDecodeUri(parts.slice(5).join(':'))
@@ -3405,7 +3516,7 @@ export class SpriteAtlas {
             shape,
             fill,
             stroke,
-            size: Number.isFinite(size) ? size : 24,
+            size: Number.isFinite(size) ? size : defaultSize,
             ...(symbol ? { symbol } : {}),
         };
     }

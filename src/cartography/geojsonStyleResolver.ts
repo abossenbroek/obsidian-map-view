@@ -718,6 +718,23 @@ export function resolveFeatureStyle(
     const normalizedMarkerEmoji = normalizeEmojiGlyph(
         props['marker-emoji'] ?? props.marker_emoji,
     );
+    const rawSymbol =
+        typeof props['marker-symbol'] === 'string'
+            ? props['marker-symbol'].trim()
+            : typeof props.marker_symbol === 'string'
+              ? props.marker_symbol.trim()
+              : '';
+    const normalizedSymbolEmoji = rawSymbol
+        ? normalizeEmojiGlyph(rawSymbol)
+        : undefined;
+    const hasEmojiSymbol = Boolean(
+        normalizedMarkerEmoji || normalizedSymbolEmoji,
+    );
+    const markerSymbol =
+        normalizedMarkerEmoji ??
+        normalizedSymbolEmoji ??
+        rawSymbol.slice(0, 32);
+
     const rawShape =
         typeof props['marker-shape'] === 'string'
             ? props['marker-shape'].trim().toLowerCase()
@@ -727,7 +744,10 @@ export function resolveFeatureStyle(
     let markerShape: MarkerShapeType;
     if (VALID_MARKER_SHAPES.has(rawShape as MarkerShapeType)) {
         markerShape = rawShape as MarkerShapeType;
-    } else if (normalizedMarkerEmoji) {
+        if (markerShape === 'pin' && hasEmojiSymbol) {
+            markerShape = 'emoji-pin';
+        }
+    } else if (hasEmojiSymbol) {
         markerShape = 'emoji-pin';
     } else if (isTrajectoryNode) {
         markerShape = 'dot';
@@ -750,19 +770,6 @@ export function resolveFeatureStyle(
         [props['marker-icon-color'], props.marker_icon_color],
         '#ffffff',
     );
-    const rawSymbol =
-        typeof props['marker-symbol'] === 'string'
-            ? props['marker-symbol'].trim()
-            : typeof props.marker_symbol === 'string'
-              ? props.marker_symbol.trim()
-              : '';
-    const normalizedSymbolEmoji = rawSymbol
-        ? normalizeEmojiGlyph(rawSymbol)
-        : undefined;
-    const markerSymbol =
-        normalizedMarkerEmoji ??
-        normalizedSymbolEmoji ??
-        rawSymbol.slice(0, 32);
 
     const isEmojiShape = markerShape === 'emoji-pin' || markerShape === 'emoji';
     const rawSize = props['marker-size'] ?? props.marker_size;
@@ -899,7 +906,7 @@ export function resolveFeaturePathOptions(
 
 /**
  * Build an XSS-safe inline SVG markup string for a geometric GeoJSON point shape
- * (`circle`, `diamond`, `triangle`, `square`, `ring`, `crosshair`, or `dot`).
+ * (`circle`, `diamond`, `triangle`, `square`, `ring`, `crosshair`, `dot`, `emoji-pin`, or `emoji`).
  * @param shape Geometric marker shape.
  * @param color Sanitized primary fill/stroke CSS color.
  * @param iconColor Sanitized inner glyph CSS color.
@@ -1016,7 +1023,7 @@ export interface GeoJsonPointRenderSpec {
  *
  * - `'dot'` produces a lightweight circle spec (`radius = markerSizePx`, `fillOpacity > 0`).
  * - `'none'` produces an invisible non-interactive spec (`sizePx: 0`, `opacity: 0`, `fillOpacity: 0`).
- * - `'pin'` builds a {@link MarkerIconOptions} spec preserving FA icons and UTF-16-safe short text/emoji glyphs.
+ * - `'pin'`, `'emoji-pin'`, and `'emoji'` build a {@link MarkerIconOptions} spec preserving FA icons and UTF-16-safe short text/emoji glyphs.
  * - `'circle' | 'diamond' | 'triangle' | 'square' | 'ring' | 'crosshair'` build crisp inline SVG shape markup.
  * @param latlng Point coordinate.
  * @param resolved Resolved feature style.

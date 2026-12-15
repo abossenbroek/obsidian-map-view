@@ -5,6 +5,7 @@
     import DisplayRuleLine from './DisplayRuleLine.svelte';
     import { Query } from '../query';
     import { DisplayRulesCache } from '../displayRulesCache';
+    import { resolveMarkerRuleStyling } from '../fileMarker';
     import { getIconFromOptions } from '../markerIcons';
     import { SimpleInputSuggest } from '../simpleInputSuggest';
     import { tick, untrack } from 'svelte';
@@ -138,8 +139,11 @@
         if (!layer) return null;
         const rulesCache = new DisplayRulesCache(app);
         rulesCache.build(rulesCopy);
-        const [iconOptions, pathOptions, badgeOptions] =
-            rulesCache.runOn(layer);
+        const [iconOptions, badgeOptions] = resolveMarkerRuleStyling(
+            layer,
+            rulesCache,
+            settings,
+        );
         const compiledIcon = getIconFromOptions(
             iconOptions,
             badgeOptions,

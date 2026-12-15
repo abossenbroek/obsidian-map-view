@@ -93,6 +93,8 @@ import {
     type HitTarget,
     InteractionController,
     type InteractionEventMeta,
+    resolvePinPopupAnchorBounds,
+    type VirtualAnchorBounds,
 } from 'src/engine/interactionController';
 import {
     type BasemapLayerBundle,
@@ -1839,7 +1841,6 @@ export class MapContainer {
                 if (
                     this.state.listMode &&
                     !this.state.lock &&
-                    geoLayer.fileLine !== undefined &&
                     this.pinDropController
                 ) {
                     this.closeMarkerPopup(true);
@@ -3877,6 +3878,35 @@ export class MapContainer {
         );
     }
 
+    private resolvePopupAnchorBounds(layer: BaseGeoLayer): VirtualAnchorBounds {
+        if (layer instanceof FileMarker) {
+            return resolvePinPopupAnchorBounds({
+                shape: layer.icon?.shape,
+                hasBadges: Boolean(
+                    layer.badgeOptions?.some((b) => Boolean(b?.badge?.trim())),
+                ),
+            });
+        }
+        if (layer instanceof GeoJsonFeatureHandle) {
+            const geomType = layer.feature?.geometry?.type;
+            if (geomType === 'Point' || geomType === 'MultiPoint') {
+                return resolvePinPopupAnchorBounds({
+                    shape: layer.resolvedStyle?.markerShape,
+                    sizePx: layer.resolvedStyle?.markerSizePx,
+                    geometryType: geomType,
+                });
+            }
+            return resolvePinPopupAnchorBounds({ geometryType: geomType });
+        }
+        if (layer instanceof FloatingMarker) {
+            return resolvePinPopupAnchorBounds({
+                shape: layer.id === 'elevation-scrub' ? 'dot' : 'circle',
+                ...(layer.id === 'elevation-scrub' ? { sizePx: 10 } : {}),
+            });
+        }
+        return { topPx: 0, bottomPx: 0, halfWidthPx: 0 };
+    }
+
     private showMarkerPopup(
         layer: BaseGeoLayer,
         coord: GeoLatLng,
@@ -3950,9 +3980,11 @@ export class MapContainer {
         this.display.popupDiv.addClass('visible');
         this.display.popupDiv.classList.toggle('mv-popup-pinned', pinned);
         if (this.display.popperInstance && !isMobile) {
+            const anchorBounds = this.resolvePopupAnchorBounds(layer);
             const virtualAnchor: VirtualElement = createMapVirtualAnchor(
                 this.engine,
                 coord,
+                anchorBounds,
             );
             this.display.popperInstance.state.elements.reference =
                 virtualAnchor;
@@ -4124,7 +4156,6 @@ export class MapContainer {
                 this.state.listMode &&
                 !this.state.lock &&
                 layer instanceof FileMarker &&
-                layer.fileLine !== undefined &&
                 this.pinDropController
             ) {
                 this.closeMarkerPopup(true);

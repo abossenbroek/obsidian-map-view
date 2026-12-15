@@ -12,7 +12,6 @@
         buildLegendPatternId,
         buildLegendPatternSvgMarkup,
     } from '../cartography/legendSwatches';
-    import { normalizeEmojiGlyph } from '../icons/emojiPins';
 
     const legendInstanceId = nextLegendInstanceId++;
 
@@ -181,11 +180,9 @@
                                         />
                                     {/if}
                                 </svg>
-                            {:else if entry.markerShape === 'emoji-pin' || entry.markerShape === 'emoji' || (entry.markerShape === 'pin' && Boolean(normalizeEmojiGlyph(entry.markerSymbol)))}
+                            {:else if entry.markerShape === 'emoji-pin' || entry.markerShape === 'emoji'}
                                 {@html buildLegendEmojiPointSvg(
-                                    entry.markerShape === 'emoji'
-                                        ? 'emoji'
-                                        : 'emoji-pin',
+                                    entry.markerShape,
                                     entry.markerColor,
                                     entry.markerSymbol ?? '',
                                     18,

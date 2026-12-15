@@ -7,6 +7,7 @@
         type IconBadgeOptions,
         EMPTY_DISPLAY_RULE,
     } from '../settings';
+    import { resolveRulePreviewIconOptions } from '../displayRulesCache';
     import { createIconElement, type IconOptions } from '../markerIcons';
     import { EMOJI_PIN_CATEGORIES } from '../icons/emojiPins';
     import { safeDeepClone } from '../utils';
@@ -52,7 +53,7 @@
         const currentShape = (ruleCopy.iconDetails.shape ?? '')
             .trim()
             .toLowerCase();
-        if (!currentShape || currentShape === 'circle') {
+        if (!currentShape) {
             ruleCopy.iconDetails.shape = 'emoji-pin';
         }
     }
@@ -91,9 +92,26 @@
         rulesCopyFormatted = JSON.stringify(ruleCopy, null, 2);
     });
 
-    // Add default values to a display rule so it can be mapped to text fields
+    // Add default values to a display rule so it can be mapped to text fields without introducing empty shape overrides
     function expandDisplayRule(rule: DisplayRule) {
-        return Object.assign({}, EMPTY_DISPLAY_RULE, rule);
+        const baseIcon = { ...(EMPTY_DISPLAY_RULE.iconDetails ?? {}) };
+        delete baseIcon.shape;
+        return {
+            ...safeDeepClone(EMPTY_DISPLAY_RULE),
+            ...rule,
+            iconDetails: {
+                ...baseIcon,
+                ...(rule.iconDetails ?? {}),
+            },
+            pathOptions: {
+                ...(EMPTY_DISPLAY_RULE.pathOptions ?? {}),
+                ...(rule.pathOptions ?? {}),
+            },
+            badgeOptions: {
+                ...(EMPTY_DISPLAY_RULE.badgeOptions ?? {}),
+                ...(rule.badgeOptions ?? {}),
+            },
+        };
     }
 
     function shrinkDisplayRule(rule: DisplayRule) {
@@ -143,10 +161,10 @@
         const defaultRule = allRules.find(
             (r: DisplayRule) => r.preset === true,
         );
-        const options: IconOptions = Object.assign(
-            {},
+        const options: IconOptions = resolveRulePreviewIconOptions(
             defaultRule?.iconDetails,
             rule.iconDetails,
+            Boolean(rule.preset),
         );
         const mergedBadge = Object.assign(
             {},
@@ -247,7 +265,12 @@
                         class="dropdown rule-select"
                         value={ruleCopy.iconDetails.shape ?? ''}
                         onchange={(ev) => {
-                            ruleCopy.iconDetails.shape = ev.currentTarget.value;
+                            const nextShape = ev.currentTarget.value;
+                            if (nextShape) {
+                                ruleCopy.iconDetails.shape = nextShape;
+                            } else {
+                                delete ruleCopy.iconDetails.shape;
+                            }
                         }}
                     >
                         {#each SHAPE_OPTIONS as opt (opt.value)}

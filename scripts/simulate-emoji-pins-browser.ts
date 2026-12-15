@@ -45,6 +45,7 @@ import type {
     ClusterZoomStateReport,
     EmojiContextRecoveryReport,
     EmojiInteractionReport,
+    EmojiPopupClearanceReport,
     EmojiSimSetupReport,
     EmojiSimViewportPoint,
 } from './harness/simulate-emoji-pins-entry.ts';
@@ -644,8 +645,9 @@ export async function runEmojiPinsSimulation({
                 for (const check of setupReport.spriteChecks) {
                     assertCondition(
                         check.opaquePixels > 200 &&
-                            check.centerNonWhitePixels > 25,
-                        `Sprite ${check.label} (${check.spriteId}) failed pixel density check: ${JSON.stringify(check)}`,
+                            check.centerNonWhitePixels > 25 &&
+                            check.centerChromaticPixels > 15,
+                        `Sprite ${check.label} (${check.spriteId}) failed color/density check: ${JSON.stringify(check)}`,
                     );
                 }
                 const pinCheck = setupReport.spriteChecks.find(
@@ -680,6 +682,7 @@ export async function runEmojiPinsSimulation({
                         label: s.label,
                         size: `${s.width}x${s.height}`,
                         centerNonWhitePixels: s.centerNonWhitePixels,
+                        centerChromaticPixels: s.centerChromaticPixels,
                         chromaticPixels: s.chromaticPixels,
                     })),
                 };
@@ -757,7 +760,7 @@ export async function runEmojiPinsSimulation({
                         'window.__mvEmojiSim.getInteractionState()',
                     );
 
-                // Hover + click bottom-anchored emoji-pin well (18px above tip)
+                // Hover + click bottom-anchored emoji-pin well (18px above tip) and top body (38px above tip)
                 await clickAt(cdp, liveTargets.hotelPinHit);
                 const hitHotel = await waitForCondition(
                     getState,
@@ -771,8 +774,35 @@ export async function runEmojiPinsSimulation({
                         ),
                     `Expected hover + click on marker:standalone-hotel, got ${JSON.stringify(hitHotel.value)}`,
                 );
+                const beforeTopBodyCount = hitHotel.value.clickHistory.length;
+                await clickAt(cdp, liveTargets.hotelTopBodyHit);
+                const hitHotelTop = await waitForCondition(
+                    getState,
+                    (s) => s.clickHistory.length > beforeTopBodyCount,
+                    2000,
+                );
+                assertCondition(
+                    hitHotelTop.matched &&
+                        hitHotelTop.value.clickHistory.at(-1) ===
+                            'marker:standalone-hotel',
+                    `Expected top body of bottom-anchored emoji-pin to hit marker:standalone-hotel, got ${JSON.stringify(hitHotelTop.value)}`,
+                );
+                // 8px below bottom tip MUST miss (proves bottom anchor rather than center anchor)
+                const beforeBelowMissCount =
+                    hitHotelTop.value.clickHistory.length;
+                await clickAt(cdp, liveTargets.hotelBelowTipMiss);
+                const missBelowTip = await waitForCondition(
+                    getState,
+                    (s) => s.clickHistory.length > beforeBelowMissCount,
+                    1500,
+                );
+                assertCondition(
+                    missBelowTip.matched &&
+                        missBelowTip.value.clickHistory.at(-1) === 'none',
+                    `Expected 8px below bottom tip to miss marker:standalone-hotel, got ${JSON.stringify(missBelowTip.value)}`,
+                );
 
-                // Hover + click center-anchored floating emoji
+                // Hover + click center-anchored floating emoji & lower halo; verify 26px above center misses
                 await clickAt(cdp, liveTargets.waterFloatingHit);
                 const hitWater = await waitForCondition(
                     getState,
@@ -786,32 +816,79 @@ export async function runEmojiPinsSimulation({
                         ),
                     `Expected hover + click on marker:standalone-water, got ${JSON.stringify(hitWater.value)}`,
                 );
+                const beforeLowerHaloCount = hitWater.value.clickHistory.length;
+                await clickAt(cdp, liveTargets.waterLowerHaloHit);
+                const hitWaterLower = await waitForCondition(
+                    getState,
+                    (s) => s.clickHistory.length > beforeLowerHaloCount,
+                    2000,
+                );
+                assertCondition(
+                    hitWaterLower.matched &&
+                        hitWaterLower.value.clickHistory.at(-1) ===
+                            'marker:standalone-water',
+                    `Expected +10px below center to hit center-anchored marker:standalone-water, got ${JSON.stringify(hitWaterLower.value)}`,
+                );
+                const beforeAboveMissCount =
+                    hitWaterLower.value.clickHistory.length;
+                await clickAt(cdp, liveTargets.waterAboveMiss);
+                const missWaterAbove = await waitForCondition(
+                    getState,
+                    (s) => s.clickHistory.length > beforeAboveMissCount,
+                    1500,
+                );
+                assertCondition(
+                    missWaterAbove.matched &&
+                        missWaterAbove.value.clickHistory.at(-1) === 'none',
+                    `Expected 26px above center to miss center-anchored marker:standalone-water, got ${JSON.stringify(missWaterAbove.value)}`,
+                );
 
-                // Hover + click GeoJSON emoji-pin & floating emoji
+                // Hover + click GeoJSON emoji-pin & floating emoji with EXACT feature IDs
+                const expectedCemeteryTarget = `geojson:${simState.setup?.anchorChecks.cemeteryFeatureKey}`;
+                const expectedFlareTarget = `geojson:${simState.setup?.anchorChecks.flareFeatureKey}`;
+                assertCondition(
+                    Boolean(simState.setup?.anchorChecks.cemeteryFeatureKey) &&
+                        Boolean(simState.setup?.anchorChecks.flareFeatureKey),
+                    `Expected non-null GeoJSON feature keys in anchorChecks, got ${JSON.stringify(simState.setup?.anchorChecks)}`,
+                );
                 await clickAt(cdp, liveTargets.geojsonCemeteryHit);
                 const hitGeoCemetery = await waitForCondition(
                     getState,
                     (s) =>
-                        s.clickHistory.some((h) => h.startsWith('geojson:')) &&
-                        s.hoverHistory.some((h) => h.startsWith('geojson:')),
+                        s.clickHistory.includes(expectedCemeteryTarget) &&
+                        s.hoverHistory.includes(expectedCemeteryTarget),
                     2000,
                 );
                 assertCondition(
                     hitGeoCemetery.matched,
-                    `Expected GeoJSON emoji-pin hit, got ${JSON.stringify(hitGeoCemetery.value)}`,
+                    `Expected exact GeoJSON emoji-pin hit (${expectedCemeteryTarget}), got ${JSON.stringify(hitGeoCemetery.value)}`,
                 );
 
                 await clickAt(cdp, liveTargets.geojsonFlareHit);
                 const hitGeoFlare = await waitForCondition(
                     getState,
                     (s) =>
-                        s.clickHistory.filter((h) => h.startsWith('geojson:'))
-                            .length >= 2,
+                        s.clickHistory.includes(expectedFlareTarget) &&
+                        s.hoverHistory.includes(expectedFlareTarget),
                     2000,
                 );
                 assertCondition(
                     hitGeoFlare.matched,
-                    `Expected GeoJSON floating emoji hit, got ${JSON.stringify(hitGeoFlare.value)}`,
+                    `Expected exact GeoJSON floating emoji hit (${expectedFlareTarget}), got ${JSON.stringify(hitGeoFlare.value)}`,
+                );
+
+                // Verify Popper v2 clearance bounds never overlap emoji pins or steal canvas clicks
+                const popupClearance =
+                    await cdp.evaluate<EmojiPopupClearanceReport>(
+                        'window.__mvEmojiSim.verifyPopupClearance()',
+                    );
+                assertCondition(
+                    !popupClearance.hotelOverlapsPin &&
+                        popupClearance.hotelClearancePx >= 4 &&
+                        popupClearance.hotelWellElementTag === 'CANVAS' &&
+                        !popupClearance.waterOverlapsPin &&
+                        popupClearance.waterClearancePx >= 4,
+                    `Popup clearance check failed: ${JSON.stringify(popupClearance)}`,
                 );
 
                 // Clear onto empty space
@@ -856,6 +933,7 @@ export async function runEmojiPinsSimulation({
                 return {
                     hoverTargets: afterWheel.hoverHistory,
                     clickTargets: afterWheel.clickHistory,
+                    popupClearance,
                     panDeltaLatLng: [movedLat, movedLng],
                     zoomBeforeWheel: afterPan.zoomAfterWheel,
                     zoomAfterWheel: afterWheel.zoomAfterWheel,
@@ -878,16 +956,28 @@ export async function runEmojiPinsSimulation({
                         rec.restoredEventObserved &&
                         rec.engineActiveAfterRestore &&
                         !rec.contextLostAfterRestore &&
+                        rec.styleImageMissingEvictedCount >= 4 &&
+                        rec.styleImageMissingAutoRecovered &&
                         rec.spritesIntactAfterRestore &&
+                        rec.renderedMarkersAfterRestore >= 2 &&
+                        rec.renderedGeoSymbolsAfterRestore >= 2 &&
                         rec.domMarkerCount === 0 &&
                         rec.glErrorCodeAfterRestore === 0,
-                    `Context recovery failed: ${JSON.stringify(rec)}`,
+                    `Context & styleimagemissing recovery failed: ${JSON.stringify(rec)}`,
                 );
                 return {
                     method: rec.method,
                     lostEventObserved: rec.lostEventObserved,
                     restoredEventObserved: rec.restoredEventObserved,
+                    styleImageMissingEvictedCount:
+                        rec.styleImageMissingEvictedCount,
+                    styleImageMissingAutoRecovered:
+                        rec.styleImageMissingAutoRecovered,
                     spritesIntactAfterRestore: rec.spritesIntactAfterRestore,
+                    renderedMarkersAfterRestore:
+                        rec.renderedMarkersAfterRestore,
+                    renderedGeoSymbolsAfterRestore:
+                        rec.renderedGeoSymbolsAfterRestore,
                     glErrorCodeAfterRestore: rec.glErrorCodeAfterRestore,
                 };
             },

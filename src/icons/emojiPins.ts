@@ -103,7 +103,7 @@ export const EMOJI_PIN_CATEGORIES: readonly EmojiPinCategory[] = [
             '🇿🇦',
         ],
     },
-] as const;
+];
 
 /** Quick 1-tap fieldwork emoji bar displayed inside the mobile/desktop `PinDropSheet`. */
 export const QUICK_FIELD_EMOJIS: readonly string[] = [
@@ -117,7 +117,7 @@ export const QUICK_FIELD_EMOJIS: readonly string[] = [
     '🔥',
     '🎙️',
     '🌳',
-] as const;
+];
 
 /** Maximum UTF-16 code units permitted for any normalized emoji pin glyph. */
 const MAX_EMOJI_CODE_UNITS = 32;
@@ -140,10 +140,13 @@ const FORBIDDEN_MARKUP_RE = /[<>"'`\\&;{}()/=[\]]/;
 
 const KEYCAP_SEQUENCE_RE = /^[#*0-9]\uFE0F?\u20E3$/u;
 const REGIONAL_INDICATOR_PAIR_RE = /^\p{Regional_Indicator}{2}$/u;
+const TAG_SEQUENCE_RE = /^\u{1F3F4}[\u{E0020}-\u{E007E}]+\u{E007F}$/u;
 const EXTENDED_PICTOGRAPHIC_RE = /\p{Extended_Pictographic}/u;
 const EMOJI_PRESENTATION_RE = /\p{Emoji_Presentation}/u;
+const EMOJI_PROPERTY_RE = /\p{Emoji}/u;
+const UNASSIGNED_CODEPOINT_RE = /\p{Cn}/u;
 const PICTOGRAPHIC_ATOM_RE =
-    /^\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier}|[\u{E0020}-\u{E007E}]+\u{E007F})*$/u;
+    /^\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?$/u;
 
 /** Structural subset of ES2022 `Intl.Segmenter` safe across older iOS/Node typings. */
 interface GraphemeSegmenterLike {
@@ -181,6 +184,14 @@ function getGraphemeSegmenter(): GraphemeSegmenterLike | null {
     }
     cachedSegmenter = null;
     return null;
+}
+
+/**
+ * Reset the cached `Intl.Segmenter` probe so unit tests can deterministically exercise
+ * {@link segmentGraphemesFallback} when `Intl.Segmenter` is absent or stubbed out.
+ */
+export function resetGraphemeSegmenterCacheForTest(): void {
+    cachedSegmenter = undefined;
 }
 
 /**
@@ -255,7 +266,7 @@ function isEmojiTagCp(cp: number): boolean {
  * @param text Non-empty input string.
  * @returns Array of extended grapheme cluster strings.
  */
-function segmentGraphemesFallback(text: string): string[] {
+export function segmentGraphemesFallback(text: string): string[] {
     const codePoints = Array.from(text);
     const clusters: string[] = [];
     let idx = 0;
@@ -362,6 +373,9 @@ function isValidEmojiGrapheme(grapheme: string): boolean {
     if (!grapheme || grapheme.includes(VS15)) {
         return false;
     }
+    if (UNASSIGNED_CODEPOINT_RE.test(grapheme)) {
+        return false;
+    }
     if (
         grapheme.startsWith(ZWJ) ||
         grapheme.endsWith(ZWJ) ||
@@ -381,17 +395,25 @@ function isValidEmojiGrapheme(grapheme: string): boolean {
     for (let i = 0; i < parts.length; i++) {
         const part = parts[i];
         if (!part) return false;
-        if (KEYCAP_SEQUENCE_RE.test(part)) {
+        if (parts.length === 1 && KEYCAP_SEQUENCE_RE.test(part)) {
+            continue;
+        }
+        // Unicode tag sequences (U+E0020..U+E007E + U+E007F) are valid ONLY immediately after 🏴 (U+1F3F4).
+        if (parts.length === 1 && TAG_SEQUENCE_RE.test(part)) {
             continue;
         }
         if (!PICTOGRAPHIC_ATOM_RE.test(part)) {
             return false;
         }
-        // Reject text-default BMP symbols below U+2600 (e.g. '©', '®', '™', '↔')
-        // unless accompanied by VS16 or natively Emoji_Presentation (e.g. '⌚', '⏩').
         const baseCp = part.codePointAt(0) ?? 0;
+        const baseGlyph = String.fromCodePoint(baseCp);
+        if (!EMOJI_PROPERTY_RE.test(baseGlyph)) {
+            return false;
+        }
+        // Require Emoji_Presentation or explicit VS16 for BMP pictographs so text-default
+        // monochrome dingbats (e.g. '✔', '♥', '✖', '⚠', '〰', '〽', '©', '®', '™') are not promoted.
         if (
-            baseCp < 0x2600 &&
+            baseCp <= 0xffff &&
             !EMOJI_PRESENTATION_RE.test(part) &&
             !part.includes(VS16)
         ) {
@@ -406,11 +428,13 @@ function isValidEmojiGrapheme(grapheme: string): boolean {
  * Normalize and strictly validate an untrusted emoji glyph input.
  *
  * Processing pipeline:
- * 1. Rejects non-strings, strings exceeding `256` raw characters, lone UTF-16 surrogates,
- *    and any ASCII/C1 control characters (`0x00..0x1F`, `0x7F..0x9F`).
- * 2. Trims leading/trailing whitespace and strips bidirectional overrides / non-ZWJ
- *    zero-width formatters (`U+200B`, `U+200C`, `U+202A..U+202E`, `U+2066..U+2069`, `U+FEFF`).
- * 3. Rejects internal whitespace, ASCII letters, and HTML/script/CSS markup tokens.
+ * 1. Rejects non-strings, strings exceeding `256` raw characters, and lone UTF-16 surrogates.
+ * 2. Trims surrounding ASCII whitespace (`' '`, `\t`, `\r`, `\n`), then rejects remaining
+ *    interior ASCII/C1 control characters (`0x00..0x1F`, `0x7F..0x9F`).
+ * 3. Strips bidirectional overrides / non-ZWJ zero-width formatters (`U+200B`, `U+200C`,
+ *    `U+202A..U+202E`, `U+2066..U+2069`, `U+FEFF`), collapses repeated `U+FE0F` variation
+ *    selectors to a single canonical `U+FE0F`, and rejects internal whitespace, ASCII letters,
+ *    HTML/script/CSS markup tokens, and unassigned Unicode code points (`\p{Cn}`).
  * 4. Caps length at `<= 32` UTF-16 code units and `1..2` validated grapheme clusters.
  *
  * @param raw Candidate emoji value from frontmatter, GeoJSON properties, inline `emoji:` tokens, or UI inputs.
@@ -421,18 +445,33 @@ export function normalizeEmojiGlyph(raw: unknown): string | undefined {
     if (raw.length === 0 || raw.length > MAX_RAW_EMOJI_INPUT_LEN) {
         return undefined;
     }
-    if (hasControlCharacters(raw) || hasLoneSurrogate(raw)) {
+    if (hasLoneSurrogate(raw)) {
         return undefined;
     }
 
-    const cleaned = raw.replace(STRIPPABLE_INVISIBLE_RE, '').trim();
-    if (!cleaned || cleaned.length > MAX_EMOJI_CODE_UNITS) {
+    const trimmedOuter = raw.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+    if (!trimmedOuter || hasControlCharacters(trimmedOuter)) {
+        return undefined;
+    }
+
+    const cleaned = trimmedOuter
+        .replace(STRIPPABLE_INVISIBLE_RE, '')
+        .trim()
+        .replace(/\uFE0F+/g, VS16);
+    if (
+        !cleaned ||
+        cleaned.length > MAX_EMOJI_CODE_UNITS ||
+        hasControlCharacters(cleaned)
+    ) {
         return undefined;
     }
     if (/\s/.test(cleaned) || FORBIDDEN_MARKUP_RE.test(cleaned)) {
         return undefined;
     }
     if (/[A-Za-z]/.test(cleaned)) {
+        return undefined;
+    }
+    if (UNASSIGNED_CODEPOINT_RE.test(cleaned)) {
         return undefined;
     }
 
@@ -481,18 +520,33 @@ export function extractLeadingEmoji(label: string): string | undefined {
     if (typeof label !== 'string' || label.length === 0) {
         return undefined;
     }
-    if (hasLoneSurrogate(label)) {
-        return undefined;
-    }
     const trimmed = label.trimStart();
     if (!trimmed) return undefined;
 
-    // Strip invisible bidi/non-ZWJ formatters from a bounded prefix before reading the first grapheme
-    const headWindow = trimmed
-        .slice(0, MAX_EMOJI_CODE_UNITS * 2)
+    // Strip leading invisible bidi/non-ZWJ formatters before slicing so large invisible prefixes
+    // or a surrogate pair sitting on the slice boundary never truncate or split a leading emoji.
+    const withoutLeadingInvisibles = trimmed.replace(
+        /^[\s\u061C\u200B\u200C\u200E\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF\u00AD]+/,
+        '',
+    );
+    if (!withoutLeadingInvisibles) return undefined;
+
+    let sliceEnd = Math.min(
+        withoutLeadingInvisibles.length,
+        MAX_EMOJI_CODE_UNITS * 2,
+    );
+    if (sliceEnd > 0 && sliceEnd < withoutLeadingInvisibles.length) {
+        const boundaryUnit = withoutLeadingInvisibles.charCodeAt(sliceEnd - 1);
+        if (boundaryUnit >= 0xd800 && boundaryUnit <= 0xdbff) {
+            sliceEnd++;
+        }
+    }
+
+    const headWindow = withoutLeadingInvisibles
+        .slice(0, sliceEnd)
         .replace(STRIPPABLE_INVISIBLE_RE, '')
         .trimStart();
-    if (!headWindow || hasControlCharacters(headWindow.slice(0, 4))) {
+    if (!headWindow) {
         return undefined;
     }
 

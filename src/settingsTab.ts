@@ -1394,7 +1394,7 @@ export class SettingsTab extends PluginSettingTab {
         new Setting(containerEl)
             .setName('Auto-detect emoji from inline pin labels')
             .setDesc(
-                'Automatically render a leading emoji in inline pin labels (such as - [🏨 Old Holiday Inn](geo:...)) as a WebGL emoji pin when no explicit emoji token or display rule overrides it.',
+                'Automatically render a leading emoji in inline pin labels (such as - [🏨 Old Holiday Inn](geo:...)) as a WebGL emoji pin unless an explicit emoji: token or a matched display rule with an icon overrides it.',
             )
             .addToggle((component) => {
                 component

@@ -49,6 +49,7 @@
         seedState.mode === 'pin' ? (seedState.emoji ?? '') : '',
     );
     let customEmojiInput = $state<string>('');
+    let isComposingCustomEmoji = $state(false);
 
     export function updateState(
         next: PinDropSheetState,
@@ -62,6 +63,7 @@
             draftTags = [...next.tags];
             draftEmoji = next.emoji ?? '';
             customEmojiInput = '';
+            isComposingCustomEmoji = false;
         }
     }
 
@@ -85,6 +87,13 @@
 
     function commitDraft() {
         if (sheetState.mode !== 'pin') return;
+        if (!isComposingCustomEmoji && customEmojiInput.trim().length > 0) {
+            const normalizedCustom = normalizeEmojiGlyph(customEmojiInput);
+            if (normalizedCustom) {
+                draftEmoji = normalizedCustom;
+                customEmojiInput = '';
+            }
+        }
         const normalizedEmoji = normalizeEmojiGlyph(draftEmoji);
         onUpdatePin({
             label: draftLabel,
@@ -97,11 +106,19 @@
     function selectEmoji(emoji: string) {
         draftEmoji = emoji;
         customEmojiInput = '';
+        isComposingCustomEmoji = false;
         commitDraft();
     }
 
-    function handleCustomEmojiChange() {
-        const normalized = normalizeEmojiGlyph(customEmojiInput);
+    function handleCustomEmojiChange(ev?: Event) {
+        if (isComposingCustomEmoji) return;
+        const targetVal =
+            ev &&
+            ev.currentTarget &&
+            'value' in (ev.currentTarget as HTMLInputElement)
+                ? (ev.currentTarget as HTMLInputElement).value
+                : customEmojiInput;
+        const normalized = normalizeEmojiGlyph(targetVal);
         if (normalized) {
             draftEmoji = normalized;
             customEmojiInput = '';
@@ -198,6 +215,10 @@
                 class="mv-pin-label-input"
                 placeholder="Pin label"
                 aria-label="Pin label"
+                disabled={Boolean(sheetState.isFrontmatter)}
+                title={sheetState.isFrontmatter
+                    ? 'Frontmatter pin (note filename)'
+                    : undefined}
                 bind:value={draftLabel}
                 onblur={commitDraft}
                 onkeydown={handleInputKeydown}
@@ -253,19 +274,25 @@
             </div>
         {/if}
 
-        <div class="mv-pin-sheet-row">
-            <input
-                type="text"
-                class="mv-pin-note-input"
-                placeholder="Add a note (or dictate)..."
-                aria-label="Pin note"
-                bind:value={draftNote}
-                onblur={commitDraft}
-                onkeydown={handleInputKeydown}
-            />
-        </div>
+        {#if !sheetState.isFrontmatter}
+            <div class="mv-pin-sheet-row">
+                <input
+                    type="text"
+                    class="mv-pin-note-input"
+                    placeholder="Add a note (or dictate)..."
+                    aria-label="Pin note"
+                    bind:value={draftNote}
+                    onblur={commitDraft}
+                    onkeydown={handleInputKeydown}
+                />
+            </div>
+        {/if}
 
-        <div class="mv-pin-emoji-row" aria-label="Quick field emoji">
+        <div
+            class="mv-pin-emoji-row"
+            role="group"
+            aria-label="Quick field emoji"
+        >
             <button
                 type="button"
                 class="mv-pin-emoji-chip mv-pin-emoji-none"
@@ -307,10 +334,20 @@
                 aria-label="Custom emoji"
                 title="Paste or enter any custom emoji"
                 bind:value={customEmojiInput}
-                oninput={handleCustomEmojiChange}
+                oncompositionstart={() => {
+                    isComposingCustomEmoji = true;
+                }}
+                oncompositionend={() => {
+                    isComposingCustomEmoji = false;
+                }}
+                onchange={handleCustomEmojiChange}
                 onblur={handleCustomEmojiChange}
                 onkeydown={(ev) => {
-                    if (ev.key === 'Enter') {
+                    if (
+                        ev.key === 'Enter' &&
+                        !ev.isComposing &&
+                        !isComposingCustomEmoji
+                    ) {
                         ev.preventDefault();
                         ev.stopPropagation();
                         handleCustomEmojiChange();
@@ -319,7 +356,7 @@
             />
         </div>
 
-        {#if sheetState.suggestedTags.length > 0}
+        {#if !sheetState.isFrontmatter && sheetState.suggestedTags.length > 0}
             <div class="mv-pin-tags-row">
                 {#each sheetState.suggestedTags as tag}
                     {@const active = hasTag(tag)}

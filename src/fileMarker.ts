@@ -19,6 +19,7 @@ import {
 
 import { addTagsToLayer, BaseGeoLayer, verifyLocation } from 'src/baseGeoLayer';
 import * as consts from 'src/consts';
+import type { DisplayRulesCache } from 'src/displayRulesCache';
 import { GeoLatLng, GeoLatLngBounds, type LatLngInput } from 'src/geo/latLng';
 import { extractLeadingEmoji, normalizeEmojiGlyph } from 'src/icons/emojiPins';
 import {
@@ -54,6 +55,113 @@ export interface LinkEdge {
     readonly marker2: FileMarker;
 }
 
+/** Origin from which a {@link FileMarker}'s `emoji` was parsed. */
+export type EmojiOrigin = 'frontmatter' | 'token' | 'label';
+
+/**
+ * Resolve effective {@link IconOptions}, sanitized corner badges, and opacity for any
+ * {@link BaseGeoLayer} (preserving `FileMarker` emoji precedence, frontmatter overrides,
+ * and ringless floating `'emoji'` semantics). Shared by {@link FileMarker.runDisplayRules}
+ * and `DisplayRules.svelte`'s Rule Tester.
+ * @param layer Target geographic layer.
+ * @param displayRulesCache Active display rules cache.
+ * @param settings Plugin settings (used for `defaultEmojiPinStyle`).
+ * @param cachedDefaultIconOptions Optional pre-fetched default icon options when using legacy mock caches without `runOnWithMeta`.
+ * @returns Tuple `[mergedIconOptions, badgeOptions, opacity]`.
+ */
+export function resolveMarkerRuleStyling(
+    layer: BaseGeoLayer,
+    displayRulesCache: DisplayRulesCache,
+    settings?: Pick<PluginSettings, 'defaultEmojiPinStyle'>,
+    cachedDefaultIconOptions?: IconOptions,
+): [IconOptions, IconBadgeOptions[], number] {
+    const cache = displayRulesCache as DisplayRulesCache & {
+        runOnWithMeta?: DisplayRulesCache['runOnWithMeta'];
+        getDefaults?: DisplayRulesCache['getDefaults'];
+    };
+    let rawIconOptions: IconOptions;
+    let rawBadgeOptions: IconBadgeOptions[];
+    let hasMatchedIconRule: boolean;
+    let hasMatchedColorRule: boolean;
+
+    if (typeof cache.runOnWithMeta === 'function') {
+        const [iconOpts, _pathOpts, badgeOpts, meta] =
+            cache.runOnWithMeta(layer);
+        rawIconOptions = iconOpts;
+        rawBadgeOptions = badgeOpts;
+        hasMatchedIconRule = meta.hasMatchedIconRule;
+        hasMatchedColorRule = meta.hasMatchedColorRule;
+    } else {
+        const [iconOpts, _pathOpts, badgeOpts] = cache.runOn(layer);
+        rawIconOptions = iconOpts;
+        rawBadgeOptions = badgeOpts;
+        const defaultOptions =
+            cachedDefaultIconOptions ??
+            (typeof cache.getDefaults === 'function'
+                ? cache.getDefaults()[0]
+                : undefined);
+        hasMatchedIconRule = Boolean(
+            rawIconOptions?.icon &&
+            (!defaultOptions?.icon ||
+                rawIconOptions.icon !== defaultOptions.icon),
+        );
+        hasMatchedColorRule = Boolean(
+            rawIconOptions?.markerColor &&
+            (!defaultOptions?.markerColor ||
+                rawIconOptions.markerColor !== defaultOptions.markerColor),
+        );
+    }
+
+    const mergedOptions: IconOptions = { ...(rawIconOptions ?? {}) };
+    const fmMarker = layer instanceof FileMarker ? layer : null;
+    if (fmMarker?.frontmatterMarkerColor) {
+        mergedOptions.markerColor = fmMarker.frontmatterMarkerColor;
+    }
+
+    const shouldApplyEmoji =
+        Boolean(fmMarker?.emoji) &&
+        (fmMarker?.emojiSource !== 'label' || !hasMatchedIconRule);
+    if (shouldApplyEmoji && fmMarker?.emoji) {
+        mergedOptions.icon = fmMarker.emoji;
+        delete mergedOptions.prefix;
+        const currentShape =
+            typeof mergedOptions.shape === 'string'
+                ? mergedOptions.shape.trim().toLowerCase()
+                : '';
+        if (fmMarker.emojiShape) {
+            mergedOptions.shape = fmMarker.emojiShape;
+        } else if (currentShape !== 'emoji' && currentShape !== 'emoji-pin') {
+            mergedOptions.shape =
+                settings?.defaultEmojiPinStyle === 'emoji'
+                    ? 'emoji'
+                    : 'emoji-pin';
+        }
+    } else if (fmMarker?.emojiShape) {
+        mergedOptions.shape = fmMarker.emojiShape;
+    }
+
+    // Preserve clean white halo for floating `'emoji'` markers unless a custom color or frontmatter color is active
+    const effectiveShape =
+        typeof mergedOptions.shape === 'string'
+            ? mergedOptions.shape.trim().toLowerCase()
+            : '';
+    if (
+        effectiveShape === 'emoji' &&
+        !fmMarker?.frontmatterMarkerColor &&
+        !hasMatchedColorRule
+    ) {
+        delete mergedOptions.markerColor;
+    }
+
+    const opacity =
+        typeof mergedOptions?.opacity === 'number' &&
+        Number.isFinite(mergedOptions.opacity)
+            ? Math.min(1, Math.max(0, mergedOptions.opacity))
+            : 1.0;
+
+    return [mergedOptions, sanitizeBadgeOptions(rawBadgeOptions), opacity];
+}
+
 /**
  * Geographic point marker backed by an Obsidian Markdown note—either a note-level
  * frontmatter geolocation (`isFrontmatterMarker === true`) or an inline geolocation link
@@ -66,8 +174,10 @@ export class FileMarker extends BaseGeoLayer {
     public icon?: IconOptions;
     /** Pure resolved corner badge options produced by {@link runDisplayRules}. */
     public badgeOptions?: IconBadgeOptions[];
-    /** Normalized explicit emoji glyph parsed from YAML frontmatter or inline `geo:` syntax. */
+    /** Normalized emoji glyph parsed from YAML frontmatter, inline `emoji:` syntax, or a leading pin label. */
     public emoji?: string;
+    /** Origin of {@link emoji} controlling precedence over display rules and PinDrop persistence. */
+    public emojiSource?: EmojiOrigin;
     /** Explicit Google-Maps-style emoji shape override from frontmatter (`'emoji-pin'` or `'emoji'`). */
     public emojiShape?: 'emoji-pin' | 'emoji';
     /** Sanitized frontmatter `marker-color` override composed ahead of display rules. */
@@ -181,6 +291,7 @@ export class FileMarker extends BaseGeoLayer {
             this.extraName === other.extraName &&
             this.inlineNote === other.inlineNote &&
             this.emoji === other.emoji &&
+            this.emojiSource === other.emojiSource &&
             this.emojiShape === other.emojiShape &&
             this.frontmatterMarkerColor === other.frontmatterMarkerColor &&
             this.inlineTags.join('\0') === other.inlineTags.join('\0') &&
@@ -227,63 +338,22 @@ export class FileMarker extends BaseGeoLayer {
      * Evaluate plugin display rules to compute and store this marker's resolved {@link icon},
      * {@link badgeOptions}, and {@link opacity}.
      * @param plugin Active `MapViewPlugin` providing `displayRulesCache` and optional `iconFactory`.
+     * @param cachedDefaultIconOptions Optional pre-fetched default rule icon options to avoid repeated `getDefaults()` allocations in batch builds.
      */
-    runDisplayRules(plugin: MapViewPlugin) {
-        const [rawIconOptions, _pathOptions, rawBadgeOptions] =
-            plugin.displayRulesCache.runOn(this);
+    runDisplayRules(
+        plugin: MapViewPlugin,
+        cachedDefaultIconOptions?: IconOptions,
+    ) {
         const iconLookup = plugin.iconFactory?.getIconLookup();
-        const defaultOptions =
-            typeof plugin.displayRulesCache.getDefaults === 'function'
-                ? plugin.displayRulesCache.getDefaults()[0]
-                : undefined;
-        const hadCustomRuleColor = Boolean(
-            rawIconOptions?.markerColor &&
-            (!defaultOptions?.markerColor ||
-                rawIconOptions.markerColor !== defaultOptions.markerColor),
+        const [mergedOptions, badges, opacity] = resolveMarkerRuleStyling(
+            this,
+            plugin.displayRulesCache,
+            plugin.settings,
+            cachedDefaultIconOptions,
         );
-
-        const mergedOptions: IconOptions = { ...(rawIconOptions ?? {}) };
-        if (this.frontmatterMarkerColor) {
-            mergedOptions.markerColor = this.frontmatterMarkerColor;
-        }
-        if (this.emoji) {
-            mergedOptions.icon = this.emoji;
-            delete mergedOptions.prefix;
-            const currentShape =
-                typeof mergedOptions.shape === 'string'
-                    ? mergedOptions.shape.trim().toLowerCase()
-                    : '';
-            if (this.emojiShape) {
-                mergedOptions.shape = this.emojiShape;
-            } else if (
-                currentShape !== 'emoji' &&
-                currentShape !== 'emoji-pin'
-            ) {
-                mergedOptions.shape =
-                    plugin.settings?.defaultEmojiPinStyle === 'emoji'
-                        ? 'emoji'
-                        : 'emoji-pin';
-            }
-        } else if (this.emojiShape) {
-            mergedOptions.shape = this.emojiShape;
-        }
-
-        // Preserve clean white halo for floating `'emoji'` markers unless a custom color or frontmatter color is active
-        if (
-            mergedOptions.shape === 'emoji' &&
-            !this.frontmatterMarkerColor &&
-            !hadCustomRuleColor
-        ) {
-            delete mergedOptions.markerColor;
-        }
-
         this.icon = sanitizeIconOptions(mergedOptions, iconLookup);
-        this.badgeOptions = sanitizeBadgeOptions(rawBadgeOptions);
-        this.opacity =
-            typeof mergedOptions?.opacity === 'number' &&
-            Number.isFinite(mergedOptions.opacity)
-                ? Math.min(1, Math.max(0, mergedOptions.opacity))
-                : 1.0;
+        this.badgeOptions = badges;
+        this.opacity = opacity;
     }
 }
 
@@ -448,10 +518,12 @@ export async function getMarkersFromFileContent(
             }
             if (tailEmoji) {
                 marker.emoji = tailEmoji;
+                marker.emojiSource = 'token';
             } else if (autoEmojiFromLabel && marker.extraName) {
                 const leading = extractLeadingEmoji(marker.extraName);
                 if (leading) {
                     marker.emoji = leading;
+                    marker.emojiSource = 'label';
                 }
             }
             for (const lineTag of lineTags) {
@@ -794,10 +866,12 @@ function applyFrontMatterEmojiProps(
     frontMatter: Record<string, unknown> | undefined,
 ): void {
     if (!frontMatter) return;
-    const rawEmoji = frontMatter.emoji ?? frontMatter['marker-emoji'];
-    const normEmoji = normalizeEmojiGlyph(rawEmoji);
+    const normEmoji =
+        normalizeEmojiGlyph(frontMatter['marker-emoji']) ??
+        normalizeEmojiGlyph(frontMatter.emoji);
     if (normEmoji) {
         marker.emoji = normEmoji;
+        marker.emojiSource = 'frontmatter';
     }
 
     const rawShape = frontMatter['marker-shape'] ?? frontMatter.markerShape;
@@ -863,8 +937,12 @@ export async function buildAndAppendFileMarkers(
         }
     }
 
+    const cachedDefaultIconOptions =
+        typeof plugin.displayRulesCache?.getDefaults === 'function'
+            ? plugin.displayRulesCache.getDefaults()[0]
+            : undefined;
     for (const layer of layers) {
-        layer.runDisplayRules(plugin);
+        layer.runDisplayRules(plugin, cachedDefaultIconOptions);
     }
 
     return layers;
