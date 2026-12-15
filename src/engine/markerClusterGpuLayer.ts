@@ -425,14 +425,16 @@ function clampFinite(
 
 /**
  * Resolve the MapLibre `icon-anchor` for a composite marker pin shape.
- * `'simple-circle'` anchors at `'center'`; all teardrop/pointed shapes anchor at `'bottom'`.
+ * Center-anchored badges (`'simple-circle'`, `'emoji'`) anchor at `'center'`;
+ * all teardrop/pointed silhouettes (including `'emoji-pin'`) anchor at `'bottom'`.
  *
  * @param shape Raw shape name from {@link PinSpriteSpec.shape}.
- * @returns `'center'` for `'simple-circle'`, otherwise `'bottom'`.
+ * @returns `'center'` for `'simple-circle'` or `'emoji'`, otherwise `'bottom'`.
  */
 function resolvePinAnchor(shape?: string): 'bottom' | 'center' {
-    return typeof shape === 'string' &&
-        shape.trim().toLowerCase() === 'simple-circle'
+    const normalized =
+        typeof shape === 'string' ? shape.trim().toLowerCase() : '';
+    return normalized === 'simple-circle' || normalized === 'emoji'
         ? 'center'
         : 'bottom';
 }

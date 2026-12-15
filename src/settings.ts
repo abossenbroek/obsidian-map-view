@@ -144,6 +144,10 @@ export type PluginSettings = {
     showGpsAccuracyCircle?: boolean;
     /** User-configured quick-tag suggestions prioritized inside the pin-drop bottom sheet. */
     pinDropQuickTags?: string[];
+    /** Automatically detect a leading emoji in inline `[🏨 Name](geo:...)` pin labels (default `true`). */
+    autoEmojiFromPinLabel?: boolean;
+    /** Default Google-Maps-style WebGL rendering shape for emoji pins (`'emoji-pin'` or `'emoji'`, default `'emoji-pin'`). */
+    defaultEmojiPinStyle?: 'emoji-pin' | 'emoji';
     /** Optional frontmatter keys surfaced as compact metadata chips in marker hover popups. */
     popupFrontmatterKeys?: string[];
 };
@@ -625,6 +629,8 @@ export const DEFAULT_SETTINGS: PluginSettings = {
     quickPinAsBullet: true,
     showGpsAccuracyCircle: true,
     pinDropQuickTags: [],
+    autoEmojiFromPinLabel: true,
+    defaultEmojiPinStyle: 'emoji-pin',
     popupFrontmatterKeys: [],
 };
 

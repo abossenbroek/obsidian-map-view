@@ -1,0 +1,1196 @@
+/**
+ * @module emojiPinsFuzz.test
+ *
+ * Deterministic Mulberry32 adversarial fuzzer and multi-channel integration test suite
+ * for Google-Maps-style Pure-WebGL Emoji Pins (`v7.1.0`).
+ *
+ * Covers:
+ * 1. Unicode grapheme classification & sanitization (`emojiPins.ts`, `faToLucide.ts`, `markerIcons.ts`):
+ *    ZWJ families, Regional Indicator flags, VS16 pictographs, skin tones, keycaps, subdivision
+ *    flags, lone UTF-16 surrogates, bidi overrides, zero-width controls, null bytes, 10 KB emoji
+ *    bombs, XSS injection strings, prototype-pollution keys, and no-`Intl.Segmenter` fallback.
+ * 2. 600+ seeded `SpriteAtlas` fuzzing calls: `MAX_SPRITES` LRU bounds, zero `NaN` dimensions,
+ *    deterministic IDs (bare `'emoji'` halo vs explicit `markerColor` ring), and Canvas2D draw
+ *    verification (`'emoji-pin'` white well, `'emoji'` halo, un-shrunk `⛏️`/`🇿🇦`/`👨‍👩‍👧‍👦`/`1️⃣`).
+ * 3. GPU anchor alignment in `MarkerClusterGpuLayer` (`'bottom'` vs `'center'`) and `GeoJsonGpuLayer`.
+ * 4. All 5 emoji input channels (Frontmatter, Inline `geo:`, GeoJSON + Legend swatches, Display Rules,
+ *    and `PinDropController` + Markdown persistence).
+ */
+
+import { App, TFile } from 'obsidian';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const obsidianTestState = vi.hoisted(() => ({
+    allTags: [] as string[],
+}));
+
+vi.mock('obsidian', async (importOriginal) => {
+    const actual = await importOriginal<Record<string, unknown>>();
+    return {
+        ...actual,
+        setIcon: vi.fn(),
+        getIcon: vi.fn(() => null),
+        getAllTags: vi.fn(() => obsidianTestState.allTags),
+    };
+});
+
+vi.mock('src/offlineTiles.svelte', () => ({
+    OfflineTilesManager: class {},
+    clearOfflineTileCache: vi.fn(),
+    openManagerDialog: vi.fn(),
+}));
+
+vi.mock('src/noteSelectDialog', () => ({
+    NoteSelectDialog: class {},
+}));
+
+import {
+    resolveFeatureStyle,
+    resolveGeoJsonPointRenderSpec,
+} from 'src/cartography/geojsonStyleResolver';
+import { buildCartographicLegendEntries } from 'src/cartography/layerSummary';
+import { buildLegendEmojiPointSvg } from 'src/cartography/legendSwatches';
+import EditDisplayRuleDialog from 'src/components/EditDisplayRuleDialog.svelte';
+import { DisplayRulesCache } from 'src/displayRulesCache';
+import { GeoJsonGpuLayer } from 'src/engine/geojsonGpuLayer';
+import { MarkerClusterGpuLayer } from 'src/engine/markerClusterGpuLayer';
+import {
+    buildAndAppendFileMarkers,
+    FileMarker,
+    getMarkersFromFileContent,
+} from 'src/fileMarker';
+import { geoLatLng } from 'src/geo/latLng';
+import { GeoJsonLayer } from 'src/geojsonLayer';
+import {
+    countGraphemes,
+    EMOJI_PIN_CATEGORIES,
+    extractLeadingEmoji,
+    isEmojiGlyph,
+    normalizeEmojiGlyph,
+    QUICK_FIELD_EMOJIS,
+    segmentGraphemes,
+} from 'src/icons/emojiPins';
+import { resolveIconGlyph } from 'src/icons/faToLucide';
+import {
+    buildPinSpriteId,
+    buildShapeSpriteId,
+    EMOJI_FONT_STACK,
+    MAX_SPRITES,
+    type PinShape,
+    SpriteAtlas,
+} from 'src/icons/spriteAtlas';
+import type MapViewPlugin from 'src/main';
+import type { MapContainer } from 'src/mapContainer';
+import { getIconFromOptions, sanitizeIconOptions } from 'src/markerIcons';
+import { PinDropController } from 'src/pinDropController';
+import {
+    formatPinLine,
+    parseInlinePinTail,
+    replacePinInContent,
+} from 'src/pinListUtils';
+import { DEFAULT_SETTINGS, type PluginSettings } from 'src/settings';
+import { WebGLContextPool } from 'src/vector/webglPool';
+import { flushSync, mount, unmount } from 'svelte';
+import { createMockMapLibreFactory, makeApp, makeFile } from './testHelpers';
+
+const FUZZ_SEED = 0x5eed2026;
+
+/**
+ * Deterministic 32-bit Mulberry32 PRNG for reproducible fuzz test execution.
+ * @param seed Initial unsigned 32-bit seed.
+ * @returns Stateful closure yielding numbers in `[0, 1)`.
+ */
+function createMulberry32(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+}
+
+/**
+ * Create a lightweight Canvas2D mock recording fonts, fill styles, strokes, arcs, and `fillText`
+ * calls while filling distinct non-zero RGBA pixels so rasterized sprites can be inspected.
+ */
+function createEmojiRecordingCanvas2d() {
+    const fonts: string[] = [];
+    const fillStyles: string[] = [];
+    const strokeStyles: string[] = [];
+    const fillTexts: Array<{ text: string; font: string; fillStyle: string }> =
+        [];
+    let arcCalls = 0;
+
+    const ctx = {
+        globalAlpha: 1,
+        lineWidth: 1,
+        lineCap: 'butt' as CanvasLineCap,
+        lineJoin: 'miter' as CanvasLineJoin,
+        textAlign: 'start' as CanvasTextAlign,
+        textBaseline: 'alphabetic' as CanvasTextBaseline,
+        _font: '',
+        _fillStyle: '',
+        _strokeStyle: '',
+        get font() {
+            return this._font;
+        },
+        set font(v: string) {
+            this._font = v;
+            fonts.push(String(v));
+        },
+        get fillStyle() {
+            return this._fillStyle;
+        },
+        set fillStyle(v: string) {
+            this._fillStyle = v;
+            fillStyles.push(String(v));
+        },
+        get strokeStyle() {
+            return this._strokeStyle;
+        },
+        set strokeStyle(v: string) {
+            this._strokeStyle = v;
+            strokeStyles.push(String(v));
+        },
+        save: vi.fn(),
+        restore: vi.fn(),
+        translate: vi.fn(),
+        scale: vi.fn(),
+        rotate: vi.fn(),
+        beginPath: vi.fn(),
+        closePath: vi.fn(),
+        moveTo: vi.fn(),
+        lineTo: vi.fn(),
+        bezierCurveTo: vi.fn(),
+        quadraticCurveTo: vi.fn(),
+        arc: vi.fn(() => {
+            arcCalls++;
+        }),
+        ellipse: vi.fn(),
+        rect: vi.fn(),
+        fill: vi.fn(),
+        stroke: vi.fn(),
+        fillText: vi.fn((text: string) => {
+            fillTexts.push({
+                text: String(text),
+                font: ctx._font,
+                fillStyle: ctx._fillStyle,
+            });
+        }),
+        measureText: vi.fn((text: string) => ({
+            width: String(text).length * 7,
+        })),
+        getImageData: vi.fn((_x: number, _y: number, w: number, h: number) => {
+            // Paint deterministic pixels encoding arcCount and fillStyle diversity for differentiation assertions
+            const data = new Uint8ClampedArray(w * h * 4);
+            const hasWhiteWell = fillStyles.includes('#ffffff') ? 1 : 0;
+            const hasHalo = fillStyles.some((s) =>
+                s.includes('255, 255, 255, 0.92'),
+            )
+                ? 1
+                : 0;
+            const cx = w / 2;
+            const cy = h / 2;
+            for (let py = 0; py < h; py++) {
+                for (let px = 0; px < w; px++) {
+                    const dist = Math.hypot(px - cx, py - cy);
+                    if (dist < Math.min(w, h) * 0.4) {
+                        const idx = (py * w + px) * 4;
+                        data[idx] = hasWhiteWell ? 214 : 40;
+                        data[idx + 1] = hasHalo ? 245 : 62;
+                        data[idx + 2] = fillTexts.length > 0 ? 180 : 42;
+                        data[idx + 3] = 255;
+                    }
+                }
+            }
+            return { width: w, height: h, data };
+        }),
+    };
+
+    return {
+        ctx,
+        fonts,
+        fillStyles,
+        strokeStyles,
+        fillTexts,
+        getArcCalls: () => arcCalls,
+    };
+}
+
+function withRecordingCanvas<T>(
+    fn: (
+        getLastCtx: () => ReturnType<typeof createEmojiRecordingCanvas2d>,
+    ) => T,
+): T {
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
+    let latest = createEmojiRecordingCanvas2d();
+
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => {
+        latest = createEmojiRecordingCanvas2d();
+        return latest.ctx as unknown as CanvasRenderingContext2D;
+    }) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.toDataURL = vi.fn(
+        () => 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB',
+    );
+
+    try {
+        return fn(() => latest);
+    } finally {
+        HTMLCanvasElement.prototype.getContext = origGetContext;
+        HTMLCanvasElement.prototype.toDataURL = origToDataURL;
+    }
+}
+
+describe('emojiPinsFuzz — Unicode validation, security sanitization & seeded fuzzing', () => {
+    it('validates ZWJ families, flags, VS16, skin tones, keycaps, and subdivision flags accurately', () => {
+        const validEmojis = [
+            '🏭',
+            '🏨',
+            '💧',
+            '🪦',
+            '🔥',
+            '🇿🇦',
+            '🇳🇱',
+            '⛏️',
+            '⚠️',
+            '🎙️',
+            '1️⃣',
+            '0️⃣',
+            '#️⃣',
+            '*️⃣',
+            '👷🏽',
+            '👨‍👩‍👧‍👦',
+            '🏴󠁧󠁢󠁳󠁣󠁴󠁿',
+            '©️',
+            '⌚',
+        ];
+        for (const em of validEmojis) {
+            expect(isEmojiGlyph(em)).toBe(true);
+            expect(normalizeEmojiGlyph(em)).toBe(em);
+            expect(countGraphemes(em)).toBe(1);
+            expect(resolveIconGlyph(em)).toEqual({ kind: 'emoji', emoji: em });
+        }
+
+        // Bidi/non-ZWJ formatters around valid emoji are stripped cleanly
+        expect(normalizeEmojiGlyph('\u202E🏭\u200B\uFEFF')).toBe('🏭');
+        expect(normalizeEmojiGlyph('  🇿🇦  ')).toBe('🇿🇦');
+        expect(normalizeEmojiGlyph('🏭🔥')).toBe('🏭🔥');
+        expect(countGraphemes('🏭🔥')).toBe(2);
+
+        // Quick field & picker catalogs must 100% normalize cleanly
+        expect(QUICK_FIELD_EMOJIS.length).toBe(10);
+        for (const e of QUICK_FIELD_EMOJIS) {
+            expect(isEmojiGlyph(e)).toBe(true);
+        }
+        for (const cat of EMOJI_PIN_CATEGORIES) {
+            for (const e of cat.emojis) {
+                expect(isEmojiGlyph(e)).toBe(true);
+            }
+        }
+    });
+
+    it('rejects lone surrogates, control chars, XSS payloads, prototype keys, bombs, and plain text', () => {
+        const invalidInputs: unknown[] = [
+            '',
+            '   ',
+            null,
+            undefined,
+            42,
+            {},
+            ['🏭'],
+            '1',
+            '42',
+            'HQ',
+            '★',
+            '©',
+            '™',
+            'fa-industry',
+            'lucide:map-pin',
+            '<img src=x onerror=alert(1)>',
+            '<script>alert(1)</script>',
+            'javascript:alert(1)',
+            '🏭<script>',
+            '🏭\0',
+            '\uD800',
+            '\uDC00',
+            '\uD83C',
+            '\uD800🏭',
+            '1\u200Da',
+            '\u200D🏭',
+            '🏭\u200D',
+            '🏭\uFE0E',
+            '__proto__',
+            'constructor',
+            'prototype',
+            '🇺🇸🇨🇦🇿🇦',
+            '🏭'.repeat(5000),
+            '🇿',
+            '#',
+            '*',
+        ];
+
+        for (const bad of invalidInputs) {
+            expect(normalizeEmojiGlyph(bad)).toBeUndefined();
+            if (typeof bad === 'string') {
+                expect(isEmojiGlyph(bad)).toBe(false);
+            }
+        }
+
+        // Leading emoji extraction works for place labels and rejects plain text/numbers
+        expect(extractLeadingEmoji('🏨 Old Holiday Inn')).toBe('🏨');
+        expect(extractLeadingEmoji('🇿🇦 Secunda Plume')).toBe('🇿🇦');
+        expect(extractLeadingEmoji('1️⃣ Gate One')).toBe('1️⃣');
+        expect(extractLeadingEmoji('⛏️ Tailings Dam')).toBe('⛏️');
+        expect(extractLeadingEmoji('⚠️ SO2 Exceedance')).toBe('⚠️');
+        expect(extractLeadingEmoji('\u202E🏨 Secunda')).toBe('🏨');
+        expect(extractLeadingEmoji('Old Holiday Inn')).toBeUndefined();
+        expect(extractLeadingEmoji('12:30 Checkpoint')).toBeUndefined();
+        expect(extractLeadingEmoji('#vantage Stop')).toBeUndefined();
+        expect(
+            extractLeadingEmoji('<script>alert(1)</script>'),
+        ).toBeUndefined();
+        expect(extractLeadingEmoji('1\u200Da Fake')).toBeUndefined();
+    });
+
+    it('runs Mulberry32 adversarial fuzz across Unicode/ASCII fragments and fallback segmenter', () => {
+        const rng = createMulberry32(FUZZ_SEED);
+        const tokens = [
+            '🏭',
+            '💧',
+            '⛏️',
+            '⚠️',
+            '🇿',
+            '🇦',
+            '🇳',
+            '🇱',
+            '👨',
+            '👩',
+            '👧',
+            '1',
+            '#',
+            '*',
+            '\u200D',
+            '\uFE0F',
+            '\uFE0E',
+            '\u20E3',
+            '\u200B',
+            '\u202E',
+            '\uD800',
+            '\uDC00',
+            '\0',
+            '<',
+            '>',
+            'a',
+            ' ',
+            '★',
+            '👷',
+            '🏽',
+        ];
+
+        // Test both native Intl.Segmenter and forced manual fallback
+        const intlRecord = Intl as unknown as { Segmenter?: unknown };
+        const origSegmenter = intlRecord.Segmenter;
+        try {
+            for (let pass = 0; pass < 2; pass++) {
+                if (pass === 1) {
+                    intlRecord.Segmenter = undefined;
+                }
+                for (let i = 0; i < 400; i++) {
+                    const count = 1 + Math.floor(rng() * 8);
+                    let candidate = '';
+                    for (let k = 0; k < count; k++) {
+                        candidate += tokens[Math.floor(rng() * tokens.length)];
+                    }
+                    const norm = normalizeEmojiGlyph(candidate);
+                    if (norm !== undefined) {
+                        expect(norm.length).toBeGreaterThan(0);
+                        expect(norm.length).toBeLessThanOrEqual(32);
+                        expect(countGraphemes(norm)).toBeGreaterThanOrEqual(1);
+                        expect(countGraphemes(norm)).toBeLessThanOrEqual(2);
+                        expect(segmentGraphemes(norm).join('')).toBe(norm);
+                        expect(norm).not.toMatch(/[<>"'`\\&;{}()/=A-Za-z\0]/);
+                        expect(isEmojiGlyph(norm)).toBe(true);
+                    }
+                }
+            }
+        } finally {
+            intlRecord.Segmenter = origSegmenter;
+        }
+    });
+});
+
+describe('emojiPinsFuzz — SpriteAtlas, pixel differentiation & bounded LRU fuzzing', () => {
+    it('renders Google-Maps emoji-pin (36x46 well) and floating emoji (36x36 halo) with unshrunk multi-codepoint emojis', () => {
+        withRecordingCanvas((getLastCtx) => {
+            const atlas = new SpriteAtlas({ pixelRatio: 2 });
+
+            const teardrop = atlas.getOrCreatePinSprite({
+                shape: 'emoji-pin',
+                markerColor: '#d63e2a',
+                icon: '⛏️',
+            });
+            const ctxTeardrop = getLastCtx();
+            expect(teardrop.image.width).toBe(72);
+            expect(teardrop.image.height).toBe(92);
+            expect(ctxTeardrop.fillStyles).toContain('#ffffff');
+            expect(
+                ctxTeardrop.fillTexts.some(
+                    (f) => f.text === '⛏️' && f.font.includes('18px'),
+                ),
+            ).toBe(true);
+            expect(
+                ctxTeardrop.fonts.some((f) => f.includes(EMOJI_FONT_STACK)),
+            ).toBe(true);
+
+            const floatingBare = atlas.getOrCreatePinSprite({
+                shape: 'emoji',
+                icon: '🇿🇦',
+            });
+            const ctxFloating = getLastCtx();
+            expect(floatingBare.image.width).toBe(72);
+            expect(floatingBare.image.height).toBe(72);
+            expect(ctxFloating.fillStyles).toContain(
+                'rgba(255, 255, 255, 0.92)',
+            );
+            expect(
+                ctxFloating.fillTexts.some(
+                    (f) => f.text === '🇿🇦' && f.font.includes('22px'),
+                ),
+            ).toBe(true);
+            expect(ctxFloating.strokeStyles).not.toContain('#2563eb');
+
+            // Floating emoji with explicit accent ring gets a distinct sprite ID and colored stroke
+            const floatingRinged = atlas.getOrCreatePinSprite({
+                shape: 'emoji',
+                markerColor: '#2563eb',
+                icon: '🇿🇦',
+            });
+            const ctxRinged = getLastCtx();
+            expect(floatingRinged.id).not.toBe(floatingBare.id);
+            expect(ctxRinged.strokeStyles).toContain('#2563eb');
+
+            // Two-grapheme emoji uses balanced secondary size without clipping
+            atlas.getOrCreatePinSprite({
+                shape: 'emoji-pin',
+                icon: '🏭🔥',
+            });
+            expect(
+                getLastCtx().fillTexts.some(
+                    (f) => f.text === '🏭🔥' && f.font.includes('14px'),
+                ),
+            ).toBe(true);
+
+            // Classic geometric pins also render multi-codepoint ZWJ/VS16 emojis at full 14.5px (not 9.5px)
+            atlas.getOrCreatePinSprite({
+                shape: 'circle',
+                markerColor: '#0284c7',
+                icon: '👨‍👩‍👧‍👦',
+            });
+            expect(
+                getLastCtx().fillTexts.some(
+                    (f) =>
+                        f.text === '👨‍👩‍👧‍👦' &&
+                        f.font.includes('14.5px') &&
+                        f.font.includes('Apple Color Emoji'),
+                ),
+            ).toBe(true);
+
+            // GeoJSON shape sprites support emoji-pin & emoji IDs and round-trip cleanly
+            const gjPinId = buildShapeSpriteId({
+                shape: 'emoji-pin',
+                fill: '#d63e2a',
+                stroke: '#ffffff',
+                size: 36,
+                symbol: '🪦',
+            });
+            expect(gjPinId.startsWith('mv-shape:emoji-pin:')).toBe(true);
+            const gjSprite = atlas.getOrCreateShapeSprite({
+                shape: 'emoji-pin',
+                fill: '#d63e2a',
+                size: 36,
+                symbol: '🪦',
+            });
+            expect(gjSprite.image.width).toBe(72);
+            expect(gjSprite.image.height).toBe(92);
+            expect(teardrop.image.data).not.toEqual(floatingBare.image.data);
+        });
+    });
+
+    it('survives 650 Mulberry32-seeded SpriteAtlas emoji fuzz renders within MAX_SPRITES LRU bounds', () => {
+        withRecordingCanvas(() => {
+            const rng = createMulberry32(FUZZ_SEED ^ 0xa5a55a5a);
+            const atlas = new SpriteAtlas({ pixelRatio: 2 });
+            const shapes: PinShape[] = [
+                'circle',
+                'square',
+                'star',
+                'penta',
+                'simple-circle',
+                'emoji-pin',
+                'emoji',
+            ];
+            const emojis = [
+                '📍',
+                '📸',
+                '🏭',
+                '💧',
+                '🪦',
+                '🏨',
+                '⚠️',
+                '🔥',
+                '🎙️',
+                '🌳',
+                '🇿🇦',
+                '⛏️',
+                '👨‍👩‍👧‍👦',
+                '1️⃣',
+                '👷🏽',
+            ];
+            const colors = [
+                '#d63e2a',
+                '#2563eb',
+                '#16a34a',
+                '#9333ea',
+                '#0f172a',
+                '#f8fafc',
+                'orange',
+                undefined,
+            ];
+
+            for (let i = 0; i < 650; i++) {
+                const shape = shapes[Math.floor(rng() * shapes.length)];
+                const icon = emojis[Math.floor(rng() * emojis.length)];
+                const markerColor = colors[Math.floor(rng() * colors.length)];
+                // Guarantee >512 unique keys by adding rotating corner badges as needed
+                const badgeText = `B${i % 20}`;
+                const { id, image } = atlas.getOrCreatePinSprite({
+                    shape,
+                    markerColor,
+                    icon,
+                    badges:
+                        i % 2 === 0
+                            ? [
+                                  {
+                                      badge: badgeText,
+                                      backColor:
+                                          i % 3 === 0 ? '#dc2626' : '#0284c7',
+                                  },
+                              ]
+                            : undefined,
+                });
+
+                expect(id).toBe(
+                    buildPinSpriteId({
+                        shape,
+                        markerColor,
+                        icon,
+                        badges:
+                            i % 2 === 0
+                                ? [
+                                      {
+                                          badge: badgeText,
+                                          backColor:
+                                              i % 3 === 0
+                                                  ? '#dc2626'
+                                                  : '#0284c7',
+                                      },
+                                  ]
+                                : undefined,
+                    }),
+                );
+                expect(Number.isFinite(image.width)).toBe(true);
+                expect(Number.isFinite(image.height)).toBe(true);
+                expect(image.width).toBeGreaterThan(0);
+                expect(image.height).toBeGreaterThan(0);
+                expect(image.data.length).toBe(image.width * image.height * 4);
+            }
+
+            expect(atlas.size).toBeLessThanOrEqual(MAX_SPRITES);
+        });
+    });
+});
+
+describe('emojiPinsFuzz — GPU Anchors & All 5 Emoji Input Channels', () => {
+    afterEach(() => {
+        vi.restoreAllMocks();
+    });
+
+    it('assigns bottom anchor to emoji-pin and center anchor to floating emoji in MarkerClusterGpuLayer and GeoJsonGpuLayer', async () => {
+        const mockFactory = createMockMapLibreFactory();
+        const pool = new WebGLContextPool({ maxActiveContexts: 4 });
+        const containerEl = document.createElement('div');
+        Object.defineProperty(containerEl, 'clientWidth', { value: 800 });
+        Object.defineProperty(containerEl, 'clientHeight', { value: 600 });
+
+        const { MapEngine } = await import('src/engine/mapEngine');
+        const engine = new MapEngine({
+            container: containerEl,
+            center: geoLatLng(-26.51, 29.18),
+            zoom: 12,
+            mapFactory: mockFactory.mapFactory,
+            pool,
+        });
+        const harness = mockFactory.getLatestHarness()!;
+
+        const clusterLayer = new MarkerClusterGpuLayer(engine);
+        clusterLayer.syncMarkers([
+            {
+                id: 'm-teardrop',
+                location: geoLatLng(-26.51, 29.18),
+                title: 'Factory',
+                icon: {
+                    shape: 'emoji-pin',
+                    icon: '🏭',
+                    markerColor: '#d63e2a',
+                },
+            },
+            {
+                id: 'm-floating',
+                location: geoLatLng(-26.52, 29.19),
+                title: 'Water',
+                icon: { shape: 'emoji', icon: '💧' },
+            },
+        ]);
+
+        const markerSrc = harness.sources.get('mv-markers') as {
+            data?: {
+                features?: Array<{
+                    id?: string;
+                    properties?: Record<string, unknown>;
+                }>;
+            };
+        };
+        const mFeatures = markerSrc?.data?.features ?? [];
+        const fTeardrop = mFeatures.find((f) => f.id === 'm-teardrop');
+        const fFloating = mFeatures.find((f) => f.id === 'm-floating');
+        expect(fTeardrop?.properties?._mvAnchor).toBe('bottom');
+        expect(fFloating?.properties?._mvAnchor).toBe('center');
+
+        const gjLayer = new GeoJsonGpuLayer(engine);
+        gjLayer.syncLayers([
+            {
+                layerId: 'gj-emoji',
+                filePath: 'Layers/sites.geojson',
+                geojson: {
+                    type: 'FeatureCollection',
+                    features: [
+                        {
+                            type: 'Feature',
+                            geometry: {
+                                type: 'Point',
+                                coordinates: [29.18, -26.51],
+                            },
+                            properties: {
+                                name: 'Graveyard',
+                                'marker-emoji': '🪦',
+                            },
+                        },
+                        {
+                            type: 'Feature',
+                            geometry: {
+                                type: 'Point',
+                                coordinates: [29.19, -26.52],
+                            },
+                            properties: {
+                                name: 'Camera',
+                                'marker-symbol': '📸',
+                                'marker-shape': 'emoji',
+                            },
+                        },
+                    ],
+                },
+            },
+        ]);
+
+        const gjPointSrc = harness.sources.get('mv-geo-points') as {
+            data?: {
+                features?: Array<{ properties?: Record<string, unknown> }>;
+            };
+        };
+        const gjPts = gjPointSrc?.data?.features ?? [];
+        expect(gjPts).toHaveLength(2);
+        expect(gjPts[0].properties?._mvIconAnchor).toBe('bottom');
+        expect(String(gjPts[0].properties?._mvShapeSpriteId ?? '')).toContain(
+            'mv-shape:emoji-pin:',
+        );
+        expect(gjPts[1].properties?._mvIconAnchor).toBe('center');
+        expect(String(gjPts[1].properties?._mvShapeSpriteId ?? '')).toContain(
+            'mv-shape:emoji:',
+        );
+
+        gjLayer.dispose();
+        clusterLayer.dispose();
+        engine.destroy();
+    });
+
+    it('Channel 1 & 2: handles frontmatter emoji/marker-emoji props, inline emoji:<glyph>, leading-emoji labels, corner badges, and FileMarker.isSame()', async () => {
+        const settings: PluginSettings = {
+            ...DEFAULT_SETTINGS,
+            displayRules: [
+                {
+                    query: '',
+                    preset: true,
+                    iconDetails: {
+                        prefix: 'fas',
+                        icon: 'fa-circle',
+                        markerColor: 'blue',
+                    },
+                },
+                {
+                    query: 'tag:#hazard',
+                    preset: false,
+                    iconDetails: { markerColor: '#dc2626' },
+                    badgeOptions: { badge: '!', backColor: '#000000' },
+                },
+            ],
+        };
+
+        const hotelFile = makeFile('Sites/Hotel.md');
+        const body = [
+            '- [🏨 Old Holiday Inn](geo:-26.505293,29.184568) #hazard Corner intersection',
+            '- [Sampling Point](geo:-26.506,29.185) emoji:🏭 Stack upwind',
+            '- [Multi A](geo:-26.507,29.186) emoji:🇿🇦 Site A [Multi B](geo:-26.508,29.187) emoji:💧 Site B',
+        ].join('\n');
+
+        obsidianTestState.allTags = ['#hazard'];
+        const { app } = makeApp({
+            frontmatter: {
+                location: '-26.505,29.184',
+                locations: 'all',
+                emoji: '🪦',
+                'marker-shape': 'emoji',
+                'marker-color': '#16a34a',
+            },
+            fileContent: body,
+        });
+
+        const rulesCache = new DisplayRulesCache(app);
+        rulesCache.build(settings.displayRules);
+        const fakePlugin = {
+            displayRulesCache: rulesCache,
+            settings,
+        } as unknown as MapViewPlugin;
+
+        const layers = await buildAndAppendFileMarkers(
+            [hotelFile],
+            settings,
+            app,
+            fakePlugin,
+        );
+        expect(layers).toHaveLength(5);
+
+        // Frontmatter marker respects explicit marker-shape: 'emoji', marker-color, and keeps rule corner badge!
+        const fmMarker = layers[0];
+        expect(fmMarker.emoji).toBe('🪦');
+        expect(fmMarker.emojiShape).toBe('emoji');
+        expect(fmMarker.icon?.icon).toBe('🪦');
+        expect(fmMarker.icon?.shape).toBe('emoji');
+        expect(fmMarker.icon?.markerColor).toBe('#16a34a');
+        expect(fmMarker.badgeOptions).toEqual([
+            { badge: '!', backColor: '#000000' },
+        ]);
+
+        // Inline marker 1: leading label emoji + inherits display-rule #hazard color and badge
+        const hotelPin = layers[1];
+        expect(hotelPin.emoji).toBe('🏨');
+        expect(hotelPin.icon?.icon).toBe('🏨');
+        expect(hotelPin.icon?.shape).toBe('emoji-pin');
+        expect(hotelPin.icon?.markerColor).toBe('#dc2626');
+        expect(hotelPin.badgeOptions).toEqual([
+            { badge: '!', backColor: '#000000' },
+        ]);
+        expect(hotelPin.inlineNote).toBe('Corner intersection');
+
+        // Inline marker 2: explicit emoji:🏭 token stripped cleanly from inlineNote
+        const plantPin = layers[2];
+        expect(plantPin.emoji).toBe('🏭');
+        expect(plantPin.inlineNote).toBe('Stack upwind');
+        expect(plantPin.inlineNote).not.toContain('emoji:');
+
+        // Multi-pin line preserves isolated emojis without cross-bleeding
+        expect(layers[3].emoji).toBe('🇿🇦');
+        expect(layers[3].inlineNote).toBe('Site A');
+        expect(layers[4].emoji).toBe('💧');
+        expect(layers[4].inlineNote).toBe('Site B');
+
+        const body2 = body;
+        const { app: app2 } = makeApp({
+            frontmatter: { locations: 'all' },
+            fileContent: body2,
+        });
+        const disabledMarkers = await getMarkersFromFileContent(
+            hotelFile,
+            { ...settings, autoEmojiFromPinLabel: false },
+            app2,
+        );
+        expect(disabledMarkers[0].emoji).toBeUndefined();
+        expect(disabledMarkers[1].emoji).toBe('🏭');
+
+        // FileMarker.isSame() detects emoji edits
+        const clone = new FileMarker(hotelFile, fmMarker.location);
+        clone.tags = [...fmMarker.tags];
+        clone.emoji = fmMarker.emoji;
+        clone.emojiShape = fmMarker.emojiShape;
+        clone.frontmatterMarkerColor = fmMarker.frontmatterMarkerColor;
+        clone.runDisplayRules(fakePlugin);
+        expect(fmMarker.isSame(clone)).toBe(true);
+        clone.emoji = '🏥';
+        expect(fmMarker.isSame(clone)).toBe(false);
+    });
+
+    it('Channel 2 & 5 round-trips: formatPinLine, parseInlinePinTail, replacePinInContent & PinDropController', async () => {
+        const line = formatPinLine({
+            lat: -26.512345,
+            lng: 29.187654,
+            label: 'Filter Plant',
+            tags: ['#water'],
+            emoji: '💧',
+            note: 'Effluent outfall',
+        });
+        expect(line).toBe(
+            '- [Filter Plant](geo:-26.512345,29.187654) #water emoji:💧 Effluent outfall',
+        );
+        expect(parseInlinePinTail(line, line.indexOf(')') + 1)).toEqual({
+            tags: ['#water'],
+            note: 'Effluent outfall',
+            emoji: '💧',
+        });
+
+        const replaced = replacePinInContent(
+            line,
+            0,
+            { lat: -26.512345, lng: 29.187654 },
+            {
+                lat: -26.512345,
+                lng: 29.187654,
+                label: 'Filter Plant',
+                tags: ['#water'],
+                emoji: '⚠️',
+                note: 'Effluent outfall',
+            },
+        );
+        expect(replaced?.updatedContent).toBe(
+            '- [Filter Plant](geo:-26.512345,29.187654) #water emoji:⚠️ Effluent outfall',
+        );
+
+        // Adversarial inline emoji token is NOT stripped or treated as valid emoji
+        const unsafeLine =
+            '- [Probe](geo:-26.5,29.1) emoji:<script>alert(1)</script> Keep safe';
+        const unsafeTail = parseInlinePinTail(
+            unsafeLine,
+            unsafeLine.indexOf(')') + 1,
+        );
+        expect(unsafeTail.emoji).toBeUndefined();
+
+        // PinDropController preserves and updates emoji in mv-pindrop overlay and Markdown note
+        const app = new App();
+        const file = new TFile();
+        file.path = 'Field/Recon.md';
+        file.name = 'Recon.md';
+        file.basename = 'Recon';
+        file.extension = 'md';
+        let noteBody = '- [Pump](geo:-26.51,29.18) #water Intake pipe';
+        app.vault.process = vi.fn(
+            async (_f: TFile, fn: (c: string) => string) => {
+                noteBody = fn(noteBody);
+                return noteBody;
+            },
+        );
+        app.fileManager = {
+            processFrontMatter: vi.fn(async () => {}),
+        } as unknown as App['fileManager'];
+
+        const setPinDropState = vi.fn();
+
+        const attachDomHelpers = (target: HTMLDivElement): HTMLDivElement => {
+            const ext = target as unknown as {
+                createDiv: (cls: string) => HTMLDivElement;
+                setCssProps: (props: Record<string, string>) => void;
+                empty: () => void;
+            };
+            ext.createDiv = (cls: string) => {
+                const el = attachDomHelpers(document.createElement('div'));
+                el.className = cls;
+                target.appendChild(el);
+                return el;
+            };
+            ext.setCssProps = (props: Record<string, string>) => {
+                for (const [k, v] of Object.entries(props)) {
+                    target.style.setProperty(k, v);
+                }
+            };
+            ext.empty = () => {
+                target.replaceChildren();
+            };
+            return target;
+        };
+
+        const mockFactory = createMockMapLibreFactory();
+        const { MapEngine } = await import('src/engine/mapEngine');
+        const mapDiv = attachDomHelpers(document.createElement('div'));
+        document.body.appendChild(mapDiv);
+        Object.defineProperty(mapDiv, 'clientWidth', { value: 600 });
+        Object.defineProperty(mapDiv, 'clientHeight', { value: 600 });
+        const engine = new MapEngine({
+            container: mapDiv,
+            center: geoLatLng(-26.51, 29.18),
+            zoom: 16,
+            mapFactory: mockFactory.mapFactory,
+            pool: new WebGLContextPool(),
+        });
+
+        const controller = new PinDropController(
+            app,
+            { layerCache: { layers: [] } } as unknown as MapViewPlugin,
+            { ...DEFAULT_SETTINGS },
+            {
+                display: { mapDiv, engine, controls: {} },
+                state: { lock: false },
+                viewSettings: { showPinDropControls: true },
+                setPinDropState,
+            } as unknown as MapContainer,
+        );
+
+        const existing = new FileMarker(file, geoLatLng(-26.51, 29.18));
+        existing.fileLine = 0;
+        existing.extraName = 'Pump';
+        existing.inlineNote = 'Intake pipe';
+        existing.inlineTags = ['#water'];
+        existing.emoji = '💧';
+
+        controller.openExistingMarker(existing);
+        flushSync();
+        expect(setPinDropState).toHaveBeenLastCalledWith(
+            expect.objectContaining({
+                icon: expect.objectContaining({
+                    shape: 'emoji-pin',
+                    icon: '💧',
+                }),
+            }),
+        );
+
+        // Real Svelte PinDropSheet mounted inside mapDiv: tap 🏭 quick-field emoji chip
+        const buttons = Array.from(mapDiv.querySelectorAll('button'));
+        const factoryBtn =
+            buttons.find(
+                (b) => b.getAttribute('aria-label') === 'Use 🏭 pin emoji',
+            ) ?? null;
+        expect(factoryBtn).not.toBeNull();
+        factoryBtn?.click();
+        await Promise.resolve();
+        await Promise.resolve();
+        await new Promise((r) => setTimeout(r, 15));
+
+        expect(setPinDropState).toHaveBeenLastCalledWith(
+            expect.objectContaining({
+                icon: expect.objectContaining({
+                    shape: 'emoji-pin',
+                    icon: '🏭',
+                }),
+            }),
+        );
+        expect(noteBody).toBe(
+            '- [Pump](geo:-26.51,29.18) #water emoji:🏭 Intake pipe',
+        );
+
+        // Tap None to clear emoji cleanly from both GPU preview and Markdown note
+        const noneBtn = mapDiv.querySelector(
+            'button.mv-pin-emoji-none',
+        ) as HTMLButtonElement | null;
+        expect(noneBtn).not.toBeNull();
+        noneBtn?.click();
+        await new Promise((r) => setTimeout(r, 15));
+        expect(noteBody).toBe('- [Pump](geo:-26.51,29.18) #water Intake pipe');
+
+        const origEmpty = (HTMLElement.prototype as { empty?: () => void })
+            .empty;
+        (HTMLElement.prototype as { empty?: () => void }).empty = function (
+            this: HTMLElement,
+        ) {
+            this.replaceChildren();
+        };
+
+        try {
+            // Also mount real EditDisplayRuleDialog (Channel 4) and verify Emoji Picker + shape selection
+            const dialogHost = document.createElement('div');
+            document.body.appendChild(dialogHost);
+            const onSaveRule = vi.fn();
+            const ruleDialog = mount(EditDisplayRuleDialog, {
+                target: dialogHost,
+                props: {
+                    close: vi.fn(),
+                    displayRule: {
+                        query: 'tag:#hotel',
+                        preset: false,
+                        iconDetails: {},
+                    },
+                    allRules: DEFAULT_SETTINGS.displayRules,
+                    plugin: {
+                        iconFactory: undefined,
+                    } as unknown as MapViewPlugin,
+                    app,
+                    onSave: onSaveRule,
+                },
+            });
+            flushSync();
+            const pickerToggle = dialogHost.querySelector(
+                'button.mv-emoji-picker-toggle',
+            ) as HTMLButtonElement | null;
+            expect(pickerToggle).not.toBeNull();
+            pickerToggle?.click();
+            flushSync();
+            const hotelEmojiBtn =
+                Array.from(
+                    dialogHost.querySelectorAll('button.mv-rule-emoji-btn'),
+                ).find(
+                    (b) => b.getAttribute('aria-label') === 'Select emoji 🏨',
+                ) ?? null;
+            expect(hotelEmojiBtn).not.toBeNull();
+            (hotelEmojiBtn as HTMLButtonElement | null)?.click();
+            flushSync();
+            // Verify shape selector includes 'emoji-pin' and 'emoji' options
+            const shapeSelect = dialogHost.querySelector(
+                'select.rule-select',
+            ) as HTMLSelectElement | null;
+            expect(shapeSelect?.value).toBe('emoji-pin');
+            expect(
+                Array.from(shapeSelect?.options ?? []).map((o) => o.value),
+            ).toEqual(expect.arrayContaining(['emoji-pin', 'emoji']));
+            const saveBtn = dialogHost.querySelector(
+                'button.mod-cta',
+            ) as HTMLButtonElement | null;
+            saveBtn?.click();
+            flushSync();
+            expect(onSaveRule).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    query: 'tag:#hotel',
+                    iconDetails: expect.objectContaining({
+                        icon: '🏨',
+                        shape: 'emoji-pin',
+                    }),
+                }),
+            );
+            void unmount(ruleDialog);
+            dialogHost.remove();
+        } finally {
+            (HTMLElement.prototype as { empty?: () => void }).empty = origEmpty;
+        }
+
+        expect(
+            getIconFromOptions({
+                shape: 'emoji-pin',
+                icon: '💧',
+                markerColor: '#ef4444',
+            }).spriteSpec,
+        ).toEqual({
+            shape: 'emoji-pin',
+            icon: '💧',
+            markerColor: '#ef4444',
+        });
+        expect(
+            sanitizeIconOptions({ shape: 'emoji', icon: '<b>x</b>' }).icon,
+        ).toBeUndefined();
+
+        controller.destroy();
+        mapDiv.remove();
+        engine.destroy();
+    });
+
+    it('Channel 3: resolves GeoJSON marker-emoji, marker-shape, legend entries & XSS-safe emoji legend swatches', () => {
+        const layer = new GeoJsonLayer(makeFile('hazards.geojson'));
+        layer.geojson = {
+            type: 'FeatureCollection',
+            features: [
+                {
+                    type: 'Feature',
+                    geometry: { type: 'Point', coordinates: [29.18, -26.51] },
+                    properties: {
+                        'legend-label': 'Cemetery',
+                        'marker-emoji': '🪦',
+                        'marker-color': '#7c3aed',
+                    },
+                },
+                {
+                    type: 'Feature',
+                    geometry: { type: 'Point', coordinates: [29.19, -26.52] },
+                    properties: {
+                        'legend-label': 'Water Station',
+                        'marker-symbol': '💧',
+                        'marker-shape': 'emoji',
+                    },
+                },
+                {
+                    type: 'Feature',
+                    geometry: { type: 'Point', coordinates: [29.2, -26.53] },
+                    properties: {
+                        'legend-label': 'XSS Attempt',
+                        'marker-emoji': '<img src=x onerror=alert(1)>',
+                        'marker-color': 'red; expression(alert(1))',
+                    },
+                },
+            ],
+        };
+
+        const f0 = resolveFeatureStyle(layer.geojson.features[0]);
+        expect(f0.markerShape).toBe('emoji-pin');
+        expect(f0.markerSymbol).toBe('🪦');
+        expect(f0.markerColor).toBe('#7c3aed');
+        expect(
+            resolveGeoJsonPointRenderSpec(geoLatLng(-26.51, 29.18), f0).pinSpec,
+        ).toMatchObject({
+            shape: 'emoji-pin',
+            icon: '🪦',
+            markerColor: '#7c3aed',
+        });
+
+        const f1 = resolveFeatureStyle(layer.geojson.features[1]);
+        expect(f1.markerShape).toBe('emoji');
+        expect(f1.markerSymbol).toBe('💧');
+        expect(f1.hasExplicitMarkerColor).toBe(false);
+
+        const f2 = resolveFeatureStyle(layer.geojson.features[2]);
+        expect(f2.markerShape).toBe('pin');
+        expect(f2.markerSymbol).toBe('');
+
+        const legendEntries = buildCartographicLegendEntries([layer]);
+        expect(legendEntries).toHaveLength(3);
+        const cemeteryEntry = legendEntries.find((e) => e.label === 'Cemetery');
+        const waterEntry = legendEntries.find(
+            (e) => e.label === 'Water Station',
+        );
+        expect(cemeteryEntry?.markerShape).toBe('emoji-pin');
+        expect(cemeteryEntry?.markerSymbol).toBe('🪦');
+        expect(waterEntry?.markerShape).toBe('emoji');
+        expect(waterEntry?.markerSymbol).toBe('💧');
+
+        const svgPin = buildLegendEmojiPointSvg(
+            'emoji-pin',
+            cemeteryEntry!.markerColor,
+            cemeteryEntry!.markerSymbol ?? '',
+        );
+        expect(svgPin).toContain('<svg');
+        expect(svgPin).toContain('🪦');
+        expect(svgPin).toContain('#7c3aed');
+
+        const svgFloating = buildLegendEmojiPointSvg(
+            'emoji',
+            waterEntry!.markerColor,
+            waterEntry!.markerSymbol ?? '',
+            18,
+            false,
+        );
+        expect(svgFloating).toContain('<svg');
+        expect(svgFloating).toContain('💧');
+
+        // XSS payloads injected into legend swatch builder are sanitized cleanly
+        const svgSafe = buildLegendEmojiPointSvg(
+            'emoji-pin',
+            'url(javascript:alert(1))',
+            '<script>alert(1)</script>',
+        );
+        expect(svgSafe).not.toContain('<script');
+        expect(svgSafe).not.toContain('javascript:');
+    });
+});

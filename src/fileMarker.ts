@@ -20,10 +20,12 @@ import {
 import { addTagsToLayer, BaseGeoLayer, verifyLocation } from 'src/baseGeoLayer';
 import * as consts from 'src/consts';
 import { GeoLatLng, GeoLatLngBounds, type LatLngInput } from 'src/geo/latLng';
+import { extractLeadingEmoji, normalizeEmojiGlyph } from 'src/icons/emojiPins';
 import {
     type IconOptions,
     type PinSpriteSpec,
     sanitizeBadgeOptions,
+    sanitizeCssColor,
     sanitizeIconOptions,
     toPinSpriteSpec,
 } from 'src/markerIcons';
@@ -64,6 +66,12 @@ export class FileMarker extends BaseGeoLayer {
     public icon?: IconOptions;
     /** Pure resolved corner badge options produced by {@link runDisplayRules}. */
     public badgeOptions?: IconBadgeOptions[];
+    /** Normalized explicit emoji glyph parsed from YAML frontmatter or inline `geo:` syntax. */
+    public emoji?: string;
+    /** Explicit Google-Maps-style emoji shape override from frontmatter (`'emoji-pin'` or `'emoji'`). */
+    public emojiShape?: 'emoji-pin' | 'emoji';
+    /** Sanitized frontmatter `marker-color` override composed ahead of display rules. */
+    public frontmatterMarkerColor?: string;
     /** Marker opacity (`0`–`1`) produced by display rules; consumed by `MarkerClusterGpuLayer`. */
     public opacity: number = 1.0;
     private _edges: Edge[] = [];
@@ -172,6 +180,9 @@ export class FileMarker extends BaseGeoLayer {
             this.fileLine === other.fileLine &&
             this.extraName === other.extraName &&
             this.inlineNote === other.inlineNote &&
+            this.emoji === other.emoji &&
+            this.emojiShape === other.emojiShape &&
+            this.frontmatterMarkerColor === other.frontmatterMarkerColor &&
             this.inlineTags.join('\0') === other.inlineTags.join('\0') &&
             this.tags.join('\0') === other.tags.join('\0') &&
             this.edges.length === other.edges.length &&
@@ -221,12 +232,57 @@ export class FileMarker extends BaseGeoLayer {
         const [rawIconOptions, _pathOptions, rawBadgeOptions] =
             plugin.displayRulesCache.runOn(this);
         const iconLookup = plugin.iconFactory?.getIconLookup();
-        this.icon = sanitizeIconOptions(rawIconOptions, iconLookup);
+        const defaultOptions =
+            typeof plugin.displayRulesCache.getDefaults === 'function'
+                ? plugin.displayRulesCache.getDefaults()[0]
+                : undefined;
+        const hadCustomRuleColor = Boolean(
+            rawIconOptions?.markerColor &&
+            (!defaultOptions?.markerColor ||
+                rawIconOptions.markerColor !== defaultOptions.markerColor),
+        );
+
+        const mergedOptions: IconOptions = { ...(rawIconOptions ?? {}) };
+        if (this.frontmatterMarkerColor) {
+            mergedOptions.markerColor = this.frontmatterMarkerColor;
+        }
+        if (this.emoji) {
+            mergedOptions.icon = this.emoji;
+            delete mergedOptions.prefix;
+            const currentShape =
+                typeof mergedOptions.shape === 'string'
+                    ? mergedOptions.shape.trim().toLowerCase()
+                    : '';
+            if (this.emojiShape) {
+                mergedOptions.shape = this.emojiShape;
+            } else if (
+                currentShape !== 'emoji' &&
+                currentShape !== 'emoji-pin'
+            ) {
+                mergedOptions.shape =
+                    plugin.settings?.defaultEmojiPinStyle === 'emoji'
+                        ? 'emoji'
+                        : 'emoji-pin';
+            }
+        } else if (this.emojiShape) {
+            mergedOptions.shape = this.emojiShape;
+        }
+
+        // Preserve clean white halo for floating `'emoji'` markers unless a custom color or frontmatter color is active
+        if (
+            mergedOptions.shape === 'emoji' &&
+            !this.frontmatterMarkerColor &&
+            !hadCustomRuleColor
+        ) {
+            delete mergedOptions.markerColor;
+        }
+
+        this.icon = sanitizeIconOptions(mergedOptions, iconLookup);
         this.badgeOptions = sanitizeBadgeOptions(rawBadgeOptions);
         this.opacity =
-            typeof rawIconOptions?.opacity === 'number' &&
-            Number.isFinite(rawIconOptions.opacity)
-                ? Math.min(1, Math.max(0, rawIconOptions.opacity))
+            typeof mergedOptions?.opacity === 'number' &&
+            Number.isFinite(mergedOptions.opacity)
+                ? Math.min(1, Math.max(0, mergedOptions.opacity))
                 : 1.0;
     }
 }
@@ -340,15 +396,16 @@ export function generateMarkerId(
  * Properties non-essential for filtering (such as resolved icons) are not built here yet; invalid
  * individual coordinate matches are logged and skipped without aborting the file.
  * @param file The Markdown vault file to read and scan for inline geolocations.
- * @param _settings Plugin settings (reserved parameter, unused by inline parsing).
+ * @param settings Plugin settings controlling automatic leading-emoji extraction (`autoEmojiFromPinLabel`).
  * @param app Obsidian `App` instance used to read file contents and metadata cache.
  * @returns Promise resolving to all valid inline `FileMarker` instances extracted from `file`.
  */
 export async function getMarkersFromFileContent(
     file: TFile,
-    _settings: PluginSettings,
+    settings: PluginSettings,
     app: App,
 ): Promise<FileMarker[]> {
+    const autoEmojiFromLabel = settings?.autoEmojiFromPinLabel !== false;
     const markers: FileMarker[] = [];
     // Get the tags of the file, to these we will add the tags associated with each individual marker (inline tags)
     const metadata = app.metadataCache.getFileCache(file);
@@ -381,12 +438,21 @@ export async function getMarkersFromFileContent(
                     : content.slice(lineStartOffset);
             const afterMatchInLine =
                 marker.fileLocation - lineStartOffset + match[0].length;
-            const { tags: lineTags, note: lineNote } = parseInlinePinTail(
-                lineText,
-                afterMatchInLine,
-            );
+            const {
+                tags: lineTags,
+                note: lineNote,
+                emoji: tailEmoji,
+            } = parseInlinePinTail(lineText, afterMatchInLine);
             if (lineNote.length > 0) {
                 marker.inlineNote = lineNote;
+            }
+            if (tailEmoji) {
+                marker.emoji = tailEmoji;
+            } else if (autoEmojiFromLabel && marker.extraName) {
+                const leading = extractLeadingEmoji(marker.extraName);
+                if (leading) {
+                    marker.emoji = leading;
+                }
             }
             for (const lineTag of lineTags) {
                 if (!marker.tags.includes(lineTag)) {
@@ -719,6 +785,39 @@ export function isLayerLinkedFrom(
 }
 
 /**
+ * Populate validated frontmatter emoji, shape, and color overrides on a frontmatter {@link FileMarker}.
+ * @param marker Frontmatter marker instance to annotate.
+ * @param frontMatter Cached YAML frontmatter record for `marker.file`.
+ */
+function applyFrontMatterEmojiProps(
+    marker: FileMarker,
+    frontMatter: Record<string, unknown> | undefined,
+): void {
+    if (!frontMatter) return;
+    const rawEmoji = frontMatter.emoji ?? frontMatter['marker-emoji'];
+    const normEmoji = normalizeEmojiGlyph(rawEmoji);
+    if (normEmoji) {
+        marker.emoji = normEmoji;
+    }
+
+    const rawShape = frontMatter['marker-shape'] ?? frontMatter.markerShape;
+    if (typeof rawShape === 'string') {
+        const lower = rawShape.trim().toLowerCase();
+        if (lower === 'emoji' || lower === 'emoji-pin') {
+            marker.emojiShape = lower;
+        }
+    }
+
+    const rawColor = frontMatter['marker-color'] ?? frontMatter.markerColor;
+    if (typeof rawColor === 'string') {
+        const safeColor = sanitizeCssColor(rawColor);
+        if (safeColor) {
+            marker.frontmatterMarkerColor = safeColor;
+        }
+    }
+}
+
+/**
  * Build `FileMarker` instances for every frontmatter and inline geolocation across the given
  * vault files, then evaluate display rules on each resulting marker.
  * @param files Vault Markdown files to scan.
@@ -747,6 +846,7 @@ export async function buildAndAppendFileMarkers(
                     verifyLocation(location);
                     const marker = new FileMarker(file, location);
                     marker.tags = getAllTags(fileCache);
+                    applyFrontMatterEmojiProps(marker, frontMatter);
                     layers.push(marker);
                 }
             }

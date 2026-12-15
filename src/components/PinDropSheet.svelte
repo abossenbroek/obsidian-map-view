@@ -1,6 +1,10 @@
 <script lang="ts">
     import { setIcon } from 'obsidian';
     import { untrack } from 'svelte';
+    import {
+        normalizeEmojiGlyph,
+        QUICK_FIELD_EMOJIS,
+    } from '../icons/emojiPins';
     import { formatAccuracyMeters } from '../realTimeLocation';
     import {
         formatCoordinatePair,
@@ -25,6 +29,7 @@
             label: string;
             note: string;
             tags: string[];
+            emoji?: string;
         }) => void;
         onLockGps: () => void;
         onRetryGps: () => void;
@@ -40,6 +45,10 @@
     let draftTags = $state<string[]>(
         seedState.mode === 'pin' ? [...seedState.tags] : [],
     );
+    let draftEmoji = $state<string>(
+        seedState.mode === 'pin' ? (seedState.emoji ?? '') : '',
+    );
+    let customEmojiInput = $state<string>('');
 
     export function updateState(
         next: PinDropSheetState,
@@ -51,6 +60,8 @@
             draftLabel = next.label;
             draftNote = next.note;
             draftTags = [...next.tags];
+            draftEmoji = next.emoji ?? '';
+            customEmojiInput = '';
         }
     }
 
@@ -74,11 +85,28 @@
 
     function commitDraft() {
         if (sheetState.mode !== 'pin') return;
+        const normalizedEmoji = normalizeEmojiGlyph(draftEmoji);
         onUpdatePin({
             label: draftLabel,
             note: draftNote,
             tags: draftTags,
+            emoji: normalizedEmoji,
         });
+    }
+
+    function selectEmoji(emoji: string) {
+        draftEmoji = emoji;
+        customEmojiInput = '';
+        commitDraft();
+    }
+
+    function handleCustomEmojiChange() {
+        const normalized = normalizeEmojiGlyph(customEmojiInput);
+        if (normalized) {
+            draftEmoji = normalized;
+            customEmojiInput = '';
+            commitDraft();
+        }
     }
 
     function toggleTag(tag: string) {
@@ -158,7 +186,13 @@
         </div>
     {:else}
         <div class="mv-pin-sheet-row mv-pin-header-row">
-            <span class="mv-pin-icon" use:lucideIcon={'map-pin'}></span>
+            {#if draftEmoji}
+                <span class="mv-pin-icon mv-pin-icon-emoji" aria-hidden="true"
+                    >{draftEmoji}</span
+                >
+            {:else}
+                <span class="mv-pin-icon" use:lucideIcon={'map-pin'}></span>
+            {/if}
             <input
                 type="text"
                 class="mv-pin-label-input"
@@ -228,6 +262,60 @@
                 bind:value={draftNote}
                 onblur={commitDraft}
                 onkeydown={handleInputKeydown}
+            />
+        </div>
+
+        <div class="mv-pin-emoji-row" aria-label="Quick field emoji">
+            <button
+                type="button"
+                class="mv-pin-emoji-chip mv-pin-emoji-none"
+                class:is-active={!draftEmoji}
+                aria-pressed={!draftEmoji}
+                title="Default pin style (no emoji)"
+                onclick={() => selectEmoji('')}
+            >
+                None
+            </button>
+            {#each QUICK_FIELD_EMOJIS as emoji (emoji)}
+                <button
+                    type="button"
+                    class="mv-pin-emoji-chip"
+                    class:is-active={draftEmoji === emoji}
+                    aria-pressed={draftEmoji === emoji}
+                    aria-label={`Use ${emoji} pin emoji`}
+                    onclick={() =>
+                        selectEmoji(draftEmoji === emoji ? '' : emoji)}
+                >
+                    {emoji}
+                </button>
+            {/each}
+            {#if draftEmoji && !QUICK_FIELD_EMOJIS.includes(draftEmoji)}
+                <button
+                    type="button"
+                    class="mv-pin-emoji-chip is-active"
+                    aria-pressed={true}
+                    aria-label={`Active custom emoji ${draftEmoji}`}
+                    onclick={() => selectEmoji('')}
+                >
+                    {draftEmoji}
+                </button>
+            {/if}
+            <input
+                type="text"
+                class="mv-pin-emoji-custom"
+                placeholder="+"
+                aria-label="Custom emoji"
+                title="Paste or enter any custom emoji"
+                bind:value={customEmojiInput}
+                oninput={handleCustomEmojiChange}
+                onblur={handleCustomEmojiChange}
+                onkeydown={(ev) => {
+                    if (ev.key === 'Enter') {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        handleCustomEmojiChange();
+                    }
+                }}
             />
         </div>
 

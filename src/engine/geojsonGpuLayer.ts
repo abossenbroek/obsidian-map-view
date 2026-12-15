@@ -206,6 +206,8 @@ const EXTRA_SHAPE_KINDS = new Set<GeoJsonShapeKind>([
     'star',
     'cross',
     'hexagon',
+    'emoji-pin',
+    'emoji',
 ]);
 
 const CARDINAL_VECTORS: Readonly<
@@ -2198,10 +2200,15 @@ export class GeoJsonGpuLayer {
                                 },
                             });
                         } else {
+                            const effectiveFill =
+                                effectiveShape === 'emoji' &&
+                                !style.hasExplicitMarkerColor
+                                    ? 'transparent'
+                                    : fillColor;
                             const synth =
                                 this.spriteAtlas.getOrCreateShapeSprite({
                                     shape: effectiveShape,
-                                    fill: fillColor,
+                                    fill: effectiveFill,
                                     stroke: strokeColor,
                                     size: style.markerSizePx,
                                     ...(style.markerSymbol
@@ -2220,7 +2227,8 @@ export class GeoJsonGpuLayer {
                                     _mvPointKind: 'symbol',
                                     _mvShapeSpriteId: synth.id,
                                     _mvIconAnchor:
-                                        effectiveShape === 'pin'
+                                        effectiveShape === 'pin' ||
+                                        effectiveShape === 'emoji-pin'
                                             ? 'bottom'
                                             : 'center',
                                     _mvOpacity: pointOpacity,

@@ -8,12 +8,14 @@
  */
 
 import * as obsidian from 'obsidian';
+import { normalizeEmojiGlyph } from 'src/icons/emojiPins';
 
 /**
  * Discriminated union representing a classified marker glyph.
  */
 export type ResolvedIconGlyph =
     | { kind: 'lucide'; name: string }
+    | { kind: 'emoji'; emoji: string }
     | { kind: 'text'; text: string }
     | { kind: 'none' };
 
@@ -404,7 +406,6 @@ const KNOWN_LUCIDE_NAMES = new Set<string>(Object.values(FA_TO_LUCIDE));
 
 const LUCIDE_SLUG_RE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 const DIGITS_ONLY_RE = /^\d{1,3}$/;
-const EMOJI_RE = /\p{Extended_Pictographic}|\p{Regional_Indicator}/u;
 
 /**
  * Safely invoke Obsidian's built-in `getIcon(name)` helper if available in the runtime.
@@ -455,7 +456,7 @@ export function mapFaToLucide(faName: string): string | null {
  *
  * Resolution order:
  * 1. Blank/whitespace -> `{ kind: 'none' }`.
- * 2. Emoji / regional-indicator pictographs -> `{ kind: 'text', text }`.
+ * 2. Validated Unicode emojis / flag pairs / keycaps / ZWJ sequences -> `{ kind: 'emoji', emoji }`.
  * 3. Explicit `lucide:<slug>` prefix -> `{ kind: 'lucide', name }`.
  * 4. Font Awesome `fa-<name>` prefix -> lookup in {@link FA_TO_LUCIDE}, falling back
  *    to the stripped kebab-case slug so Obsidian `getIcon` can still resolve matching names.
@@ -483,9 +484,10 @@ export function resolveIconGlyph(
         return { kind: 'none' };
     }
 
-    // 1. Emojis and flag pictographs always render as text glyphs
-    if (EMOJI_RE.test(trimmed)) {
-        return { kind: 'text', text: trimmed };
+    // 1. Validated Unicode emojis and flag pictographs (grapheme-normalized)
+    const normalizedEmoji = normalizeEmojiGlyph(trimmed);
+    if (normalizedEmoji) {
+        return { kind: 'emoji', emoji: normalizedEmoji };
     }
 
     const lower = trimmed.toLowerCase();

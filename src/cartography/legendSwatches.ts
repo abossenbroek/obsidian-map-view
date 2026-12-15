@@ -1,10 +1,12 @@
 /**
  * @module legendSwatches
  *
- * Pure, Leaflet-free SVG `<pattern>` swatch markup builders for the Cartographic Legend.
- * Produces deterministic, XSS-safe hatch and stipple `<pattern>` definitions with strict
- * allowlist color sanitization and zero DOM or Leaflet runtime dependencies.
+ * Pure, Leaflet-free SVG `<pattern>` and emoji point swatch markup builders for the Cartographic Legend.
+ * Produces deterministic, XSS-safe hatch/stipple `<pattern>` definitions and Google-Maps-style
+ * emoji point swatches with strict allowlist sanitization and zero DOM or Leaflet runtime dependencies.
  */
+
+import { countGraphemes, normalizeEmojiGlyph } from 'src/icons/emojiPins';
 
 /** Supported SVG hatch and stipple fill pattern identifiers for polygon swatches. */
 export type LegendPatternType =
@@ -144,4 +146,63 @@ export function buildLegendPatternSvgMarkup(
     }
 
     return `<pattern id="${safeId}" width="${spacing}" height="${spacing}" patternUnits="userSpaceOnUse">${body}</pattern>`;
+}
+
+/**
+ * Escape XML/SVG special characters in a symbol string before embedding into SVG text nodes.
+ * @param value Raw normalized symbol string.
+ * @returns XML-safe escaped string.
+ */
+function escapeLegendSvgText(value: string): string {
+    return value
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+/**
+ * Generate an XSS-safe miniature SVG swatch for a GeoJSON `'emoji-pin'` (teardrop with white
+ * inner well) or `'emoji'` (floating white halo badge) legend row.
+ * @param shape Emoji point marker shape (`'emoji-pin'` or `'emoji'`).
+ * @param color Sanitized accent or teardrop color CSS string.
+ * @param emoji Candidate emoji glyph rendered inside the swatch.
+ * @param sizePx Target square SVG dimension in CSS pixels (clamped to `[12, 32]`, default `18`).
+ * @param hasAccentRing For `'emoji'`, whether to stroke the halo with `color` instead of a subtle neutral hairline.
+ * @returns Self-contained `<svg>` swatch markup string.
+ */
+export function buildLegendEmojiPointSvg(
+    shape: 'emoji-pin' | 'emoji',
+    color: string,
+    emoji: string,
+    sizePx = 18,
+    hasAccentRing = false,
+): string {
+    const size = Math.round(clampFinite(sizePx, 12, 32, 18));
+    const safeColor = sanitizeLegendColor(
+        color,
+        shape === 'emoji-pin' ? '#d63e2a' : DEFAULT_SWATCH_COLOR,
+    );
+    const normalizedEmoji = normalizeEmojiGlyph(emoji);
+    const safeText = normalizedEmoji
+        ? escapeLegendSvgText(normalizedEmoji)
+        : '';
+    const gCount = normalizedEmoji ? countGraphemes(normalizedEmoji) : 0;
+
+    if (shape === 'emoji') {
+        const ringStroke = hasAccentRing ? safeColor : 'rgba(15,23,42,0.22)';
+        const ringWidth = hasAccentRing ? '1.8' : '1.1';
+        const fontSize = gCount >= 2 ? '9.5' : '13';
+        const textNode = safeText
+            ? `<text x="12" y="12.6" text-anchor="middle" dominant-baseline="central" font-size="${fontSize}" font-family="'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', sans-serif">${safeText}</text>`
+            : `<circle cx="12" cy="12" r="3.5" fill="${safeColor}"/>`;
+        return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="rgba(255,255,255,0.94)" stroke="${ringStroke}" stroke-width="${ringWidth}"/>${textNode}</svg>`;
+    }
+
+    const fontSize = gCount >= 2 ? '8' : '10';
+    const textNode = safeText
+        ? `<text x="12" y="10.2" text-anchor="middle" dominant-baseline="central" font-size="${fontSize}" font-family="'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', sans-serif">${safeText}</text>`
+        : `<circle cx="12" cy="9.8" r="2.6" fill="${safeColor}"/>`;
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1.5C7.3 1.5 3.5 5.3 3.5 10c0 5.9 8.5 12.5 8.5 12.5S20.5 15.9 20.5 10c0-4.7-3.8-8.5-8.5-8.5z" fill="${safeColor}" stroke="#ffffff" stroke-width="1.3"/><circle cx="12" cy="9.8" r="6" fill="#ffffff"/>${textNode}</svg>`;
 }

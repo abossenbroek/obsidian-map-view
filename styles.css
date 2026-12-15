@@ -1558,6 +1558,61 @@ a.mv-icon-button.on {
     gap: 4px;
 }
 
+.mv-pin-icon-emoji {
+    font-size: 16px;
+    line-height: 1;
+}
+
+.mv-pin-emoji-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+    padding: 1px 0;
+}
+
+.mv-pin-emoji-chip {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 28px;
+    height: 26px;
+    padding: 0 6px;
+    font-size: 14px;
+    line-height: 1;
+    border-radius: 999px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+    cursor: pointer;
+    box-shadow: none;
+}
+
+.mv-pin-emoji-none {
+    font-size: 11px;
+    color: var(--text-muted);
+    padding: 0 8px;
+}
+
+.mv-pin-emoji-chip.is-active {
+    background: var(--interactive-accent);
+    border-color: var(--interactive-accent);
+    color: var(--text-on-accent);
+    font-weight: 600;
+}
+
+.mv-pin-emoji-custom {
+    flex: 0 0 34px;
+    width: 34px;
+    height: 26px;
+    padding: 0 4px;
+    text-align: center;
+    font-size: 13px;
+    border-radius: 999px;
+}
+
 .mv-pin-tag-chip {
     display: inline-flex;
     align-items: center;

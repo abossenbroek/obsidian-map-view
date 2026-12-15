@@ -8,9 +8,11 @@
     import { buildGeometricShapeSvg } from '../cartography/geojsonStyleResolver';
     import type { LegendEntry } from '../cartography/layerSummary';
     import {
+        buildLegendEmojiPointSvg,
         buildLegendPatternId,
         buildLegendPatternSvgMarkup,
     } from '../cartography/legendSwatches';
+    import { normalizeEmojiGlyph } from '../icons/emojiPins';
 
     const legendInstanceId = nextLegendInstanceId++;
 
@@ -179,6 +181,16 @@
                                         />
                                     {/if}
                                 </svg>
+                            {:else if entry.markerShape === 'emoji-pin' || entry.markerShape === 'emoji' || (entry.markerShape === 'pin' && Boolean(normalizeEmojiGlyph(entry.markerSymbol)))}
+                                {@html buildLegendEmojiPointSvg(
+                                    entry.markerShape === 'emoji'
+                                        ? 'emoji'
+                                        : 'emoji-pin',
+                                    entry.markerColor,
+                                    entry.markerSymbol ?? '',
+                                    18,
+                                    Boolean(entry.hasExplicitMarkerColor),
+                                )}
                             {:else if entry.markerShape === 'pin'}
                                 <svg
                                     xmlns="http://www.w3.org/2000/svg"
@@ -205,6 +217,7 @@
                                     entry.markerColor,
                                     '#ffffff',
                                     16,
+                                    entry.markerSymbol ?? '',
                                 )}
                             {/if}
                         </span>

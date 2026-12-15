@@ -22,6 +22,7 @@ import type { MapEngine } from 'src/engine/mapEngine';
 import type { GpuPinDropState } from 'src/engine/markerClusterGpuLayer';
 import { FileMarker } from 'src/fileMarker';
 import { GeoLatLng, type LatLngInput } from 'src/geo/latLng';
+import { normalizeEmojiGlyph } from 'src/icons/emojiPins';
 import type MapViewPlugin from 'src/main';
 import type { MapContainer } from 'src/mapContainer';
 import type { PinSpriteSpec } from 'src/markerIcons';
@@ -62,6 +63,7 @@ type ActivePinSession = {
     label: string;
     note: string;
     tags: string[];
+    emoji?: string;
     userMovedPin: boolean;
     /** True once a create/append write has been scheduled or pin came from an existing note line */
     persisted: boolean;
@@ -876,6 +878,7 @@ export class PinDropController {
             label,
             note: '',
             tags: [],
+            emoji: undefined,
             userMovedPin: false,
             persisted: false,
             metadataEdited: false,
@@ -1023,6 +1026,7 @@ export class PinDropController {
             label,
             note: '',
             tags: [],
+            emoji: undefined,
             userMovedPin: false,
             persisted: false,
             metadataEdited: false,
@@ -1076,6 +1080,7 @@ export class PinDropController {
             label: marker.extraName ?? '',
             note: marker.inlineNote ?? '',
             tags: inlineTags,
+            ...(marker.emoji ? { emoji: marker.emoji } : {}),
             userMovedPin: false,
             persisted: true,
             metadataEdited: false,
@@ -1233,12 +1238,23 @@ export class PinDropController {
         const ringColor = isGps
             ? getAccuracyVisualStyle(safeRadius).color
             : '#2563eb';
+        const activeEmoji = this.session?.emoji;
+        const iconSpec: PinSpriteSpec = activeEmoji
+            ? {
+                  shape:
+                      this.settings.defaultEmojiPinStyle === 'emoji'
+                          ? 'emoji'
+                          : 'emoji-pin',
+                  markerColor: '#ef4444',
+                  icon: activeEmoji,
+              }
+            : PIN_DROP_ICON_SPEC;
         const state: GpuPinDropState = {
             location: latlng,
             ...(showRing ? { accuracyMeters: safeRadius } : {}),
             color: ringColor,
             label: label ?? this.session?.label ?? '',
-            icon: PIN_DROP_ICON_SPEC,
+            icon: iconSpec,
         };
         this.mapContainer.setPinDropState?.(state);
     }
@@ -1309,6 +1325,7 @@ export class PinDropController {
                 label: this.session.label,
                 note: this.session.note,
                 tags: this.session.tags,
+                ...(this.session.emoji ? { emoji: this.session.emoji } : {}),
                 suggestedTags: this.getSuggestedTags(),
                 targetNoteName: this.session.file.basename,
             },
@@ -1361,15 +1378,23 @@ export class PinDropController {
                     label: string;
                     note: string;
                     tags: string[];
+                    emoji?: string;
                 }) => {
                     if (!this.session) return;
                     const activeSession = this.session;
                     const normalizedTags = normalizePinTags(updates.tags);
+                    const hasEmojiProp = 'emoji' in updates;
+                    const normalizedEmoji = hasEmojiProp
+                        ? normalizeEmojiGlyph(updates.emoji)
+                        : activeSession.emoji;
+                    const emojiChanged =
+                        normalizedEmoji !== activeSession.emoji;
                     const changed =
                         updates.label !== activeSession.label ||
                         updates.note !== activeSession.note ||
                         normalizedTags.join(',') !==
-                            activeSession.tags.join(',');
+                            activeSession.tags.join(',') ||
+                        emojiChanged;
                     if (!changed) return;
 
                     const prevLabel = activeSession.label;
@@ -1377,7 +1402,17 @@ export class PinDropController {
                     activeSession.label = updates.label;
                     activeSession.note = updates.note;
                     activeSession.tags = normalizedTags;
+                    activeSession.emoji = normalizedEmoji;
                     activeSession.metadataEdited = true;
+
+                    if (emojiChanged) {
+                        this.syncPinDropOverlay(
+                            activeSession.latlng,
+                            activeSession.accuracyMeters,
+                            activeSession.source === 'gps',
+                            activeSession.label,
+                        );
+                    }
 
                     if (!activeSession.persisted) {
                         this.persistNewSession(activeSession);
@@ -1630,6 +1665,7 @@ export class PinDropController {
             lat: s.latlng.lat,
             lng: s.latlng.lng,
             label: s.label,
+            ...(s.emoji ? { emoji: s.emoji } : {}),
             note: s.note,
             tags: s.tags,
         };

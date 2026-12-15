@@ -8,8 +8,20 @@
         EMPTY_DISPLAY_RULE,
     } from '../settings';
     import { createIconElement, type IconOptions } from '../markerIcons';
+    import { EMOJI_PIN_CATEGORIES } from '../icons/emojiPins';
     import { safeDeepClone } from '../utils';
     import ViewCollapsibleSection from './ViewCollapsibleSection.svelte';
+
+    const SHAPE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+        { value: '', label: 'Default (inherit)' },
+        { value: 'circle', label: 'Teardrop (Circle)' },
+        { value: 'square', label: 'Square' },
+        { value: 'star', label: 'Star' },
+        { value: 'penta', label: 'Pentagon' },
+        { value: 'simple-circle', label: 'Simple Circle' },
+        { value: 'emoji-pin', label: 'Emoji Pin (Google Maps)' },
+        { value: 'emoji', label: 'Floating Emoji' },
+    ];
 
     let { close, displayRule, allRules, plugin, app, onSave, makePreview } =
         $props<{
@@ -28,6 +40,22 @@
     let allOk: boolean = $derived(sanityCheck(ruleCopy));
     let rulesCopyFormatted: string = $state('');
     let invalidJson: boolean = $state(false);
+    let emojiPickerOpen: boolean = $state(false);
+    let activeEmojiCategoryId: string = $state(EMOJI_PIN_CATEGORIES[0].id);
+    let activeEmojiCategory = $derived(
+        EMOJI_PIN_CATEGORIES.find((c) => c.id === activeEmojiCategoryId) ??
+            EMOJI_PIN_CATEGORIES[0],
+    );
+
+    function selectEmoji(emoji: string) {
+        ruleCopy.iconDetails.icon = emoji;
+        const currentShape = (ruleCopy.iconDetails.shape ?? '')
+            .trim()
+            .toLowerCase();
+        if (!currentShape || currentShape === 'circle') {
+            ruleCopy.iconDetails.shape = 'emoji-pin';
+        }
+    }
 
     function lucideIcon(node: HTMLElement, name: string) {
         setIcon(node, name);
@@ -169,18 +197,29 @@
                 <div class="rule-input">
                     {@render fieldName(
                         'Icon',
-                        'A FontAwesome icon or an emoji',
+                        'A FontAwesome/Lucide icon name or an emoji glyph',
                     )}
-                    <input
-                        type="text"
-                        bind:value={ruleCopy.iconDetails.icon}
-                        class="rule-input"
-                    />
+                    <div class="rule-icon-input-row">
+                        <input
+                            type="text"
+                            bind:value={ruleCopy.iconDetails.icon}
+                            class="rule-input"
+                        />
+                        <button
+                            type="button"
+                            class="mv-emoji-picker-toggle"
+                            class:is-active={emojiPickerOpen}
+                            aria-expanded={emojiPickerOpen}
+                            onclick={() => (emojiPickerOpen = !emojiPickerOpen)}
+                        >
+                            {emojiPickerOpen ? 'Hide Emojis' : 'Emoji Picker'}
+                        </button>
+                    </div>
                 </div>
                 <div class="rule-input">
                     {@render fieldName(
                         'Marker Color',
-                        "A hex color or one of the following: 'red', 'darkred', 'orange', 'green', 'darkgreen', 'blue', 'purple', 'darkpurple', 'cadetblue'",
+                        "A hex color or one of the following: 'red', 'orange', 'green', 'blue', 'purple'",
                     )}
                     <input
                         type="text"
@@ -202,13 +241,24 @@
                 <div class="rule-input">
                     {@render fieldName(
                         'Shape',
-                        'circle, square, star, penta, simple-circle',
+                        'circle, square, star, penta, simple-circle, emoji-pin, or emoji',
                     )}
-                    <input
-                        type="text"
-                        bind:value={ruleCopy.iconDetails.shape}
-                        class="rule-input"
-                    />
+                    <select
+                        class="dropdown rule-select"
+                        value={ruleCopy.iconDetails.shape ?? ''}
+                        onchange={(ev) => {
+                            ruleCopy.iconDetails.shape = ev.currentTarget.value;
+                        }}
+                    >
+                        {#each SHAPE_OPTIONS as opt (opt.value)}
+                            <option value={opt.value}>{opt.label}</option>
+                        {/each}
+                        {#if ruleCopy.iconDetails.shape && !SHAPE_OPTIONS.some((opt) => opt.value === ruleCopy.iconDetails.shape)}
+                            <option value={ruleCopy.iconDetails.shape}>
+                                {ruleCopy.iconDetails.shape}
+                            </option>
+                        {/if}
+                    </select>
                 </div>
                 <div class="rule-input">
                     {@render fieldName(
@@ -222,6 +272,53 @@
                     />
                 </div>
             </div>
+            {#if emojiPickerOpen}
+                <div class="mv-rule-emoji-picker">
+                    <div class="mv-rule-emoji-tabs" role="tablist">
+                        {#each EMOJI_PIN_CATEGORIES as cat (cat.id)}
+                            <button
+                                type="button"
+                                role="tab"
+                                class="mv-rule-emoji-tab"
+                                class:is-active={cat.id ===
+                                    activeEmojiCategory.id}
+                                aria-selected={cat.id ===
+                                    activeEmojiCategory.id}
+                                onclick={() => (activeEmojiCategoryId = cat.id)}
+                            >
+                                {cat.label}
+                            </button>
+                        {/each}
+                        {#if ruleCopy.iconDetails.icon}
+                            <button
+                                type="button"
+                                class="mv-rule-emoji-clear"
+                                onclick={() => {
+                                    ruleCopy.iconDetails.icon = '';
+                                }}
+                            >
+                                Clear
+                            </button>
+                        {/if}
+                    </div>
+                    <div class="mv-rule-emoji-grid">
+                        {#each activeEmojiCategory.emojis as emoji (emoji)}
+                            <button
+                                type="button"
+                                class="mv-rule-emoji-btn"
+                                class:is-active={ruleCopy.iconDetails.icon ===
+                                    emoji}
+                                aria-label={`Select emoji ${emoji}`}
+                                aria-pressed={ruleCopy.iconDetails.icon ===
+                                    emoji}
+                                onclick={() => selectEmoji(emoji)}
+                            >
+                                {emoji}
+                            </button>
+                        {/each}
+                    </div>
+                </div>
+            {/if}
         </div>
 
         {#if !displayRule.preset}
@@ -476,5 +573,94 @@
     :global(.icon-preview .mv-pin-preview) {
         margin: 0;
         position: relative;
+    }
+
+    .rule-icon-input-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+    }
+
+    .rule-select {
+        width: 100%;
+    }
+
+    .mv-emoji-picker-toggle {
+        flex: 0 0 auto;
+        font-size: 11px;
+        padding: 4px 8px;
+        cursor: pointer;
+    }
+
+    .mv-emoji-picker-toggle.is-active {
+        background: var(--interactive-accent);
+        color: var(--text-on-accent);
+    }
+
+    .mv-rule-emoji-picker {
+        margin-top: 10px;
+        padding: 8px;
+        border: 1px solid var(--background-modifier-border);
+        border-radius: var(--radius-s);
+        background: var(--background-secondary);
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+    }
+
+    .mv-rule-emoji-tabs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        align-items: center;
+    }
+
+    .mv-rule-emoji-tab,
+    .mv-rule-emoji-clear {
+        font-size: 11px;
+        padding: 3px 8px;
+        border-radius: 999px;
+        cursor: pointer;
+    }
+
+    .mv-rule-emoji-tab.is-active {
+        background: var(--interactive-accent);
+        color: var(--text-on-accent);
+        font-weight: 600;
+    }
+
+    .mv-rule-emoji-clear {
+        margin-left: auto;
+        color: var(--text-muted);
+    }
+
+    .mv-rule-emoji-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(34px, 1fr));
+        gap: 4px;
+    }
+
+    .mv-rule-emoji-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        height: 32px;
+        padding: 0;
+        font-size: 17px;
+        line-height: 1;
+        border-radius: var(--radius-s);
+        border: 1px solid transparent;
+        background: var(--background-primary);
+        cursor: pointer;
+    }
+
+    .mv-rule-emoji-btn:hover {
+        border-color: var(--interactive-accent);
+    }
+
+    .mv-rule-emoji-btn.is-active {
+        border-color: var(--interactive-accent);
+        background: var(--background-modifier-hover);
+        box-shadow: 0 0 0 1px var(--interactive-accent);
     }
 </style>

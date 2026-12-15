@@ -274,9 +274,12 @@ describe('faToLucide', () => {
         ).toEqual({ kind: 'lucide', name: 'tv' });
 
         // Emojis & pictographs
-        expect(resolveIconGlyph('🏭')).toEqual({ kind: 'text', text: '🏭' });
-        expect(resolveIconGlyph('🔥')).toEqual({ kind: 'text', text: '🔥' });
-        expect(resolveIconGlyph('🇿🇦')).toEqual({ kind: 'text', text: '🇿🇦' });
+        expect(resolveIconGlyph('🏭')).toEqual({ kind: 'emoji', emoji: '🏭' });
+        expect(resolveIconGlyph('🔥')).toEqual({ kind: 'emoji', emoji: '🔥' });
+        expect(resolveIconGlyph('🇿🇦')).toEqual({
+            kind: 'emoji',
+            emoji: '🇿🇦',
+        });
 
         // Numbers & short 1-3 character labels
         expect(resolveIconGlyph('1')).toEqual({ kind: 'text', text: '1' });
