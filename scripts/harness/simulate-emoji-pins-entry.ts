@@ -1094,7 +1094,7 @@ class EmojiPinsSimHarness {
             );
             const badgedLabelHitAtClearedOffset = hasLabelAt(
                 badgedTip.x + 32,
-                badgedTip.y - 27,
+                badgedTip.y - 31,
                 badgedId,
             );
             const badgedTopBadgeFreeOfLabel = !hasLabelAt(

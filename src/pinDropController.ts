@@ -1637,6 +1637,10 @@ export class PinDropController {
                             activeSession.emojiSource = nextLeading
                                 ? 'label'
                                 : undefined;
+                            if (!nextLeading) {
+                                activeSession.baseIconSpec =
+                                    activeSession.fallbackIconSpec;
+                            }
                             overlayNeedsRefresh = true;
                             shouldRefreshSheet = true;
                         }

@@ -1759,7 +1759,7 @@ describe('emojiPinsFuzz — GPU Anchors & All 5 Emoji Input Channels', () => {
         expect(Array.isArray(initialLabelOffset)).toBe(true);
         expect(JSON.stringify(initialLabelOffset)).toContain('[20,0]');
         expect(JSON.stringify(initialLabelOffset)).toContain('[20,-27]');
-        expect(JSON.stringify(initialLabelOffset)).toContain('[24,-27]');
+        expect(JSON.stringify(initialLabelOffset)).toContain('[24,-31]');
         expect(JSON.stringify(initialLabelOffset)).toContain('[22,-18]');
         clusterGpu.setMarkerLabelsMode('left');
         const leftLabelOffset = clusterHarness.layoutProps
@@ -1767,7 +1767,7 @@ describe('emojiPinsFuzz — GPU Anchors & All 5 Emoji Input Channels', () => {
             ?.get('icon-offset');
         expect(JSON.stringify(leftLabelOffset)).toContain('[-20,0]');
         expect(JSON.stringify(leftLabelOffset)).toContain('[-20,-27]');
-        expect(JSON.stringify(leftLabelOffset)).toContain('[-24,-27]');
+        expect(JSON.stringify(leftLabelOffset)).toContain('[-24,-31]');
         expect(JSON.stringify(leftLabelOffset)).toContain('[-22,-18]');
         const trackedFeatures =
             clusterEngine.getTrackedGeoJsonData(GPU_SOURCE_IDS.MARKERS)
@@ -2555,6 +2555,41 @@ describe('emojiPinsFuzz — GPU Anchors & All 5 Emoji Input Channels', () => {
         customEmojiField.dispatchEvent(new Event('change', { bubbles: true }));
         flushSync();
         expect(setPinDropState.mock.calls.at(-1)?.[0]?.icon?.icon).toBe('📸');
+
+        // 3e. Clearing a label-derived emoji directly in the label <input> resets mv-pindrop overlay to non-emoji fallback
+        liveNote = '- [🏨 Alpine Lodge](geo:-26.510000,29.180000)';
+        const labelOnlyFile = new TFile();
+        labelOnlyFile.path = 'label-clear-inline.md';
+        labelOnlyFile.name = 'label-clear-inline.md';
+        labelOnlyFile.basename = 'label-clear-inline';
+        const labelEmojiMarker = new FileMarker(
+            labelOnlyFile,
+            geoLatLng(-26.51, 29.18),
+        );
+        labelEmojiMarker.fileLine = 0;
+        labelEmojiMarker.extraName = '🏨 Alpine Lodge';
+        labelEmojiMarker.emoji = '🏨';
+        labelEmojiMarker.emojiSource = 'label';
+        labelEmojiMarker.icon = { shape: 'emoji-pin', icon: '🏨' };
+
+        setPinDropState.mockClear();
+        dropController.openExistingMarker(labelEmojiMarker);
+        flushSync();
+        expect(setPinDropState.mock.calls.at(-1)?.[0]?.icon?.icon).toBe('🏨');
+
+        const labelInputEl = parityMapDiv.querySelector(
+            'input.mv-pin-label-input',
+        ) as HTMLInputElement;
+        labelInputEl.value = 'Alpine Lodge';
+        labelInputEl.dispatchEvent(new Event('input', { bubbles: true }));
+        labelInputEl.dispatchEvent(new Event('blur', { bubbles: true }));
+        flushSync();
+        await new Promise((r) => setTimeout(r, 15));
+
+        const clearedOverlaySpec = setPinDropState.mock.calls.at(-1)?.[0]?.icon;
+        expect(clearedOverlaySpec?.icon).not.toBe('🏨');
+        expect(clearedOverlaySpec?.shape).not.toBe('emoji-pin');
+        expect(liveNote).toBe('- [Alpine Lodge](geo:-26.51,29.18)');
 
         dropController.destroy();
         parityCluster.dispose();

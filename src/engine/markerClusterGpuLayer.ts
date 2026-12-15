@@ -867,8 +867,8 @@ function buildMarkersDimmedOpacityExpr(): ExpressionSpecification {
 /**
  * Compute MapLibre `icon-anchor` and `icon-offset` for permanent marker label pills,
  * centering floating `'emoji'` / `'simple-circle'` labels at `y = 0`, centering
- * `'emoji-pin'` labels alongside the emoji well (`y = -27`) without clipping corner
- * badges, and preserving classic teardrop placement (`y = -18`).
+ * `'emoji-pin'` labels alongside the emoji well (`y = -27` unbadged, `y = -31` badged)
+ * without clipping corner badges, and preserving classic teardrop placement (`y = -18`).
  *
  * @param mode Active {@link MarkerLabelMode}.
  * @returns Layout anchor and offset tuple.
@@ -894,7 +894,7 @@ function getLabelPlacementLayout(mode: MarkerLabelMode): {
             [
                 'case',
                 ['boolean', ['get', '_mvHasBadges'], false],
-                ['literal', [sign * 24, -27]],
+                ['literal', [sign * 24, -31]],
                 ['literal', [sign * 20, -27]],
             ],
             [
