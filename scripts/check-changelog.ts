@@ -262,19 +262,36 @@ export function validateChangelog(
 
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i] ?? '';
-        const fenceMatch = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
-        if (fenceMatch) {
-            const marker = fenceMatch[1] ?? '';
-            const markerChar = marker[0] as '`' | '~';
+        const trimmedStart = line.trimStart();
+        const leadingSpaces = line.length - trimmedStart.length;
+        if (leadingSpaces <= 3) {
             if (activeFence === null) {
-                activeFence = { char: markerChar, len: marker.length };
-            } else if (
-                activeFence.char === markerChar &&
-                marker.length >= activeFence.len
-            ) {
-                activeFence = null;
+                const openMatch = /^(?:(`{3,})[^`]*$|(~{3,}).*$)/.exec(
+                    trimmedStart,
+                );
+                if (openMatch) {
+                    const marker = openMatch[1] ?? openMatch[2] ?? '';
+                    activeFence = {
+                        char: marker[0] as '`' | '~',
+                        len: marker.length,
+                    };
+                    continue;
+                }
+            } else {
+                const closeRe =
+                    activeFence.char === '`'
+                        ? /^(`{3,})(.*)$/
+                        : /^(~{3,})(.*)$/;
+                const closeMatch = closeRe.exec(trimmedStart);
+                if (
+                    closeMatch &&
+                    (closeMatch[1]?.length ?? 0) >= activeFence.len &&
+                    (closeMatch[2]?.trim().length ?? 0) === 0
+                ) {
+                    activeFence = null;
+                    continue;
+                }
             }
-            continue;
         }
         if (activeFence !== null) {
             continue;

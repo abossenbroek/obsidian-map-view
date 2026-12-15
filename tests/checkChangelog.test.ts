@@ -108,8 +108,13 @@ describe('check-changelog script', () => {
                 '-   ',
                 '```md',
                 '- Not a real changelog bullet',
+                '```fake-close-with-info',
                 '## 9.9.9',
                 '```',
+                '',
+                '~~~text',
+                '- Also fenced with tildes',
+                '~~~',
                 '',
                 '## 7.1.0',
                 '',
@@ -123,6 +128,21 @@ describe('check-changelog script', () => {
                 e.includes('at least one non-empty bullet entry'),
             ),
         ).toBe(true);
+
+        const inlineCodeAtBol = makeTempRepo({
+            'manifest.json': JSON.stringify({ version: '7.2.0' }),
+            'package.json': JSON.stringify({ version: '7.2.0' }),
+            'CHANGELOG.md': [
+                '# Changelog',
+                '',
+                '```mapview``` inline triple-backtick code span at line start.',
+                '',
+                '## [v7.2.0] — 2026-12-20',
+                '',
+                '- Real bullet after inline code span.',
+            ].join('\n'),
+        });
+        expect(validateChangelog(inlineCodeAtBol).ok).toBe(true);
     });
 
     it('fails when active version is not top released, or duplicate / misplaced Unreleased headings exist', () => {
