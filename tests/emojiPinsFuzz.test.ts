@@ -2591,6 +2591,84 @@ describe('emojiPinsFuzz — GPU Anchors & All 5 Emoji Input Channels', () => {
         expect(clearedOverlaySpec?.shape).not.toBe('emoji-pin');
         expect(liveNote).toBe('- [Alpine Lodge](geo:-26.51,29.18)');
 
+        // 3f. Same label-input clear when an explicit color-only Display Rule applies restores the rule-colored circle fallback
+        liveNote = '- [🏨 Heritage Hotel](geo:-26.510000,29.180000) #heritage';
+        const heritageColorRule: DisplayRule = {
+            query: 'tag:#heritage',
+            iconDetails: { markerColor: 'purple' },
+            preset: false,
+        };
+        dropRulesCache.build([
+            defaultBluePreset,
+            tripRule,
+            customWaterBlueRule,
+            heritageColorRule,
+        ]);
+        const ruledLabelMarker = new FileMarker(
+            labelOnlyFile,
+            geoLatLng(-26.51, 29.18),
+        );
+        ruledLabelMarker.fileLine = 0;
+        ruledLabelMarker.extraName = '🏨 Heritage Hotel';
+        ruledLabelMarker.inlineTags = ['#heritage'];
+        ruledLabelMarker.tags = ['#heritage'];
+        ruledLabelMarker.emoji = '🏨';
+        ruledLabelMarker.emojiSource = 'label';
+        ruledLabelMarker.runDisplayRules({
+            settings: {
+                ...DEFAULT_SETTINGS,
+                displayRules: [
+                    defaultBluePreset,
+                    tripRule,
+                    customWaterBlueRule,
+                    heritageColorRule,
+                ],
+            },
+            displayRulesCache: dropRulesCache,
+        } as unknown as MapViewPlugin);
+        expect(ruledLabelMarker.icon).toMatchObject({
+            shape: 'emoji-pin',
+            icon: '🏨',
+            markerColor: 'purple',
+        });
+
+        try {
+            setPinDropState.mockClear();
+            dropController.openExistingMarker(ruledLabelMarker);
+            flushSync();
+            expect(setPinDropState.mock.calls.at(-1)?.[0]?.icon).toMatchObject({
+                shape: 'emoji-pin',
+                icon: '🏨',
+                markerColor: 'purple',
+            });
+
+            const ruledLabelInput = parityMapDiv.querySelector(
+                'input.mv-pin-label-input',
+            ) as HTMLInputElement;
+            ruledLabelInput.value = 'Heritage Hotel';
+            ruledLabelInput.dispatchEvent(
+                new Event('input', { bubbles: true }),
+            );
+            ruledLabelInput.dispatchEvent(new Event('blur', { bubbles: true }));
+            flushSync();
+            await new Promise((r) => setTimeout(r, 15));
+
+            const ruledFallbackSpec =
+                setPinDropState.mock.calls.at(-1)?.[0]?.icon;
+            expect(ruledFallbackSpec?.shape).toBe('circle');
+            expect(ruledFallbackSpec?.icon).toBe('lucide:map-pin');
+            expect(ruledFallbackSpec?.markerColor).toBe('purple');
+            expect(liveNote).toBe(
+                '- [Heritage Hotel](geo:-26.51,29.18) #heritage',
+            );
+        } finally {
+            dropRulesCache.build([
+                defaultBluePreset,
+                tripRule,
+                customWaterBlueRule,
+            ]);
+        }
+
         dropController.destroy();
         parityCluster.dispose();
         parityEngine.destroy();

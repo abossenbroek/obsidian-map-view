@@ -156,7 +156,10 @@ export interface EmojiContextRecoveryReport {
 export interface EmojiLabelPlacementReport {
     hotelLabelHitAtWellCenter: boolean;
     hotelLabelMissAtTipBase: boolean;
+    hotelLabelCenterOffsetY: number | null;
     badgedLabelHitAtClearedOffset: boolean;
+    badgedLabelCenterOffsetY: number | null;
+    badgedLabelLeftOffsetX: number | null;
     badgedTopBadgeFreeOfLabel: boolean;
     badgedBottomBadgeFreeOfLabel: boolean;
     glErrorCode: number;
@@ -1092,18 +1095,62 @@ class EmojiPinsSimHarness {
                 hotelTip.y - 4,
                 'standalone-hotel',
             );
+            const measureLabelVerticalCenterOffset = (
+                probeX: number,
+                tipY: number,
+                expectedId: string,
+            ): number | null => {
+                let minOffset: number | null = null;
+                let maxOffset: number | null = null;
+                for (let dy = -56; dy <= -4; dy++) {
+                    if (hasLabelAt(probeX, tipY + dy, expectedId)) {
+                        if (minOffset === null) minOffset = dy;
+                        maxOffset = dy;
+                    }
+                }
+                if (minOffset === null || maxOffset === null) return null;
+                return (minOffset + maxOffset) / 2;
+            };
+            const measureLabelLeftEdgeOffset = (
+                tipX: number,
+                probeY: number,
+                expectedId: string,
+            ): number | null => {
+                for (let dx = 10; dx <= 40; dx++) {
+                    if (hasLabelAt(tipX + dx, probeY, expectedId)) {
+                        return dx;
+                    }
+                }
+                return null;
+            };
+
+            const hotelLabelCenterOffsetY = measureLabelVerticalCenterOffset(
+                hotelTip.x + 28,
+                hotelTip.y,
+                'standalone-hotel',
+            );
             const badgedLabelHitAtClearedOffset = hasLabelAt(
                 badgedTip.x + 32,
                 badgedTip.y - 31,
                 badgedId,
             );
+            const badgedLabelCenterOffsetY = measureLabelVerticalCenterOffset(
+                badgedTip.x + 32,
+                badgedTip.y,
+                badgedId,
+            );
+            const badgedLabelLeftOffsetX = measureLabelLeftEdgeOffset(
+                badgedTip.x,
+                badgedTip.y - 31,
+                badgedId,
+            );
             const badgedTopBadgeFreeOfLabel = !hasLabelAt(
-                badgedTip.x + 14,
+                badgedTip.x + 21,
                 badgedTip.y - 46,
                 badgedId,
             );
             const badgedBottomBadgeFreeOfLabel = !hasLabelAt(
-                badgedTip.x + 14,
+                badgedTip.x + 21,
                 badgedTip.y - 20,
                 badgedId,
             );
@@ -1112,7 +1159,10 @@ class EmojiPinsSimHarness {
             return {
                 hotelLabelHitAtWellCenter,
                 hotelLabelMissAtTipBase,
+                hotelLabelCenterOffsetY,
                 badgedLabelHitAtClearedOffset,
+                badgedLabelCenterOffsetY,
+                badgedLabelLeftOffsetX,
                 badgedTopBadgeFreeOfLabel,
                 badgedBottomBadgeFreeOfLabel,
                 glErrorCode: gl ? gl.getError() : -1,

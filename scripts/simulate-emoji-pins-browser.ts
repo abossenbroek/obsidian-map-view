@@ -900,7 +900,18 @@ export async function runEmojiPinsSimulation({
                 assertCondition(
                     labelPlacement.hotelLabelHitAtWellCenter &&
                         labelPlacement.hotelLabelMissAtTipBase &&
+                        labelPlacement.hotelLabelCenterOffsetY !== null &&
+                        Math.abs(labelPlacement.hotelLabelCenterOffsetY + 27) <=
+                            2 &&
                         labelPlacement.badgedLabelHitAtClearedOffset &&
+                        labelPlacement.badgedLabelCenterOffsetY !== null &&
+                        Math.abs(
+                            labelPlacement.badgedLabelCenterOffsetY + 31,
+                        ) <= 2 &&
+                        labelPlacement.badgedLabelCenterOffsetY <=
+                            labelPlacement.hotelLabelCenterOffsetY - 2 &&
+                        labelPlacement.badgedLabelLeftOffsetX !== null &&
+                        labelPlacement.badgedLabelLeftOffsetX >= 22 &&
                         labelPlacement.badgedTopBadgeFreeOfLabel &&
                         labelPlacement.badgedBottomBadgeFreeOfLabel &&
                         labelPlacement.glErrorCode === 0,
