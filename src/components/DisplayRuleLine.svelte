@@ -3,6 +3,7 @@
     import MapViewPlugin from '../main';
     import { type PluginSettings, type DisplayRule } from '../settings';
     import QueryTextField from './QueryTextField.svelte';
+    import { resolveRulePreviewIconOptions } from '../displayRulesCache';
     import { createIconElement, type IconOptions } from '../markerIcons';
     import { Query } from '../query';
     import { SvelteModal } from 'src/svelte';
@@ -85,10 +86,10 @@
             (r: DisplayRule) => r.preset === true,
         );
         if (!defaultRule) throw new Error("Can't find default rule");
-        const options: IconOptions = Object.assign(
-            {},
+        const options: IconOptions = resolveRulePreviewIconOptions(
             defaultRule.iconDetails,
             rule.iconDetails,
+            Boolean(rule.preset),
         );
         const mergedBadge = Object.assign(
             {},

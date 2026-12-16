@@ -18,10 +18,16 @@
  */
 
 import { App, MarkdownView, Notice, TFile } from 'obsidian';
+import type { DisplayRulesCache } from 'src/displayRulesCache';
 import type { MapEngine } from 'src/engine/mapEngine';
 import type { GpuPinDropState } from 'src/engine/markerClusterGpuLayer';
-import { FileMarker } from 'src/fileMarker';
+import { FileMarker, type EmojiOrigin } from 'src/fileMarker';
 import { GeoLatLng, type LatLngInput } from 'src/geo/latLng';
+import {
+    extractLeadingEmoji,
+    normalizeEmojiGlyph,
+    segmentGraphemes,
+} from 'src/icons/emojiPins';
 import type MapViewPlugin from 'src/main';
 import type { MapContainer } from 'src/mapContainer';
 import type { PinSpriteSpec } from 'src/markerIcons';
@@ -29,6 +35,7 @@ import { NoteSelectDialog } from 'src/noteSelectDialog';
 import {
     appendPinToNote,
     deletePinFromNote,
+    formatCoordinatePair,
     formatDefaultPinLabel,
     normalizeLatLng,
     normalizePinTags,
@@ -52,6 +59,7 @@ import PinDropSheet from './components/PinDropSheet.svelte';
 
 type ActivePinSession = {
     source: 'gps' | 'thumb' | 'crosshair' | 'existing';
+    isFrontmatter: boolean;
     file: TFile;
     heading: string | null;
     lineIndex: number | undefined;
@@ -62,12 +70,57 @@ type ActivePinSession = {
     label: string;
     note: string;
     tags: string[];
+    emoji?: string;
+    emojiSource?: EmojiOrigin;
+    baseIconSpec?: PinSpriteSpec;
+    fallbackIconSpec?: PinSpriteSpec;
+    explicitColorRule?: boolean;
     userMovedPin: boolean;
     /** True once a create/append write has been scheduled or pin came from an existing note line */
     persisted: boolean;
     /** True if the pin's label, note, or tags were explicitly edited in this session */
     metadataEdited: boolean;
 };
+
+/**
+ * Strip a leading emoji grapheme (plus surrounding whitespace/formatters) from an inline
+ * pin label so clicking "None" on a label-detected emoji pin permanently clears it.
+ * @param label Existing inline pin label.
+ * @returns Label text with its leading emoji grapheme removed, or `label` unchanged if none.
+ */
+function stripLeadingEmojiFromLabel(label: string): string {
+    const leading = extractLeadingEmoji(label);
+    if (!leading) return label;
+    const trimmedStart = label.replace(
+        /^[\s\u061C\u200B\u200C\u200E\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF\u00AD]+/,
+        '',
+    );
+    const graphemes = segmentGraphemes(trimmedStart);
+    const first = graphemes[0];
+    if (!first || normalizeEmojiGlyph(first) !== leading) {
+        return label;
+    }
+    return trimmedStart.slice(first.length).trimStart();
+}
+
+/**
+ * Remove `marker-shape` / `markerShape` from frontmatter ONLY when its normalized
+ * value is `'emoji'` or `'emoji-pin'`, preserving unrelated shape settings for other plugins.
+ * @param frontmatter Mutable YAML frontmatter object inside `processFrontMatter`.
+ * @param key Property name (`'marker-shape'` or `'markerShape'`).
+ */
+function deleteEmojiOnlyMarkerShape(
+    frontmatter: Record<string, unknown>,
+    key: string,
+): void {
+    const raw = frontmatter[key];
+    if (typeof raw === 'string') {
+        const lower = raw.trim().toLowerCase();
+        if (lower === 'emoji' || lower === 'emoji-pin') {
+            delete frontmatter[key];
+        }
+    }
+}
 
 type TargetNoteRef = {
     file: TFile;
@@ -180,6 +233,10 @@ const PIN_DROP_MIN_ZOOM = 15;
 const PIN_DRAG_HIT_HALF_WIDTH_PX = 24;
 const PIN_DRAG_HIT_BELOW_TIP_PX = 14;
 const PIN_DRAG_HIT_ABOVE_TIP_PX = 52;
+const EMOJI_PIN_DRAG_HIT_HALF_WIDTH_PX = 20;
+const EMOJI_PIN_DRAG_HIT_BELOW_TIP_PX = 10;
+const EMOJI_PIN_DRAG_HIT_ABOVE_TIP_PX = 48;
+const PIN_DRAG_CENTER_HIT_RADIUS_PX = 22;
 const PIN_DRAG_THRESHOLD_PX = 3;
 
 const INTERACTIVE_UI_EXCLUDE_SELECTOR =
@@ -316,12 +373,29 @@ export class PinDropController {
         if (!this.session) return false;
         const pinPx = engine.project(this.session.latlng);
         const dx = Math.abs(localX - pinPx.x);
+        const activeShape = (this.getActivePinIconSpec().shape ?? 'circle')
+            .trim()
+            .toLowerCase();
+        if (activeShape === 'emoji' || activeShape === 'simple-circle') {
+            return (
+                dx <= PIN_DRAG_CENTER_HIT_RADIUS_PX &&
+                Math.abs(localY - pinPx.y) <= PIN_DRAG_CENTER_HIT_RADIUS_PX
+            );
+        }
         const dy = pinPx.y - localY;
-        return (
-            dx <= PIN_DRAG_HIT_HALF_WIDTH_PX &&
-            dy >= -PIN_DRAG_HIT_BELOW_TIP_PX &&
-            dy <= PIN_DRAG_HIT_ABOVE_TIP_PX
-        );
+        const halfWidth =
+            activeShape === 'emoji-pin'
+                ? EMOJI_PIN_DRAG_HIT_HALF_WIDTH_PX
+                : PIN_DRAG_HIT_HALF_WIDTH_PX;
+        const belowTip =
+            activeShape === 'emoji-pin'
+                ? EMOJI_PIN_DRAG_HIT_BELOW_TIP_PX
+                : PIN_DRAG_HIT_BELOW_TIP_PX;
+        const aboveTip =
+            activeShape === 'emoji-pin'
+                ? EMOJI_PIN_DRAG_HIT_ABOVE_TIP_PX
+                : PIN_DRAG_HIT_ABOVE_TIP_PX;
+        return dx <= halfWidth && dy >= -belowTip && dy <= aboveTip;
     }
 
     private setMapCursor(
@@ -866,6 +940,7 @@ export class PinDropController {
 
         this.session = {
             source: 'gps',
+            isFrontmatter: false,
             file,
             heading,
             lineIndex: undefined,
@@ -876,6 +951,8 @@ export class PinDropController {
             label,
             note: '',
             tags: [],
+            emoji: undefined,
+            emojiSource: undefined,
             userMovedPin: false,
             persisted: false,
             metadataEdited: false,
@@ -956,6 +1033,12 @@ export class PinDropController {
 
         const file = activeSession.file;
         this.enqueuePersist(async () => {
+            if (activeSession.isFrontmatter) {
+                await this.persistFrontMatterPin(file, nextCenter, {
+                    updateLocation: true,
+                });
+                return;
+            }
             const res = await updatePinCoordsInNote(
                 this.app,
                 file,
@@ -1013,6 +1096,7 @@ export class PinDropController {
 
         this.session = {
             source,
+            isFrontmatter: false,
             file: target.file,
             heading: target.heading,
             lineIndex: undefined,
@@ -1023,6 +1107,8 @@ export class PinDropController {
             label,
             note: '',
             tags: [],
+            emoji: undefined,
+            emojiSource: undefined,
             userMovedPin: false,
             persisted: false,
             metadataEdited: false,
@@ -1039,17 +1125,17 @@ export class PinDropController {
     }
 
     /**
-     * Open an existing inline `FileMarker` in the interactive pin-drop sheet for dragging,
-     * editing label/note/tags, GPS re-locking, or deletion.
+     * Open an existing inline or YAML frontmatter `FileMarker` in the interactive pin-drop sheet
+     * for dragging, editing emoji/label/note/tags, GPS re-locking, or deletion.
      *
      * Uses strictly `marker.inlineTags` (never inherited frontmatter or other-line file tags)
-     * so saving edits does not duplicate note-level tags onto the inline pin line.
-     * No-op when the map is locked or the marker is not an inline marker (`fileLine === undefined`).
-     * @param marker Inline `FileMarker` selected by the user.
+     * for inline markers so saving edits does not duplicate note-level tags onto the inline pin line.
+     * No-op when the map is locked or the marker has no backing `file`.
+     * @param marker Existing `FileMarker` selected by the user.
      */
     public openExistingMarker(marker: FileMarker) {
         if (this.isLocked()) return;
-        if (!marker.file || marker.fileLine === undefined) return;
+        if (!marker.file) return;
         this.closeAll();
 
         const engine = this.getEngine();
@@ -1060,22 +1146,68 @@ export class PinDropController {
             normalizedCenter,
             18,
         );
+        const isFrontmatter = marker.fileLine === undefined;
 
         // Use strictly inlineTags (never frontmatter/other-line file tags)
-        const inlineTags = normalizePinTags(marker.inlineTags);
+        const inlineTags = isFrontmatter
+            ? []
+            : normalizePinTags(marker.inlineTags);
+        const baseIconSpec = marker.icon ? marker.toPinSpriteSpec() : undefined;
+        const isOverriddenLabelEmoji =
+            marker.emojiSource === 'label' &&
+            Boolean(marker.icon?.icon) &&
+            marker.icon?.icon !== marker.emoji;
+        const activeEmoji = isOverriddenLabelEmoji ? undefined : marker.emoji;
+        const emojiSource: EmojiOrigin | undefined = activeEmoji
+            ? (marker.emojiSource ?? (isFrontmatter ? 'frontmatter' : 'token'))
+            : undefined;
+        const cache = this.plugin?.displayRulesCache as
+            | (DisplayRulesCache & {
+                  runOnWithMeta?: DisplayRulesCache['runOnWithMeta'];
+              })
+            | undefined;
+        const explicitColorRule = marker.frontmatterMarkerColor
+            ? true
+            : typeof cache?.runOnWithMeta === 'function'
+              ? cache.runOnWithMeta(marker)[3].hasMatchedColorRule
+              : Boolean(baseIconSpec?.markerColor);
+        const fallbackIconSpec: PinSpriteSpec | undefined =
+            !activeEmoji || isOverriddenLabelEmoji
+                ? baseIconSpec
+                : explicitColorRule && baseIconSpec?.markerColor
+                  ? {
+                        shape: 'circle',
+                        markerColor: baseIconSpec.markerColor,
+                        iconColor: '#ffffff',
+                        icon: 'lucide:map-pin',
+                        ...(baseIconSpec.badges
+                            ? { badges: baseIconSpec.badges }
+                            : {}),
+                    }
+                  : undefined;
 
         this.session = {
             source: 'existing',
+            isFrontmatter,
             file: marker.file,
-            heading: marker.fileHeading?.heading ?? null,
+            heading: isFrontmatter
+                ? null
+                : (marker.fileHeading?.heading ?? null),
             lineIndex: marker.fileLine,
             latlng: normalizedCenter,
             accuracyMeters: precisionMeters,
             isRefining: false,
             altitudeMeters: null,
-            label: marker.extraName ?? '',
-            note: marker.inlineNote ?? '',
+            label: isFrontmatter
+                ? marker.file.basename
+                : (marker.extraName ?? ''),
+            note: isFrontmatter ? '' : (marker.inlineNote ?? ''),
             tags: inlineTags,
+            ...(activeEmoji ? { emoji: activeEmoji } : {}),
+            ...(emojiSource ? { emojiSource } : {}),
+            ...(baseIconSpec ? { baseIconSpec } : {}),
+            ...(fallbackIconSpec ? { fallbackIconSpec } : {}),
+            explicitColorRule,
             userMovedPin: false,
             persisted: true,
             metadataEdited: false,
@@ -1143,6 +1275,19 @@ export class PinDropController {
         }
 
         const file = activeSession.file;
+        if (activeSession.isFrontmatter) {
+            this.enqueuePersist(async () => {
+                await this.persistFrontMatterPin(file, next, {
+                    updateLocation: activeSession.userMovedPin,
+                    ...(activeSession.metadataEdited
+                        ? activeSession.emoji
+                            ? { emoji: activeSession.emoji }
+                            : { clearEmoji: true }
+                        : {}),
+                });
+            });
+            return;
+        }
         // Pure drag without metadata edits updates only `(geo:lat,lng)` so existing `tag:foo` syntax stays untouched
         if (!activeSession.metadataEdited) {
             this.enqueuePersist(async () => {
@@ -1211,6 +1356,57 @@ export class PinDropController {
     }
 
     /**
+     * Derive the GPU {@link PinSpriteSpec} for the active session's live drag/drop overlay
+     * from `session.emoji` and any existing `session.baseIconSpec`, preserving rule colors and
+     * keeping floating `'emoji'` previews ringless unless explicitly colored.
+     * @returns Resolved {@link PinSpriteSpec} for `mv-pindrop`.
+     */
+    private getActivePinIconSpec(): PinSpriteSpec {
+        const activeEmoji = this.session?.emoji;
+        const baseSpec = this.session?.baseIconSpec;
+        const baseShapeLower =
+            typeof baseSpec?.shape === 'string'
+                ? baseSpec.shape.trim().toLowerCase()
+                : '';
+
+        if (activeEmoji) {
+            const resolvedShape: 'emoji' | 'emoji-pin' =
+                baseShapeLower === 'emoji' || baseShapeLower === 'emoji-pin'
+                    ? baseShapeLower
+                    : this.settings.defaultEmojiPinStyle === 'emoji'
+                      ? 'emoji'
+                      : 'emoji-pin';
+            const spec: PinSpriteSpec = {
+                shape: resolvedShape,
+                icon: activeEmoji,
+            };
+            const explicitColor = this.session?.explicitColorRule
+                ? baseSpec?.markerColor
+                : undefined;
+            if (resolvedShape === 'emoji') {
+                if (explicitColor) {
+                    spec.markerColor = explicitColor;
+                }
+            } else {
+                spec.markerColor = explicitColor || '#d63e2a';
+            }
+            if (baseSpec?.iconColor) {
+                spec.iconColor = baseSpec.iconColor;
+            }
+            if (baseSpec?.badges && baseSpec.badges.length > 0) {
+                spec.badges = baseSpec.badges;
+            }
+            return spec;
+        }
+
+        if (baseSpec) {
+            return baseSpec;
+        }
+
+        return PIN_DROP_ICON_SPEC;
+    }
+
+    /**
      * Render or update the GPU-backed draggable pin and geodesic accuracy ring
      * via `mapContainer.setPinDropState` (`mv-pindrop`).
      * Omits the accuracy ring when `settings.showGpsAccuracyCircle === false`.
@@ -1233,12 +1429,13 @@ export class PinDropController {
         const ringColor = isGps
             ? getAccuracyVisualStyle(safeRadius).color
             : '#2563eb';
+        const iconSpec = this.getActivePinIconSpec();
         const state: GpuPinDropState = {
             location: latlng,
             ...(showRing ? { accuracyMeters: safeRadius } : {}),
             color: ringColor,
             label: label ?? this.session?.label ?? '',
-            icon: PIN_DROP_ICON_SPEC,
+            icon: iconSpec,
         };
         this.mapContainer.setPinDropState?.(state);
     }
@@ -1309,6 +1506,8 @@ export class PinDropController {
                 label: this.session.label,
                 note: this.session.note,
                 tags: this.session.tags,
+                ...(this.session.emoji ? { emoji: this.session.emoji } : {}),
+                ...(this.session.isFrontmatter ? { isFrontmatter: true } : {}),
                 suggestedTags: this.getSuggestedTags(),
                 targetNoteName: this.session.file.basename,
             },
@@ -1361,31 +1560,129 @@ export class PinDropController {
                     label: string;
                     note: string;
                     tags: string[];
+                    emoji?: string;
                 }) => {
                     if (!this.session) return;
                     const activeSession = this.session;
-                    const normalizedTags = normalizePinTags(updates.tags);
+                    const normalizedTags = activeSession.isFrontmatter
+                        ? activeSession.tags
+                        : normalizePinTags(updates.tags);
+                    const hasEmojiProp = 'emoji' in updates;
+                    const normalizedEmoji = hasEmojiProp
+                        ? normalizeEmojiGlyph(updates.emoji)
+                        : activeSession.emoji;
+                    const emojiChanged =
+                        normalizedEmoji !== activeSession.emoji;
+                    const nextLabel = activeSession.isFrontmatter
+                        ? activeSession.label
+                        : updates.label;
+                    const nextNote = activeSession.isFrontmatter
+                        ? activeSession.note
+                        : updates.note;
                     const changed =
-                        updates.label !== activeSession.label ||
-                        updates.note !== activeSession.note ||
+                        nextLabel !== activeSession.label ||
+                        nextNote !== activeSession.note ||
                         normalizedTags.join(',') !==
-                            activeSession.tags.join(',');
+                            activeSession.tags.join(',') ||
+                        emojiChanged;
                     if (!changed) return;
 
                     const prevLabel = activeSession.label;
+                    const prevEmojiSource = activeSession.emojiSource;
                     const targetLatLng = activeSession.latlng;
-                    activeSession.label = updates.label;
-                    activeSession.note = updates.note;
+                    activeSession.note = nextNote;
                     activeSession.tags = normalizedTags;
                     activeSession.metadataEdited = true;
+
+                    let resolvedLabel = nextLabel;
+                    let shouldRefreshSheet = false;
+                    let overlayNeedsRefresh = emojiChanged;
+
+                    if (emojiChanged) {
+                        if (normalizedEmoji) {
+                            activeSession.emoji = normalizedEmoji;
+                            activeSession.emojiSource =
+                                activeSession.isFrontmatter
+                                    ? 'frontmatter'
+                                    : 'token';
+                        } else {
+                            activeSession.emoji = undefined;
+                            activeSession.emojiSource = undefined;
+                            activeSession.baseIconSpec =
+                                activeSession.fallbackIconSpec;
+                            if (
+                                !activeSession.isFrontmatter &&
+                                prevEmojiSource === 'label'
+                            ) {
+                                const stripped =
+                                    stripLeadingEmojiFromLabel(nextLabel);
+                                if (stripped !== nextLabel) {
+                                    resolvedLabel = stripped;
+                                    shouldRefreshSheet = true;
+                                }
+                            }
+                        }
+                    } else if (
+                        !activeSession.isFrontmatter &&
+                        activeSession.emojiSource === 'label' &&
+                        nextLabel !== prevLabel
+                    ) {
+                        const autoFromLabel =
+                            this.settings.autoEmojiFromPinLabel !== false;
+                        const nextLeading = autoFromLabel
+                            ? extractLeadingEmoji(nextLabel)
+                            : undefined;
+                        if (nextLeading !== activeSession.emoji) {
+                            activeSession.emoji = nextLeading;
+                            activeSession.emojiSource = nextLeading
+                                ? 'label'
+                                : undefined;
+                            if (!nextLeading) {
+                                activeSession.baseIconSpec =
+                                    activeSession.fallbackIconSpec;
+                            }
+                            overlayNeedsRefresh = true;
+                            shouldRefreshSheet = true;
+                        }
+                    }
+
+                    activeSession.label = resolvedLabel;
+
+                    if (overlayNeedsRefresh) {
+                        this.syncPinDropOverlay(
+                            activeSession.latlng,
+                            activeSession.accuracyMeters,
+                            activeSession.source === 'gps',
+                            activeSession.label,
+                        );
+                    }
+                    if (shouldRefreshSheet) {
+                        this.renderActivePinSheet(true);
+                    }
 
                     if (!activeSession.persisted) {
                         this.persistNewSession(activeSession);
                         return;
                     }
 
-                    const pinData = this.sessionToPinData(activeSession);
                     const file = activeSession.file;
+                    if (activeSession.isFrontmatter) {
+                        this.enqueuePersist(async () => {
+                            await this.persistFrontMatterPin(
+                                file,
+                                targetLatLng,
+                                {
+                                    updateLocation: false,
+                                    ...(activeSession.emoji
+                                        ? { emoji: activeSession.emoji }
+                                        : { clearEmoji: true }),
+                                },
+                            );
+                        });
+                        return;
+                    }
+
+                    const pinData = this.sessionToPinData(activeSession);
                     this.enqueuePersist(async () => {
                         const res = await updatePinInNote(
                             this.app,
@@ -1415,8 +1712,11 @@ export class PinDropController {
                     this.flushPendingDraft();
                     const activeSession = this.session;
                     const file = activeSession.file;
+                    const targetLine = activeSession.isFrontmatter
+                        ? 0
+                        : activeSession.lineIndex;
                     void this.persistQueue.then(() =>
-                        this.jumpToNoteLine(file, activeSession.lineIndex),
+                        this.jumpToNoteLine(file, targetLine),
                     );
                 },
                 onDeletePin: () => {
@@ -1425,9 +1725,15 @@ export class PinDropController {
                     const targetLatLng = activeSession.latlng;
                     const targetLabel = activeSession.label;
                     const wasPersisted = activeSession.persisted;
+                    const wasFrontmatter = activeSession.isFrontmatter;
                     this.closeAll(false);
                     if (!wasPersisted) return;
                     this.enqueuePersist(async () => {
+                        if (wasFrontmatter) {
+                            await this.deleteFrontMatterPin(activeSession.file);
+                            new Notice('Pin removed from note.');
+                            return;
+                        }
                         const removed = await deletePinFromNote(
                             this.app,
                             activeSession.file,
@@ -1621,7 +1927,76 @@ export class PinDropController {
     }
 
     /**
+     * Persist optional `location` and `marker-emoji` updates onto a YAML
+     * frontmatter marker note using `app.fileManager.processFrontMatter`.
+     *
+     * Coordinates under `settings.frontMatterKey` are only rewritten when `options.updateLocation`
+     * is `true` so emoji-only edits preserve array `[lat, lng]` formatting and decimal precision.
+     * Setting `marker-emoji` leaves any pre-existing `emoji` property intact, while clearing
+     * removes `marker-emoji`, valid-emoji `emoji` values, and `'emoji'`/`'emoji-pin'` shape overrides.
+     * @param file Target Markdown note.
+     * @param latlng Normalized coordinate written when `options.updateLocation` is `true`.
+     * @param options Persistence flags controlling coordinate and emoji updates.
+     */
+    private async persistFrontMatterPin(
+        file: TFile,
+        latlng: GeoLatLng,
+        options: {
+            updateLocation: boolean;
+            emoji?: string;
+            clearEmoji?: boolean;
+        },
+    ): Promise<void> {
+        const coordKey = this.settings.frontMatterKey || 'location';
+        await this.app.fileManager.processFrontMatter(
+            file,
+            (frontmatter: Record<string, unknown>) => {
+                if (options.updateLocation) {
+                    frontmatter[coordKey] = formatCoordinatePair(
+                        latlng.lat,
+                        latlng.lng,
+                    );
+                }
+                if (options.emoji) {
+                    frontmatter['marker-emoji'] = options.emoji;
+                } else if (options.clearEmoji) {
+                    delete frontmatter['marker-emoji'];
+                    if (
+                        'emoji' in frontmatter &&
+                        normalizeEmojiGlyph(frontmatter.emoji) !== undefined
+                    ) {
+                        delete frontmatter.emoji;
+                    }
+                    deleteEmojiOnlyMarkerShape(frontmatter, 'marker-shape');
+                    deleteEmojiOnlyMarkerShape(frontmatter, 'markerShape');
+                }
+            },
+        );
+    }
+
+    /**
+     * Remove the geolocation, `marker-emoji`, and emoji-only shape properties of a frontmatter
+     * marker note via `app.fileManager.processFrontMatter`, preserving unrelated `markerColor`
+     * or non-emoji `marker-shape` properties used by other plugins.
+     * @param file Target Markdown note.
+     */
+    private async deleteFrontMatterPin(file: TFile): Promise<void> {
+        const coordKey = this.settings.frontMatterKey || 'location';
+        await this.app.fileManager.processFrontMatter(
+            file,
+            (frontmatter: Record<string, unknown>) => {
+                delete frontmatter[coordKey];
+                delete frontmatter['marker-emoji'];
+                deleteEmojiOnlyMarkerShape(frontmatter, 'marker-shape');
+                deleteEmojiOnlyMarkerShape(frontmatter, 'markerShape');
+            },
+        );
+    }
+
+    /**
      * Project an `ActivePinSession` into a serializable {@link PinLineData} payload.
+     * Auto-detected `'label'` emojis are omitted so editing a label-emoji pin never writes
+     * a sticky `emoji:` token into Markdown.
      * @param s Session snapshot to convert.
      * @returns Plain `PinLineData` record.
      */
@@ -1630,6 +2005,7 @@ export class PinDropController {
             lat: s.latlng.lat,
             lng: s.latlng.lng,
             label: s.label,
+            ...(s.emoji && s.emojiSource !== 'label' ? { emoji: s.emoji } : {}),
             note: s.note,
             tags: s.tags,
         };

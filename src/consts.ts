@@ -19,8 +19,15 @@ export interface MarkerIconOptions {
     markerColor?: string;
     /** Inner icon/glyph CSS color string. */
     iconColor?: string;
-    /** Marker silhouette shape (`'circle'`, `'square'`, `'star'`, `'penta'`, or `'simple-circle'`). */
-    shape?: 'circle' | 'square' | 'star' | 'penta' | 'simple-circle';
+    /** Marker silhouette shape (`'circle'`, `'square'`, `'star'`, `'penta'`, `'simple-circle'`, `'emoji-pin'`, or `'emoji'`). */
+    shape?:
+        | 'circle'
+        | 'square'
+        | 'star'
+        | 'penta'
+        | 'simple-circle'
+        | 'emoji-pin'
+        | 'emoji';
     /** Additional CSS classes appended to the icon element. */
     extraClasses?: string;
     /** Optional short text/number rendered inside the pin instead of an icon. */

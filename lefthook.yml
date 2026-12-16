@@ -8,3 +8,6 @@ pre-commit:
         2_oxlint:
             glob: '*.{js,mjs,cjs,ts,jsx,tsx,svelte}'
             run: npx --no-install oxlint --deny-warnings --no-error-on-unmatched-pattern {staged_files}
+        3_changelog_check:
+            glob: '{manifest.json,package.json,CHANGELOG.md}'
+            run: npm run changelog-check

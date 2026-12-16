@@ -12,6 +12,7 @@ import * as consts from 'src/consts';
 import type { MarkerIconOptions } from 'src/consts';
 import { GeoLatLng, geoLatLng, type LatLngLike } from 'src/geo/latLng';
 import type { VectorPathStyle } from 'src/geo/pathStyle';
+import { normalizeEmojiGlyph, segmentGraphemes } from 'src/icons/emojiPins';
 import { sanitizeCssColor } from 'src/markerIcons';
 
 /** Named cartographic overlay layer buckets for z-ordered vector rendering. */
@@ -53,6 +54,8 @@ export type MarkerShapeType =
     | 'square'
     | 'ring'
     | 'crosshair'
+    | 'emoji-pin'
+    | 'emoji'
     | 'none';
 
 /** Supported point clustering policies for GeoJSON point features. */
@@ -115,11 +118,13 @@ export interface CartographicFeatureStyle {
     'fill-pattern-spacing'?: number;
     /** Point marker fill/accent color. */
     'marker-color'?: string;
+    /** Explicit Google-Maps-style emoji glyph overriding `marker-symbol` and defaulting `marker-shape` to `'emoji-pin'`. */
+    'marker-emoji'?: string;
     /** Point marker symbol (Font Awesome name, short text, or emoji). */
     'marker-symbol'?: string;
     /** Point marker size (`'small'`, `'medium'`, `'large'`, or numeric pixels). */
     'marker-size'?: 'small' | 'medium' | 'large' | number;
-    /** Point marker geometric shape (`pin`, `circle`, `dot`, `diamond`, etc.). */
+    /** Point marker geometric shape (`pin`, `circle`, `dot`, `diamond`, `emoji-pin`, `emoji`, etc.). */
     'marker-shape'?: MarkerShapeType;
     /** Inner glyph/stroke color for point icons. */
     'marker-icon-color'?: string;
@@ -205,6 +210,8 @@ export interface ResolvedFeatureStyle {
     markerShape: MarkerShapeType;
     /** Point marker primary color. */
     markerColor: string;
+    /** Whether a color property was explicitly supplied on this feature (used for `'emoji'` accent rings). */
+    hasExplicitMarkerColor?: boolean;
     /** Point marker inner glyph color. */
     markerIconColor: string;
     /** Point marker symbol string (FA icon name, single char, or emoji). */
@@ -270,6 +277,8 @@ const VALID_MARKER_SHAPES = new Set<MarkerShapeType>([
     'square',
     'ring',
     'crosshair',
+    'emoji-pin',
+    'emoji',
     'none',
 ]);
 
@@ -705,7 +714,27 @@ export function resolveFeatureStyle(
         ? (rawEdgePos as EdgeLabelPosition)
         : 'auto';
 
-    // Resolve point marker shape & clustering
+    // Resolve point marker emoji, shape & clustering
+    const normalizedMarkerEmoji = normalizeEmojiGlyph(
+        props['marker-emoji'] ?? props.marker_emoji,
+    );
+    const rawSymbol =
+        typeof props['marker-symbol'] === 'string'
+            ? props['marker-symbol'].trim()
+            : typeof props.marker_symbol === 'string'
+              ? props.marker_symbol.trim()
+              : '';
+    const normalizedSymbolEmoji = rawSymbol
+        ? normalizeEmojiGlyph(rawSymbol)
+        : undefined;
+    const hasEmojiSymbol = Boolean(
+        normalizedMarkerEmoji || normalizedSymbolEmoji,
+    );
+    const markerSymbol =
+        normalizedMarkerEmoji ??
+        normalizedSymbolEmoji ??
+        rawSymbol.slice(0, 32);
+
     const rawShape =
         typeof props['marker-shape'] === 'string'
             ? props['marker-shape'].trim().toLowerCase()
@@ -715,34 +744,34 @@ export function resolveFeatureStyle(
     let markerShape: MarkerShapeType;
     if (VALID_MARKER_SHAPES.has(rawShape as MarkerShapeType)) {
         markerShape = rawShape as MarkerShapeType;
+        if (markerShape === 'pin' && hasEmojiSymbol) {
+            markerShape = 'emoji-pin';
+        }
+    } else if (hasEmojiSymbol) {
+        markerShape = 'emoji-pin';
     } else if (isTrajectoryNode) {
         markerShape = 'dot';
     } else {
         markerShape = 'pin';
     }
 
-    const markerColor = pickSafeColor(
-        [
-            props['marker-color'],
-            props.marker_color,
-            props.display_color,
-            props.stroke,
-            props.fill,
-            props.color,
-        ],
-        fallbackStroke,
-    );
+    const explicitColorCandidates = [
+        props['marker-color'],
+        props.marker_color,
+        props.display_color,
+        props.stroke,
+        props.fill,
+        props.color,
+    ];
+    const hasExplicitMarkerColor =
+        pickSafeColor(explicitColorCandidates, '') !== '';
+    const markerColor = pickSafeColor(explicitColorCandidates, fallbackStroke);
     const markerIconColor = pickSafeColor(
         [props['marker-icon-color'], props.marker_icon_color],
         '#ffffff',
     );
-    const markerSymbol =
-        typeof props['marker-symbol'] === 'string'
-            ? props['marker-symbol'].trim().slice(0, 32)
-            : typeof props.marker_symbol === 'string'
-              ? props.marker_symbol.trim().slice(0, 32)
-              : '';
 
+    const isEmojiShape = markerShape === 'emoji-pin' || markerShape === 'emoji';
     const rawSize = props['marker-size'] ?? props.marker_size;
     let markerSizePx: number;
     if (typeof rawSize === 'number' && Number.isFinite(rawSize)) {
@@ -750,16 +779,16 @@ export function resolveFeatureStyle(
             rawSize,
             3,
             48,
-            markerShape === 'dot' ? 5 : 22,
+            markerShape === 'dot' ? 5 : isEmojiShape ? 34 : 22,
         );
     } else if (rawSize === 'small') {
-        markerSizePx = markerShape === 'dot' ? 4 : 18;
+        markerSizePx = markerShape === 'dot' ? 4 : isEmojiShape ? 26 : 18;
     } else if (rawSize === 'large') {
-        markerSizePx = markerShape === 'dot' ? 7 : 28;
+        markerSizePx = markerShape === 'dot' ? 7 : isEmojiShape ? 44 : 28;
     } else if (isTrajectoryNode && markerShape === 'dot') {
         markerSizePx = DEFAULT_TRAJECTORY_DOT_RADIUS;
     } else {
-        markerSizePx = markerShape === 'dot' ? 5.5 : 22;
+        markerSizePx = markerShape === 'dot' ? 5.5 : isEmojiShape ? 34 : 22;
     }
 
     const rawCluster =
@@ -847,6 +876,7 @@ export function resolveFeatureStyle(
         edgeLabelPosition,
         markerShape,
         markerColor,
+        hasExplicitMarkerColor,
         markerIconColor,
         markerSymbol,
         markerSizePx,
@@ -876,7 +906,7 @@ export function resolveFeaturePathOptions(
 
 /**
  * Build an XSS-safe inline SVG markup string for a geometric GeoJSON point shape
- * (`circle`, `diamond`, `triangle`, `square`, `ring`, `crosshair`, or `dot`).
+ * (`circle`, `diamond`, `triangle`, `square`, `ring`, `crosshair`, `dot`, `emoji-pin`, or `emoji`).
  * @param shape Geometric marker shape.
  * @param color Sanitized primary fill/stroke CSS color.
  * @param iconColor Sanitized inner glyph CSS color.
@@ -894,10 +924,15 @@ export function buildGeometricShapeSvg(
     const safeColor = sanitizeCssColor(color) || DEFAULT_STROKE_COLOR;
     const safeIconColor = sanitizeCssColor(iconColor) || '#ffffff';
     const size = Math.round(clampNumber(sizePx, 8, 48, 22));
-    const safeSymbol =
+    const safeSymbolRaw =
         symbol && !symbol.startsWith('fa-') && !symbol.startsWith('lucide:')
-            ? escapeSvgText(Array.from(symbol).slice(0, 2).join(''))
+            ? (normalizeEmojiGlyph(symbol) ??
+              segmentGraphemes(symbol).slice(0, 2).join(''))
             : '';
+    const safeSymbol = safeSymbolRaw ? escapeSvgText(safeSymbolRaw) : '';
+    const isEmojiText = Boolean(
+        safeSymbolRaw && normalizeEmojiGlyph(safeSymbolRaw),
+    );
 
     let shapeBody = '';
     switch (shape) {
@@ -916,6 +951,12 @@ export function buildGeometricShapeSvg(
         case 'square':
             shapeBody = `<rect x="3" y="3" width="18" height="18" rx="2.5" fill="${safeColor}" stroke="#ffffff" stroke-width="1.8"/>`;
             break;
+        case 'emoji-pin':
+            shapeBody = `<path d="M12 1.5C7.3 1.5 3.5 5.3 3.5 10c0 5.9 8.5 12.5 8.5 12.5S20.5 15.9 20.5 10c0-4.7-3.8-8.5-8.5-8.5z" fill="${safeColor}" stroke="#ffffff" stroke-width="1.4"/><circle cx="12" cy="9.8" r="6" fill="#ffffff"/>`;
+            break;
+        case 'emoji':
+            shapeBody = `<circle cx="12" cy="12" r="10" fill="rgba(255,255,255,0.94)" stroke="${safeColor}" stroke-width="1.8"/>`;
+            break;
         case 'ring':
             shapeBody = `<circle cx="12" cy="12" r="8.5" fill="none" stroke="${safeColor}" stroke-width="3.2"/>`;
             break;
@@ -924,9 +965,20 @@ export function buildGeometricShapeSvg(
             break;
     }
 
+    const textY =
+        shape === 'emoji-pin' ? '10.6' : isEmojiText ? '12.8' : '15.5';
+    const textBaselineAttr =
+        isEmojiText || shape === 'emoji-pin' || shape === 'emoji'
+            ? ' dominant-baseline="central"'
+            : '';
+    const textFontSize =
+        shape === 'emoji' ? '13' : shape === 'emoji-pin' ? '10' : '9.5';
+    const textFontFamily = isEmojiText
+        ? '&quot;Apple Color Emoji&quot;, &quot;Segoe UI Emoji&quot;, &quot;Noto Color Emoji&quot;, sans-serif'
+        : 'sans-serif';
     const labelEl =
         safeSymbol && shape !== 'crosshair' && shape !== 'dot'
-            ? `<text x="12" y="15.5" text-anchor="middle" font-size="9.5" font-weight="700" font-family="sans-serif" fill="${shape === 'ring' ? safeColor : safeIconColor}">${safeSymbol}</text>`
+            ? `<text x="12" y="${textY}" text-anchor="middle"${textBaselineAttr} font-size="${textFontSize}" font-weight="700" font-family="${textFontFamily}" fill="${shape === 'ring' ? safeColor : safeIconColor}">${safeSymbol}</text>`
             : '';
 
     return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true">${shapeBody}${labelEl}</svg>`;
@@ -971,7 +1023,7 @@ export interface GeoJsonPointRenderSpec {
  *
  * - `'dot'` produces a lightweight circle spec (`radius = markerSizePx`, `fillOpacity > 0`).
  * - `'none'` produces an invisible non-interactive spec (`sizePx: 0`, `opacity: 0`, `fillOpacity: 0`).
- * - `'pin'` builds a {@link MarkerIconOptions} spec preserving FA icons and UTF-16-safe short text/emoji glyphs.
+ * - `'pin'`, `'emoji-pin'`, and `'emoji'` build a {@link MarkerIconOptions} spec preserving FA icons and UTF-16-safe short text/emoji glyphs.
  * - `'circle' | 'diamond' | 'triangle' | 'square' | 'ring' | 'crosshair'` build crisp inline SVG shape markup.
  * @param latlng Point coordinate.
  * @param resolved Resolved feature style.
@@ -1014,22 +1066,40 @@ export function resolveGeoJsonPointRenderSpec(
         };
     }
 
-    if (resolved.markerShape === 'pin') {
-        const pinSpec: MarkerIconOptions = {
-            ...consts.GEOJSON_MARKER,
-            markerColor: resolved.markerColor,
-            iconColor: resolved.markerIconColor,
-        };
+    if (
+        resolved.markerShape === 'pin' ||
+        resolved.markerShape === 'emoji-pin' ||
+        resolved.markerShape === 'emoji'
+    ) {
+        const emojiShape: 'emoji-pin' | 'emoji' =
+            resolved.markerShape === 'emoji' ? 'emoji' : 'emoji-pin';
+        const isEmojiPin =
+            resolved.markerShape === 'emoji-pin' ||
+            resolved.markerShape === 'emoji';
+        const pinSpec: MarkerIconOptions = isEmojiPin
+            ? {
+                  shape: emojiShape,
+                  ...(resolved.markerShape !== 'emoji' ||
+                  resolved.hasExplicitMarkerColor
+                      ? { markerColor: resolved.markerColor }
+                      : {}),
+                  iconColor: resolved.markerIconColor,
+              }
+            : {
+                  ...consts.GEOJSON_MARKER,
+                  markerColor: resolved.markerColor,
+                  iconColor: resolved.markerIconColor,
+              };
         if (resolved.markerSymbol.startsWith('fa-')) {
             pinSpec.icon = resolved.markerSymbol;
         } else if (
             resolved.markerSymbol.length > 0 &&
             !resolved.markerSymbol.startsWith('lucide:')
         ) {
-            // Render short text/numbers/emoji directly without splitting UTF-16 surrogate pairs (e.g. '🏭').
-            pinSpec.icon = Array.from(resolved.markerSymbol)
-                .slice(0, 2)
-                .join('');
+            // Preserve multi-codepoint emoji clusters (ZWJ, RI flags, VS16) and grapheme-safe short labels
+            pinSpec.icon =
+                normalizeEmojiGlyph(resolved.markerSymbol) ??
+                segmentGraphemes(resolved.markerSymbol).slice(0, 2).join('');
         }
         return {
             kind: 'pin',

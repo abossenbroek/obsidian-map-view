@@ -654,6 +654,86 @@ export function classifyHitFeatures(
 }
 
 /**
+ * Optional CSS-pixel sprite footprint around a projected coordinate used by
+ * {@link createMapVirtualAnchor} so Popper v2 hover/click popups clear the full
+ * pin body or center-anchored badge regardless of placement direction.
+ */
+export interface VirtualAnchorBounds {
+    /** CSS pixels extending above the projected anchor coordinate (`>= 0`). */
+    topPx?: number;
+    /** CSS pixels extending below the projected anchor coordinate (`>= 0`). */
+    bottomPx?: number;
+    /** CSS horizontal half-width around the projected anchor coordinate (`>= 0`). */
+    halfWidthPx?: number;
+}
+
+/**
+ * Compute sprite-clearance {@link VirtualAnchorBounds} from a point marker's
+ * shape, badge presence, size, or GeoJSON geometry type so Popper v2 popups
+ * clear `'bottom'`-anchored teardrops (`~46–52 px`) and `'center'`-anchored
+ * floating `'emoji'` / geometric markers (`~18–21 px`) without obscuring pins
+ * or stealing hover pointer events.
+ * @param options Marker shape, badge, size, and geometry metadata.
+ * @returns Normalized {@link VirtualAnchorBounds}.
+ */
+export function resolvePinPopupAnchorBounds(options: {
+    shape?: string;
+    hasBadges?: boolean;
+    sizePx?: number;
+    geometryType?: string;
+}): VirtualAnchorBounds {
+    const geomType = options.geometryType;
+    if (
+        geomType === 'LineString' ||
+        geomType === 'MultiLineString' ||
+        geomType === 'Polygon' ||
+        geomType === 'MultiPolygon'
+    ) {
+        return { topPx: 0, bottomPx: 0, halfWidthPx: 0 };
+    }
+    const shape =
+        typeof options.shape === 'string'
+            ? options.shape.trim().toLowerCase()
+            : '';
+    const hasBadges = Boolean(options.hasBadges);
+    const sizePx =
+        typeof options.sizePx === 'number' && Number.isFinite(options.sizePx)
+            ? options.sizePx
+            : undefined;
+
+    if (shape === 'emoji') {
+        const half = sizePx ? Math.ceil(sizePx / 2) : hasBadges ? 21 : 18;
+        return { topPx: half, bottomPx: half, halfWidthPx: half };
+    }
+    if (shape === 'simple-circle') {
+        const half = hasBadges ? 22 : 19;
+        return { topPx: half, bottomPx: half, halfWidthPx: half };
+    }
+    if (shape === 'emoji-pin') {
+        const w = sizePx ?? (hasBadges ? 44 : 36);
+        const h = sizePx ? Math.round(sizePx * (46 / 36)) : hasBadges ? 52 : 46;
+        return { topPx: h, bottomPx: 0, halfWidthPx: Math.ceil(w / 2) };
+    }
+    if (shape === 'pin') {
+        const w = sizePx ?? 24;
+        return {
+            topPx: Math.round(w * 1.25),
+            bottomPx: 0,
+            halfWidthPx: Math.ceil(w / 2),
+        };
+    }
+    if (shape === 'dot') {
+        const half = Math.max(6, Math.round(sizePx ?? 6));
+        return { topPx: half, bottomPx: half, halfWidthPx: half };
+    }
+    if (sizePx !== undefined) {
+        const half = Math.ceil(sizePx / 2);
+        return { topPx: half, bottomPx: half, halfWidthPx: half };
+    }
+    return { topPx: 52, bottomPx: 0, halfWidthPx: 22 };
+}
+
+/**
  * Create a Popper v2 `VirtualElement` anchored dynamically to geographic
  * coordinate `coord` on `mapEngine`.
  *
@@ -664,6 +744,7 @@ export function classifyHitFeatures(
  *
  * @param mapEngine Active {@link MapEngine} (or structural equivalent).
  * @param coord Target geographic coordinate to anchor to.
+ * @param bounds Optional CSS-pixel sprite footprint around `coord` for Popper clearance.
  * @returns Popper-compatible `VirtualElement`.
  */
 export function createMapVirtualAnchor(
@@ -672,9 +753,29 @@ export function createMapVirtualAnchor(
         'project' | 'getContainerElement'
     >,
     coord: LatLngInput,
+    bounds?: VirtualAnchorBounds,
 ): VirtualElement {
     const geo = GeoLatLng.from(coord);
     const containerEl = mapEngine.getContainerElement();
+    const topPx = Math.max(
+        0,
+        typeof bounds?.topPx === 'number' && Number.isFinite(bounds.topPx)
+            ? bounds.topPx
+            : 0,
+    );
+    const bottomPx = Math.max(
+        0,
+        typeof bounds?.bottomPx === 'number' && Number.isFinite(bounds.bottomPx)
+            ? bounds.bottomPx
+            : 0,
+    );
+    const halfWidthPx = Math.max(
+        0,
+        typeof bounds?.halfWidthPx === 'number' &&
+            Number.isFinite(bounds.halfWidthPx)
+            ? bounds.halfWidthPx
+            : 0,
+    );
 
     const anchor: VirtualElement = {
         getBoundingClientRect(): DOMRect {
@@ -686,10 +787,10 @@ export function createMapVirtualAnchor(
             const originY = containerRect ? containerRect.top : 0;
             return createSafeDomRect(
                 doc,
-                originX + projected.x,
-                originY + projected.y,
-                0,
-                0,
+                originX + projected.x - halfWidthPx,
+                originY + projected.y - topPx,
+                halfWidthPx * 2,
+                topPx + bottomPx,
             );
         },
         ...(containerEl ? { contextElement: containerEl } : {}),

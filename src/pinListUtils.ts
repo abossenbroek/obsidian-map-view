@@ -15,6 +15,7 @@
 
 import { App, TFile } from 'obsidian';
 import { GeoLatLng, type LatLngLike, normalizeLng } from 'src/geo/latLng';
+import { normalizeEmojiGlyph } from 'src/icons/emojiPins';
 import type { AccuracyQuality } from 'src/realTimeLocation';
 import * as regex from 'src/regex';
 import type { PluginSettings } from 'src/settings';
@@ -67,6 +68,10 @@ export type PinDropSheetState =
           note: string;
           /** Strictly inline normalized `#tags` attached to this pin. */
           tags: string[];
+          /** Optional normalized emoji glyph stored on this pin (`emoji:<glyph>`). */
+          emoji?: string;
+          /** `true` when editing a note-level frontmatter marker instead of an inline Markdown pin line. */
+          isFrontmatter?: boolean;
           /** Quick-pick tag suggestions shown in the sheet. */
           suggestedTags: string[];
           /** Basename of the backing note. */
@@ -81,6 +86,8 @@ export type PinLineData = {
     lng: number;
     /** Display label inside `[label](geo:...)` (sanitized before serialization). */
     label: string;
+    /** Optional normalized emoji serialized as an `emoji:<glyph>` token. */
+    emoji?: string;
     /** Optional plain-text note appended on the same line after any inline tags. */
     note?: string;
     /** Optional inline tags (normalized to `#tag` format and deduplicated). */
@@ -101,6 +108,8 @@ export type DetectedGeoList = {
 
 const HASHTAG_TOKEN_REGEX =
     /(^|\s)#([\p{L}\p{Extended_Pictographic}\p{So}_][\p{L}\p{N}\p{Extended_Pictographic}\p{So}_/-]*)/gu;
+
+const INLINE_EMOJI_TOKEN_REGEX = /(^|\s)emoji:([^\s]+)/gu;
 
 const LIST_ITEM_PREFIX_REGEX = /^(\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?)/;
 const HEADING_LINE_REGEX = /^#{1,6}\s+(.+?)\s*#*\s*$/;
@@ -230,11 +239,15 @@ export function formatPinLine(
     const label = sanitizePinLabel(pin.label);
     const coords = formatCoordinatePair(pin.lat, pin.lng);
     const tags = normalizePinTags(pin.tags);
+    const emoji = normalizeEmojiGlyph(pin.emoji);
     const note = sanitizePinNote(pin.note ?? '');
 
     const parts = [`${prefix}[${label}](geo:${coords})`];
     if (tags.length > 0) {
         parts.push(tags.join(' '));
+    }
+    if (emoji) {
+        parts.push(`emoji:${emoji}`);
     }
     if (note.length > 0) {
         parts.push(note);
@@ -243,20 +256,21 @@ export function formatPinLine(
 }
 
 /**
- * Extract standard `#tags` and plain-text notes written adjacent to an inline geolocation link
- * on the same Markdown line.
+ * Extract standard `#tags`, explicit `emoji:<glyph>` metadata tokens, and plain-text notes
+ * written adjacent to an inline geolocation link on the same Markdown line.
  *
  * Scans only up to the start of any subsequent `[...](geo:` link on the same line so multi-pin
- * lines do not bleed tags or notes across adjacent pins, and strips a single decorative leading
- * separator (`-`, `–`, `—`, `:`) between the link and the note.
+ * lines do not bleed tags, emoji tokens, or notes across adjacent pins, and strips valid
+ * `emoji:<glyph>` tokens plus a single decorative leading separator (`-`, `–`, `—`, `:`)
+ * cleanly so marker popups never display raw `emoji:...` syntax.
  * @param lineText Full text of the Markdown line containing the matched geolocation.
  * @param afterMatchIndex 0-based character index in `lineText` immediately following the matched geolocation (including any `tag:...` tokens).
- * @returns Object `{ tags, note }` containing deduplicated `#tags` and the cleaned inline note.
+ * @returns Object `{ tags, note, emoji? }` containing deduplicated `#tags`, cleaned inline note, and optional normalized emoji.
  */
 export function parseInlinePinTail(
     lineText: string,
     afterMatchIndex: number,
-): { tags: string[]; note: string } {
+): { tags: string[]; note: string; emoji?: string } {
     if (afterMatchIndex >= lineText.length) {
         return { tags: [], note: '' };
     }
@@ -270,7 +284,7 @@ export function parseInlinePinTail(
 
     const tags: string[] = [];
     const seen = new Set<string>();
-    const stripped = tail.replace(
+    const withoutTags = tail.replace(
         HASHTAG_TOKEN_REGEX,
         (_full, lead: string, name: string) => {
             const tag = `#${name}`;
@@ -278,6 +292,22 @@ export function parseInlinePinTail(
             if (!seen.has(key)) {
                 seen.add(key);
                 tags.push(tag);
+            }
+            return lead;
+        },
+    );
+
+    let emoji: string | undefined;
+    const stripped = withoutTags.replace(
+        INLINE_EMOJI_TOKEN_REGEX,
+        (full, lead: string, candidate: string) => {
+            const cleanedCandidate = candidate.replace(/[,.;)\]]+$/, '');
+            const normalized = normalizeEmojiGlyph(cleanedCandidate);
+            if (!normalized) {
+                return full;
+            }
+            if (!emoji) {
+                emoji = normalized;
             }
             return lead;
         },
@@ -291,7 +321,7 @@ export function parseInlinePinTail(
         .replace(/\s{2,}/g, ' ')
         .trim();
 
-    return { tags, note };
+    return emoji !== undefined ? { tags, note, emoji } : { tags, note };
 }
 
 /**

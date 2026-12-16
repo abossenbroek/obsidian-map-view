@@ -11,6 +11,15 @@
         "src/geo/**/*.ts",
         "src/offline/**/*.ts",
         "src/edit/**/*.ts",
+        "src/cartography/clusterPickerTypes.ts",
+        "src/cartography/geojsonStyleResolver.ts",
+        "src/cartography/layerSummary.ts",
+        "src/cartography/legendSwatches.ts",
+        "src/cartography/semanticClusters.ts",
+        "src/displayRulesCache.ts",
+        "src/markerIcons.ts",
+        "src/pinDropController.ts",
+        "src/pinListUtils.ts",
         "src/mapContainer.ts",
         "scripts/**/*.ts"
     ]

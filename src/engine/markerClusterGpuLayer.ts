@@ -74,6 +74,24 @@ export const OTHER_CLUSTER_COLOR = '#64748b';
 /** Default marker color fallback when a marker's icon spec omits or supplies an invalid color. */
 const DEFAULT_MARKER_COLOR = '#2563eb';
 
+/** Default color for Google-Maps-style `'emoji-pin'` teardrops in semantic cluster donuts. */
+const DEFAULT_EMOJI_PIN_COLOR = '#d63e2a';
+
+/**
+ * Resolve the effective semantic cluster color for a marker pin spec,
+ * defaulting `'emoji-pin'` to warm Google-Maps red (`#d63e2a`) and other pins to `#2563eb`.
+ * @param icon Optional pin sprite specification.
+ * @returns Sanitized CSS color string.
+ */
+function resolveDefaultPinClusterColor(icon?: PinSpriteSpec): string {
+    const shape =
+        typeof icon?.shape === 'string' ? icon.shape.trim().toLowerCase() : '';
+    return resolveMarkerColor(
+        icon?.markerColor,
+        shape === 'emoji-pin' ? DEFAULT_EMOJI_PIN_COLOR : DEFAULT_MARKER_COLOR,
+    );
+}
+
 /** Default color for inter-note link edges when unspecified. */
 const DEFAULT_LINK_COLOR = '#64748b';
 
@@ -354,6 +372,8 @@ interface StoredMarkerRecord {
     spriteId: string;
     labelSpriteId: string | null;
     anchor: 'bottom' | 'center';
+    shape: string;
+    hasBadges: boolean;
 }
 
 interface StoredLinkEdge {
@@ -425,14 +445,16 @@ function clampFinite(
 
 /**
  * Resolve the MapLibre `icon-anchor` for a composite marker pin shape.
- * `'simple-circle'` anchors at `'center'`; all teardrop/pointed shapes anchor at `'bottom'`.
+ * Center-anchored badges (`'simple-circle'`, `'emoji'`) anchor at `'center'`;
+ * all teardrop/pointed silhouettes (including `'emoji-pin'`) anchor at `'bottom'`.
  *
  * @param shape Raw shape name from {@link PinSpriteSpec.shape}.
- * @returns `'center'` for `'simple-circle'`, otherwise `'bottom'`.
+ * @returns `'center'` for `'simple-circle'` or `'emoji'`, otherwise `'bottom'`.
  */
 function resolvePinAnchor(shape?: string): 'bottom' | 'center' {
-    return typeof shape === 'string' &&
-        shape.trim().toLowerCase() === 'simple-circle'
+    const normalized =
+        typeof shape === 'string' ? shape.trim().toLowerCase() : '';
+    return normalized === 'simple-circle' || normalized === 'emoji'
         ? 'center'
         : 'bottom';
 }
@@ -843,19 +865,46 @@ function buildMarkersDimmedOpacityExpr(): ExpressionSpecification {
 }
 
 /**
- * Compute MapLibre `icon-anchor` and `icon-offset` for permanent marker label pills.
+ * Compute MapLibre `icon-anchor` and `icon-offset` for permanent marker label pills,
+ * centering floating `'emoji'` / `'simple-circle'` labels at `y = 0`, centering
+ * `'emoji-pin'` labels alongside the emoji well (`y = -27` unbadged, `y = -31` badged)
+ * without clipping corner badges, and preserving classic teardrop placement (`y = -18`).
  *
  * @param mode Active {@link MarkerLabelMode}.
  * @returns Layout anchor and offset tuple.
  */
 function getLabelPlacementLayout(mode: MarkerLabelMode): {
     anchor: 'left' | 'right';
-    offset: [number, number];
+    offset: ExpressionSpecification;
 } {
-    if (mode === 'left') {
-        return { anchor: 'right', offset: [-18, -16] };
-    }
-    return { anchor: 'left', offset: [18, -16] };
+    const sign = mode === 'left' ? -1 : 1;
+    const anchor: 'left' | 'right' = mode === 'left' ? 'right' : 'left';
+    return {
+        anchor,
+        offset: [
+            'case',
+            ['==', ['get', '_mvAnchor'], 'center'],
+            [
+                'case',
+                ['boolean', ['get', '_mvHasBadges'], false],
+                ['literal', [sign * 23, 0]],
+                ['literal', [sign * 20, 0]],
+            ],
+            ['==', ['get', '_mvShape'], 'emoji-pin'],
+            [
+                'case',
+                ['boolean', ['get', '_mvHasBadges'], false],
+                ['literal', [sign * 24, -31]],
+                ['literal', [sign * 20, -27]],
+            ],
+            [
+                'case',
+                ['boolean', ['get', '_mvHasBadges'], false],
+                ['literal', [sign * 24, -18]],
+                ['literal', [sign * 22, -18]],
+            ],
+        ],
+    };
 }
 
 /**
@@ -1038,10 +1087,7 @@ export class MarkerClusterGpuLayer {
                 continue;
             }
             const location = GeoLatLng.from(marker.location);
-            const resolvedColor = resolveMarkerColor(
-                marker.icon?.markerColor,
-                DEFAULT_MARKER_COLOR,
-            );
+            const resolvedColor = resolveDefaultPinClusterColor(marker.icon);
             validInputs.push({ input: marker, location, resolvedColor });
         }
 
@@ -1111,10 +1157,7 @@ export class MarkerClusterGpuLayer {
 
         const prevRecord = this.markersById.get(marker.id);
         const location = GeoLatLng.from(marker.location);
-        const resolvedColor = resolveMarkerColor(
-            marker.icon?.markerColor,
-            DEFAULT_MARKER_COLOR,
-        );
+        const resolvedColor = resolveDefaultPinClusterColor(marker.icon);
         const record = this.prepareMarkerRecord(
             marker,
             location,
@@ -2428,6 +2471,15 @@ export class MarkerClusterGpuLayer {
             }
         }
 
+        const hasBadges = Boolean(
+            iconSpec.badges?.some((b) =>
+                Boolean(b && b.badge && b.badge.trim()),
+            ),
+        );
+        const shape =
+            typeof iconSpec.shape === 'string' && iconSpec.shape.trim()
+                ? iconSpec.shape.trim().toLowerCase()
+                : 'circle';
         return {
             input,
             location,
@@ -2436,6 +2488,8 @@ export class MarkerClusterGpuLayer {
             spriteId: pinId,
             labelSpriteId,
             anchor: resolvePinAnchor(iconSpec.shape),
+            shape,
+            hasBadges,
         };
     }
 
@@ -2448,6 +2502,8 @@ export class MarkerClusterGpuLayer {
             _mvColorBucket: bucket,
             _mvSpriteId: record.spriteId,
             _mvAnchor: record.anchor,
+            _mvShape: record.shape,
+            _mvHasBadges: record.hasBadges,
             _mvOpacity: record.opacity,
         };
         if (record.labelSpriteId) {

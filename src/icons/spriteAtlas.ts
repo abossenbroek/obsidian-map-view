@@ -8,10 +8,12 @@
  * and optional PNG data URLs for Svelte UI previews without async `Image.onload`,
  * `data:image/svg+xml`, or remote MapLibre glyph servers:
  * 1. Exact Euclidean SDF pin silhouettes & directional flow chevron (`sdf: true`).
- * 2. Composite marker pins (`circle`, `square`, `star`, `penta`, `simple-circle`) with
- *    Lucide vector glyphs (via {@link drawSvgElementToCanvas2d}) or emoji/text + up to 4 corner badges.
+ * 2. Composite marker pins (`circle`, `square`, `star`, `penta`, `simple-circle`, `emoji-pin`,
+ *    `emoji`) with Lucide vector glyphs (via {@link drawSvgElementToCanvas2d}) or emoji/text
+ *    + up to 4 corner badges.
  * 3. GeoJSON geometric point shapes (`circle`, `square`, `diamond`, `triangle`, `star`,
- *    `cross`, `hexagon`, `pin`, `dot`, `ring`, `crosshair`) + letter-in-shape markers.
+ *    `cross`, `hexagon`, `pin`, `dot`, `ring`, `crosshair`, `emoji-pin`, `emoji`) +
+ *    letter/emoji-in-shape markers.
  * 4. Seamless integer-tile HiDPI hatch & stipple `fill-pattern` sprites (all 7 patterns).
  * 5. Semantic proportional donut cluster rings with offline Canvas2D count numerals.
  * 6. Offline-safe rounded label pills for marker labels and polyline/ring edge callouts.
@@ -19,6 +21,11 @@
 
 import { clampNumber } from 'src/cartography/geojsonStyleResolver';
 import type { ClusterColorSlice } from 'src/cartography/semanticClusters';
+import {
+    countGraphemes,
+    normalizeEmojiGlyph,
+    segmentGraphemes,
+} from 'src/icons/emojiPins';
 import {
     lookupObsidianLucideIcon,
     type LucideIconLookup,
@@ -36,6 +43,13 @@ export const MAX_CLUSTER_SPRITES = 256;
 
 /** Default HiDPI pixel density multiplier for crisp Retina sprite rasterization. */
 export const DEFAULT_PIXEL_RATIO = 2;
+
+/**
+ * Explicit cross-platform native color-emoji font stack used for GPU Canvas2D rasterization
+ * across macOS/iOS (Apple Color Emoji), Windows (Segoe UI Emoji), and Linux/Android (Noto Color Emoji).
+ */
+export const EMOJI_FONT_STACK =
+    '"Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", -apple-system, BlinkMacSystemFont, sans-serif';
 
 /**
  * Maximum duration in milliseconds that `frameProtectedIds` remain shielded when a
@@ -76,10 +90,17 @@ export const EXTRA_MARKER_COLOR_PALETTE: Readonly<Record<string, string>> = {
     white: '#f8fafc',
 };
 
-/** Supported composite pin silhouette shapes. */
-export type PinShape = 'circle' | 'square' | 'star' | 'penta' | 'simple-circle';
+/** Supported composite pin silhouette shapes (including Google-Maps-style emoji pins). */
+export type PinShape =
+    | 'circle'
+    | 'square'
+    | 'star'
+    | 'penta'
+    | 'simple-circle'
+    | 'emoji-pin'
+    | 'emoji';
 
-/** Supported GeoJSON geometric point marker shapes. */
+/** Supported GeoJSON geometric point marker shapes (including Google-Maps-style emoji shapes). */
 export type GeoJsonShapeKind =
     | 'circle'
     | 'square'
@@ -91,7 +112,9 @@ export type GeoJsonShapeKind =
     | 'pin'
     | 'dot'
     | 'ring'
-    | 'crosshair';
+    | 'crosshair'
+    | 'emoji-pin'
+    | 'emoji';
 
 /** Supported hatch/stipple pattern names (accepting both `geojsonStyleResolver` names and short aliases). */
 export type HatchPatternKind =
@@ -121,7 +144,7 @@ export type SpriteTheme = 'light' | 'dark' | 'auto';
 
 /** Specification for a composite marker pin sprite. */
 export interface PinSpriteSpec {
-    /** Pin silhouette shape (`'circle'`, `'square'`, `'star'`, `'penta'`, or `'simple-circle'`). */
+    /** Pin silhouette shape (`'circle'`, `'square'`, `'star'`, `'penta'`, `'simple-circle'`, `'emoji-pin'`, or `'emoji'`). */
     shape?: string;
     /** Pin fill color (ExtraMarkers named color or any CSS color accepted by `sanitizeCssColor`). */
     markerColor?: string;
@@ -254,6 +277,7 @@ interface CacheEntry {
 }
 
 const DEFAULT_PIN_COLOR = '#2563eb';
+const DEFAULT_EMOJI_PIN_COLOR = '#d63e2a';
 const DEFAULT_GLYPH_COLOR = '#ffffff';
 const SDF_CUTOFF = 0.75;
 const SDF_RADIUS_LOGICAL = 6;
@@ -265,6 +289,8 @@ const VALID_PIN_SHAPES = new Set<PinShape>([
     'star',
     'penta',
     'simple-circle',
+    'emoji-pin',
+    'emoji',
 ]);
 
 const VALID_GEOJSON_SHAPES = new Set<GeoJsonShapeKind>([
@@ -279,6 +305,8 @@ const VALID_GEOJSON_SHAPES = new Set<GeoJsonShapeKind>([
     'dot',
     'ring',
     'crosshair',
+    'emoji-pin',
+    'emoji',
 ]);
 
 const SDF_ID_SET = new Set<string>(Object.values(SDF_SPRITE_IDS));
@@ -348,7 +376,7 @@ function normalizeHatchPattern(raw: string): CanonicalHatchPattern | null {
 }
 
 /**
- * Normalize a pin shape name into one of the 5 supported {@link PinShape} values.
+ * Normalize a pin shape name into one of the 7 supported {@link PinShape} values.
  * @param raw Raw shape string.
  * @returns Normalized {@link PinShape} (defaults to `'circle'`).
  */
@@ -356,6 +384,86 @@ function normalizePinShape(raw?: string): PinShape {
     if (typeof raw !== 'string') return 'circle';
     const lower = raw.trim().toLowerCase() as PinShape;
     return VALID_PIN_SHAPES.has(lower) ? lower : 'circle';
+}
+
+/**
+ * Resolve the effective outer/accent color for a {@link PinSpriteSpec} respecting shape semantics:
+ * `'emoji'` leaves omitted `markerColor` as `''` (no accent ring), `'emoji-pin'` defaults to
+ * Google-Maps warm teardrop red `'#d63e2a'`, and classic shapes default to `'#2563eb'`.
+ * @param spec Pin specification.
+ * @param shape Normalized pin shape.
+ * @returns Resolved CSS color string (or `''` for ringless floating `'emoji'`).
+ */
+function resolvePinSpecColor(spec: PinSpriteSpec, shape: PinShape): string {
+    if (shape === 'emoji') {
+        return spec.markerColor ? resolveMarkerColor(spec.markerColor, '') : '';
+    }
+    if (shape === 'emoji-pin') {
+        return resolveMarkerColor(spec.markerColor, DEFAULT_EMOJI_PIN_COLOR);
+    }
+    return resolveMarkerColor(spec.markerColor, DEFAULT_PIN_COLOR);
+}
+
+/**
+ * Normalize a raw GeoJSON point shape string to a supported {@link GeoJsonShapeKind}.
+ * @param raw Candidate GeoJSON shape name.
+ * @returns Normalized {@link GeoJsonShapeKind} (defaults to `'circle'`).
+ */
+function normalizeGeoJsonShapeKind(raw?: string): GeoJsonShapeKind {
+    if (typeof raw !== 'string') return 'circle';
+    const lower = raw.trim().toLowerCase() as GeoJsonShapeKind;
+    return VALID_GEOJSON_SHAPES.has(lower) ? lower : 'circle';
+}
+
+/**
+ * Resolve the shared default logical size in CSS pixels for a GeoJSON point shape
+ * so `buildShapeSpriteId`, `parseShapeSpriteId`, and `rasterizeGeoJsonShape` never drift.
+ * @param shape Normalized GeoJSON shape kind.
+ * @returns Default logical width/height (`36` for `'emoji-pin'` / `'emoji'`, `24` otherwise).
+ */
+function resolveDefaultGeoJsonShapeSize(shape: GeoJsonShapeKind): number {
+    return shape === 'emoji-pin' || shape === 'emoji' ? 36 : 24;
+}
+
+/**
+ * Resolve the shared default fill CSS color for a GeoJSON point shape.
+ * @param shape Normalized GeoJSON shape kind.
+ * @returns Default fill color (`'#d63e2a'` for `'emoji-pin'`, `'transparent'` for `'emoji'`, `'#2563eb'` otherwise).
+ */
+function resolveDefaultGeoJsonShapeFill(shape: GeoJsonShapeKind): string {
+    if (shape === 'emoji-pin') return DEFAULT_EMOJI_PIN_COLOR;
+    if (shape === 'emoji') return 'transparent';
+    return DEFAULT_PIN_COLOR;
+}
+
+/**
+ * Measure `emoji` in `ctx` at `baseFontPx` and scale the font down smoothly when the
+ * rendered width exceeds `maxWidthPx` (e.g. Windows text fallback `"ZA"` or multi-glyph
+ * sequences on platforms lacking ZWJ ligatures).
+ * @param ctx Active Canvas2D rendering context.
+ * @param emoji Normalized emoji glyph string.
+ * @param baseFontPx Target baseline font size in logical pixels.
+ * @param maxWidthPx Maximum allowed rendered glyph width inside its well or halo.
+ * @param minFontPx Minimum permissible scaled font size in logical pixels.
+ * @returns Clamped font size in logical pixels that fits within `maxWidthPx`.
+ */
+function fitEmojiFontSize(
+    ctx: CanvasRenderingContext2D,
+    emoji: string,
+    baseFontPx: number,
+    maxWidthPx: number,
+    minFontPx = 7,
+): number {
+    ctx.font = `${baseFontPx}px ${EMOJI_FONT_STACK}`;
+    if (typeof ctx.measureText !== 'function') {
+        return baseFontPx;
+    }
+    const measured = ctx.measureText(emoji)?.width ?? 0;
+    if (!Number.isFinite(measured) || measured <= maxWidthPx || measured <= 0) {
+        return baseFontPx;
+    }
+    const scaled = Math.floor(((baseFontPx * maxWidthPx) / measured) * 10) / 10;
+    return Math.max(minFontPx, Math.min(baseFontPx, scaled));
 }
 
 /**
@@ -907,9 +1015,9 @@ function drawFallbackVectorGlyph(
  */
 export function buildPinSpriteId(spec: PinSpriteSpec): string {
     const shape = normalizePinShape(spec.shape);
-    const markerColor = resolveMarkerColor(spec.markerColor, DEFAULT_PIN_COLOR);
+    const markerColor = resolvePinSpecColor(spec, shape);
     const iconColor = resolveMarkerColor(spec.iconColor, DEFAULT_GLYPH_COLOR);
-    const glyphRaw = (spec.icon ?? spec.number ?? '').trim();
+    const glyphRaw = (spec.icon || '').trim() || (spec.number || '').trim();
     const prefix = (spec.prefix ?? '').trim().toLowerCase();
     const badges = (spec.badges ?? [])
         .filter((b) => Boolean(b && b.badge && b.badge.trim()))
@@ -937,12 +1045,16 @@ export function buildPinSpriteId(spec: PinSpriteSpec): string {
  * @returns Deterministic MapLibre sprite identifier parseable by `handleStyleImageMissing`.
  */
 export function buildShapeSpriteId(spec: GeoJsonShapeSpec): string {
-    const shape: GeoJsonShapeKind = VALID_GEOJSON_SHAPES.has(spec.shape)
-        ? spec.shape
-        : 'circle';
-    const fill = resolveMarkerColor(spec.fill, DEFAULT_PIN_COLOR);
+    const shape = normalizeGeoJsonShapeKind(spec.shape);
+    const defaultFill = resolveDefaultGeoJsonShapeFill(shape);
+    const resolvedFill = resolveMarkerColor(spec.fill, defaultFill);
+    const fill =
+        shape === 'emoji-pin' && resolvedFill === 'transparent'
+            ? DEFAULT_EMOJI_PIN_COLOR
+            : resolvedFill;
     const stroke = resolveMarkerColor(spec.stroke, '#ffffff');
-    const size = Math.round(clampNumber(spec.size, 8, 64, 24));
+    const defaultSize = resolveDefaultGeoJsonShapeSize(shape);
+    const size = Math.round(clampNumber(spec.size, 8, 64, defaultSize));
     const symbol = (spec.symbol ?? '').trim();
     const base = `mv-shape:${shape}:${encodeURIComponent(fill)}:${encodeURIComponent(stroke)}:${size}`;
     return symbol ? `${base}:${encodeURIComponent(symbol)}` : base;
@@ -1536,7 +1648,7 @@ export class SpriteAtlas {
     /**
      * Get or synthesize a GeoJSON geometric point shape sprite
      * (`circle`, `square`, `diamond`, `triangle`, `star`, `cross`, `hexagon`,
-     * `pin`, `dot`, `ring`, `crosshair`) with optional centered letter/symbol.
+     * `pin`, `dot`, `ring`, `crosshair`, `emoji-pin`, `emoji`) with optional centered glyph/symbol.
      * @param spec Geometric point shape specification.
      * @returns Deterministic sprite ID and RGBA {@link SpriteImageData}.
      */
@@ -2248,121 +2360,367 @@ export class SpriteAtlas {
         dataUrl: string | null;
     } {
         const shape = normalizePinShape(spec.shape);
-        const markerColor = resolveMarkerColor(
-            spec.markerColor,
-            DEFAULT_PIN_COLOR,
-        );
-        const iconColor = resolveMarkerColor(
-            spec.iconColor,
-            isVeryLightColor(markerColor) ? '#1e293b' : DEFAULT_GLYPH_COLOR,
-        );
-        const borderColor = isVeryLightColor(markerColor)
-            ? '#334155'
-            : '#ffffff';
+        const markerColor = resolvePinSpecColor(spec, shape);
+        const explicitIconColor = resolveMarkerColor(spec.iconColor, '');
+        const iconColor =
+            explicitIconColor ||
+            (shape === 'emoji-pin' || shape === 'emoji'
+                ? '#1e293b'
+                : isVeryLightColor(markerColor)
+                  ? '#1e293b'
+                  : DEFAULT_GLYPH_COLOR);
         const activeBadges = (spec.badges ?? []).filter((b) =>
             Boolean(b && b.badge && b.badge.trim()),
         );
-        const isSimpleCircle = shape === 'simple-circle';
+        const hasBadges = activeBadges.length > 0;
+        const glyphRaw = (spec.icon || '').trim() || (spec.number || '').trim();
+        const glyph = resolveIconGlyph(
+            glyphRaw,
+            spec.prefix,
+            this.iconResolver,
+        );
 
-        const logicalW = isSimpleCircle ? 38 : 44;
-        const logicalH = isSimpleCircle ? 38 : 52;
+        let logicalW = 44;
+        let logicalH = 52;
+        if (shape === 'simple-circle') {
+            logicalW = 38;
+            logicalH = 38;
+        } else if (shape === 'emoji-pin') {
+            logicalW = hasBadges ? 44 : 36;
+            logicalH = hasBadges ? 52 : 46;
+        } else if (shape === 'emoji') {
+            logicalW = hasBadges ? 42 : 36;
+            logicalH = hasBadges ? 42 : 36;
+        }
+
         const { canvas, ctx, width, height } = this.createCanvas(
             logicalW,
             logicalH,
         );
+        const isSimpleCircle = shape === 'simple-circle';
+        const cx = logicalW / 2;
+        const headCy =
+            shape === 'emoji'
+                ? logicalH / 2
+                : shape === 'emoji-pin'
+                  ? hasBadges
+                      ? 19
+                      : 16.5
+                  : isSimpleCircle
+                    ? logicalH / 2
+                    : 19;
+        const headR =
+            shape === 'emoji'
+                ? hasBadges
+                    ? 14.5
+                    : 15
+                : shape === 'emoji-pin'
+                  ? hasBadges
+                      ? 14.5
+                      : 15
+                  : isSimpleCircle
+                    ? 14
+                    : 14.5;
+        const tipY = shape === 'emoji-pin' && !hasBadges ? 42.5 : logicalH - 4;
 
         if (ctx) {
-            const cx = logicalW / 2;
-            const headCy = isSimpleCircle ? logicalH / 2 : 19;
-            const headR = isSimpleCircle ? 14 : 14.5;
-            const tipY = logicalH - 4;
+            if (shape === 'emoji') {
+                // Google-Maps-style floating emoji badge with soft shadow + crisp white halo + optional accent ring
+                ctx.save();
+                ctx.fillStyle = 'rgba(15, 23, 42, 0.22)';
+                ctx.beginPath();
+                ctx.arc(cx, headCy + 1.2, headR, 0, Math.PI * 2);
+                ctx.fill();
 
-            // 1. Subtle ground/drop shadow
-            ctx.save();
-            ctx.fillStyle = 'rgba(15, 23, 42, 0.28)';
-            ctx.beginPath();
-            if (typeof ctx.ellipse === 'function') {
-                ctx.ellipse(
-                    cx,
-                    isSimpleCircle ? headCy + headR - 1 : tipY + 0.5,
-                    isSimpleCircle ? headR * 0.72 : 7.5,
-                    isSimpleCircle ? 3.2 : 2.6,
-                    0,
-                    0,
-                    Math.PI * 2,
-                );
-            } else {
-                ctx.arc(
-                    cx,
-                    isSimpleCircle ? headCy + headR - 1 : tipY,
-                    4,
-                    0,
-                    Math.PI * 2,
-                );
-            }
-            ctx.fill();
-            ctx.restore();
+                ctx.beginPath();
+                ctx.arc(cx, headCy, headR, 0, Math.PI * 2);
+                ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+                ctx.fill();
 
-            // 2. Pin silhouette fill + crisp contrasting border
-            ctx.save();
-            tracePinSilhouettePath(ctx, shape, cx, headCy, headR, tipY);
-            ctx.fillStyle = markerColor;
-            ctx.fill();
-            ctx.lineWidth = 1.8;
-            ctx.strokeStyle = borderColor;
-            ctx.lineJoin = 'round';
-            ctx.stroke();
-            ctx.restore();
+                if (markerColor && markerColor !== 'transparent') {
+                    ctx.lineWidth = 1.9;
+                    ctx.strokeStyle = isVeryLightColor(markerColor)
+                        ? '#334155'
+                        : markerColor;
+                } else {
+                    ctx.lineWidth = 1;
+                    ctx.strokeStyle = 'rgba(15, 23, 42, 0.16)';
+                }
+                ctx.stroke();
+                ctx.restore();
 
-            // 3. Centered glyph (Lucide SVG via svgToCanvas2d, fallback vector, or emoji/text)
-            const glyph = resolveIconGlyph(
-                spec.icon || spec.number,
-                spec.prefix,
-                this.iconResolver,
-            );
-            const glyphSize = isSimpleCircle ? 15 : 15.5;
-            const glyphCenterY = shape === 'penta' ? headCy + 0.5 : headCy;
+                const floatingGlyphColor =
+                    explicitIconColor && !isVeryLightColor(explicitIconColor)
+                        ? explicitIconColor
+                        : '#1e293b';
 
-            if (glyph.kind === 'lucide') {
-                const svgEl = this.iconResolver(glyph.name);
-                const drew = svgEl
-                    ? drawSvgElementToCanvas2d(
-                          ctx,
-                          svgEl,
-                          cx - glyphSize / 2,
-                          glyphCenterY - glyphSize / 2,
-                          glyphSize,
-                          glyphSize,
-                          iconColor,
-                          iconColor,
-                          1.15,
-                      )
-                    : false;
-                if (!drew) {
-                    drawFallbackVectorGlyph(
+                if (glyph.kind === 'emoji') {
+                    const gCount = countGraphemes(glyph.emoji);
+                    const baseFontSize = gCount >= 2 ? 16 : 22;
+                    const fontSize = fitEmojiFontSize(
                         ctx,
-                        glyph.name,
+                        glyph.emoji,
+                        baseFontSize,
+                        headR * 1.7,
+                        8,
+                    );
+                    ctx.save();
+                    ctx.fillStyle = floatingGlyphColor;
+                    ctx.font = `${fontSize}px ${EMOJI_FONT_STACK}`;
+                    ctx.textAlign = 'center';
+                    ctx.textBaseline = 'middle';
+                    ctx.fillText(glyph.emoji, cx, headCy + 0.8);
+                    ctx.restore();
+                } else if (glyph.kind === 'lucide') {
+                    const svgEl = this.iconResolver(glyph.name);
+                    const glyphSize = 16;
+                    const drew = svgEl
+                        ? drawSvgElementToCanvas2d(
+                              ctx,
+                              svgEl,
+                              cx - glyphSize / 2,
+                              headCy - glyphSize / 2,
+                              glyphSize,
+                              glyphSize,
+                              floatingGlyphColor,
+                              floatingGlyphColor,
+                              1.15,
+                          )
+                        : false;
+                    if (!drew) {
+                        drawFallbackVectorGlyph(
+                            ctx,
+                            glyph.name,
+                            cx,
+                            headCy,
+                            glyphSize,
+                            floatingGlyphColor,
+                        );
+                    }
+                } else if (glyph.kind === 'text') {
+                    const gCount = countGraphemes(glyph.text);
+                    const fontSize =
+                        gCount >= 3 ? 10 : gCount === 2 ? 12.5 : 15;
+                    ctx.save();
+                    ctx.fillStyle = floatingGlyphColor;
+                    ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+                    ctx.textAlign = 'center';
+                    ctx.textBaseline = 'middle';
+                    ctx.fillText(glyph.text, cx, headCy + 0.5);
+                    ctx.restore();
+                }
+            } else if (shape === 'emoji-pin') {
+                // Google Maps Saved-List teardrop with crisp outer border + bright #ffffff inner well
+                const borderColor = isVeryLightColor(markerColor)
+                    ? '#334155'
+                    : '#ffffff';
+
+                ctx.save();
+                ctx.fillStyle = 'rgba(15, 23, 42, 0.28)';
+                ctx.beginPath();
+                if (typeof ctx.ellipse === 'function') {
+                    ctx.ellipse(cx, tipY + 0.5, 7.2, 2.5, 0, 0, Math.PI * 2);
+                } else {
+                    ctx.arc(cx, tipY, 4, 0, Math.PI * 2);
+                }
+                ctx.fill();
+                ctx.restore();
+
+                ctx.save();
+                tracePinSilhouettePath(ctx, 'circle', cx, headCy, headR, tipY);
+                ctx.fillStyle = markerColor;
+                ctx.fill();
+                ctx.lineWidth = 1.6;
+                ctx.strokeStyle = borderColor;
+                ctx.lineJoin = 'round';
+                ctx.stroke();
+
+                // Bright white inner circular disc well so full-color emojis pop cleanly
+                const wellR = 12.5;
+                ctx.beginPath();
+                ctx.arc(cx, headCy, wellR, 0, Math.PI * 2);
+                ctx.fillStyle = '#ffffff';
+                ctx.fill();
+                ctx.lineWidth = 0.75;
+                ctx.strokeStyle = isVeryLightColor(markerColor)
+                    ? 'rgba(15, 23, 42, 0.18)'
+                    : 'rgba(15, 23, 42, 0.08)';
+                ctx.stroke();
+                ctx.restore();
+
+                const wellGlyphColor =
+                    explicitIconColor && !isVeryLightColor(explicitIconColor)
+                        ? explicitIconColor
+                        : '#1e293b';
+
+                if (glyph.kind === 'emoji') {
+                    const gCount = countGraphemes(glyph.emoji);
+                    const baseFontSize = gCount >= 2 ? 14 : 18;
+                    const fontSize = fitEmojiFontSize(
+                        ctx,
+                        glyph.emoji,
+                        baseFontSize,
+                        wellR * 1.8,
+                        7.5,
+                    );
+                    ctx.save();
+                    ctx.fillStyle = wellGlyphColor;
+                    ctx.font = `${fontSize}px ${EMOJI_FONT_STACK}`;
+                    ctx.textAlign = 'center';
+                    ctx.textBaseline = 'middle';
+                    ctx.fillText(glyph.emoji, cx, headCy + 0.8);
+                    ctx.restore();
+                } else if (glyph.kind === 'lucide') {
+                    const svgEl = this.iconResolver(glyph.name);
+                    const glyphSize = 15;
+                    const drew = svgEl
+                        ? drawSvgElementToCanvas2d(
+                              ctx,
+                              svgEl,
+                              cx - glyphSize / 2,
+                              headCy - glyphSize / 2,
+                              glyphSize,
+                              glyphSize,
+                              wellGlyphColor,
+                              wellGlyphColor,
+                              1.15,
+                          )
+                        : false;
+                    if (!drew) {
+                        drawFallbackVectorGlyph(
+                            ctx,
+                            glyph.name,
+                            cx,
+                            headCy,
+                            glyphSize,
+                            wellGlyphColor,
+                        );
+                    }
+                } else if (glyph.kind === 'text') {
+                    const gCount = countGraphemes(glyph.text);
+                    const fontSize =
+                        gCount >= 3 ? 9.5 : gCount === 2 ? 11.5 : 13.5;
+                    ctx.save();
+                    ctx.fillStyle = wellGlyphColor;
+                    ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+                    ctx.textAlign = 'center';
+                    ctx.textBaseline = 'middle';
+                    ctx.fillText(glyph.text, cx, headCy + 0.5);
+                    ctx.restore();
+                } else {
+                    ctx.save();
+                    ctx.beginPath();
+                    ctx.arc(cx, headCy, 4.5, 0, Math.PI * 2);
+                    ctx.fillStyle = isVeryLightColor(markerColor)
+                        ? '#334155'
+                        : markerColor;
+                    ctx.fill();
+                    ctx.restore();
+                }
+            } else {
+                const borderColor = isVeryLightColor(markerColor)
+                    ? '#334155'
+                    : '#ffffff';
+
+                // 1. Subtle ground/drop shadow
+                ctx.save();
+                ctx.fillStyle = 'rgba(15, 23, 42, 0.28)';
+                ctx.beginPath();
+                if (typeof ctx.ellipse === 'function') {
+                    ctx.ellipse(
                         cx,
-                        glyphCenterY,
-                        glyphSize,
-                        iconColor,
+                        isSimpleCircle ? headCy + headR - 1 : tipY + 0.5,
+                        isSimpleCircle ? headR * 0.72 : 7.5,
+                        isSimpleCircle ? 3.2 : 2.6,
+                        0,
+                        0,
+                        Math.PI * 2,
+                    );
+                } else {
+                    ctx.arc(
+                        cx,
+                        isSimpleCircle ? headCy + headR - 1 : tipY,
+                        4,
+                        0,
+                        Math.PI * 2,
                     );
                 }
-            } else if (glyph.kind === 'text') {
-                ctx.save();
-                ctx.fillStyle = iconColor;
-                const charLen = Array.from(glyph.text).length;
-                const fontSize =
-                    charLen >= 3 ? 9.5 : charLen === 2 ? 11.5 : 13.5;
-                ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
-                ctx.textAlign = 'center';
-                ctx.textBaseline = 'middle';
-                ctx.fillText(glyph.text, cx, glyphCenterY + 0.5);
+                ctx.fill();
                 ctx.restore();
+
+                // 2. Pin silhouette fill + crisp contrasting border
+                ctx.save();
+                tracePinSilhouettePath(ctx, shape, cx, headCy, headR, tipY);
+                ctx.fillStyle = markerColor;
+                ctx.fill();
+                ctx.lineWidth = 1.8;
+                ctx.strokeStyle = borderColor;
+                ctx.lineJoin = 'round';
+                ctx.stroke();
+                ctx.restore();
+
+                // 3. Centered glyph (Lucide SVG via svgToCanvas2d, fallback vector, emoji, or text)
+                const glyphSize = isSimpleCircle ? 15 : 15.5;
+                const glyphCenterY = shape === 'penta' ? headCy + 0.5 : headCy;
+
+                if (glyph.kind === 'lucide') {
+                    const svgEl = this.iconResolver(glyph.name);
+                    const drew = svgEl
+                        ? drawSvgElementToCanvas2d(
+                              ctx,
+                              svgEl,
+                              cx - glyphSize / 2,
+                              glyphCenterY - glyphSize / 2,
+                              glyphSize,
+                              glyphSize,
+                              iconColor,
+                              iconColor,
+                              1.15,
+                          )
+                        : false;
+                    if (!drew) {
+                        drawFallbackVectorGlyph(
+                            ctx,
+                            glyph.name,
+                            cx,
+                            glyphCenterY,
+                            glyphSize,
+                            iconColor,
+                        );
+                    }
+                } else if (glyph.kind === 'emoji') {
+                    ctx.save();
+                    const gCount = countGraphemes(glyph.emoji);
+                    const baseFontSize = gCount >= 2 ? 11 : 14.5;
+                    const fontSize = fitEmojiFontSize(
+                        ctx,
+                        glyph.emoji,
+                        baseFontSize,
+                        headR * 1.32,
+                        7,
+                    );
+                    ctx.fillStyle = iconColor;
+                    ctx.font = `${fontSize}px ${EMOJI_FONT_STACK}`;
+                    ctx.textAlign = 'center';
+                    ctx.textBaseline = 'middle';
+                    ctx.fillText(glyph.emoji, cx, glyphCenterY + 0.6);
+                    ctx.restore();
+                } else if (glyph.kind === 'text') {
+                    ctx.save();
+                    ctx.fillStyle = iconColor;
+                    const charLen = countGraphemes(glyph.text);
+                    const fontSize =
+                        charLen >= 3 ? 9.5 : charLen === 2 ? 11.5 : 13.5;
+                    ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+                    ctx.textAlign = 'center';
+                    ctx.textBaseline = 'middle';
+                    ctx.fillText(glyph.text, cx, glyphCenterY + 0.5);
+                    ctx.restore();
+                }
             }
 
             // 4. Up to 4 corner badges (TL, TR, BL, BR — matching markerIcons.ts modulo-4 order)
-            if (activeBadges.length > 0) {
+            if (hasBadges) {
                 const cornerOffsets: readonly [number, number][] = [
                     [cx - headR + 1, headCy - headR + 1], // TL
                     [cx + headR - 1, headCy - headR + 1], // TR
@@ -2426,12 +2784,17 @@ export class SpriteAtlas {
         const isExplicitIcon =
             badgeText.toLowerCase().startsWith('fa-') ||
             badgeText.toLowerCase().startsWith('lucide:');
+        const badgeEmoji = isExplicitIcon
+            ? undefined
+            : normalizeEmojiGlyph(badgeText);
         const glyph = isExplicitIcon
             ? resolveIconGlyph(badgeText, undefined, this.iconResolver)
-            : {
-                  kind: 'text' as const,
-                  text: Array.from(badgeText).slice(0, 2).join(''),
-              };
+            : badgeEmoji
+              ? ({ kind: 'emoji', emoji: badgeEmoji } as const)
+              : {
+                    kind: 'text' as const,
+                    text: segmentGraphemes(badgeText).slice(0, 2).join(''),
+                };
 
         if (glyph.kind === 'lucide') {
             const svgEl = this.iconResolver(glyph.name);
@@ -2459,9 +2822,24 @@ export class SpriteAtlas {
                     textColor,
                 );
             }
+        } else if (glyph.kind === 'emoji') {
+            ctx.fillStyle = textColor;
+            const gCount = countGraphemes(glyph.emoji);
+            const baseFontSize = gCount >= 2 ? 7 : 8.5;
+            const fontSize = fitEmojiFontSize(
+                ctx,
+                glyph.emoji,
+                baseFontSize,
+                r * 1.65,
+                6,
+            );
+            ctx.font = `${fontSize}px ${EMOJI_FONT_STACK}`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(glyph.emoji, bx, by + 0.4);
         } else if (glyph.kind === 'text') {
             ctx.fillStyle = textColor;
-            const chars = Array.from(glyph.text).length;
+            const chars = countGraphemes(glyph.text);
             const fontSize = chars >= 2 ? 7.5 : 8.5;
             ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
             ctx.textAlign = 'center';
@@ -2477,19 +2855,33 @@ export class SpriteAtlas {
      * @returns Rasterized RGBA {@link SpriteImageData}.
      */
     private rasterizeGeoJsonShape(spec: GeoJsonShapeSpec): SpriteImageData {
-        const shape: GeoJsonShapeKind = VALID_GEOJSON_SHAPES.has(spec.shape)
-            ? spec.shape
-            : 'circle';
-        const fill = resolveMarkerColor(spec.fill, DEFAULT_PIN_COLOR);
+        const shape = normalizeGeoJsonShapeKind(spec.shape);
+        const defaultFill = resolveDefaultGeoJsonShapeFill(shape);
+        const resolvedFill = resolveMarkerColor(spec.fill, defaultFill);
+        const fill =
+            shape === 'emoji-pin' && resolvedFill === 'transparent'
+                ? DEFAULT_EMOJI_PIN_COLOR
+                : resolvedFill;
         const stroke = resolveMarkerColor(spec.stroke, '#ffffff');
-        const size = Math.round(clampNumber(spec.size, 8, 64, 24));
+        const defaultSize = resolveDefaultGeoJsonShapeSize(shape);
+        const size = Math.round(clampNumber(spec.size, 8, 64, defaultSize));
         const logicalW = size;
-        const logicalH = shape === 'pin' ? Math.round(size * 1.25) : size;
+        const logicalH =
+            shape === 'emoji-pin'
+                ? Math.round(size * (46 / 36))
+                : shape === 'pin'
+                  ? Math.round(size * 1.25)
+                  : size;
         const { ctx, width, height } = this.createCanvas(logicalW, logicalH);
 
         if (ctx) {
             const cx = logicalW / 2;
-            const cy = shape === 'pin' ? logicalW * 0.44 : logicalH / 2;
+            const cy =
+                shape === 'emoji-pin'
+                    ? logicalW * 0.458
+                    : shape === 'pin'
+                      ? logicalW * 0.44
+                      : logicalH / 2;
             const r = size * 0.38;
             const strokeW = Math.max(1.2, size * 0.08);
 
@@ -2599,6 +2991,58 @@ export class SpriteAtlas {
                     ctx.fill();
                     ctx.stroke();
                     break;
+                case 'emoji-pin': {
+                    const bodyFill =
+                        fill === 'transparent' ? DEFAULT_EMOJI_PIN_COLOR : fill;
+                    const pinR = size * 0.415;
+                    const tipY = logicalH - Math.max(2.5, size * 0.08);
+                    ctx.fillStyle = 'rgba(15, 23, 42, 0.26)';
+                    ctx.beginPath();
+                    ctx.arc(cx, tipY, Math.max(2, size * 0.09), 0, Math.PI * 2);
+                    ctx.fill();
+
+                    tracePinSilhouettePath(ctx, 'circle', cx, cy, pinR, tipY);
+                    ctx.fillStyle = bodyFill;
+                    ctx.fill();
+                    ctx.lineWidth = Math.max(1.2, size * 0.045);
+                    ctx.strokeStyle = isVeryLightColor(bodyFill)
+                        ? '#334155'
+                        : stroke;
+                    ctx.stroke();
+
+                    ctx.beginPath();
+                    ctx.arc(cx, cy, pinR * 0.83, 0, Math.PI * 2);
+                    ctx.fillStyle = '#ffffff';
+                    ctx.fill();
+                    ctx.lineWidth = 0.75;
+                    ctx.strokeStyle = 'rgba(15, 23, 42, 0.1)';
+                    ctx.stroke();
+                    break;
+                }
+                case 'emoji': {
+                    const haloR = size * 0.416;
+                    ctx.fillStyle = 'rgba(15, 23, 42, 0.22)';
+                    ctx.beginPath();
+                    ctx.arc(cx, cy + 1, haloR, 0, Math.PI * 2);
+                    ctx.fill();
+
+                    ctx.beginPath();
+                    ctx.arc(cx, cy, haloR, 0, Math.PI * 2);
+                    ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+                    ctx.fill();
+
+                    if (fill && fill !== 'transparent') {
+                        ctx.lineWidth = Math.max(1.5, size * 0.055);
+                        ctx.strokeStyle = isVeryLightColor(fill)
+                            ? '#334155'
+                            : fill;
+                    } else {
+                        ctx.lineWidth = 1;
+                        ctx.strokeStyle = 'rgba(15, 23, 42, 0.16)';
+                    }
+                    ctx.stroke();
+                    break;
+                }
                 case 'ring':
                     ctx.beginPath();
                     ctx.arc(cx, cy, r * 0.9, 0, Math.PI * 2);
@@ -2629,22 +3073,24 @@ export class SpriteAtlas {
                     break;
             }
 
-            // Optional centered letter / short text / Lucide glyph inside shape
+            // Optional centered letter / short text / emoji / Lucide glyph inside shape
             const rawSym = (spec.symbol ?? '').trim();
             if (rawSym && shape !== 'crosshair' && shape !== 'dot') {
                 const glyphColor =
-                    shape === 'ring'
-                        ? fill
-                        : isVeryLightColor(fill)
-                          ? '#1e293b'
-                          : stroke;
+                    shape === 'emoji-pin' || shape === 'emoji'
+                        ? '#1e293b'
+                        : shape === 'ring'
+                          ? fill
+                          : isVeryLightColor(fill)
+                            ? '#1e293b'
+                            : stroke;
                 const glyph = resolveIconGlyph(
                     rawSym,
                     undefined,
                     this.iconResolver,
                 );
                 if (glyph.kind === 'lucide') {
-                    const iconSize = size * 0.48;
+                    const iconSize = size * 0.46;
                     const svgEl = this.iconResolver(glyph.name);
                     const drew = svgEl
                         ? drawSvgElementToCanvas2d(
@@ -2669,11 +3115,47 @@ export class SpriteAtlas {
                             glyphColor,
                         );
                     }
+                } else if (glyph.kind === 'emoji') {
+                    const gCount = countGraphemes(glyph.emoji);
+                    const scale =
+                        shape === 'emoji'
+                            ? gCount >= 2
+                                ? 0.44
+                                : 0.61
+                            : shape === 'emoji-pin'
+                              ? gCount >= 2
+                                  ? 0.39
+                                  : 0.5
+                              : gCount >= 2
+                                ? 0.34
+                                : 0.46;
+                    const baseFontSize = Math.max(8, size * scale);
+                    const maxEmojiW =
+                        shape === 'emoji'
+                            ? size * 0.72
+                            : shape === 'emoji-pin'
+                              ? size * 0.62
+                              : size * 0.56;
+                    const fontSize = fitEmojiFontSize(
+                        ctx,
+                        glyph.emoji,
+                        baseFontSize,
+                        maxEmojiW,
+                        7,
+                    );
+                    ctx.fillStyle = glyphColor;
+                    ctx.font = `${fontSize}px ${EMOJI_FONT_STACK}`;
+                    ctx.textAlign = 'center';
+                    ctx.textBaseline = 'middle';
+                    ctx.fillText(glyph.emoji, cx, cy + 0.7);
                 } else if (glyph.kind === 'text') {
-                    const label = Array.from(glyph.text).slice(0, 2).join('');
+                    const label = segmentGraphemes(glyph.text)
+                        .slice(0, 2)
+                        .join('');
+                    const labelLen = countGraphemes(label);
                     const fontSize = Math.max(
                         7,
-                        size * (label.length >= 2 ? 0.34 : 0.42),
+                        size * (labelLen >= 2 ? 0.34 : 0.42),
                     );
                     ctx.fillStyle = glyphColor;
                     ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
@@ -3020,11 +3502,13 @@ export class SpriteAtlas {
     private parseShapeSpriteId(id: string): GeoJsonShapeSpec | null {
         const parts = id.split(':');
         if (parts.length < 5 || parts[0] !== 'mv-shape') return null;
-        const shape = parts[1].toLowerCase() as GeoJsonShapeKind;
-        if (!VALID_GEOJSON_SHAPES.has(shape)) return null;
+        const rawShape = parts[1].trim().toLowerCase() as GeoJsonShapeKind;
+        if (!VALID_GEOJSON_SHAPES.has(rawShape)) return null;
+        const shape = rawShape;
         const fill = safeDecodeUri(parts[2]);
         const stroke = safeDecodeUri(parts[3]);
         const size = Number.parseFloat(parts[4]);
+        const defaultSize = resolveDefaultGeoJsonShapeSize(shape);
         const symbol =
             parts.length >= 6
                 ? safeDecodeUri(parts.slice(5).join(':'))
@@ -3033,7 +3517,7 @@ export class SpriteAtlas {
             shape,
             fill,
             stroke,
-            size: Number.isFinite(size) ? size : 24,
+            size: Number.isFinite(size) ? size : defaultSize,
             ...(symbol ? { symbol } : {}),
         };
     }

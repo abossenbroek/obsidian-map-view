@@ -37,8 +37,8 @@ export { EXTRA_MARKER_COLOR_PALETTE, type PinSpriteSpec };
 /**
  * Standalone, engine-agnostic Map View marker icon specification.
  * Supports teardrop/geometric pin shapes (`'circle'`, `'square'`, `'star'`, `'penta'`),
- * Map View's `'simple-circle'` badge shape, ExtraMarkers named colors or CSS colors,
- * Font Awesome (`fa-*`) / Lucide (`lucide:*`) / emoji / short-text glyphs, and opacity.
+ * Map View's `'simple-circle'` badge shape, Google-Maps-style `'emoji-pin'` / `'emoji'` shapes,
+ * ExtraMarkers named colors or CSS colors, Font Awesome (`fa-*`) / Lucide (`lucide:*`) / emoji / short-text glyphs, and opacity.
  */
 export interface IconOptions {
     /** Optional icon pack prefix (`'fas'`, `'far'`, `'fab'`, `'fa'`, or `'lucide'`). */
@@ -49,13 +49,15 @@ export interface IconOptions {
     markerColor?: string;
     /** Inner glyph CSS color accepted by {@link sanitizeCssColor} (defaults to `'white'`). */
     iconColor?: string;
-    /** Pin silhouette shape (`'circle'`, `'square'`, `'star'`, `'penta'`, `'simple-circle'`). */
+    /** Pin silhouette shape (`'circle'`, `'square'`, `'star'`, `'penta'`, `'simple-circle'`, `'emoji-pin'`, `'emoji'`). */
     shape?:
         | 'circle'
         | 'square'
         | 'star'
         | 'penta'
         | 'simple-circle'
+        | 'emoji-pin'
+        | 'emoji'
         | (string & {});
     /** Optional sanitized CSS class list appended to DOM preview elements. */
     extraClasses?: string;
@@ -129,6 +131,8 @@ const ALLOWED_PIN_SHAPES = new Set([
     'star',
     'penta',
     'simple-circle',
+    'emoji-pin',
+    'emoji',
 ]);
 
 const ALLOWED_ICON_PREFIXES = new Set(['fas', 'far', 'fab', 'fa', 'lucide']);
@@ -620,7 +624,9 @@ export function sanitizeIconOptions(
                 safe.prefix,
                 iconLookup,
             );
-            if (glyph.kind !== 'none') {
+            if (glyph.kind === 'emoji') {
+                safe.icon = glyph.emoji;
+            } else if (glyph.kind !== 'none') {
                 safe.icon = trimmedIcon;
             }
         }
@@ -750,6 +756,9 @@ function buildFallbackInnerHtml(
             return new XMLSerializer().serializeToString(svgEl);
         }
         return `<span class="mv-lucide-icon" aria-hidden="true" style="color:${color}"></span>`;
+    }
+    if (glyph.kind === 'emoji') {
+        return `<p class="mv-emoji-icon" style="color:${color}">${escapeHtml(glyph.emoji)}</p>`;
     }
     if (glyph.kind === 'text') {
         return `<p class="mv-emoji-icon" style="color:${color}">${escapeHtml(glyph.text)}</p>`;
@@ -887,12 +896,19 @@ function renderDescriptorElement(
         img.src = descriptor.dataUrl;
         img.alt = '';
         img.setAttribute('aria-hidden', 'true');
-        if (shape === 'simple-circle') {
-            img.width = 30;
-            img.height = 30;
+        const hasBadges = descriptor.badges.length > 0;
+        if (shape === 'emoji') {
+            img.width = hasBadges ? 42 : 36;
+            img.height = hasBadges ? 42 : 36;
+        } else if (shape === 'emoji-pin') {
+            img.width = hasBadges ? 44 : 36;
+            img.height = hasBadges ? 52 : 46;
+        } else if (shape === 'simple-circle') {
+            img.width = 38;
+            img.height = 38;
         } else {
-            img.width = 34;
-            img.height = 44;
+            img.width = 44;
+            img.height = 52;
         }
         wrapper.appendChild(img);
         return wrapper;
@@ -900,13 +916,15 @@ function renderDescriptorElement(
 
     // Safe DOM fallback (e.g. JSDOM where Canvas2D returns null)
     wrapper.classList.add('mv-pin-preview-fallback');
-    if (shape === 'simple-circle') {
+    if (shape === 'simple-circle' || shape === 'emoji') {
         wrapper.classList.add('mv-simple-circle-marker');
     }
     wrapper.style.backgroundColor = descriptor.color;
 
     const glyph = iconFactory.resolveGlyph(descriptor.options);
-    const glyphColor = descriptor.options.iconColor || 'white';
+    const glyphColor =
+        descriptor.options.iconColor ||
+        (shape === 'emoji' || shape === 'emoji-pin' ? '#1e293b' : 'white');
     if (glyph.kind === 'lucide') {
         const svgEl = iconFactory.getIcon(descriptor.options);
         if (svgEl) {
@@ -923,6 +941,12 @@ function renderDescriptorElement(
             glyphSpan.style.color = glyphColor;
             wrapper.appendChild(glyphSpan);
         }
+    } else if (glyph.kind === 'emoji') {
+        const emojiEl = createDocElement(doc, 'p');
+        emojiEl.className = 'mv-emoji-icon';
+        emojiEl.style.color = glyphColor;
+        emojiEl.textContent = glyph.emoji;
+        wrapper.appendChild(emojiEl);
     } else if (glyph.kind === 'text') {
         const textEl = createDocElement(doc, 'p');
         textEl.className = 'mv-emoji-icon';
@@ -998,7 +1022,15 @@ export function getIconFromOptions(
     if (safeSpec.number) spriteSpec.number = safeSpec.number;
     if (safeBadges.length > 0) spriteSpec.badges = safeBadges;
 
-    const color = resolveMarkerColor(safeSpec.markerColor);
+    const shapeLower = (safeSpec.shape ?? '').trim().toLowerCase();
+    const color =
+        shapeLower === 'emoji'
+            ? safeSpec.markerColor
+                ? resolveMarkerColor(safeSpec.markerColor, 'transparent')
+                : 'transparent'
+            : shapeLower === 'emoji-pin'
+              ? resolveMarkerColor(safeSpec.markerColor, '#d63e2a')
+              : resolveMarkerColor(safeSpec.markerColor);
     const rawDataUrl = factory.renderPinDataUrl(spriteSpec);
     const dataUrl = isSafePngDataUrl(rawDataUrl) ? rawDataUrl : undefined;
     const html = buildPinFallbackHtml(safeSpec, color, factory);

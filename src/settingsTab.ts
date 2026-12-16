@@ -1392,6 +1392,45 @@ export class SettingsTab extends PluginSettingTab {
                     });
             });
         new Setting(containerEl)
+            .setName('Auto-detect emoji from inline pin labels')
+            .setDesc(
+                'Automatically render a leading emoji in inline pin labels (such as - [🏨 Old Holiday Inn](geo:...)) as a WebGL emoji pin unless an explicit emoji: token or a matched display rule with an icon overrides it.',
+            )
+            .addToggle((component) => {
+                component
+                    .setValue(
+                        this.plugin.settings.autoEmojiFromPinLabel ??
+                            DEFAULT_SETTINGS.autoEmojiFromPinLabel ??
+                            true,
+                    )
+                    .onChange(async (value) => {
+                        this.plugin.settings.autoEmojiFromPinLabel = value;
+                        await this.plugin.saveSettings();
+                        this.refreshPluginOnHide = true;
+                    });
+            });
+        new Setting(containerEl)
+            .setName('Default emoji pin style')
+            .setDesc(
+                'Choose whether emoji pins from frontmatter or inline geo: links default to a Google-Maps-style teardrop pin or a floating circular halo badge.',
+            )
+            .addDropdown((component) => {
+                component
+                    .addOption('emoji-pin', 'Teardrop Pin (Google Maps)')
+                    .addOption('emoji', 'Floating Emoji Badge')
+                    .setValue(
+                        this.plugin.settings.defaultEmojiPinStyle ??
+                            DEFAULT_SETTINGS.defaultEmojiPinStyle ??
+                            'emoji-pin',
+                    )
+                    .onChange(async (value: 'emoji-pin' | 'emoji') => {
+                        this.plugin.settings.defaultEmojiPinStyle = value;
+                        await this.plugin.saveSettings();
+                        this.plugin.refreshDisplayRules();
+                        this.plugin.refreshAllMapViews();
+                    });
+            });
+        new Setting(containerEl)
             .setName(
                 'Auto-add geolocation to an empty location proprty (mobile only)',
             )

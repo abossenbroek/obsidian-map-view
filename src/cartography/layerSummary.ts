@@ -15,6 +15,7 @@ import {
     resolveFeatureStyle,
 } from 'src/cartography/geojsonStyleResolver';
 import type { GeoJsonLayer } from 'src/geojsonLayer';
+import { isEmojiGlyph } from 'src/icons/emojiPins';
 
 /**
  * Iteratively count coordinate vertices inside a single GeoJSON `Geometry` object
@@ -198,10 +199,14 @@ export interface LegendEntry {
     pattern: ResolvedPatternConfig | null;
     /** Flow arrowhead direction (`'none'` when absent). */
     flowDirection: FlowDirection;
-    /** Point marker shape (`'pin'`, `'dot'`, `'diamond'`, etc.). */
+    /** Point marker shape (`'pin'`, `'dot'`, `'diamond'`, `'emoji-pin'`, `'emoji'`, etc.). */
     markerShape: MarkerShapeType;
     /** Point marker color. */
     markerColor: string;
+    /** Optional centered symbol or emoji glyph rendered inside point swatches. */
+    markerSymbol?: string;
+    /** Whether a color property was explicitly set on represented point features. */
+    hasExplicitMarkerColor?: boolean;
     /** Number of visible features collapsed into this legend row. */
     count: number;
 }
@@ -409,6 +414,14 @@ export function buildCartographicLegendEntries(
                 patternKey,
                 flowDir,
                 kind === 'point' ? style.markerShape : '',
+                kind === 'point' &&
+                style.markerSymbol &&
+                isEmojiGlyph(style.markerSymbol)
+                    ? style.markerSymbol
+                    : '',
+                kind === 'point'
+                    ? String(Boolean(style.hasExplicitMarkerColor))
+                    : '',
             ].join('|');
 
             const existing = entries.get(dedupKey);
@@ -429,6 +442,12 @@ export function buildCartographicLegendEntries(
                     flowDirection: flowDir,
                     markerShape: style.markerShape,
                     markerColor: style.markerColor,
+                    ...(style.markerSymbol
+                        ? { markerSymbol: style.markerSymbol }
+                        : {}),
+                    ...(style.hasExplicitMarkerColor
+                        ? { hasExplicitMarkerColor: true }
+                        : {}),
                     count: 1,
                 });
             }
